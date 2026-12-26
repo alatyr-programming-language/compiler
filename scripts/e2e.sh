@@ -1603,10 +1603,12 @@ check_sema_ct_records() {
 # itself as the program, so `_start` called a `main` nothing defined: link failure on aarch64/riscv64,
 # a wat2wasm refusal on wasm, for every package fixture (§2.2: 138 LINK + 70 ASSEMBLE rows). Both
 # packages exit 42 on x86_64; the second one reaches its code through a path dependency.
+# The #1839 packages pin what a type name means on the twins too.
 check_twin_package() {
   local d="$T/twin_pkg" name got
   mkdir -p "$d"
-  for name in nested_modules dep_alias_use; do
+  for name in nested_modules dep_alias_use issue1839_projection_over_alias issue1839_relative_head \
+    issue1839_alias_no_value issue1839_module_line_scope issue1839_module_line_outer issue1839_brand_reexport; do
     local pkg="$E2E_TEST/package/$name/package.al"
     [ -f "$pkg" ] || { echo "MISS twin_package: no $pkg"; fail=1; continue; }
     if command -v aarch64-unknown-linux-gnu-as >/dev/null 2>&1 && command -v qemu-aarch64 >/dev/null 2>&1; then
@@ -7922,6 +7924,35 @@ AL
   if [ "$bad" = 0 ]; then echo "ok   qualified overload: 13 programs answer 42 on x86_64, built and run"; else fail=1; fi
 }
 
+## #1839: a re-exported brand constructed through the module that re-exports it (`k::Id(16)`, Modules §4.1) and
+## one re-exported under a new name (`Key := n::Id`) are the brand of `n`. Not in the corpus: the shared IR
+## refuses the constructor written as a path, and aarch64, riscv64 and wasm trap on it (#1197).
+check_brand_reexport_path_run() {
+  local d="$T/brand_reexport_path" verb got bad=0
+  rm -rf "$d"; mkdir -p "$d/src" || { echo "FAIL brand re-export by path: scratch"; fail=1; return; }
+  printf 'app := Package(version = "0.1.0", source_dir = "src", target_dir = "target", targets = [\n  Target(arch = Arch.x86_64, os = Os.linux, env = Env.gnu, container = Container.elf, kind = Kind.executable, output = "brand_reexport_path")])\n' > "$d/package.al"
+  printf 'pub Id := brand(u64)\n' > "$d/src/n.al"
+  printf 'pub Id := n::Id\n' > "$d/src/k.al"
+  cat > "$d/src/main.al" <<'AL'
+Key := n::Id
+rd := fn(p : Key) -> u64 { u64(p) }
+main := fn() -> u64 {
+  if u64(k::Id(16)) != 16 { return 1 }
+  if rd(Key(9)) != 9 { return 2 }
+  if rd(k::Id(8)) != 8 { return 3 }
+  42
+}
+AL
+  for verb in "" x86-legacy; do
+    rm -f "$d/out"
+    if ! "$CC" $verb -o "$d/out" "$d/package.al" >/dev/null 2>&1; then echo "FAIL brand re-export by path: does not build (${verb:-default})"; bad=1; continue; fi
+    _e2e_exec "$d/out" >/dev/null 2>&1; got=$?
+    if _e2e_runtime_failure "brand re-export by path" "$got"; then return; fi
+    [ "$got" = 42 ] || { echo "FAIL brand re-export by path: answers $got, not 42 (${verb:-default})"; bad=1; }
+  done
+  if [ "$bad" = 0 ]; then echo "ok   brand re-export by path: 42 on x86_64, default and legacy"; else fail=1; fi
+}
+
 ## Issues #2364, #2399 / Functions §1.4, §5.1 — a call through a module path takes the omitted defaults of the
 ## member its arguments select, and the argument's type is that of the binding in scope. Before, the default was
 ## dropped (2 for 42), a set with a default failed at link or answered another member's 7, and a name another
@@ -11631,6 +11662,18 @@ root_package_test issue1653_vec_at_qualified_elem "T _start" "T main__main"
 root_package_test issue1673_root_const_vs_sibling "T _start" "T main__main"
 root_package_test issue1775_user_module_named_like_lib "T _start" "T main__main"
 root_package_test issue1929_qualified_out_of_order "T _start" "T main__main"
+run issue1839_alias_literal_by_name 42
+run_a64 issue1839_alias_literal_by_name 42
+run_rv64 issue1839_alias_literal_by_name 42
+run_wat issue1839_alias_literal_by_name 42
+root_package_test issue1839_root_alias_over_struct "T main__main" "T m__own" "T n__own_n"
+root_package_test issue1839_qualified_alias_literal "T main__main" "T n__own"
+root_package_test issue1839_projection_over_alias "T main__main" "T geo__c__rd" "T geo__own"
+root_package_test issue1839_relative_head "T main__main" "T a__f" "T geo__c__near"
+root_package_test issue1839_alias_no_value "T main__main" "T m__f"
+root_package_test issue1839_module_line_scope "T main__main" "T m__own"
+root_package_test issue1839_module_line_outer "T main__main" "T m__leaf" "T inner__rd"
+root_package_test issue1839_brand_reexport "T main__main" "T k__own"
 issue11_signature_type_name_test
 issue11_package_type_name_test
 ## Modules §§4.1/4.1.1 — a one-element listed projection after a bare module alias must remain a
@@ -12710,6 +12753,7 @@ check_ir_took ir_byte_struct_cross mk id pass fwd mp main
 check_ir_store_global
 check_qualified_overload_runs
 check_qualified_defaults_run
+check_brand_reexport_path_run
 check_ir_took ir_index_bytes at lit raw mid
 check_ir_took ir_index_bytes_bound at
 ## #2055 (MEM-17): `p + n` / `p - n` count bytes for any pointee, built as `gep p, n, 1`; the value rides

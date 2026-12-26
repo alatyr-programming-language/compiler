@@ -548,7 +548,7 @@ wat_is_float_global := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : 
     ## collection mis-treating the reassigned name as an uninitialised local (the float_global miscompile).
     if d.is_fn == false and d.kind == 0 and d.arity == 0 and d.name_len != 0 {
       if streq(src, d.name_start, d.name_len, ns, nl) {
-        if not ex_value_is_scalar(d.value) { r = true }
+        if not ex_value_is_scalar(d.value) and not lower_layout::is_type_alias(decls, src, d) { r = true }
       }
     }
     i += 1
@@ -566,6 +566,9 @@ wat_float_global_init := fn(src : ptr(u8), name_s : usize, name_l : usize) -> CS
   if str_at((src + p), 2) == ":=" { p = p + 2 } else if str_at((src + p), 1) == "=" { p = p + 1 } else { return CSpan(s = 0, n = 0) }
   while str_at((src + p), 1) == " " or str_at((src + p), 1) == "\n" or str_at((src + p), 1) == "\t" or str_at((src + p), 1) == "\r" { p = p + 1 }
   mut q := p
+  if str_at((src + q), 1) == "-" or str_at((src + q), 1) == "+" { q = q + 1 }
+  ## A literal starts with a digit: the `E` of a name `Event` is no exponent (#1839).
+  if dec_digit_val(str_at((src + q), 1)) < 0 { return CSpan(s = 0, n = 0) }
   mut scanning := true
   while scanning {
     c := str_at((src + q), 1)
