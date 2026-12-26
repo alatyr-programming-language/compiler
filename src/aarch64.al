@@ -4728,6 +4728,8 @@ a64_is_agg_cmp := fn(e : ptr(Expr), body_head : Option(ptr(mut Stmt)), src : ptr
         if a64_is_agg_place(rr, params_head, body_head, src, a, decls) { r = true }
         if a64_is_agg_index(l, src, a, decls) { r = true }
         if a64_is_agg_index(rr, src, a, decls) { r = true }
+        if lower::generic_call_is_agg(l, decls, src, a, A64_SUB_GPS, A64_SUB_GPL, A64_SUB_ITS, A64_SUB_ITL) { r = true }
+        if lower::generic_call_is_agg(rr, decls, src, a, A64_SUB_GPS, A64_SUB_GPL, A64_SUB_ITS, A64_SUB_ITL) { r = true }
       }
     }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
