@@ -200,7 +200,8 @@ self_test() {
   local fails=0 checks=0
   # `lt` spells T in its body, so the shared IR leaves the instance to the legacy emitter whose
   # records this census reads (docs/ir.md §7.2 slice 6, `CInstSpell`); without the local, `lt` is
-  # IR-built and writes no `#signrec` row.
+  # IR-built and writes no `#signrec` row. `lessf` holds a float local for the same reason: its
+  # `comptime for` is IR-built too since #1994.
   cat > "$W/st_inst.al" <<'AL'
 lt := fn(T : type, a : T, b : T) -> bool {
   c : T = b
@@ -217,6 +218,8 @@ AL
 P := struct { a : u64, b : i64 }
 lessf := fn(T : type, x : T, y : T) -> u64 {
   mut n : u64 = 0
+  z : f64 = 1.0
+  if z != 1.0 { return 7 }
   comptime for f in typeinfo(T).fields {
     if x.(f) < y.(f) { n = n + 1 }
   }

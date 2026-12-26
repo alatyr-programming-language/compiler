@@ -6,7 +6,7 @@
 ## deferred layout. This fixture asserts the compiler now fail-louds it (build_reject) rather than the
 ## former silent miscompile (returned 120). Workaround: bind the multi-word position through a named local.
 main := fn() -> u64 {
-  t := (20, (1, (100, 200)))
+  t := (20, (1, (u64(100), u64(200))))
   y := t.1.1
   return y.0 + y.1
 }

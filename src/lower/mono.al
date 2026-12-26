@@ -40,8 +40,8 @@ param_any := ast::param_any
 ## instance (`Result(u64, u64)` — NO callee type-PARAMETER in the return). Lets `block_decl_type` type
 ## the bound local `m` so a later `m.unwrap()` / `m.expect(msg)` / `m.ok()` (implicit-UFCS, receiver-keyed)
 ## recovers its type-args from `m`'s declared return — the call-site-local recovery, one level deep.
-## Returns 0/0 for a non-call RHS, a non-enum return, or a return that NAMES a callee type-parameter
-## (e.g. a generic `map`/`ok` return `Result(U, E)`/`Option(T)`): resolving those needs substitution the
+## Returns 0/0 for a non-call RHS, a non-enum return, or a return that NAMES a callee type-parameter the
+## call does not write (e.g. a generic `map`/`ok` return `Result(U, E)`/`Option(T)`): resolving those needs substitution the
 ## SLOT path performs but this source-scan resolver cannot, so they stay on the fail-loud path (bounded).
 call_rhs_concrete_enum_span := fn(v : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> CSpan {
   mut res := CSpan(s = 0, n = 0)
@@ -51,6 +51,11 @@ call_rhs_concrete_enum_span := fn(v : ptr(Expr), decls : ptr(rt::Vec), src : ptr
         esp := call_ret_enum_span_d(v, decls, src, a)
         ci := ret_call_target(decls, src, cs, cl, nargs, ah, a)
         if esp.n != 0 and ci >= 0 {
+          ## #1994: a generic callee whose type arguments are written has a result type with them put in
+          ## (`allocate(u8, …)` answers `Result(Handle(u8), AllocError)`), the one the instance is keyed by.
+          mut ca := a
+          wo : Option(CSpan) = ir::inst_call_ret(decls, src, usize(ci), nargs, ah, ca)
+          match wo { Some(w) => { return w }; None => {} }
           ## CONCRETE only: reject if any top-level return type-arg names a callee type-parameter.
           mut k := 0
           mut go := true
@@ -425,10 +430,11 @@ pub recv_full_emit := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a :
 }
 ## The ONE receiver lookup behind `recv_full_pre` and `recv_full_emit`: a receiver Var's FULL declared
 ## type span, from the statement list `head` (`block_decl_type`, a flat scan) or else from `params`.
-## 0/0 when unresolvable.
+## A receiver that is itself a call returning an enum (`find(k).unwrap()`) has the type a binding of that call
+## would have. 0/0 when unresolvable.
 pub recv_full_in := fn(e : ptr(Expr), head : Option(ptr(mut Stmt)), params : Option(ptr(mut Param)), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> CSpan {
   vn := var_name_span(e)
-  if vn.n == 0 { return CSpan(s = 0, n = 0) }
+  if vn.n == 0 { return call_rhs_concrete_enum_span(e, decls, src, a) }
   mut ts := 0
   mut tl := 0
   if stmt_any(head) {

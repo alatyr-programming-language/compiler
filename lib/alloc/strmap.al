@@ -45,7 +45,7 @@ stored_key := fn(m : StrMap, i : usize) -> Slice(u8) {
 pub strmap_new := fn(a : ptr(mut Arena), cap : usize) -> StrMap {
   idx := allocate(deref(a), u8, cap * 32, 8).expect("std::strmap: allocator out of memory").idx
   aa := deref(a)
-  p := alloc::get(u8, aa, Handle(u8)(idx = idx))
+  p := base::alloc::get(u8, aa, Handle(u8)(idx = idx))
   base := unchecked bitcast(ptr(mut u64), bitcast(usize, p))
   StrMap(ptr = base, cap = cap)
 }

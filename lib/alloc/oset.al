@@ -24,7 +24,7 @@ pub oset_is_empty := fn(T : type, s : ptr(OSet(T))) -> bool { return deref(s).le
 oset_elem := fn(T : type, s : ptr(OSet(T)), i : usize) -> ptr(mut T) {
   ss := deref(s)
   ab := deref(ss.arena)
-  base := alloc::get(T, ab, Handle(T)(idx = ss.idx))
+  base := base::alloc::get(T, ab, Handle(T)(idx = ss.idx))
   base_int := unchecked bitcast(usize, base)
   unchecked bitcast(ptr(mut T), base_int + i * size(T))
 }
@@ -57,8 +57,8 @@ oset_grow := fn(T : type, in out s : OSet(T)) -> Result(usize, AllocError) {
   new_cap := s.cap * 2
   nidx := allocate(deref(s.arena), T, new_cap * size(T), align(T))?.idx
   aa := deref(s.arena)
-  oldp := alloc::get(T, aa, Handle(T)(idx = s.idx))
-  newp := alloc::get(T, aa, Handle(T)(idx = nidx))
+  oldp := base::alloc::get(T, aa, Handle(T)(idx = s.idx))
+  newp := base::alloc::get(T, aa, Handle(T)(idx = nidx))
   old_int := unchecked bitcast(usize, oldp)
   new_int := unchecked bitcast(usize, newp)
   nbytes := s.len * size(T)
@@ -106,7 +106,7 @@ pub oset_insert := fn(T : type, in out s : OSet(T), x : T, less : fn(a : T, b : 
 ## the backing; valid while the set is unmodified (an insert may move the region). Non-consuming.
 pub oset_as_slice := fn(T : type, s : ptr(OSet(T))) -> Slice(T) {
   ss := deref(s)
-  base := alloc::get(T, deref(ss.arena), Handle(T)(idx = ss.idx))
+  base := base::alloc::get(T, deref(ss.arena), Handle(T)(idx = ss.idx))
   Slice(T)(ptr = unchecked bitcast(ptr(T), bitcast(usize, base)), len = ss.len)
 }
 
