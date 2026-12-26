@@ -342,11 +342,6 @@
 # (`scripts/ir_census.sh --targets --part targets --jobs 4`, fd 96), merged with main `63ede95d`:
 # lib 376 -> 349, corpus 1618 -> 1469, pilots 76 -> 56, refused 319 -> 318; src does not move. Four of the corpus
 # programs the twins answer wrongly (#2440) are rows of scripts/e2e.sh, outside this count.
-#
-# #1172, #1402, #1591, #1925, #2442: main `267ef802` alone reads lib 248 and corpus 1438, below the 349 and 1469 it
-# carried here. With this change corpus is 1436, two functions built from the IR that were not, and lib is 249: one
-# more generic instance is emitted (1287, was 1286), by the legacy path. src, pilots and refused do not move.
-# Measured on omen, both trees with their own compiler (`scripts/ir_census.sh --gate --part all`).
 src=39
 lib=249
 corpus=1436

@@ -69,6 +69,8 @@
 #   ALATYR_E2E_FILTER=<sub>    run only rows whose command contains <sub> (iteration; NOT the gate)
 #   ALATYR_E2E_FILTER_FILE=<f> run only rows whose command contains ANY line of <f> (scripts/pre_gate.sh;
 #                              NOT the gate); an unreadable or empty file, or both filters set, fails
+#                              a line `!<sub>` drops the rows containing <sub> instead, and a file of
+#                              such lines alone keeps every other row
 #   ALATYR_E2E_REBUILD=stale   rebuild Stage1 only when older than src//lib/ (iteration)
 #   ALATYR_E2E_TEST_DIR=<dir>  fixture root (default `test/`; used by the self-test)
 #   ALATYR_E2E_RUNTIME_TIMEOUT=<dur>  per-attempt deadline for a child this runner EXECUTES
@@ -103,13 +105,25 @@ JOBS="${ALATYR_JOBS:-$(nproc 2>/dev/null || echo 4)}"
 case "$JOBS" in ''|*[!0-9]*) echo "FAIL: ALATYR_JOBS must be a positive integer, got '$JOBS'"; exit 1 ;; esac
 [ "$JOBS" -ge 1 ] || { echo "FAIL: ALATYR_JOBS must be >= 1, got '$JOBS'"; exit 1; }
 FILTER="${ALATYR_E2E_FILTER:-}"
-FILTER_SUBS=()
+FILTER_SUBS=(); FILTER_ANY=(); FILTER_NOT=()
+## _e2e_filter_keeps ROW -> 0 when the filter file selects ROW: no `!` line is a substring of it, and some
+## other line is, or the file holds `!` lines only.
+_e2e_filter_keeps() {
+  local s
+  for s in ${FILTER_NOT[@]+"${FILTER_NOT[@]}"}; do case "$1" in *"$s"*) return 1 ;; esac; done
+  [ "${#FILTER_ANY[@]}" -gt 0 ] || return 0
+  for s in "${FILTER_ANY[@]}"; do case "$1" in *"$s"*) return 0 ;; esac; done
+  return 1
+}
 if [ -n "${ALATYR_E2E_FILTER_FILE:-}" ]; then
   [ -z "$FILTER" ] || { echo "FAIL: set ALATYR_E2E_FILTER or ALATYR_E2E_FILTER_FILE, not both"; exit 1; }
   [ -r "$ALATYR_E2E_FILTER_FILE" ] || { echo "FAIL: ALATYR_E2E_FILTER_FILE '$ALATYR_E2E_FILTER_FILE' is not readable"; exit 1; }
   mapfile -t FILTER_SUBS < <(grep -v '^[[:space:]]*$' "$ALATYR_E2E_FILTER_FILE")
   [ "${#FILTER_SUBS[@]}" -gt 0 ] || { echo "FAIL: ALATYR_E2E_FILTER_FILE '$ALATYR_E2E_FILTER_FILE' names no substring"; exit 1; }
   FILTER="file:$ALATYR_E2E_FILTER_FILE (${#FILTER_SUBS[@]} substrings)"
+  for _fs in "${FILTER_SUBS[@]}"; do
+    case "$_fs" in '!'?*) FILTER_NOT+=("${_fs#!}") ;; *) FILTER_ANY+=("$_fs") ;; esac
+  done
 fi
 SHARD="${ALATYR_E2E_SHARD:-}"
 SHARD_K=0; SHARD_N=0
@@ -2317,6 +2331,161 @@ EOF
   local E2E_TEST="$T/held_program_issue2279_method_beside_library_name_library"
   cp "$E2E_TEST/prog.al" "$E2E_TEST/issue2279_library_method.al"
   check_ir_took issue2279_library_method main get
+}
+## #455: a qualified call of an overloaded library or module function takes the overload its arguments
+## name. The twins trap on `str` and on the package.
+issue455_qualified_overload_held_test() {
+  held_program issue455_qualified_overload_wrapping_add 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+main := fn() -> u64 {
+  a : u16 = 65530
+  b := base::num::wrapping_add(a, 10)
+  u64(b) + 38
+}
+EOF
+  held_program issue455_qualified_overload_split_next 42 x86_64 <<'EOF'
+main := fn() -> u64 {
+  s := "a,bc,d"
+  mut it := base::str::split(ptr(s), ',')
+  match base::str::next(it) { Some(p) => { u64(p.len) + 41 }; None => { 1 } }
+}
+EOF
+  held_program issue455_qualified_overload_module 42 x86_64 <<'EOF'
+@@ m.al
+pub f := fn(s : str) -> u64 { u64(s.len) }
+pub f := fn(x : u16) -> u64 { u64(x) }
+pub f := fn(x : u64) -> u64 { x + 1 }
+@@ main.al
+main := fn() -> u64 { a : u16 = 20 ; b : u64 = 18 ; m::f(a) + m::f(b) + m::f("abc") }
+EOF
+}
+## #647: an element read straight from a range slice of a narrow array equals the read through a bound slice.
+issue647_direct_slice_index_held_test() {
+  held_program issue647_direct_slice_index_narrow 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+main := fn() -> u64 {
+  bs : [u16; 4] = [1, 300, 65535, 7]
+  i : usize = 1
+  if bs[1..3][0] != 300 { return 1 }
+  if bs[1..3][i] != 65535 { return 2 }
+  v := bs[1..3]
+  if v[0] != bs[1..3][0] { return 3 }
+  if v[i] != bs[1..3][i] { return 4 }
+  cs : [u32; 4] = [1, 70000, 4294967295, 7]
+  if cs[1..3][0] != 70000 { return 5 }
+  if cs[i..3][i] != 4294967295 { return 6 }
+  ds : [i16; 4] = [1, -300, 9, 7]
+  if ds[1..3][0] != -300 { return 7 }
+  es : [u8; 4] = [1, 200, 255, 7]
+  if es[1..3][i] != 255 { return 8 }
+  42
+}
+EOF
+}
+## #993: a qualified `std::fmt::print` as the whole body of a function without a result, and before a
+## result, prints its arguments.
+issue993_qualified_print_body_held_test() {
+  local d="$T/issue993_qualified_print_body" got
+  rm -rf "$d"; mkdir -p "$d" || { echo "FAIL issue993_qualified_print_body: scratch"; fail=1; return; }
+  cat > "$d/prog.al" <<'EOF'
+report := fn(total : u64) {
+  std::fmt::print("sum = {}\n", total)
+}
+pair := fn(total : i64, k : u8) {
+  std::fmt::print("pair = {} {}\n", total, k)
+}
+last := fn(total : u64) -> u64 {
+  std::fmt::print("last = {} {}\n", total, total + 1)
+  total
+}
+main := fn() -> u64 { report(10) ; pair(-7, 200) ; last(42) }
+EOF
+  printf 'sum = 10\npair = -7 200\nlast = 42 43\n' > "$d/want"
+  ( cd "$d" && "$CC" -o prog prog.al ) >/dev/null 2>&1 || { echo "FAIL issue993_qualified_print_body: compile/link"; fail=1; return; }
+  _e2e_exec_capture "$d/got" "$d/prog" 2>/dev/null; got=$?
+  if _e2e_runtime_failure issue993_qualified_print_body "$got"; then return; fi
+  if [ "$got" = 42 ] && cmp -s "$d/got" "$d/want"; then echo "ok   issue993_qualified_print_body: exact stdout + 42"
+  else echo "FAIL issue993_qualified_print_body: exit=$got want=42 or stdout mismatch"; fail=1; fi
+}
+## #1756: an argument of the wrong type is refused through a module alias, a nested path and a function
+## alias, as it is through the plain path; the right types pass.
+issue1756_alias_argument_type_held_test() {
+  local d="$T/issue1756_alias_argument_type" c got
+  rm -rf "$d"
+  for c in module_alias nested_path function_alias str_argument; do
+    mkdir -p "$d/$c/src/util" || { echo "FAIL issue1756_alias_argument_type: scratch"; fail=1; return; }
+    echo 'app := Package(version = "0.1.0")' > "$d/$c/package.al"
+    echo 'pub pick := fn(x : u64) -> u64 { x }' | tee "$d/$c/src/util.al" > "$d/$c/src/util/deep.al"
+    printf 'S := struct { a : u64, b : u64 }\nmk := fn() -> S { S(a = 3, b = 4) }\nu := util\npk := util::pick\n' > "$d/$c/src/main.al"
+  done
+  echo 'main := fn() -> u64 { u::pick(mk()) }' >> "$d/module_alias/src/main.al"
+  echo 'main := fn() -> u64 { util::deep::pick(mk()) }' >> "$d/nested_path/src/main.al"
+  echo 'main := fn() -> u64 { pk(mk()) }' >> "$d/function_alias/src/main.al"
+  echo 'main := fn() -> u64 { pk("abc") }' >> "$d/str_argument/src/main.al"
+  for c in module_alias nested_path function_alias str_argument; do
+    ( cd "$d/$c" && "$CC" -o prog package.al ) > "$d/$c/log" 2>&1; got=$?
+    if [ "$got" = 1 ] && grep -q 'type mismatch at line 5 in main' "$d/$c/log"; then echo "ok   issue1756_alias_argument_type($c): refused at line 5"
+    else echo "FAIL issue1756_alias_argument_type($c): rc=$got, want 1 with a type mismatch at line 5 in main"; fail=1; fi
+  done
+  held_program issue1756_alias_argument_type_valid 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+@@ util.al
+pub pick := fn(k : u64, x : u32) -> u64 { u64(x) + k }
+@@ main.al
+pk := util::pick
+u := util
+main := fn() -> u64 { x : u32 = 1 ; pk(1, x) + u::pick(1, 39) }
+EOF
+}
+## #2347: a function alias named like a function of an unrelated module calls its own target.
+issue2347_alias_beside_same_name_held_test() {
+  held_program issue2347_alias_beside_same_name_nested 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+@@ m/i.al
+pub foo := fn(x : u64, y : u64) -> u64 { 7 }
+@@ m.al
+pub f := fn(x : u64, y : u64) -> u64 { x + y }
+@@ main.al
+foo := m::f
+main := fn() -> u64 { foo(40, 2) + m::i::foo(1, 1) - 7 }
+EOF
+  held_program issue2347_alias_beside_same_name_sibling 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+@@ a.al
+foo := m::f
+pub go := fn() -> u64 { foo(30, 5) + z::g() }
+@@ z.al
+pub foo := fn(x : u64, y : u64) -> u64 { 7 }
+pub g := fn() -> u64 { foo(1, 2) }
+@@ m.al
+pub f := fn(x : u64, y : u64) -> u64 { x + y }
+@@ main.al
+main := fn() -> u64 { a::go() }
+EOF
+}
+## #2490: a string literal in a value `loop` of a function that also holds a local `fn` value has its bytes
+## in the object. The twins trap on the `fn` value.
+issue2490_string_in_value_loop_held_test() {
+  held_program issue2490_string_in_value_loop_panic 42 x86_64 <<'EOF'
+main := fn() -> u64 {
+  mut n : u64 = 42
+  put := fn(v : u64) { if v > 9 { return } }
+  put(10)
+  x := loop {
+    if n == 42 { break n }
+    panic("unreachable")
+  }
+  x
+}
+EOF
+  held_program issue2490_string_in_value_loop_float 42 x86_64 <<'EOF'
+run := fn(k : u64) -> u64 {
+  f := fn(v : u64) -> u64 { v * 2 }
+  z : f64 = 0.5
+  y : u64 = loop {
+    t := "xyz"
+    if f(k) == 42 and z < 1.0 { break u64(t.len) + 39 }
+    break 1
+  }
+  y
+}
+main := fn() -> u64 { run(21) }
+EOF
 }
 ## The message as a literal, and as a `str` known only at run time, whose pointer and length are loaded.
 issue2287_panic_message_test() {
@@ -22928,6 +23097,12 @@ issue512_enum_struct_payload_eq_held_test
 issue607_char_of_literal_held_test
 issue2467_narrow_element_pointer_held_test
 issue2279_method_beside_library_name_held_test
+issue455_qualified_overload_held_test
+issue647_direct_slice_index_held_test
+issue993_qualified_print_body_held_test
+issue1756_alias_argument_type_held_test
+issue2347_alias_beside_same_name_held_test
+issue2490_string_in_value_loop_held_test
 
 ## #2027 / Declarations §5, §6.1 — a call through a local that holds a value is refused wherever the local is
 ## bound: a block, a `for`, a value `loop`, a lambda, a `comptime if` or `comptime for`. Once its block has
@@ -23095,6 +23270,16 @@ _e2e_selftest() {
       bad=1
     fi
   }
+  # 0. the filter file: a line selects the rows holding it, a `!` line drops them, `!` lines alone keep the rest.
+  _filter() { # "<select…>" "<drop…>" row
+    local -a FILTER_ANY FILTER_NOT; read -ra FILTER_ANY <<<"$1"; read -ra FILTER_NOT <<<"$2"
+    _e2e_filter_keeps "$3" || fail=1
+  }
+  _st ok   filter_selects      _filter 'x ab' '' 'run abc 42'
+  _st fail filter_leaves_rest  _filter 'x ab' '' 'run cd 42'
+  _st ok   filter_drop_alone   _filter '' 'part-2' 'ext_test t part-1'
+  _st fail filter_drops        _filter '' 'part-2 part-3' 'ext_test t part-3'
+  _st fail filter_drop_wins    _filter 'ext_test' 'part-2' 'ext_test t part-2'
   # 1. a correct program passes …
   _st ok   accept              run gate_ok 42
   # 2. … and a WRONG EXIT CODE is caught. (Plant this by hand in a real fixture and the run must go
@@ -23449,9 +23634,7 @@ if [ -n "$FILTER" ]; then
   keptn=0
   for ((i = 1; i <= E2E_N; i++)); do
     if [ "${#FILTER_SUBS[@]}" -gt 0 ]; then
-      for _fs in "${FILTER_SUBS[@]}"; do
-        case "${E2E_ROW[i]}" in *"$_fs"*) keptn=$((keptn + 1)); KEEP[keptn]="${E2E_ROW[i]}"; break ;; esac
-      done
+      if _e2e_filter_keeps "${E2E_ROW[i]}"; then keptn=$((keptn + 1)); KEEP[keptn]="${E2E_ROW[i]}"; fi
       continue
     fi
     case "${E2E_ROW[i]}" in *"$FILTER"*) keptn=$((keptn + 1)); KEEP[keptn]="${E2E_ROW[i]}" ;; esac
