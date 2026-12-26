@@ -10310,6 +10310,60 @@ _lib_overload_took() { # fixture hashmap_<name>, the selected hashmap instances
   done
   echo "ok   hashmap_$1(ir-took): insert, get and rehash selected from the shared IR on x86_64"
 }
+## #2531: a function-typed parameter of a generic, whose signature spells the generic's type parameters. The
+## legacy x86_64 emitter calls a function named like the parameter when the result is a struct (no link).
+inst_fn_param_test() {
+  local d="$T/inst_fn_param"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL inst_fn_param: scratch"; fail=1; return; }
+  cat > "$d/ir_inst_fn.al" <<'EOF'
+## Functions §1.5, §2.4: a function-typed parameter of a generic spells the generic's type parameters.
+P := struct { x : i64, y : i64 }
+inc := fn(x : u64) -> u64 { x + 1 }
+half := fn(x : u8) -> u8 { x / 2 }
+neg := fn(x : i32) -> i32 { 0 - x }
+odd := fn(x : u64) -> bool { x % 2 == 1 }
+len_of := fn(s : str) -> u64 { u64(s.len) }
+swap := fn(p : P) -> P { P(x = p.y, y = p.x) }
+sum := fn(p : P) -> i64 { p.x + p.y }
+pos := fn(x : i64) -> Option(i64) { if x > 0 { Option(i64).Some(x) } else { Option(i64).None } }
+lt := fn(a : u64, b : u64) -> bool { a < b }
+call := fn(T : type, f : fn(x : T) -> T, v : T) -> T { f(v) }
+conv := fn(T : type, U : type, f : fn(T) -> U, v : T) -> U { r := f(v); r }
+opt := fn(T : type, U : type, f : fn(T) -> Option(U), v : T, d : U) -> U { match f(v) { Some(r) => { r }; None => { d } } }
+both := fn(T : type, less : fn(a : T, b : T) -> bool, a : T, b : T) -> u64 {
+  if (not less(a, b)) and (not less(b, a)) { return 0 }
+  if less(a, b) { 1 } else { 2 }
+}
+pass := fn(T : type, less : fn(a : T, b : T) -> bool, a : T, b : T) -> u64 { both(T, less, a, b) + 10 }
+twice := fn(T : type, f : fn(T) -> T, v : T) -> T { g := f; w := g(v); return f(w) }
+own := fn(T : type, v : T, n : u64) -> u64 { h := inc; h(n) }
+each := fn(T : type, f : fn(T) -> T, v : T, n : u64) -> T { mut r := v; mut i : u64 = 0; while i < n { r = f(r); i += 1 }; r }
+main := fn() -> u64 {
+  if call(u64, inc, 4) != 5 { return 1 }
+  if call(u8, half, 201) != 100 { return 2 }
+  if call(i32, neg, 7) != 0 - 7 { return 3 }
+  if not conv(u64, bool, odd, 7) or conv(u64, bool, odd, 8) { return 4 }
+  if conv(str, u64, len_of, "four") != 4 { return 5 }
+  p : P = call(P, swap, P(x = 3, y = 9))
+  if p.x != 9 or p.y != 3 { return 6 }
+  if conv(P, i64, sum, p) != 12 { return 7 }
+  if opt(i64, i64, pos, 5, 1) != 5 or opt(i64, i64, pos, 0 - 5, 1) != 1 { return 8 }
+  if both(u64, lt, 4, 4) != 0 or both(u64, lt, 3, 4) != 1 or both(u64, lt, 5, 4) != 2 { return 9 }
+  if pass(u64, lt, 3, 4) != 11 { return 10 }
+  if twice(u64, inc, 40) != 42 { return 11 }
+  if own(u8, 1, 6) != 7 { return 12 }
+  if each(u64, fn(x : u64) -> u64 { x * 2 }, 1, 5) != 32 { return 13 }
+  42
+}
+## expect: run 42
+EOF
+  local E2E_TEST="$d"
+  run_x86 ir_inst_fn 42
+  check_ir_took ir_inst_fn call__u64 call__u8 call__i32 call__ir_inst_fn__P conv__u64__bool conv__str__u64 conv__ir_inst_fn__P__i64 opt__i64__i64 both__u64 pass__u64 twice__u64 own__u8 each__u64
+  ir_cross ir_inst_fn 42 inc half neg odd len_of swap sum pos lt
+  ir_cross ir_inst_fn 42 conv opt both twice own each
+}
 ## A pointer as a type argument, and the one-word `Option` of one (Types §6.2), in instances the shared IR
 ## builds. Both ways across the emitters: `shared` on the legacy one reads what the instances answer, and the
 ## instances on the legacy one are read by `shared`. The `HashMap` at `K = ptr(u64)` calls `eq` beside the
@@ -18124,6 +18178,7 @@ ir_call_namesake_arity_derived_held_test
 for_value_scans_held_test
 lib_overload_omitted_held_test
 ptr_type_argument_held_test
+inst_fn_param_test
 run ir_verify_checked 42
 check_ir_took ir_verify_checked guarded open_coded early main
 ## #2315: a struct or `str` result that is the value of a tail `match` or `if`.
