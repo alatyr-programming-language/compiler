@@ -44,12 +44,14 @@ pub hides_live_local := fn(decls : ptr(rt::Vec), src : ptr(u8), body : Option(pt
   ## every other occurrence of the name in the text, asked for the binding it sees; the first one past the
   ## function is in neither its statements nor its tail, and so are all that follow
   end := fn_text_end(decls, dd)
+  ## there an item of a struct type takes the place of a parameter from the function's start
+  whole := not own_params and same_bind(out, UfcsBind.Outer) and is_item(by)
   mut p := dd.name_start + dd.name_len
   while p + nl <= end {
     if p != ns and lower_ctx::streq(src, p, nl, ns, nl) {
       w := HideWalk(src = src, body = body, tail = dd.value, d = ns, p = p, n = nl)
       if sees(w, p, out) and not ast::assign_is_decl(src, p, nl) and not plain_store(src, p, nl) {
-        if address_kept(src, p) or read_after(w, out) { return true }
+        if whole or address_kept(src, p) or read_after(w, out) { return true }
       }
     }
     p += 1
@@ -238,17 +240,71 @@ place_mixes := fn(at : HideWalk, decls : ptr(rt::Vec), d : Decl, out : UfcsBind,
   k := HideTypes(w = at, decls = decls, params = d.params_head, ms = d.mod_start, ml = d.mod_len)
   it := inner_type(k, by)
   param := same_bind(out, UfcsBind.Outer)
+  ot := bind_type(k, out, at.d, 0)
   match by {
     Inner::Index => { if param { return true } }
-    Inner::Item(_c) => { if param { return own_params or not is_struct(k, it) } }
-    Inner::Local(_v) => {}
+    Inner::Item(_c) => { if param and (own_params or not is_struct(k, it)) { return true } }
+    Inner::Local(_v) => {
+      if param and is_struct(k, ot) and is_struct(k, it) { return true }
+      if param and not own_params and is_enum(k, ot) and is_enum(k, it) { return true }
+    }
   }
-  o := held_of_bind(k, out, bind_type(k, out, at.d, 0))
+  o := held_of_bind(k, out, ot)
   i := held_of_inner(k, by, it)
+  if not own_params and is_enum(k, it) and (o == Held.Word or o == Held.Narrow or o == Held.Bool or o == Held.Float) { return true }
+  if not own_params and is_item(by) and is_array(k, ot) and is_array(k, it) { return true }
+  if is_struct(k, ot) and is_struct(k, it) {
+    ow := words_of(k, ot, 0)
+    iw := words_of(k, it, 0)
+    if ow.known and iw.known and ot.s != it.s and not same_struct(k, ot, it) {
+      if iw.n > ow.n and own_params { return true }
+      if iw.n >= ow.n and ow.float { return true }
+    }
+  }
+  if param and is_item(by) { return false }
   if o == Held.Float { return is_index(by) or i == Held.Narrow or i == Held.Unread }
   o == Held.Unread and i == Held.Narrow
 }
 is_index := fn(by : Inner) -> bool { match by { Inner::Index => { true }; Inner::Local(_v) => { false }; Inner::Item(_c) => { false } } }
+is_item := fn(by : Inner) -> bool { match by { Inner::Item(_c) => { true }; Inner::Index => { false }; Inner::Local(_v) => { false } } }
+is_enum := fn(k : HideTypes, t : CSpan) -> bool {
+  if t.n == 0 { return false }
+  b := base_type_name(k.w.src, t.s, t.n)
+  enum_decl_of(k.decls, k.w.src, b.s, b.n) >= 0
+}
+is_array := fn(k : HideTypes, t : CSpan) -> bool { t.n != 0 and str_at((k.w.src + t.s), 1) == "[" }
+same_struct := fn(k : HideTypes, x : CSpan, y : CSpan) -> bool {
+  a := base_type_name(k.w.src, x.s, x.n)
+  b := base_type_name(k.w.src, y.s, y.n)
+  struct_decl_of(k.decls, k.w.src, a.s, a.n) == struct_decl_of(k.decls, k.w.src, b.s, b.n)
+}
+## How many words a value of a type takes, and whether one of them is a float.
+WordCount := struct { n : usize, float : bool, known : bool }
+words_of := fn(k : HideTypes, t : CSpan, depth : usize) -> WordCount {
+  h : Held = held_of_type(k, t, depth)
+  if h == Held.Float { return WordCount(n = 1, float = true, known = true) }
+  if h == Held.Word or h == Held.Narrow or h == Held.Bool { return WordCount(n = 1, float = false, known = true) }
+  mut r := WordCount(n = 0, float = false, known = false)
+  if depth > 8 or not is_struct(k, t) { return r }
+  b := base_type_name(k.w.src, t.s, t.n)
+  d := deref(lower_ctx::decl_get(k.decls, usize(struct_decl_of(k.decls, k.w.src, b.s, b.n))))
+  mut f := d.fields_head
+  r.known = true
+  loop {
+    match f {
+      Some(fq) => {
+        fd := deref(ast::fld_p(fq))
+        w := words_of(k, CSpan(s = fd.ts, n = fd.tl), depth + 1)
+        r.n += w.n
+        if w.float { r.float = true }
+        if not w.known { r.known = false }
+        f = fd.next
+      }
+      None => { break }
+    }
+  }
+  r
+}
 is_struct := fn(k : HideTypes, t : CSpan) -> bool {
   if t.n == 0 { return false }
   b := base_type_name(k.w.src, t.s, t.n)
