@@ -2660,6 +2660,8 @@ pub emit_st_assign := fn(ns : usize, nl2 : usize, v : ptr(Expr), in out sb : str
     cx.vchk = ov
     return
   }
+  x86_refuse_deref_arr_arm(v, cx, ns, nl2)  ## #1855 — an array `deref(p)` as an `if` / `match` arm
+  x86_refuse_place_arr_arm(v, cx, ns, nl2)  ## #1992 — an array a place names there
   ## resolve a module-CONSTANT Var RHS to its value (`p := ORIGIN` / `s := MSG`) so the copy
   ## rides the existing struct-lit / str-lit / scalar emit — matching collect_slots' binding.
   ## #589 — but a bind, parameter or local of the same name SHADOWS the constant (Declarations §6.1),

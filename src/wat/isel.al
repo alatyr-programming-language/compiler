@@ -416,6 +416,19 @@ sw_addr_of := fn(x : SwX, v : usize) -> Option(usize) {
   }
   Option(usize).None
 }
+## #1995: is the address of a module scalar used as a VALUE here (`p := ptr(G)`, a stored or returned
+## pointer)? A wasm global has no memory address, so `sw_addr` gave the vreg none and only a `load` or
+## `store` straight at it is selected (`sw_call` declines it as an argument). Any other use is declined.
+sw_global_escapes := fn(x : SwX, ip : ptr(mut ir::IrInst), o : ir::Op) -> bool {
+  if ir::wb_len(x.gv) == 0 { return false }
+  if sw_is_global_vreg(x, ir::i_bk(ip), ir::i_bv(ip)) { return true }
+  if ir::op_is_access(o) { return false }
+  sw_is_global_vreg(x, ir::i_ak(ip), ir::i_av(ip))
+}
+sw_is_global_vreg := fn(x : SwX, k : ir::OpndK, v : i64) -> bool {
+  so : Option(usize) = sw_global_base(x, k, v)
+  match so { Some(s) => { true }; None => { false } }
+}
 ## `load T [a + off]`. A module scalar is a wasm GLOBAL, not memory: `load [%g + 0]` of an address
 ## `addr @g` gave is a `global.get`, canonicalized at `T` by its spelled signedness (slice 3b). Any other
 ## address is linear memory (slice 3w): `i64.load*` of `T`'s width, sign- or zero-extended by `T`'s
@@ -714,6 +727,7 @@ sw_cond := fn(in out sb : rt::StrBuf, ip : ptr(mut ir::IrInst)) -> bool {
 sw_inst := fn(in out sb : rt::StrBuf, x : SwX, in out a : rt::Arena, i : usize) -> bool {
   ip := ir::fn_inst(x.f, i)
   o : ir::Op = ir::i_op(ip)
+  if sw_global_escapes(x, ip, o) { return false }
   match o {
     OpConst | OpMov => { sw_mov(sb, ip) }
     OpAdd | OpSub | OpMul => { sw_arith(sb, x, ip, o) }

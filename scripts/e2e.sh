@@ -643,6 +643,36 @@ run_ffi() { # name, want
   if _e2e_runtime_failure "$1(ffi)" "$got"; then return; fi
   if [ "$got" = "$2" ]; then echo "ok   $1(ffi): $got"; else echo "FAIL $1(ffi): got $got want $2"; fail=1; fi
 }
+## An `in out` place of an `@abi(c)` definition, handed over by C with a neighbour after it (#2484): the
+## program answers 42 when the place is right and the neighbour is kept, 100 when the store ran over it.
+check_abi_c_narrow_place() { # type, C type, want...
+  local ty="$1" cty="$2" name="abi_c_place_$1" d="$T/e2e_abi_c_place_$1" got w; shift 2
+  command -v cc >/dev/null 2>&1 || { echo "skip $name: cc absent"; return; }
+  mkdir -p "$d"
+  printf '@export("al_inc") inc := @abi(c) fn(in out v : %s) { v = v + 1 }\ndrive := @extern @abi(c) fn() -> i64\nmain := fn() -> u64 { return u64(drive()) }\n' "$ty" > "$d/p.al"
+  printf 'extern void al_inc(%s *);\nstruct T { %s a, b; };\nlong drive(void) { struct T t = {41, 9}; al_inc(&t.a); return t.a == 42 ? (t.b == 9 ? 42 : 100 + t.b) : 1; }\n' "$cty" "$cty" > "$d/c.c"
+  "$CC" "$d/p.al" > "$d/p.s" 2>/dev/null && as "$d/p.s" -o "$d/p.o" >/dev/null 2>&1 && cc -fno-stack-protector -c -o "$d/c.o" "$d/c.c" >/dev/null 2>&1 \
+    && ld "$d/p.o" "$d/c.o" -o "$d/p.bin" >/dev/null 2>&1 || { echo "FAIL $name: build"; fail=1; return; }
+  "$d/p.bin" >/dev/null 2>&1; got=$?
+  for w in "$@"; do if [ "$got" = "$w" ]; then echo "ok   $name: $got"; return; fi; done
+  echo "FAIL $name: got $got, want one of: $*"; fail=1
+}
+## A place of another shape across `@abi(c)`: `want` is the exit code, or a text the refusal must hold, which
+## then must also show the source line of the function or the call. No answer of the program itself is taken for it.
+check_abi_c_place() { # name, Alatyr source, C source, want
+  local name="abi_c_place_$1" d="$T/e2e_abi_c_place_$1" got
+  command -v cc >/dev/null 2>&1 || { echo "skip $name: cc absent"; return; }
+  mkdir -p "$d"; printf '%s\n' "$2" > "$d/p.al"; printf '%s\n' "$3" > "$d/c.c"
+  if ! "$CC" "$d/p.al" > "$d/p.s" 2>"$d/p.err"; then
+    if grep -qF "$4" "$d/p.err" && grep -qE '^(@export.* )?f := |  f\(s\)' "$d/p.err"; then echo "ok   $name: refused, located"
+    else echo "FAIL $name: refused, want $4: $(head -c 300 "$d/p.err")"; fail=1; fi
+    return
+  fi
+  as "$d/p.s" -o "$d/p.o" >/dev/null 2>&1 && cc -fno-stack-protector -c -o "$d/c.o" "$d/c.c" >/dev/null 2>&1 \
+    && ld "$d/p.o" "$d/c.o" -o "$d/p.bin" >/dev/null 2>&1 || { echo "FAIL $name: build"; fail=1; return; }
+  "$d/p.bin" >/dev/null 2>&1; got=$?
+  if [ "$got" = "$4" ]; then echo "ok   $name: $got"; else echo "FAIL $name: got $got, want $4"; fail=1; fi
+}
 
 # MOD-9 (Modules §7.5 / Manifest appendix §3.5) — manifest-driven foreign-library LINKING via a
 # package's `libs`/`linker_flags`. `run_link`: a package that opts a library into DYNAMIC linking
@@ -5876,6 +5906,7 @@ tool17_target_kind_test() {
   obj="$p/target/debug/tool17-kind-object.o"
   objs="$obj.s"
   if [ "$rc" = 0 ] && [ -f "$obj" ] && nm "$obj" 2>/dev/null | grep -qE ' T api__probe$' \
+    && nm "$obj" 2>/dev/null | grep -qE ' T api__sum8$' \
     && grep -qF 'movq $20' "$objs" && grep -qF 'movq $22' "$objs" \
     && ! grep -qF 'movq $200' "$objs" && ! grep -qF 'movq $220' "$objs"; then
     echo "ok   tool17_target_kind: object ==/!= selected object branch"
@@ -5890,6 +5921,7 @@ tool17_target_kind_test() {
   lib="$p/target/debug/libtool17-kind.a"
   libs="$p/target/debug/libtool17-kind.a.o.s"
   if [ "$rc" = 0 ] && [ -f "$lib" ] && ar t "$lib" 2>/dev/null | grep -qF 'libtool17-kind.a.o' \
+    && nm "$lib" 2>/dev/null | grep -qE ' T api__sum8$' \
     && grep -qF 'movq $20' "$libs" && grep -qF 'movq $22' "$libs" \
     && ! grep -qF 'movq $200' "$libs" && ! grep -qF 'movq $220' "$libs"; then
     echo "ok   tool17_target_kind: static_lib ==/!= selected archive branch"
@@ -5923,6 +5955,7 @@ tool17_target_kind_test() {
   if [ "$rc" = 0 ] && [ -f "$lib" ] \
     && readelf -h "$lib" 2>/dev/null | grep -qE 'Type:[[:space:]]+DYN[[:space:]]+\(Shared object file\)' \
     && nm -D "$lib" 2>/dev/null | grep -qE ' T api__probe$' \
+    && nm -D "$lib" 2>/dev/null | grep -qE ' T api__sum8$' \
     && ! nm "$lib" 2>/dev/null | grep -qE ' [Tt] _start$'; then
     echo "ok   tool17_target_kind: shared_lib emits default .so with pub surface and no entry"
   else
@@ -7583,9 +7616,12 @@ check_ra_imm64_widen() {
 ## labels let a selected `std` instance lend its marker to a legacy fixture function emitted after it, and
 ## the row stayed green (#2032). So every label but a local `.L` one spends it.
 _ir_selected_names() { # asm-file prefix -> the selected functions whose label starts with PREFIX, without it
+  ## An `@export`ed function has its foreign label before its own: the labels up to the first instruction are
+  ## all names of one function.
   awk -v p="$2" '/^# ir: selected from the shared IR$/ { s = 1; next }
     /^[^[:space:]#.][^[:space:]]*:$/ || /^\.[^L][^[:space:]]*:$/ {
-      if (s && index($0, p) == 1) print substr($0, length(p) + 1, length($0) - length(p) - 1); s = 0 }' "$1" | tr '\n' ' '
+      if (s && index($0, p) == 1) { print substr($0, length(p) + 1, length($0) - length(p) - 1); s = 0 }; next }
+    /^[[:space:]]/ { s = 0 }' "$1" | tr '\n' ' '
 }
 check_ir_took() { # name, fn...
   local name="$1" src asm sel f
@@ -7623,6 +7659,17 @@ ir_cross() { # name, want, fn...
   _e2e_exec "$out" >/dev/null 2>&1; got=$?
   if _e2e_runtime_failure "$name(ir-cross $*)" "$got"; then return; fi
   if [ "$got" = "$want" ]; then echo "ok   $name(ir-cross): $* on legacy, the rest from the IR: $got"; else echo "FAIL $name(ir-cross $*): got $got want $want"; fail=1; fi
+}
+
+## #1992: which bodies `ir_narrow_sole` is emitted with: the IR-built copy (`.irv`) of every function with a
+## narrow view, and the legacy one only of those a legacy function may call.
+ir_narrow_sole_test() {
+  local asm="$T/e2e_ir_narrow_sole_took.s" f bad=""
+  "$CC" x86-ir "$E2E_TEST/ir_narrow_sole.al" > "$asm" 2>/dev/null || { echo "FAIL ir_narrow_sole(labels): emit"; fail=1; return; }
+  for f in sum8 pick inner outer under both; do grep -q "^ir_narrow_sole__$f\.irv:\$" "$asm" || bad="$bad no-copy:$f"; done
+  for f in sum8 pick inner outer; do ! grep -q "^ir_narrow_sole__$f:\$" "$asm" || bad="$bad legacy:$f"; done
+  for f in under both; do grep -q "^ir_narrow_sole__$f:\$" "$asm" || bad="$bad no-legacy:$f"; done
+  if [ -z "$bad" ]; then echo "ok   ir_narrow_sole(labels): one body without a legacy caller, two beside one"; else echo "FAIL ir_narrow_sole(labels):$bad"; fail=1; fi
 }
 
 ## #2288: a struct payload an arm binds is a copy (Memory §5.9): an arm that assigns the matched variable does
@@ -9752,6 +9799,35 @@ issue1212_located_refusals_test() {
   done
 }
 
+## #1835, #2359: `p[lo..hi]` and `deref(p)[lo..hi]` through a pointer to an array, with bounds known only at run time:
+## a view of the pointee (Types §6.4), and a trap when `hi` is past its length or below `lo`.
+issue1835_runtime_range_test() {
+  local d="$T/issue1835_runtime_range" n want got
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL issue1835_runtime_range: scratch"; fail=1; return; }
+  printf '%s\n' \
+    'sum := fn(p : ptr([u64; 5]), lo : usize, hi : usize) -> u64 {' \
+    '  s := deref(p)[lo..hi]' \
+    '  q := p[lo..hi]' \
+    '  mut t : u64 = 0' \
+    '  for x in s { t = t + x }' \
+    '  mut i : usize = 0' \
+    '  while i < q.len { if q[i] != s[i] { return 1 }; i = i + 1 }' \
+    '  t' \
+    '}' > "$d/head"
+  for n in run past reversed; do
+    case "$n" in run) got='1, 4' ;; past) got='1, 6' ;; *) got='4, 2' ;; esac
+    { cat "$d/head"; printf '%s\n' 'main := fn() -> u64 {' '  a : [u64; 5] = [1, 2, 30, 10, 100]' \
+        '  if sum(ptr(a), 0, 0) != 0 or sum(ptr(a), 0, 5) != 143 { return 2 }' "  sum(ptr(a), $got)" '}'; } > "$d/$n.al"
+    "$CC" -o "$d/$n.out" "$d/$n.al" 2> "$d/$n.err" || { echo "FAIL issue1835_runtime_range: $n does not build"; fail=1; return; }
+    want=132; [ "$n" = run ] && want=42
+    ( ulimit -c 0; timeout 10 "$d/$n.out" ) > /dev/null 2>&1; got=$?
+    [ "$got" = "$want" ] || { echo "FAIL issue1835_runtime_range: $n answers $got, due $want"; fail=1; return; }
+  done
+  "$CC" x86-ir "$d/run.al" > "$d/run.s" 2> /dev/null
+  case " $(_ir_selected_names "$d/run.s" run__) " in *" sum "*) ;; *) echo "FAIL issue1835_runtime_range: sum not selected from the IR"; fail=1; return ;; esac
+  echo "ok   issue1835_runtime_range: a view of the pointee, and a trap for each bad bound"
+}
 ## Issue #1809 — a whole fixed array copied out of a pointer, `v : [T; N] = deref(p)` or `v = deref(p)`,
 ## is copied on x86_64 for a byte or word integer element (test/issue1809_deref_whole_array.al); any
 ## other element is refused there, located, rather than moved one word (the parent's answer). Both are
@@ -9764,7 +9840,9 @@ issue1212_located_refusals_test() {
 ## reassignment whose declaration in effect cannot be told apart from a same-named lambda parameter
 ## (#1844 tracks copying both), including one written on its own line of a parameter list. A
 ## `[u64; 2]` local that reuses the frame slot of an earlier, out-of-scope `[u8; 16]` of the same name is
-## refused too, rather than copied into a block laid out for the other array (#1847; it answered 2).
+## refused by the legacy emitter, rather than copied into a block laid out for the other array (#1847; it
+## answered 2). The shared IR gives each array its own object and builds the program (#1819), so
+## `shared_slot` is refused under `x86-legacy` and answers 42 by default.
 ## A declaration with a `#` comment between its name and its `:` is not read past the comment (#1859):
 ## a reassignment of it is refused (the parent's one-word store was right there, 42), and so is such a
 ## declaration of an array whose value is the `deref` (it reserved no array and moved one word: the
@@ -9959,12 +10037,57 @@ issue1809_deref_arr_refusals_test() {
     '  mut w : u64 = 1115412' \
     '  rd(unchecked bitcast(usize, ptr(w)))' \
     '}' > "$d/attr_byte_reassign.al"
-  for n in struct_elem narrow_reassign named_len named_len_reassign expr_len inferred_reassign inferred_reassign_idx decl_unknown decl_unknown_param_line decl_unknown_param_list shared_slot attr_byte_reassign; do
+  # #1855: an arm that is a whole array read through a pointer. The shared IR builds it; the legacy emitter refuses it.
+  printf '%s\n' \
+    'rd := fn(h : usize) -> u64 {' \
+    '  p : ptr([u64; 2]) = unchecked bitcast(ptr([u64; 2]), h)' \
+    '  mut v : [u64; 2] = [0, 0]' \
+    '  v = if h != 0 { deref(p) } else { [1, 1] }' \
+    '  v[0] + v[1]' \
+    '}' \
+    'main := fn() -> u64 {' \
+    '  mut arr : [u64; 2] = [40, 2]' \
+    '  rd(unchecked bitcast(usize, ptr(arr)))' \
+    '}' > "$d/arm_reassign.al"
+  # #1992: an arm that names an array, in a function the shared IR does not build (a float local). The legacy
+  # emitter moved one word of it, 40 for 42.
+  printf '%s\n' \
+    'f := fn(c : bool) -> u64 {' \
+    '  z : f64 = 1.5' \
+    '  a : [u64; 3] = [40, 1, 1]' \
+    '  mut b : [u64; 3] = [0; 3]' \
+    '  b = if c { a } else { [1, 2, 3] }' \
+    '  if z > 1.0 { b[0] + b[1] + b[2] } else { 0 }' \
+    '}' \
+    'main := fn() -> u64 { f(true) }' > "$d/arm_named.al"
+  # #1995: a `bool` array through a pointer. A global's cells and a legacy body's local hold one element per word, so
+  # no emitter copies the pointee at a stride both sides share.
+  printf '%s\n' \
+    'F := [false, true, true]' \
+    'main := fn() -> u64 {' \
+    '  p : ptr([bool; 3]) = ptr(F)' \
+    '  a : [bool; 3] = deref(p)' \
+    '  if not a[0] and a[1] { 42 } else { 1 }' \
+    '}' > "$d/bool_global.al"
+  printf '%s\n' \
+    'rd := fn(p : ptr([bool; 3])) -> u64 { ' \
+    '  a : [bool; 3] = deref(p)' \
+    '  if not a[0] and a[1] and not a[2] { 42 } else { 1 }' \
+    '}' \
+    'main := fn() -> u64 {' \
+    '  x : f64 = 1.0' \
+    '  a : [bool; 3] = [false, true, false]' \
+    '  if x > 2.0 { return 9 }' \
+    '  rd(ptr(a))' \
+    '}' > "$d/bool_local.al"
+  for n in bool_global bool_local struct_elem narrow_reassign named_len named_len_reassign expr_len inferred_reassign inferred_reassign_idx decl_unknown decl_unknown_param_line decl_unknown_param_list shared_slot attr_byte_reassign arm_reassign arm_named; do
     src="$d/$n.al"; out="$d/$n.out"; err="$d/$n.err"
-    "$CC" -o "$out" "$src" >/dev/null 2>"$err"; got=$?
+    if [ "$n" = shared_slot ] || [ "$n" = arm_reassign ]; then "$CC" x86-legacy -o "$out" "$src" >/dev/null 2>"$err"; got=$?
+    else "$CC" -o "$out" "$src" >/dev/null 2>"$err"; got=$?; fi
     if [ "$got" = 0 ]; then echo "FAIL issue1809_deref_arr_refusals($n): build succeeded, want a located reject"; fail=1; continue; fi
     if [ -e "$out" ]; then echo "FAIL issue1809_deref_arr_refusals($n): rejected but left an output artifact"; fail=1; continue; fi
     case "$n" in
+      bool_global|bool_local) grep -qF 'a fixed array copied out of a pointer' "$err" && grep -qF 'a : [bool; 3] = deref(p)' "$err" ;;
       struct_elem) grep -qF 'a fixed array copied out of a pointer' "$err" && grep -qF 'v : [P; 2] = deref(p)' "$err" ;;
       narrow_reassign) grep -qF 'a fixed array copied out of a pointer' "$err" && grep -qF 'v = deref(p)' "$err" ;;
       named_len) grep -qF 'needs its length' "$err" && grep -qF 'v : [u64; K] = deref(p)' "$err" ;;
@@ -9975,19 +10098,101 @@ issue1809_deref_arr_refusals_test() {
       decl_unknown) grep -qF 'could not identify it with certainty' "$err" && grep -qF 'v = deref(p)' "$err" ;;
       decl_unknown_param_line|decl_unknown_param_list) grep -qF 'could not identify it with certainty' "$err" && grep -qF 'v = deref(p)' "$err" ;;
       attr_byte_reassign) grep -qF 'laid out at another element tier or length' "$err" && grep -qF 'z = deref(b)' "$err" ;;
+      arm_named) grep -qF 'a fixed array named by the arm of an `if` or `match`' "$err" && grep -qF 'b = if c { a }' "$err" ;;
+      arm_reassign) grep -qF 'as the arm of an `if` or `match`' "$err" && grep -qF 'v = if h != 0 { deref(p) }' "$err" ;;
       shared_slot) grep -qF 'shares its frame slot with an earlier array' "$err" && grep -qF 'v = deref(p)' "$err" ;;
     esac
     if [ $? = 0 ]; then echo "ok   issue1809_deref_arr_refusals($n): refused, located"
     else echo "FAIL issue1809_deref_arr_refusals($n): rc=$got but the reason or its source line is missing"; fail=1; fi
   done
-  # comment-before-colon cases now compile successfully (#1859 fix):
-  for n in decl_comment_colon decl_comment_colon_decl decl_comment_colon_attr; do
+  # The aarch64 and riscv64 emitters copy no array out of a pointer (#1811): the arm that moved one word is refused.
+  for n in aarch64 riscv64; do
+    out="$d/arm_reassign.$n.out"; err="$d/arm_reassign.$n.err"
+    "$CC" "$n" "$d/arm_reassign.al" >"$out" 2>"$err"; got=$?
+    if [ "$got" != 0 ] && [ ! -s "$out" ] && grep -qF 'refused rather than moving one word of it' "$err" && grep -qF 'v = if h != 0 { deref(p) }' "$err"
+    then echo "ok   issue1809_deref_arr_refusals(arm_reassign, $n): refused, located"
+    else echo "FAIL issue1809_deref_arr_refusals(arm_reassign, $n): rc=$got, want a located reject and no output"; fail=1; fi
+  done
+  # comment-before-colon cases now compile successfully (#1859 fix), and the shared IR builds shared_slot and arm_reassign:
+  for n in decl_comment_colon decl_comment_colon_decl decl_comment_colon_attr shared_slot arm_reassign; do
     src="$d/$n.al"; out="$d/$n.out"
     "$CC" -o "$out" "$src" >/dev/null 2>&1
-    if [ $? != 0 ]; then echo "FAIL issue1809_deref_arr_refusals($n): build failed, want exit 42 after #1859 fix"; fail=1; continue; fi
+    if [ $? != 0 ]; then echo "FAIL issue1809_deref_arr_refusals($n): build failed, want exit 42"; fail=1; continue; fi
     "$out"; got=$?
-    if [ "$got" = 42 ]; then echo "ok   issue1809_deref_arr_refusals($n): runs, exit 42 (#1859)"
+    if [ "$got" = 42 ]; then echo "ok   issue1809_deref_arr_refusals($n): runs, exit 42"
     else echo "FAIL issue1809_deref_arr_refusals($n): got $got, want 42"; fail=1; fi
+  done
+  # #1992: the arm's type is what the scope it stands in says. An array of the same name elsewhere in the function
+  # is another binding, whether the arm, the target or the pointer has its name.
+  printf '%s\n' \
+    'f := fn(o : Option(u64), x : f64) -> u64 {' \
+    '  a : [u64; 2] = [1, 2]' \
+    '  r := match o { Some(a) => { a }; None => { 0 } }' \
+    '  if x > 2.0 { a[0] } else { r }' \
+    '}' \
+    'main := fn() -> u64 { f(Option(u64).Some(42), 1.0) }' > "$d/same_name_arm.al"
+  printf '%s\n' \
+    'f := fn(y : u64, x : f64) -> u64 {' \
+    '  mut t : u64 = 0' \
+    '  if x > 2.0 {' \
+    '    r : [u64; 2] = [1, 2]' \
+    '    t = r[1]' \
+    '  } else {' \
+    '    r : u64 = if x > 0.5 { y } else { 0 }' \
+    '    t = r' \
+    '  }' \
+    '  t' \
+    '}' \
+    'main := fn() -> u64 { f(42, 1.0) }' > "$d/same_name_target.al"
+  printf '%s\n' \
+    'f := fn(x : f64, c : bool) -> u64 {' \
+    '  mut t : u64 = 0' \
+    '  if x > 2.0 {' \
+    '    q : [u64; 2] = [1, 2]' \
+    '    p : ptr([u64; 2]) = ptr(q)' \
+    '    v : [u64; 2] = deref(p)' \
+    '    t = v[1]' \
+    '  } else {' \
+    '    y : u64 = 42' \
+    '    p : ptr(u64) = ptr(y)' \
+    '    r := if c { deref(p) } else { 0 }' \
+    '    t = r' \
+    '  }' \
+    '  t' \
+    '}' \
+    'main := fn() -> u64 { f(1.0, true) }' > "$d/same_name_ptr.al"
+  # The other way round: a word pointer of the name in a closed block does not make the array arm a word.
+  printf '%s\n' \
+    'f := fn(x : f64, c : bool) -> u64 {' \
+    '  mut t : u64 = 0' \
+    '  if x > 2.0 {' \
+    '    y : u64 = 1' \
+    '    p : ptr(u64) = ptr(y)' \
+    '    t = deref(p)' \
+    '  } else {' \
+    '    q : [u64; 2] = [40, 2]' \
+    '    p : ptr([u64; 2]) = ptr(q)' \
+    '    mut r : [u64; 2] = [0, 0]' \
+    '    r = if c { deref(p) } else { [1, 1] }' \
+    '    t = r[0] + r[1]' \
+    '  }' \
+    '  t' \
+    '}' \
+    'main := fn() -> u64 { f(1.0, true) }' > "$d/array_ptr_after_word.al"
+  for n in same_name_arm same_name_target same_name_ptr; do
+    src="$d/$n.al"; out="$d/$n.out"
+    for got in "" x86-legacy; do
+      "$CC" $got -o "$out" "$src" >/dev/null 2>&1 || { echo "FAIL issue1809_deref_arr_refusals($n${got:+, $got}): build failed, want exit 42"; fail=1; continue; }
+      "$out"; if [ $? = 42 ]; then echo "ok   issue1809_deref_arr_refusals($n${got:+, $got}): runs, exit 42"
+      else echo "FAIL issue1809_deref_arr_refusals($n${got:+, $got}): want 42"; fail=1; fi
+    done
+  done
+  for got in "" x86-legacy; do
+    if "$CC" $got -o "$d/array_ptr_after_word.out" "$d/array_ptr_after_word.al" >/dev/null 2>"$d/array_ptr_after_word.err"; then
+      echo "FAIL issue1809_deref_arr_refusals(array_ptr_after_word${got:+, $got}): build succeeded, want a located reject"; fail=1
+    elif grep -qF 'a fixed array out of a pointer as the arm of an `if` or `match`' "$d/array_ptr_after_word.err" && grep -qF 'if c { deref(p) }' "$d/array_ptr_after_word.err"
+    then echo "ok   issue1809_deref_arr_refusals(array_ptr_after_word${got:+, $got}): refused, located"
+    else echo "FAIL issue1809_deref_arr_refusals(array_ptr_after_word${got:+, $got}): the reason or its source line is missing"; fail=1; fi
   done
 }
 
@@ -12929,7 +13134,7 @@ run issue1495_local_shadow_const_struct_expr 99
 ## not move because checked sema already equates the binding's type with the constant's, so `collect_slots`
 ## needs no matching edit. The same guard now also covers `emit_arg`'s `str`-constant arm, so a shadowing name
 ## passed straight as a call argument (`return g(M)`) sends the inner value (cases 10-12). A shadowed ARRAY or
-## ENUM constant is still wrong and is #1565; case 9 is only the unshadowed array arrival. Twelve classified
+## ENUM constant was #1565 (its own fixtures); case 9 is only the unshadowed array arrival. Twelve classified
 ## cases, four of them controls.
 ## REGISTERED x86_64 ONLY: the `str` rows trap on all three twins in BOTH the shadowed and the unshadowed
 ## spelling (aarch64 133, riscv64 133, wasm 134), so a cross-backend row would fold a separate pre-existing
@@ -15554,6 +15759,80 @@ wide_enum_parameter_match_held_test
 ## #1994 slice 5: instances of generic overload-set members, under the label plus the per-signature
 ## suffix (#472), with struct and enum value parameters; their callers stay legacy (`ECallOverload`).
 check_ir_took ir_inst_overload pick__u64__type_A pick__u64__type_B pick__u8__type_A pick__u8__type_B pick__u64__type_B_T pick__u8__type_B_T tag__u64__type_E tag__u64__type_A
+## #1992: the members of a NON-generic overload set are defined from the shared IR under the label the
+## legacy callers name (`emit_overload_def_suffix`); a call to one stays legacy (`ECallOverload`).
+run_x86 ir_overload_def 42
+check_ir_took ir_overload_def w__u8 w__i8 w__u64 s__u64_u64 s__u64_P s__u64_bool big__u64 big__u32
+## #1992: an `@abi(c)` definition takes its parameters and gives its result in the System V places; the
+## legacy callers here place the arguments, and the C stubs of `recv_*` above do from foreign code.
+run ir_abi_c_def 42
+check_ir_took ir_abi_c_def eight narrow mix far one two three set bump
+run ir_abi_c_call 42
+check_ir_took ir_abi_c_call words narrow pair wide result nested foreign
+run ir_abi_c_view 42
+check_ir_took ir_abi_c_view views place
+run ir_inst_enum_result 42
+check_ir_took ir_inst_enum_result pick read three seven from_legacy
+check_ir_took naked_add main
+## #1992 (the review of #2449): a store through a scalar place of an `@abi(c)` definition is a whole word. A C
+## caller's `unsigned *` names four bytes, so such a definition stays with `emit_fn`, which traps on the checked
+## `v + 1` here: the selector's body answered 100, the neighbour overwritten in silence. 42 is right too.
+## A word-wide place is selected and leaves its neighbour alone.
+check_abi_c_narrow_place u32 unsigned 42 132
+check_abi_c_narrow_place i32 int 42 132
+check_abi_c_narrow_place i64 long 42
+## An enum's tag is a word here (#2033) and four bytes or one in C, so its store ran over the neighbour (100, 1).
+## A struct place is the same address: it crosses only when every field lies where C puts it, in both directions.
+abi_c_drive='drive := @extern @abi(c) fn() -> i64
+main := fn() -> u64 { return u64(drive()) }'
+abi_c_enum='C := @repr(u32) enum { A, B }'
+check_abi_c_place enum_repr "$abi_c_enum
+@export(\"al_f\") f := @abi(c) fn(out p : C) { p = C.B }
+$abi_c_drive" 'extern void al_f(int *); long drive(void) { int t[2] = {0, 9}; al_f(t); return t[0] == 1 ? (t[1] == 9 ? 42 : 100) : 1; }' 'a whole-value assignment to an `out` / `in out` struct or enum parameter'
+check_abi_c_place enum_option_u8 "@export(\"al_f\") f := @abi(c) fn(out p : Option(u8)) { p = Option(u8).Some(7) }
+$abi_c_drive" 'extern void al_f(unsigned char *); long drive(void) { unsigned char t[32] = {0}; t[2] = 9; al_f(t); return t[1] == 7 ? (t[2] == 9 ? 42 : 100) : 1; }' 'a whole-value assignment to an `out` / `in out` struct or enum parameter'
+check_abi_c_place struct_enum_field "$abi_c_enum
+S := struct { mut c : C, mut n : u32 }
+@export(\"al_f\") f := @abi(c) fn(in out p : S) { p.c = C.B }
+$abi_c_drive" 'extern void al_f(int *); long drive(void) { int t[4] = {0, 9, 9, 9}; al_f(t); return t[0] == 1 ? (t[1] == 9 ? 42 : 100) : 1; }' 'when its fields do not lie where C puts them'
+check_abi_c_place struct_nested_enum "$abi_c_enum
+N := struct { mut c : C }
+S := struct { mut a : u64, mut i : N, mut n : u32 }
+@export(\"al_f\") f := @abi(c) fn(in out p : S) { p.n = 5 }
+$abi_c_drive" 'struct S { long a; int c; unsigned n; }; extern void al_f(struct S *); long drive(void) { struct S t[2] = {{1, 1, 1}, {9, 9, 9}}; al_f(t); return t[0].n == 5 ? (t[1].a == 9 ? 42 : 100) : 1; }' 'when its fields do not lie where C puts them'
+check_abi_c_place struct_narrow_and_word "S := struct { mut a : u32, mut b : u32, mut m : u64 }
+@export(\"al_f\") f := @abi(c) fn(in out p : S) { p.b = 3; p.m = 7 }
+$abi_c_drive" 'struct S { unsigned a, b; long m; }; extern void al_f(struct S *); long drive(void) { struct S t[2] = {{1, 0, 0}, {9, 9, 9}}; al_f(t); return t[0].b == 3 && t[0].m == 7 ? (t[1].a == 9 ? 42 : 100) : 1; }' 'when its fields do not lie where C puts them'
+check_abi_c_place call_narrow_and_word 'S := struct { mut a : u32, mut b : u32, mut m : u64 }
+f := @extern @abi(c) fn(in out p : S)
+main := fn() -> u64 {
+  mut s := S(a = 0, b = 0, m = 0)
+  f(s)
+  if s.a == 1 and s.b == 2 and s.m == 39 { 42 } else { 1 }
+}' 'struct S { unsigned a, b; long m; }; void f(struct S *p) { p->a = 1; p->b = 2; p->m = 39; }' 'when its fields do not lie where C puts them'
+check_abi_c_place struct_narrow "S := struct { mut a : u32, mut b : u32 }
+@export(\"al_f\") f := @abi(c) fn(in out p : S) { p.b = 3 }
+$abi_c_drive" 'struct S { unsigned a, b; }; extern void al_f(struct S *); long drive(void) { struct S t[2] = {{1, 0}, {9, 9}}; al_f(t); return t[0].a == 1 && t[0].b == 3 ? (t[1].a == 9 ? 42 : 100) : 1; }' 42
+check_abi_c_place struct_words "S := struct { mut a : u64, mut b : [i64; 2] }
+@export(\"al_f\") f := @abi(c) fn(in out p : S) { p.b[1] = 3 }
+$abi_c_drive" 'struct S { long a, b[2]; }; extern void al_f(struct S *); long drive(void) { struct S t[2] = {{1, {0, 0}}, {9, {9, 9}}}; al_f(t); return t[0].a == 1 && t[0].b[1] == 3 ? (t[1].a == 9 ? 42 : 100) : 1; }' 42
+## #1992: a module constant with a computed initializer has no `.data` cell; the function that reads it
+## evaluates it into a read-only one.
+run_x86 ir_const_word 42
+check_ir_took ir_const_word chain wrap quot narrow wrapped query main
+## #1992: a `-> T` result of eight words or more crosses the hidden result pointer, between two IR-built
+## functions and between the emitters in both directions.
+run ir_inst_sret 42
+check_ir_took ir_inst_sret seven__ir_inst_sret__W7 mk__ir_inst_sret__W8 same__ir_inst_sret__W8 spill__ir_inst_sret__W8 main
+ir_cross ir_inst_sret 42 main
+ir_cross ir_inst_sret 42 seven mk same spill
+check_ir_took gen_sret_wide_return main
+check_ir_took sret_discard_generic main
+check_ir_took rv64_sret_call_paths direct sink main
+## #1992: a function with a narrow view in its signature is emitted once, from the IR, when no legacy
+## function can call it; beside a legacy caller its legacy body stays.
+run ir_narrow_sole 42
+ir_narrow_sole_test
 ## #1726: a narrow signed payload component crosses to a legacy caller as its canonical word.
 run_x86 ir_enum_narrow_payload 42
 check_ir_took ir_enum_narrow_payload mk mk8 mk16 bad pass sz
@@ -15623,6 +15902,33 @@ check_ir_took ir_if_divergent_branch seq arm tally main
 ## (the parent refused each at `expr AddrOf`, and its legacy emitter answered #1812's 0).
 check_ir_took ir_addr_array_local words alias bytes_at inferred
 check_ir_took issue1812_ptr_byte_array_local main
+## #1565: a comment naming a fixed-array parameter function is no caller of it, so the plan leaves it to the
+## IR (the parent held `f`, `c` and `s` to the legacy emitter and answered 1).
+check_ir_took issue1565_comment_names_callee f c s main
+## #1995, #1706: `ptr(G)` of a module global, `addr @G`; an immutable one's read-only cell is laid down where
+## its address is taken. The values ride each fixture's `## expect:`; these rows assert x86_64 selects the
+## address-takers from the IR (the parent refused each at `expr AddrOf`, and one `ptr(G)` sent the function,
+## and #1550's, #1565's, #1645's, #1665's and #1696's shapes with it, to the legacy emitter).
+check_ir_took issue1706_ptr_immutable_global there main
+check_ir_took issue1706_ptr_immutable_global_word main
+check_ir_took issue1550_str_boundary_beside_ptr_global main
+check_ir_took issue1565_array_shadow_beside_ptr_global f c main
+check_ir_took issue1565_enum_shadow f main
+check_ir_took issue1645_place_field_write_beside_ptr_global put_struct put_enum main
+check_ir_took issue1665_array_param_copy_beside_ptr_global rd main
+check_ir_took issue1696_place_args_beside_ptr_global by_param by_ptr by_elem main
+check_ir_took issue1837_struct_global_arg_beside_ptr_global sum twice main
+## Whole fixed arrays (and structs under `unchecked`) read through a pointer, by fixture name the issue each closes.
+check_ir_took issue1819_array_deref_into_field store lit arg main
+check_ir_took issue1835_range_through_array_ptr main
+check_ir_took issue1855_array_arm_deref again decl arm main
+check_ir_took issue1856_unchecked_deref_copy decl again arr_ main
+check_ir_took issue1665_array_param_copy_inferred rd own main
+## #1995: `ptr(place)` of an element and a field.
+check_ir_took issue1995_ptr_elem_field elem byte_ parm inout glob shadow gfld arrf sel main
+check_ir_took issue1995_ptr_elem_oob rd main
+## #1660: a module global array as an array argument, copied for an `in` parameter.
+check_ir_took issue1660_array_global_arg own put sh main
 ## #2191: a call to an `@abi(syscall)` declaration, built from the shared IR on x86_64. wasm has no
 ## system calls and refuses the program (its row is in scripts/known-deviations.tsv).
 run ir_syscall_call 42
@@ -19102,6 +19408,7 @@ run_x86 issue1212_alias_vec_get 42
 issue1212_alias_vec_get_direct_held_test
 issue1212_located_refusals_test
 issue1809_deref_arr_refusals_test
+issue1835_runtime_range_test
 run unwrap_bound_generic_call 42
 build_reject_has reject_unwrap_bound_paramladen_call "implicit-UFCS call to a multi-type-parameter"
 
