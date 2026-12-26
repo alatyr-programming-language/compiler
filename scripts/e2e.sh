@@ -9044,6 +9044,23 @@ main := fn() -> u64 {
 }
 EOF
 }
+## #1925, #1347 (Control Flow §6, Stdlib appendix §2.4): `for x in c` walks what the container's own `iter` gives.
+issue1925_for_over_container_held_test() {
+  held_program issue1925_u8 42 x86_64 <<'EOF'
+vec := alloc::vec
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  mut n : u64 = 0
+  alloc::with(ar) {
+    mut v := vec::with_capacity(u8, 4)
+    v.push(40).expect("p")
+    v.push(2).expect("p")
+    for p in v { n += u64(p) }
+    f := v.free()
+  }
+  n
+}
 EOF
   held_program issue1925_i8 145 x86_64 <<'EOF'
 vec := alloc::vec
@@ -17910,8 +17927,9 @@ check_ir_took ir_method_two_modules half third main
 run ir_view_of_str 42
 check_ir_took ir_view_of_str total pick same joined main
 ir_view_of_str_oob_held_test
-## #1172: values that kept the wrong size, type or bound in one position.
+## #1172, #1925: values that kept the wrong size, type or bound in one position.
 issue1172_foreign_struct_payload_held_test
+issue1925_for_over_container_held_test
 ## #2359: a range slice of a view is checked against its length, and its bounds against each other. The
 ## legacy x86_64 emitter checks neither.
 ir_range_slice_above_held_test

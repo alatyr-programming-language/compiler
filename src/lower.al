@@ -31586,6 +31586,12 @@ emit_stmts := fn(head : Option(ptr(mut Stmt)), in out sb : strbuf::StrBuf, cx : 
               if bent.ek == 2 and bent.snl != 0 {
                 vbn := base_type_name(cx.src, bent.sns, bent.snl)
                 if str_at((cx.src + vbn.s), vbn.n) == "Vec" { is_vec = true; vec_bslot = bent.off }
+                ## #1925 — a struct that is no view and reached here unrewritten (`driver::d_iterfor_try`): a value
+                ## of type `T` in an instance whose `T` is a container. It has no elements to count through.
+                if str_at((cx.src + vbn.s), vbn.n) != "Slice" and (bent.is_param or not is_vec) and struct_decl_of(cx.decls, cx.src, vbn.s, vbn.n) >= 0 {
+                  lower_show_src_line(cx.src, fns)
+                  panic("selfhost: `for` over a value whose type is this instance's type argument, a struct: the call of its `iter` (Control Flow §6) is not chosen per instance - walk the slice of its elements instead")
+                }
               }
               b_is_ref = bent.is_ref
               ## a LOCAL scalar/float slice VIEW (`s := arr[lo..hi]`, bound `ek==5 is_ref`) holds its {ptr,len}
