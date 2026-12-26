@@ -9447,6 +9447,7 @@ ib_ptr_arr_at := fn(bp : ptr(mut IbB), in out a : rt::Arena, b : ptr(Expr), ps :
     BdRef(rv, rsd, rts, rtn) => {}
     BdView(wf, wes, wen) => {}
     BdStr(sf) => {}
+    BdFn(fdi) => {}
     BdNone => {}
   }
   Option(IbArrAt).None
@@ -9965,6 +9966,7 @@ ib_bs_arr_copy_inf := fn(bp : ptr(mut IbB), in out a : rt::Arena, ns : usize, nl
     BdRef(rv, rsd, rts, rtn) => {}
     BdView(wf, wes, wen) => {}
     BdStr(sf) => {}
+    BdFn(fdi) => {}
     BdNone => {}
     BdVal(w, vts, vtn) => {}
     BdAgg(fr, sd, ts, tn) => {}
@@ -10852,6 +10854,7 @@ ib_reads_global := fn(bp : ptr(mut IbB), b : ptr(Expr)) -> bool {
   if ib_names_global(bp, s, n) { return true }
   bd : IbBind = ib_lookup(bp, s, n)
   match bd {
+    BdFn(fdi) => { false }
     BdNone => { true }
     BdVal(v, vts, vtn) => { false }
     BdAgg(fr, sd, ts, tn) => { false }
