@@ -22632,8 +22632,8 @@ sema_type_is_concrete := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : 
 }
 ## The RESOLVED concrete type a `typeinfo(U)` names (through `tp`), else `{0,0}` — mirrors
 ## `lower::guard_typeinfo_arg_type`. Backs the field/variant-COUNT fold.
-sema_guard_typeinfo_arg_type := fn(scrut : ptr(Expr), tp : ptr(SGuardTP), src : ptr(u8)) -> VSpan {
-  tn := ct_reflect::ct_typeinfo_text(scrut, src)
+sema_guard_typeinfo_arg_type := fn(scrut : ptr(Expr), tp : ptr(SGuardTP), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> VSpan {
+  tn := ct_reflect::ct_typeinfo_text(scrut, decls, src, a)
   if tn.n == 0 { return VSpan(s = 0, n = 0) }
   sema_guard_resolve_tp(tp, src, tn.s, tn.n)
 }
@@ -22645,7 +22645,7 @@ sema_guard_typeinfo_arg_type := fn(scrut : ptr(Expr), tp : ptr(SGuardTP), src : 
 ## the `(T)` type-arg — and this fold then admits (-1), which is SAFE (it can only fail to LOCATE, never
 ## wrongly reject). The size / is-KIND / named-predicate forms are unaffected (they carry no such postfix).
 sema_guard_field_count := fn(e : ptr(Expr), tp : ptr(SGuardTP), decls : ptr(rt::Vec), src : ptr(u8), a : ptr(mut rt::Arena)) -> i64 {
-  tx := ct_reflect::ct_count_text(e, src)
+  tx := ct_reflect::ct_count_text(e, decls, src, deref(a))
   if tx.n == 0 { return 0 - 1 }
   t := sema_guard_resolve_tp(tp, src, tx.s, tx.n)
   c : Option(i64) = lower_layout::type_member_count(t.s, t.n, decls, src)
@@ -22785,7 +22785,7 @@ sema_guard_fold_inst := fn(cond : ptr(Expr), tp : ptr(SGuardTP), decls : ptr(rt:
       return 0 - 1
     }
     Expr::Match(scrut, arms_head) => {
-      rt := sema_guard_typeinfo_arg_type(scrut, tp, src)
+      rt := sema_guard_typeinfo_arg_type(scrut, tp, decls, src, deref(a))
       if not sema_type_is_concrete(decls, src, rt.s, rt.n) { return 0 - 1 }
       av := ct_reflect::ct_pick_value(scrut, arms_head, rt.s, rt.n, decls, src, deref(a))
       match av { Some(v) => { return sema_guard_fold_inst(v, tp, decls, src, a) }; None => { return 0 - 1 } }

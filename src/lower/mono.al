@@ -492,13 +492,11 @@ pub collect_insts_expr := fn(e : ptr(Expr), in out insts : IVec, decls : ptr(rt:
         ## program merely comparing two `Slice(T)` PARAMS failed to BUILD. Mirrors the operator-routing
         ## precedence skip on the same line.
         if lty.n != 0 and rty.n != 0 and collect_ty_is_slice(src, lty.s, lty.n) == false and operator_decl_idx(decls, src, i64(op), lty.s, lty.n, a) < 0 {
-          if op == 20 or op == 28 {
-            gie := derive_cmp_decl(decls, src, false)
-            if gie >= 0 { add_inst(insts, src, usize(gie), lty.s, lty.n, 0, 0, 0, 0) }
-          } else {
-            gil := derive_cmp_decl(decls, src, true)
-            if gil >= 0 { add_inst(insts, src, usize(gil), lty.s, lty.n, 0, 0, 0, 0) }
-          }
+          ## `Option` of `o1 == Option.Some(1)` is recorded with its argument, as the emitter names it. The
+          ## emitter refuses a comparison whose type argument is not read, so that one records nothing.
+          full := lower::static_type::enum_type_full(lty, l, r, decls, src, a, insts.arena)
+          gi := derive_cmp_decl(decls, src, not (op == 20 or op == 28))
+          if gi >= 0 and not lower::static_type::enum_type_open(full, decls, src) { add_inst(insts, src, usize(gi), full.s, full.n, 0, 0, 0, 0) }
         }
       }
     }
@@ -581,6 +579,18 @@ pub collect_insts_expr := fn(e : ptr(Expr), in out insts : IVec, decls : ptr(rt:
         if ntpc == 1 and gdc.arity != 0 and nargs == gdc.arity - ntpc {
           it := infer_implicit_pre(gi, args_head, penv, decls, src, a)
           if it.n != 0 { ta = it; it_known = true }
+          else if takes_bare_tparam(gdc, src) {
+            ## The emitter names this call's instance after the argument's type or refuses the call, never
+            ## after the value's name, so an instance tagged `w` for `k(w)` is one nothing calls.
+            ta = bare_value_targ(gdc, args_head, decls, src, a)
+            it_known = ta.n != 0
+          }
+          ## `Option` of `k(Option.Some(1))` is recorded with its argument, as the emitter names it
+          if it_known and takes_bare_tparam(gdc, src) {
+            e0 := arg_expr_at(args_head, 0, a)
+            e1 := if nargs > 1 { arg_expr_at(args_head, 1, a) } else { e0 }
+            ta = lower::static_type::enum_type_full(ta, e0, e1, decls, src, a, insts.arena)
+          }
         }
         ## IMPLICIT UFCS on a 2-or-3-type-param method — MIRROR the emit side exactly so the collected
         ## instance's label matches the emitted call. `r.unwrap()`/`r.ok()`/`r.unwrap_or(d)` take BOTH
@@ -611,9 +621,12 @@ pub collect_insts_expr := fn(e : ptr(Expr), in out insts : IVec, decls : ptr(rt:
         }
         ## A call in a comptime loop's body, or on the payload of a comptime variant arm, whose type
         ## argument is not known here records nothing: the instance would be tagged with a value's name.
+        ## Nor does any call whose type argument has no text at all (`eq(o.i, o.i)`, `eq(mk(), mk())`): the
+        ## emitter names the instance after the type it reads there, so an instance without a type is one
+        ## nothing calls, and its body cannot be emitted.
         inferred := gdc.arity != 0 and nargs + ntpc == gdc.arity
         unknown := ta.n == 0 or (inferred and ntpc == 1 and not it_known)
-        if not (unknown and (COLLECT_LOOPS or tmpl_payload_name(src, ta.s, ta.n))) { add_inst(insts, src, usize(gi), ta.s, ta.n, ta2.s, ta2.n, ta3.s, ta3.n) }
+        if ta.n != 0 and not (unknown and (COLLECT_LOOPS or tmpl_payload_name(src, ta.s, ta.n))) { add_inst(insts, src, usize(gi), ta.s, ta.n, ta2.s, ta2.n, ta3.s, ta3.n) }
       }
       mut g : Option(ptr(mut Arg)) = args_head
       loop {
@@ -728,6 +741,69 @@ tmpl_payload_name := fn(src : ptr(u8), s : usize, n : usize) -> bool {
   false
 }
 
+## Does the generic `d` take its type parameter as the type of a value parameter (`v : T`), and nowhere
+## inside another type (`o : Option(T)`, `a : [T; 4]`)?
+pub takes_bare_tparam := fn(d : Decl, src : ptr(u8)) -> bool {
+  tp := tparam_name_of(d, src)
+  mut bare := false
+  mut c := d.params_head
+  loop {
+    match c {
+      Some(q) => {
+        pm := deref(ast::param_p(q))
+        if param_type_has_tparam(src, pm.ts, pm.tl, tp.s, tp.n) { return false }
+        if lower_ctx::streq(src, pm.ts, pm.tl, tp.s, tp.n) {
+          if ast::param_is_array(pm) { return false }
+          bare = true
+        }
+        c = pm.next
+      }
+      None => { break }
+    }
+  }
+  bare
+}
+## The name of the (last) type parameter of `d`, as `infer_implicit_pre` takes it.
+tparam_name_of := fn(d : Decl, src : ptr(u8)) -> CSpan {
+  mut r := CSpan(s = 0, n = 0)
+  mut c := d.params_head
+  loop {
+    match c {
+      Some(q) => {
+        pm := deref(ast::param_p(q))
+        if str_at((src + pm.ts), pm.tl) == "type" { r = CSpan(s = pm.ns, n = pm.nl) }
+        c = pm.next
+      }
+      None => { break }
+    }
+  }
+  r
+}
+## The static type of the first argument of `d`'s bare `v : T` parameters that has one, else empty.
+bare_value_targ := fn(d : Decl, args_head : Option(ptr(mut Arg)), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> CSpan {
+  tp := tparam_name_of(d, src)
+  mut j : usize = 0
+  mut c := d.params_head
+  loop {
+    match c {
+      Some(q) => {
+        pm := deref(ast::param_p(q))
+        if str_at((src + pm.ts), pm.tl) != "type" {
+          if lower_ctx::streq(src, pm.ts, pm.tl, tp.s, tp.n) {
+            v := lower::static_type::value_type(arg_expr_at(args_head, j, a), decls, src, a)
+            t := lower_ctx::ct_type_text(src, v.s, v.n)
+            ## `w : f.type` outside its loop's walk names no type yet
+            if t.n != 0 and not (t.n > 5 and str_at((src + t.s + t.n - 5), 5) == ".type") { return t }
+          }
+          j += 1
+        }
+        c = pm.next
+      }
+      None => { break }
+    }
+  }
+  CSpan(s = 0, n = 0)
+}
 ## `X` of the `typeinfo(X)` a collected loop or match reads, in the instance whose body is walked: a type
 ## parameter is that instance's argument (`COLLECT_TP`), any other spelling itself.
 collect_resolve := fn(src : ptr(u8), s : usize, n : usize) -> CSpan {
@@ -757,7 +833,7 @@ collect_comp_for := fn(vs : usize, vl : usize, variants : bool, body : Option(pt
 ## caller then walks every arm.
 collect_picked_arm := fn(scrut : ptr(Expr), arms : Option(ptr(mut Arm)), in out insts : IVec, decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, penv : Option(ptr(mut Param))) -> bool {
   if not COLLECT_LOOPS { return false }
-  tx := ct_reflect::ct_typeinfo_text(scrut, src)
+  tx := ct_reflect::ct_typeinfo_text(scrut, decls, src, a)
   t := collect_resolve(src, tx.s, tx.n)
   c := ct_reflect::ct_case(scrut, t.s, t.n, decls, src, a)
   p := ct_reflect::ct_pick(c, arms, src)

@@ -1350,7 +1350,7 @@ comptime_range_typeinfo_arg := fn(base : ptr(Expr), cx : ptr(LCtx), a : rt::Aren
   mut scrut := base
   inner := sema::expr_field_base(base)
   if unchecked bitcast(usize, inner) != 0 { scrut = inner }
-  guard_typeinfo_arg_type(scrut, ptr(tp), cx.src)
+  guard_typeinfo_arg_type(scrut, ptr(tp), cx.decls, cx.src, a)
 }
 
 ## Evaluate a `comptime for` RANGE bound to a compile-time integer. A `typeinfo(X).n` / `.len` bound

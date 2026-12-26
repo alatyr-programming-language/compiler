@@ -2234,7 +2234,7 @@ wat_inst_type := fn(src : ptr(u8), s : usize, n : usize) -> CSpan {
 }
 ## The case of a comptime `match` scrutinee in the active instance (`ct_reflect::ct_case`).
 wat_match_case := fn(scrut : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> CtCase {
-  tx := ct_reflect::ct_typeinfo_text(scrut, src)
+  tx := ct_reflect::ct_typeinfo_text(scrut, decls, src, a)
   mut ts := 0
   mut tl := 0
   if tx.n != 0 { it := wat_inst_type(src, tx.s, tx.n) ; ts = it.s ; tl = it.n }
@@ -2696,7 +2696,9 @@ wat_resolve_typearg := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : i64, args_he
       bcnt := bind_count(bh)
       if bidx == 0 and bcnt == 1 {
         pty := variant_payload_type(decls, src, WAT_ARM_ENS, WAT_ARM_ENL, WAT_ARM_VS, WAT_ARM_VL, a)
-        if pty.n != 0 { ts = pty.s ; tl = pty.n }
+        if pty.n != 0 and not lower_layout::enum_payload_open(decls, src, WAT_ARM_ENS, WAT_ARM_ENL, pty.s, a) { ts = pty.s ; tl = pty.n }
+        ## the head alone (`Option`) does not say what `T` is: the scrutinee's own type does (`Option(u64)`)
+        if tl == 0 { st := lower::static_type::value_type(a0, decls, src, a) ; ts = st.s ; tl = st.n }
       }
     }
   }
@@ -5696,7 +5698,7 @@ emit_wat_expr := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, src : 
       }
       ## `typeinfo(X).fields.len` and its siblings: a comptime count, an immediate too. A type without a
       ## member list has none, and the read traps.
-      ctx := ct_reflect::ct_count_text(e, src)
+      ctx := ct_reflect::ct_count_text(e, decls, src, a)
       if ctx.n != 0 {
         ct := wat_inst_type(src, ctx.s, ctx.n)
         mcn : Option(i64) = lower_layout::type_member_count(ct.s, ct.n, decls, src)

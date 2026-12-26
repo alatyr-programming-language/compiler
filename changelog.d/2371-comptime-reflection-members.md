@@ -8,3 +8,9 @@
   x86_64 answered 0. A written type with no member list is refused with a located diagnostic.
 - **`fmt` keeps the payload bindings of a comptime `match` arm** (#2374). It rewrote `Scalar(b, k) =>` to
   `Scalar =>`, which left the arm's body naming variables nothing binds.
+- **A comptime `match` never picks an arm for a type the compiler did not read** (#2374). `typeinfo(typeof(v))`
+  of a parameter, a local or a payload and an alias of a tuple or an array are resolved; a scrutinee that is
+  not comptime-known is refused with a located diagnostic instead of taking the `_` arm.
+- **`==` on a generic enum value built without its type arguments compares the payload at its own type**
+  (`a := Option.Some(C.Red)`). A pointer payload, and one wider than a word, are refused with a located
+  diagnostic: spell the type (`a : Option(str) = …`).

@@ -1872,6 +1872,49 @@ pub comptime_arg_end := fn(src : ptr(u8), p0 : usize, lim : usize) -> usize {
   e
 }
 
+## The full type text the parameter `[ns, ns+nl)` of the list `head` is declared with, or empty. `Param.ts`
+## holds only the element of an array or tuple and only the head of a `ptr`, so it is read from the source,
+## up to the parameter's `,`, `)` or default.
+pub param_type_text := fn(head : Option(ptr(mut Param)), src : ptr(u8), ns : usize, nl : usize) -> LSpan {
+  none := LSpan(s = 0, n = 0)
+  mut c := head
+  loop {
+    match c {
+      Some(q) => {
+        pm := deref(param_p(q))
+        if streq(src, pm.ns, pm.nl, ns, nl) {
+          if ast::span_is_synthetic(pm.ns) { return none }
+          lim := pm.ns + pm.nl + 512
+          mut p := cf_skip_ws(src, pm.ns + pm.nl, lim)
+          if str_at((src + p), 1) != ":" { return none }
+          p = cf_skip_ws(src, p + 1, lim)
+          e := comptime_arg_end(src, p, lim)
+          mut i := p
+          while i < e {
+            t := str_at((src + i), 1)
+            if t == "#" { return none }
+            if t == "=" { return targ_trim(src, p, i - p) }
+            i += 1
+          }
+          return LSpan(s = p, n = e - p)
+        }
+        c = pm.next
+      }
+      None => { break }
+    }
+  }
+  none
+}
+## Is `[s, s+n)` one identifier?
+pub is_ident_text := fn(src : ptr(u8), s : usize, n : usize) -> bool {
+  mut i : usize = 0
+  while i < n {
+    if not ll_ident_byte(src, s + i) { return false }
+    i += 1
+  }
+  n != 0
+}
+
 ## The `typeinfo(X)` ARGUMENT type text of a `comptime for <v> in typeinfo(X).fields/.variants/…`
 ## header, recovered by a SOURCE-SCAN forward from the loop-var name span `[vs, vs+vl)`. The `CompFor`
 ## AST node keeps only the loop-var span, the fields/variants flag, the body and `next` (the seed's
@@ -7114,18 +7157,7 @@ targ_decl_named := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize)
 targ_is_tparam := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
   tl := targ_tail(src, s, n)
   if tl.s != s or n == 0 { return false }
-  cnt := rt::vec_len(deref(decls))
-  mut enc : Option(usize) = Option.None
-  mut lo : usize = 0
-  mut i : usize = 0
-  while i < cnt {
-    d := deref(decl_get(decls, i))
-    if d.name_start <= s and d.name_start >= lo {
-      enc = Option(usize).Some(i)
-      lo = d.name_start
-    }
-    i += 1
-  }
+  enc : Option(usize) = decl_around(decls, s)
   mut pq : Option(ptr(mut Param)) = Option.None
   match enc {
     Some(ei) => {
@@ -7145,6 +7177,23 @@ targ_is_tparam := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) 
     }
   }
   false
+}
+
+## The declaration whose text the offset `s` lies in: the one with the greatest `name_start` not after it.
+pub decl_around := fn(decls : ptr(rt::Vec), s : usize) -> Option(usize) {
+  cnt := rt::vec_len(deref(decls))
+  mut enc : Option(usize) = Option.None
+  mut lo : usize = 0
+  mut i : usize = 0
+  while i < cnt {
+    d := deref(decl_get(decls, i))
+    if d.name_start <= s and d.name_start >= lo {
+      enc = Option(usize).Some(i)
+      lo = d.name_start
+    }
+    i += 1
+  }
+  enc
 }
 
 ## The best-ranked (Modules §3) value declaration (kind 0) named by the head `[s, s+n)`, from the module
@@ -7941,6 +7990,39 @@ pub targ_alias_rhs := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usi
   if bh.n == d.alias_tl { return LSpan(s = d.alias_ts, n = d.alias_tl) }
   if targ_type_ctor_head(decls, src, bh.s, bh.n) { return LSpan(s = d.alias_ts, n = d.alias_tl) }
   same
+}
+
+## The `(T0, T1)` or `[T; N]` text a bare name `[s, s+n)` is bound to (`Pair := (u64, u8)`), else empty. The
+## declaration records neither span, and the same spelling is a tuple or array VALUE, so the caller has to
+## ask whether the text is a type (`ct_reflect::ct_type_case_of`). It is not a link of `targ_unalias`: an
+## instance at `Pair` keeps the label it has.
+pub targ_product_rhs := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> LSpan {
+  none := LSpan(s = 0, n = 0)
+  if n == 0 or not spelled_in_file(src, s) { return none }
+  ki := targ_kind0_decl(decls, src, s, n)
+  if ki < 0 or targ_is_tparam(decls, src, s, n) { return none }
+  d := deref(decl_get(decls, usize(ki)))
+  if d.arity != 0 or d.ret_tl != 0 or d.alias_tl != 0 { return none }
+  lim := d.name_start + d.name_len + 512
+  mut p := cf_skip_ws(src, d.name_start + d.name_len, lim)
+  if str_at((src + p), 2) != ":=" { return none }
+  p = cf_skip_ws(src, p + 2, lim)
+  o := p
+  mut depth := 0
+  while p < lim {
+    c := str_at((src + p), 1)
+    if c == "(" or c == "[" { depth += 1 }
+    else if c == ")" or c == "]" { depth -= 1 }
+    else if c == "=" or c == "#" { return none }
+    if depth == 0 { break }
+    p += 1
+  }
+  if p == o or p >= lim { return none }
+  mut q := p + 1
+  while str_at((src + q), 1) == " " or str_at((src + q), 1) == "\t" { q += 1 }
+  t := str_at((src + q), 1)
+  if t != "\n" and t != "\r" and t != ";" and t != "#" { return none }
+  LSpan(s = o, n = p + 1 - o)
 }
 
 ## Does the head `[s, s+n)` of a call-shaped alias right-hand side construct a type? A struct or enum
@@ -8966,6 +9048,29 @@ pub variant_payload_type := fn(decls : ptr(rt::Vec), src : ptr(u8), es : usize, 
     }
   }
   LSpan(s = rs, n = rn)
+}
+
+## Is the payload type at `ps`, answered for the enum type `[es, es+en)`, still written in the enum's own
+## type parameter? So it is when the enum type is a bare head (`Option`): the text at `ps` is then the
+## variant's declared one, and it names no type outside that declaration.
+pub enum_payload_open := fn(decls : ptr(rt::Vec), src : ptr(u8), es : usize, en : usize, ps : usize, a : rt::Arena) -> bool {
+  hd := base_type_name(src, es, en)
+  di := enum_decl_of(decls, src, hd.s, hd.n)
+  if di < 0 { return false }
+  d := deref(decl_at(Decl, rt::vec_get(deref(decls), usize(di))))
+  if not d.is_generic { return false }
+  mut f := d.fields_head
+  loop {
+    match f {
+      Some(q) => {
+        fd := deref(fld_p(q))
+        if fd.ts == ps and param_pos(decls, usize(di), src, fd.ts, fd.tl, a) >= 0 { return true }
+        f = fd.next
+      }
+      None => { break }
+    }
+  }
+  false
 }
 
 ## The payload type as seen by a SINGLE binding `p` (`match e { E::V(p) => … }` / `display`'s

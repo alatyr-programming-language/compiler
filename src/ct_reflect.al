@@ -11,7 +11,7 @@ fld_p := ast::fld_p
 (CSpan, CtMember, decl_get, streq, var_name_span, ct_mem_p, ct_member_read, ct_member_name) := lower_ctx
 (expr_is_str_lit, expr_str_lit_ns, expr_str_lit_nl) := lower_ctx
 (CtBindSort, CtBound, ct_bound_type, ct_type_text) := lower_ctx
-(base_type_name, struct_decl_of, enum_decl_of, typearg_at, param_pos, parse_arr_len, targ_arr_elem, targ_unalias) := lower_layout
+(base_type_name, struct_decl_of, enum_decl_of, typearg_at, param_pos, parse_arr_len, targ_arr_elem, targ_product_rhs, targ_unalias) := lower_layout
 (brand_underlying, comptime_arg_end, is_union_decl, ptr_target_pointee_s, ptr_target_pointee_n, variant_payload_span) := lower_layout
 (layout_kind, layout_kind_is_packed, layout_kind_is_byte) := lower_layout
 (packed_field_byte_offset, standard_field_byte_offset, field_word_offset) := lower_layout
@@ -201,11 +201,10 @@ ct_member_mutable := fn(e : ptr(Expr), src : ptr(u8)) -> CtFact {
 ## ── The arm of a `match typeinfo(X)` ────────────────────────────────────────────────────────────────
 
 ## The case a comptime `match` scrutinee has: a `TypeInfo` case, a `ScalarKind` case, or `Some`/`None` of a
-## variant's payload. `CkUnknown` is a scrutinee whose case is not known here. `CkUntyped` is the type
-## parameter of an instance whose implicit call did not settle its type argument (`eq(p, q)` over pointer
-## locals, the payload of a bare `Option`): no arm can name it, and a `_` covers it.
+## variant's payload. `CkUnknown` is a scrutinee whose case is not known here: no arm is picked for it, a `_`
+## included, since the arm the type does have may stand above the `_`.
 pub CtKind := enum {
-  CkUnknown, CkUntyped,
+  CkUnknown,
   CkStruct, CkEnum, CkUnion, CkBrand, CkScalar, CkArray, CkTuple, CkPointer, CkStr, CkFunction,
   CkBool, CkChar, CkInt, CkUint, CkBits, CkFloat,
   CkSome, CkNone,
@@ -213,7 +212,7 @@ pub CtKind := enum {
 ## The spelling an arm names the case with; `None` for an unknown case, which no arm names.
 ct_kind_name := fn(k : CtKind) -> Option(str) {
   match k {
-    CtKind::CkUnknown | CtKind::CkUntyped => { return Option(str).None }
+    CtKind::CkUnknown => { return Option(str).None }
     CtKind::CkStruct => { return Option(str).Some("Struct") }
     CtKind::CkEnum => { return Option(str).Some("Enum") }
     CtKind::CkUnion => { return Option(str).Some("Union") }
@@ -237,16 +236,6 @@ ct_kind_name := fn(k : CtKind) -> Option(str) {
 pub ct_kind_known := fn(k : CtKind) -> bool {
   n : Option(str) = ct_kind_name(k)
   match n { Some(_) => { return true }; None => { return false } }
-}
-
-ct_kind_untyped := fn(k : CtKind) -> bool {
-  match k {
-    CtKind::CkUntyped => { return true }
-    CtKind::CkUnknown | CtKind::CkStruct | CtKind::CkEnum | CtKind::CkUnion | CtKind::CkBrand | CtKind::CkScalar
-      | CtKind::CkArray | CtKind::CkTuple | CtKind::CkPointer | CtKind::CkStr | CtKind::CkFunction | CtKind::CkBool
-      | CtKind::CkChar | CtKind::CkInt | CtKind::CkUint | CtKind::CkBits | CtKind::CkFloat | CtKind::CkSome
-      | CtKind::CkNone => { return false }
-  }
 }
 
 ## The base-prelude scalar name `[ts, ts+tl)` as its `ScalarKind` case (Stdlib appendix §4.1); `CkUnknown`
@@ -298,12 +287,52 @@ pub ct_type_case := fn(ts : usize, tl : usize, decls : ptr(rt::Vec), src : ptr(u
   CtKind.CkUnknown
 }
 
+## The case of the type text `[ts, ts+tl)` with an alias followed, and the type it is of.
+ct_type_case_of := fn(ts : usize, tl : usize, decls : ptr(rt::Vec), src : ptr(u8)) -> CtCase {
+  u := targ_unalias(decls, src, ts, tl)
+  k : CtKind = ct_type_case(u.s, u.n, decls, src)
+  if ct_kind_known(k) { return CtCase(kind = k, ts = u.s, tl = u.n) }
+  w := targ_product_rhs(decls, src, u.s, u.n)
+  if w.n != 0 and ct_is_type(w.s, w.n, decls, src, 0) { return CtCase(kind = ct_type_case(w.s, w.n, decls, src), ts = w.s, tl = w.n) }
+  CtCase(kind = CtKind.CkUnknown, ts = u.s, tl = u.n)
+}
+## Is the text a type, not a value of the same shape: `(u64, u8)` and `[u64; 3]`, not `(1, 2)` and `[0; 3]`?
+ct_is_type := fn(ts : usize, tl : usize, decls : ptr(rt::Vec), src : ptr(u8), depth : usize) -> bool {
+  if tl == 0 or depth > 8 { return false }
+  h := str_at((src + ts), 1)
+  if h == "[" {
+    e := targ_arr_elem(src, ts, tl)
+    return lower_layout::targ_arr_len(src, ts, tl).n != 0 and ct_is_type(e.s, e.n, decls, src, depth + 1)
+  }
+  if h == "(" {
+    mut k : usize = 0
+    loop {
+      c := typearg_at(src, ts, 0, k)
+      if c.n == 0 { break }
+      if not ct_is_type(c.s, c.n, decls, src, depth + 1) { return false }
+      k += 1
+    }
+    return k > 1
+  }
+  u := targ_unalias(decls, src, ts, tl)
+  hd := base_type_name(src, u.s, u.n)
+  sk : CtKind = ct_scalar_case(hd.s, hd.n, src)
+  if ct_kind_known(sk) { return hd.n == u.n }
+  k : CtKind = ct_type_case(u.s, u.n, decls, src)
+  if ct_kind_known(k) { return true }
+  w := targ_product_rhs(decls, src, u.s, u.n)
+  ct_is_type(w.s, w.n, decls, src, depth + 1)
+}
+
 ## The type text of the first argument of a comptime call whose callee name is `[cs, cs+cl)`, with a loop
-## variable's `f.type` and an arm's type binding resolved. Read from the source because the argument may be
-## a type the expression grammar does not keep (`[u8; 7]`). Empty when the call has no argument.
-pub ct_call_type_text := fn(cs : usize, cl : usize, src : ptr(u8)) -> CSpan {
+## variable's `f.type`, an arm's type binding and a `typeof(v)` resolved. Read from the source because the argument may be
+## a type the expression grammar does not keep (`[u8; 7]`). Empty when the call has no argument. A
+## `typeof(v)` whose type is not read stays that text, which is no type the program has.
+pub ct_call_type_text := fn(cs : usize, cl : usize, decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> CSpan {
   g := ct_call_arg_text(cs, cl, src)
   if g.n == 0 { return g }
+  v := lower::static_type::typeof_type(g.s, g.n, decls, src, a)
+  if v.n != 0 { return ct_type_text(src, v.s, v.n) }
   ct_type_text(src, g.s, g.n)
 }
 ## The first argument of the call as it is written.
@@ -323,11 +352,11 @@ ct_ws := fn(src : ptr(u8), p0 : usize, lim : usize) -> usize {
 }
 ## `X` of a `typeinfo(X)` call, spelled as `ct_call_type_text` answers; empty for any other expression. The
 ## caller still substitutes its own type parameters.
-pub ct_typeinfo_text := fn(e : ptr(Expr), src : ptr(u8)) -> CSpan {
+pub ct_typeinfo_text := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> CSpan {
   match deref(e) {
     Expr::Call(cs, cl, nargs, ah) => {
       if str_at((src + cs), cl) != "typeinfo" or nargs == 0 { return CSpan(s = 0, n = 0) }
-      return ct_call_type_text(cs, cl, src)
+      return ct_call_type_text(cs, cl, decls, src, a)
     }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::StructLit
       | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
@@ -337,16 +366,16 @@ pub ct_typeinfo_text := fn(e : ptr(Expr), src : ptr(u8)) -> CSpan {
 }
 ## `X` of a comptime member count, `typeinfo(X).n`, `typeinfo(X).fields.len` or `typeinfo(X).variants.len`,
 ## spelled as `ct_typeinfo_text` answers; empty for any other expression.
-pub ct_count_text := fn(e : ptr(Expr), src : ptr(u8)) -> CSpan {
+pub ct_count_text := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> CSpan {
   q := ct_field_read(e, src, "n")
-  match q { Some(b) => { return ct_typeinfo_text(b, src) }; None => {} }
+  match q { Some(b) => { return ct_typeinfo_text(b, decls, src, a) }; None => {} }
   l := ct_field_read(e, src, "len")
   match l {
     Some(b) => {
       f := ct_field_read(b, src, "fields")
-      match f { Some(t) => { return ct_typeinfo_text(t, src) }; None => {} }
+      match f { Some(t) => { return ct_typeinfo_text(t, decls, src, a) }; None => {} }
       v := ct_field_read(b, src, "variants")
-      match v { Some(t) => { return ct_typeinfo_text(t, src) }; None => {} }
+      match v { Some(t) => { return ct_typeinfo_text(t, decls, src, a) }; None => {} }
     }
     None => {}
   }
@@ -381,22 +410,6 @@ ct_read_text := fn(e : ptr(Expr), src : ptr(u8)) -> CSpan {
   }
 }
 
-## Is `e` a `typeinfo(X)` whose `X` is written as neither a loop member's type nor an arm's binding? The
-## text such an `X` resolves to is a type the program wrote, or a type argument of the instance.
-ct_typeinfo_direct := fn(e : ptr(Expr), src : ptr(u8)) -> bool {
-  match deref(e) {
-    Expr::Call(cs, cl, nargs, ah) => {
-      g := ct_call_arg_text(cs, cl, src)
-      t := ct_type_text(src, g.s, g.n)
-      return t.s == g.s and t.n == g.n
-    }
-    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::StructLit
-      | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
-      | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
-      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { return false }
-  }
-}
-
 ## What a comptime `match` scrutinee is, reduced to the case its arms are compared with and the type
 ## behind it (`[ts, ts+tl)`: the reflected type, the scalar a kind is of, or a variant's payload type).
 pub CtCase := struct { kind : CtKind, ts : usize, tl : usize }
@@ -405,10 +418,7 @@ pub CtCase := struct { kind : CtKind, ts : usize, tl : usize }
 ## `Option(type)`. A scrutinee that is none of these is `CkUnknown`.
 pub ct_case := fn(scrut : ptr(Expr), ts : usize, tl : usize, decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> CtCase {
   if tl != 0 {
-    u := targ_unalias(decls, src, ts, tl)
-    k0 : CtKind = ct_type_case(u.s, u.n, decls, src)
-    if not ct_kind_known(k0) and ct_typeinfo_direct(scrut, src) { return CtCase(kind = CtKind.CkUntyped, ts = u.s, tl = u.n) }
-    return CtCase(kind = k0, ts = u.s, tl = u.n)
+    return ct_type_case_of(ts, tl, decls, src)
   }
   rd := ct_read_text(scrut, src)
   k := ct_bound_type(src, rd.s, rd.n, true)
@@ -432,30 +442,11 @@ pub CtPick := enum { Take(ptr(mut Arm)), NoArm, Unknown }
 ## The FIRST arm that names the case or is `_` (Comptime §8.2, Control Flow §5.3): a wildcard above a named
 ## arm wins over it, exactly as at runtime.
 pub ct_pick := fn(c : CtCase, arms : Option(ptr(mut Arm)), src : ptr(u8)) -> CtPick {
-  k : CtKind = c.kind
-  if ct_kind_untyped(k) {
-    w := ct_wild_arm(arms)
-    match w { Some(q) => { return CtPick.Take(q) }; None => { return CtPick.Unknown } }
-  }
   cn : Option(str) = ct_kind_name(c.kind)
   match cn {
     Some(nm) => { return ct_pick_named(nm, arms, src) }
     None => { return CtPick.Unknown }
   }
-}
-ct_wild_arm := fn(arms : Option(ptr(mut Arm))) -> Option(ptr(mut Arm)) {
-  mut c : Option(ptr(mut Arm)) = arms
-  loop {
-    match c {
-      Some(q) => {
-        am := deref(arm_p(q))
-        if am.wild == 1 { return Option(ptr(mut Arm)).Some(q) }
-        c = am.next
-      }
-      None => { break }
-    }
-  }
-  Option(ptr(mut Arm)).None
 }
 ct_pick_named := fn(nm : str, arms : Option(ptr(mut Arm)), src : ptr(u8)) -> CtPick {
   mut c : Option(ptr(mut Arm)) = arms
@@ -517,7 +508,7 @@ pub ct_arm_bound := fn(in out f : CtBound, c : CtCase, q : ptr(mut Arm), decls :
       f.tl = ptr_target_pointee_n(src, c.ts, c.tl)
     }
     CtKind::CkSome => { lone = false }
-    CtKind::CkUnknown | CtKind::CkUntyped | CtKind::CkStruct | CtKind::CkEnum | CtKind::CkUnion
+    CtKind::CkUnknown | CtKind::CkStruct | CtKind::CkEnum | CtKind::CkUnion
       | CtKind::CkTuple | CtKind::CkStr | CtKind::CkFunction | CtKind::CkBool | CtKind::CkChar | CtKind::CkInt | CtKind::CkUint | CtKind::CkBits
       | CtKind::CkFloat | CtKind::CkNone => { return false }
   }

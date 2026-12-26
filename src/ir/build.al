@@ -7382,7 +7382,7 @@ ib_bs_arr_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, ap0 : IbArrAt, of
 ## record of the read (#765: the field's signedness is the value's from here on).
 ib_bx_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b : ptr(Expr), fs : usize, fl : usize) -> Option(VRegId) {
   ## `typeinfo(X).fields.len` and its siblings are a comptime count (Comptime §4).
-  if ct_reflect::ct_count_text(e, ib_b_src(bp)).n != 0 {
+  if ct_reflect::ct_count_text(e, ib_b_decls(bp), ib_b_src(bp), a).n != 0 {
     co : Option(i64) = ib_ct_count(bp, a, e, b)
     match co {
       Some(n) => {
@@ -12049,7 +12049,7 @@ ib_bs_comp_for := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt),
         CtKind::CkScalar => { return }
         CtKind::CkStruct => { if civ == 0 { di = lower_layout::struct_decl_of(decls, src, t.s, t.n) } }
         CtKind::CkEnum => { if civ != 0 { di = lower_layout::enum_decl_of(decls, src, t.s, t.n) } }
-        CtKind::CkUnknown | CtKind::CkUntyped | CtKind::CkUnion | CtKind::CkBrand | CtKind::CkArray | CtKind::CkTuple
+        CtKind::CkUnknown | CtKind::CkUnion | CtKind::CkBrand | CtKind::CkArray | CtKind::CkTuple
           | CtKind::CkPointer | CtKind::CkStr | CtKind::CkFunction | CtKind::CkBool | CtKind::CkChar | CtKind::CkInt
           | CtKind::CkUint | CtKind::CkBits | CtKind::CkFloat | CtKind::CkSome | CtKind::CkNone => {}
       }
@@ -12171,7 +12171,7 @@ ib_ct_bound_ok := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), hop
 ib_ct_count := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b : ptr(Expr)) -> Option(i64) {
   bv : IbB = deref(bp)
   if not ib_in_inst(bp) and wb_len(bv.ct) == 0 {
-    tx := ct_reflect::ct_count_text(e, bv.src)
+    tx := ct_reflect::ct_count_text(e, bv.decls, bv.src, a)
     return lower_layout::type_member_count(tx.s, tx.n, bv.decls, bv.src)
   }
   x := lower::typeinfo_arg_name(ib_ct_owner(b), bv.src, a)

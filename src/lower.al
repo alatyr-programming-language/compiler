@@ -77,7 +77,7 @@ ecallee_is := ast::ecallee_is
 ## The MONOMORPHIZATION PRE-PASS (`src/lower/mono.al`) — a CHILD module under MOD-12. `_bdt_active`
 ## went with it; `COLLECT_BODY`/`COLLECT_MOD_*`/`EMIT_BODY`/`EMIT_PARAMS` stay HERE and are read and
 ## WRITTEN from the child through the §3 ancestor chain.
-(block_decl_type, recv_full_pre, recv_full_emit, recv_full_in, collect_insts_expr, collect_insts_stmts) := mono
+(block_decl_type, recv_full_pre, recv_full_emit, recv_full_in, collect_insts_expr, collect_insts_stmts, takes_bare_tparam) := mono
 ## The SCALAR-LEAF IR FAST PATH (`src/lower/leaf_ir.al`) — a CHILD module under MOD-12. All 63 `IR*` globals
 ## stay HERE (`emit_fn_ir` resets nine of them per function) and the child reads/writes them through the
 ## §3 ancestor chain; `emit_fn_ir` itself stays HERE too, because it calls the `collect_slots` CHILD and
@@ -2049,7 +2049,7 @@ variadic_hole_place_span := fn(e : ptr(Expr), body : Option(ptr(mut Stmt)), tail
           if bs.n != 0 { return bs }
           return variadic_hole_type_span(v, Option(ptr(mut Stmt)).None, decls, src, a)
         }
-        UfcsBind::Unread => { return none }
+        UfcsBind::Payload | UfcsBind::Unread => { return none }
       }
     }
     None => {}
@@ -2059,7 +2059,7 @@ variadic_hole_place_span := fn(e : ptr(Expr), body : Option(ptr(mut Stmt)), tail
 ## Is the binding a name of the enclosing scope: a parameter or a global?
 ufcs_is_outer := fn(b : Option(UfcsBind)) -> bool {
   match b {
-    Some(u) => { match u { UfcsBind::Outer => { true }; UfcsBind::Typed | UfcsBind::Init | UfcsBind::Unread => { false } } }
+    Some(u) => { match u { UfcsBind::Outer => { true }; UfcsBind::Typed | UfcsBind::Init | UfcsBind::Payload | UfcsBind::Unread => { false } } }
     None => { false }
   }
 }
@@ -15715,8 +15715,9 @@ ufcs_recv_targ := fn(e : ptr(Expr), tpos : usize, body : Option(ptr(mut Stmt)), 
 
 ## #1230 — the binding a name occurrence sees: not bound in the body (a parameter, or a module-level
 ## name), a type span (a local's annotation, a lambda parameter's type), an unannotated local's
-## initialiser, or a binding whose type this does not read (a `for` variable, a match payload).
-UfcsBind := enum { Outer, Typed(usize, usize), Init(ptr(Expr)), Unread }
+## initialiser, the one name a `match` arm binds (its scrutinee and the arm; only `lower::static_type` reads
+## that type), or a binding whose type this does not read (a `for` variable, one name of several).
+UfcsBind := enum { Outer, Typed(usize, usize), Init(ptr(Expr)), Payload(ptr(Expr), ptr(mut Arm)), Unread }
 
 ## #1230 — what the receiver lookup learned: the type argument's span; a receiver type read with ANOTHER
 ## head than the parameter's (`ok : Result(u64, u64)` against `option::unwrap`'s `self : Option(T)` — the
@@ -15757,7 +15758,7 @@ ufcs_recv_targ_at := fn(e : ptr(Expr), tpos : usize, body : Option(ptr(mut Stmt)
             match mr { Some(m) => { return m }; None => {} }
             return ufcs_recv_targ_at(v, tpos, body, tail, params, hs, hn, decls, src, a, depth + 1)
           }
-          UfcsBind::Unread => { return UfcsTarg.Unread }
+          UfcsBind::Payload | UfcsBind::Unread => { return UfcsTarg.Unread }
         }
       }
       None => {}
@@ -16041,7 +16042,7 @@ ufcs_scope_stmts := fn(head : Option(ptr(mut Stmt)), ts : usize, tn : usize, cur
           }
           Stmt::Match(sc, mah, _nx) => {
             r = ufcs_scope_expr(sc, ts, tn, cur, src)
-            if not ufcs_found(r) { r = ufcs_scope_arms(mah, ts, tn, cur, src) }
+            if not ufcs_found(r) { r = ufcs_scope_arms(sc, mah, ts, tn, cur, src) }
           }
           Stmt::For(fns, fnl, lo, hi, fb, _nx) => {
             r = ufcs_scope_expr(lo, ts, tn, cur, src)
@@ -16062,7 +16063,7 @@ ufcs_scope_stmts := fn(head : Option(ptr(mut Stmt)), ts : usize, tn : usize, cur
           }
           Stmt::CompMatch(csc, cah, _nx) => {
             r = ufcs_scope_expr(csc, ts, tn, cur, src)
-            if not ufcs_found(r) { r = ufcs_scope_arms(cah, ts, tn, cur, src) }
+            if not ufcs_found(r) { r = ufcs_scope_arms(csc, cah, ts, tn, cur, src) }
           }
           Stmt::ExprStmt(ee, _nx) => { r = ufcs_scope_expr(ee, ts, tn, cur, src) }
           Stmt::Return(re, _nx) => { r = ufcs_scope_expr(re, ts, tn, cur, src) }
@@ -16132,7 +16133,7 @@ ufcs_scope_hide := fn(bs : usize, bl : usize, ts : usize, tn : usize, cur : Ufcs
 }
 
 ## #1230 — the occurrence's binding inside a match arm list: an arm whose payload binds the name hides it.
-ufcs_scope_arms := fn(ah : Option(ptr(mut Arm)), ts : usize, tn : usize, cur : UfcsBind, src : ptr(u8)) -> Option(UfcsBind) {
+ufcs_scope_arms := fn(sc : ptr(Expr), ah : Option(ptr(mut Arm)), ts : usize, tn : usize, cur : UfcsBind, src : ptr(u8)) -> Option(UfcsBind) {
   mut m : Option(ptr(mut Arm)) = ah
   loop {
     match m {
@@ -16144,6 +16145,7 @@ ufcs_scope_arms := fn(ah : Option(ptr(mut Arm)), ts : usize, tn : usize, cur : U
           match bd {
             Some(bq) => {
               acur = ufcs_scope_hide(ast::bnd_ns(bq), ast::bnd_nl(bq), ts, tn, acur, src)
+              if am.wild == 0 and ast::bind_count(am.binds_head) == 1 and lower_ctx::streq(src, ast::bnd_ns(bq), ast::bnd_nl(bq), ts, tn) { acur = UfcsBind.Payload(sc, mq) }
               bd = ast::bnd_next(bq)
             }
             None => { break }
@@ -16203,7 +16205,7 @@ ufcs_scope_expr := fn(e : ptr(Expr), ts : usize, tn : usize, cur : UfcsBind, src
     Expr::Match(sc, mh) => {
       r := ufcs_scope_expr(sc, ts, tn, cur, src)
       if ufcs_found(r) { return r }
-      ufcs_scope_arms(mh, ts, tn, cur, src)
+      ufcs_scope_arms(sc, mh, ts, tn, cur, src)
     }
     Expr::Call(_cs, _cl, _na, ah) => { ufcs_scope_args(ah, ts, tn, cur, src) }
     Expr::StructLit(_ss, _sl, _sn, sh) => { ufcs_scope_args(sh, ts, tn, cur, src) }
@@ -16240,7 +16242,10 @@ ufcs_scope_expr := fn(e : ptr(Expr), ts : usize, tn : usize, cur : UfcsBind, src
         match q {
           Some(qq) => {
             qm := deref(param_p(qq))
-            if lower_ctx::streq(src, qm.ns, qm.nl, ts, tn) { lcur = UfcsBind.Typed(qm.ts, qm.tl) }
+            if lower_ctx::streq(src, qm.ns, qm.nl, ts, tn) {
+              ## an array or tuple parameter records its element's type, not its own
+              if param_is_array(qm) { lcur = UfcsBind.Unread } else { lcur = UfcsBind.Typed(qm.ts, qm.tl) }
+            }
             q = qm.next
           }
           None => { break }
@@ -21243,7 +21248,44 @@ gen_ret_str_infer := fn(e : ptr(Expr), slots : ptr(SVec), decls : ptr(rt::Vec), 
   res
 }
 
+## The type argument an implicit generic call leaves out, a bare generic enum type completed with its own
+## arguments (`Option` of `eq(o, Option.Some(1))`), as the collection records it. Where the arguments are not
+## read the type stays bare, and a body that asks for them is refused.
 infer_implicit_targ := fn(gi : i64, args_head : Option(ptr(mut Arg)), cx : ptr(LCtx), a : rt::Arena) -> CSpan {
+  t := infer_implicit_named(gi, args_head, cx, a)
+  if t.n == 0 or not takes_bare_tparam(deref(lower_ctx::decl_get(cx.decls, usize(gi))), cx.src) { return t }
+  e0 := arg_expr_at(args_head, 0, a)
+  e1 : ptr(Expr) = match args_after(args_head) { Some(q) => { deref(arg_p(q)).e }; None => { e0 } }
+  c : lower::static_type::EnumType = lower::static_type::enum_type(t, e0, e1, cx.decls, cx.src, a, cx.mar)
+  match c {
+    lower::static_type::EnumType::Spelled(s, n) => {
+      if names_unknown_tparam(cx, s, n) { return t }
+      call_targ_span(cx, s, n)
+    }
+    lower::static_type::EnumType::Inferred(s, n) => {
+      if names_unknown_tparam(cx, s, n) { return t }
+      r := call_targ_span(cx, s, n)
+      ## the enclosing instance's own argument lays the type out otherwise than the constructor was
+      if lower::static_type::enum_type_relaid(r, cx.decls, cx.src, a) { reject_ctor_targ(e0, cx.src) }
+      r
+    }
+    lower::static_type::EnumType::Same => { t }
+    lower::static_type::EnumType::Open => { t }
+  }
+}
+## The second argument of a call, when it has one.
+args_after := fn(h : Option(ptr(mut Arg))) -> Option(ptr(mut Arg)) {
+  match h { Some(q) => { deref(arg_p(q)).next }; None => { Option.None } }
+}
+## Refuse a value whose generic enum type leaves out a type argument that has to be known, at its line.
+reject_ctor_targ := fn(e : ptr(Expr), src : ptr(u8)) {
+  vn := var_name_span(e)
+  el := enum_lit_info(e)
+  at := if vn.n != 0 { vn.s } else { el.es }
+  if lower_layout::spelled_in_file(src, at) { lower_show_src_line(src, at) }
+  panic("selfhost: the type argument of this generic enum value is not read from its payload, or is a pointer or wider than one word; spell the type (`o : Option(P) = Option.Some(p)`)")
+}
+infer_implicit_named := fn(gi : i64, args_head : Option(ptr(mut Arg)), cx : ptr(LCtx), a : rt::Arena) -> CSpan {
   gd := deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(cx.decls), usize(gi))))
   mut tpn_s := 0
   mut tpn_l := 0
@@ -23176,6 +23218,8 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
             a1 := if swap { l } else { r }
             arg1 := mk_arg(deref(cx.mar), Arg(e = a1, next = Option.None))
             arg0 := mk_arg(deref(cx.mar), Arg(e = a0, next = Option.Some(arg1)))
+            ## the derive compares the payload at its type, so an unread one is refused here, at the comparison
+            if lower::static_type::enum_type_open(infer_implicit_targ(di, Option.Some(arg0), cx, a), cx.decls, cx.src) { reject_ctor_targ(a0, cx.src) }
             cidx := mk_expr(deref(cx.mar), Expr.Call(dd.name_start, dd.name_len, 2, Option.Some(arg0)))
             cptr := node_ptr(Expr, deref(cx.mar), cidx)
             emit_gas(cptr, sb, cx, a, nl)
@@ -24681,7 +24725,7 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
         None => {}
       }
       ct_reject_member_part(base, fs, fl, cx)
-      ctx := ct_reflect::ct_count_text(e, cx.src)
+      ctx := ct_reflect::ct_count_text(e, cx.decls, cx.src, a)
       if ctx.n != 0 {
         emit_typeinfo_count(ctx, fs, sb, cx)
         return
@@ -29991,7 +30035,7 @@ guard_size_operand := fn(e : ptr(Expr), tp : ptr(GuardTP), decls : ptr(rt::Vec),
   match deref(e) {
     Expr::Call(cs, cl, nargs, ah) => {
       if lower_layout::intrinsic_callee(decls, src, cs, cl) == "size" and nargs >= 1 {
-        tn := ct_reflect::ct_call_type_text(cs, cl, src)
+        tn := ct_reflect::ct_call_type_text(cs, cl, decls, src, a)
         if tn.n == 0 { return 0 - 1 }
         rv := guard_resolve_tp(tp, src, tn.s, tn.n)
         return i64(guard_type_bytes(decls, src, rv.s, rv.n, a))
@@ -30036,8 +30080,8 @@ pub typeinfo_arg_name := fn(scrut : ptr(Expr), src : ptr(u8), a : rt::Arena) -> 
 ## The RESOLVED concrete type a `typeinfo(X)` comptime call names, threaded through the instance bindings
 ## `tp` (any of the 1st/2nd/3rd type-params, or a concrete type used as-is); `CSpan(0,0)` when `scrut` is
 ## not a `typeinfo(type)` call. Backs both the is-KIND fold and the field/variant-COUNT fold.
-guard_typeinfo_arg_type := fn(scrut : ptr(Expr), tp : ptr(GuardTP), src : ptr(u8)) -> CSpan {
-  tn := ct_reflect::ct_typeinfo_text(scrut, src)
+guard_typeinfo_arg_type := fn(scrut : ptr(Expr), tp : ptr(GuardTP), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> CSpan {
+  tn := ct_reflect::ct_typeinfo_text(scrut, decls, src, a)
   if tn.n == 0 { return tn }
   guard_resolve_tp(tp, src, tn.s, tn.n)
 }
@@ -30050,7 +30094,7 @@ guard_typeinfo_arg_type := fn(scrut : ptr(Expr), tp : ptr(GuardTP), src : ptr(u8
 ## fields { … f.name == "x" … }` walk that yields a bool, which needs the comptime fn-body interpreter; only
 ## the COUNT is a single foldable comptime expression here.)
 guard_field_count := fn(e : ptr(Expr), tp : ptr(GuardTP), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> i64 {
-  tx := ct_reflect::ct_count_text(e, src)
+  tx := ct_reflect::ct_count_text(e, decls, src, a)
   if tx.n == 0 { return -1 }
   t := guard_resolve_tp(tp, src, tx.s, tx.n)
   lower_layout::opt_i64_or(lower_layout::type_member_count(t.s, t.n, decls, src), -1)
@@ -30183,7 +30227,7 @@ guard_fold_inst := fn(cond : ptr(Expr), tp : ptr(GuardTP), decls : ptr(rt::Vec),
     ## `match typeinfo(U) { … }` — a structural bound: the value of the arm the instance's type selects
     ## (`ct_reflect::ct_pick`), folded by this same evaluator. A scrutinee with no known case → -1 (admit).
     Expr::Match(scrut, arms_head) => {
-      rt := guard_typeinfo_arg_type(scrut, tp, src)
+      rt := guard_typeinfo_arg_type(scrut, tp, decls, src, a)
       av := ct_reflect::ct_pick_value(scrut, arms_head, rt.s, rt.n, decls, src, a)
       match av { Some(v) => { return guard_fold_inst(v, tp, decls, src, a) }; None => { return -1 } }
     }
@@ -30593,7 +30637,7 @@ pub comptime_match_case := fn(scrut : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) 
   tp := GuardTP(gp_s = cx.gp_s, gp_l = cx.gp_l, its = cx.it_s, itl = cx.it_l,
                 gp2_s = cx.gp2_s, gp2_l = cx.gp2_l, its2 = cx.it2_s, itl2 = cx.it2_l,
                 gp3_s = cx.gp3_s, gp3_l = cx.gp3_l, its3 = cx.it3_s, itl3 = cx.it3_l)
-  rt := guard_typeinfo_arg_type(scrut, ptr(tp), cx.src)
+  rt := guard_typeinfo_arg_type(scrut, ptr(tp), cx.decls, cx.src, a)
   ct_reflect::ct_case(scrut, rt.s, rt.n, cx.decls, cx.src, a)
 }
 

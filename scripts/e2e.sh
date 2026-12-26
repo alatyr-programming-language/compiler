@@ -8623,8 +8623,153 @@ main := fn() -> u64 {
   u64(typeinfo(Three).fields.len) * 10 + u64(typeinfo([u16; 12]).n)
 }
 EOF
+  cat > "$d/comptime_uncalled_instance.al" <<'AL'
+## #2371, Comptime §3.3 — an implicit generic call whose argument is a field, a call's result or a local names
+## its instance after that argument's type. The collector also recorded one under no type at all, or under the
+## value's name; nothing called it, and its `comptime match` could not be decided.
+S := struct { a : u64, b : u64 }
+O := struct { i : S, n : u64 }
+kind := fn(T : type, v : T) -> u64 {
+  comptime match typeinfo(T) {
+    Struct(_) => { return 1 }
+    Scalar(_) => { return 2 }
+    _ => { return 100 }
+  }
+}
+mk := fn() -> S { return S(a = 12, b = 30) }
+payload := fn(o : Option(u64)) -> u64 { match o { Some(q) => { return kind(q) } None => { return 100 } } }
+inner := fn(T : type, v : T) -> u64 {
+  o : O = O(i = S(a = 12, b = 30), n = 1)
+  return kind(T, v) + kind(o.i)
+}
+main := fn() -> u64 {
+  s : S = S(a = 12, b = 30)
+  o : O = O(i = s, n = 1)
+  if not (s == s and eq(o.i, o.i) and eq(mk(), mk())) { return 1 }
+  if kind(S, s) + kind(o.i) + kind(mk()) != 3 { return 2 }
+  if kind(u64, 3) + kind(o.n) != 4 { return 3 }
+  w := s.a
+  c := s
+  m := mk()
+  if kind(w) + kind(c) + kind(m) != 4 { return 4 }
+  if payload(Option(u64).Some(3)) != 2 { return 5 }
+  if inner(S, s) != 2 { return 6 }
+  42
+}
+AL
+  cat > "$d/comptime_match_resolved_type.al" <<'AL'
+## #2374, Comptime §8.2 — the arm of `match typeinfo(X)` is the one that covers the type `X` is: `typeof(v)` of a
+## parameter, a local and a payload, an alias of a tuple or an array, the type a payload binding infers. An `X`
+## the compiler did not classify took the `_` arm.
+S := struct { a : u64, b : u64 }
+E := enum { A(u64), B }
+Pair := (u64, u8)
+Again := Pair
+Three := [u64; 3]
+of_value := fn(T : type, v : T, n : u64) -> u64 {
+  mut r : u64 = 0
+  comptime match typeinfo(typeof(v)) { Struct(_) => { r = 1 } Scalar(_) => { r = 2 } Enum(_) => { r = 3 } _ => { r = 9 } }
+  comptime match typeinfo(typeof(n)) { Scalar(_) => { r = r * 10 + 2 } _ => { r = r * 10 + 9 } }
+  r
+}
+guarded := fn(T : type, v : T) -> u64 when match typeinfo(typeof(v)) { Struct(_) => true; _ => false } { return 1 }
+second := fn(T : type, U : type, v : T, w : U) -> u64 {
+  comptime match typeinfo(typeof(w)) { Scalar(_) => { return 2 } _ => { return 9 } }
+}
+## The payload `v` hides the parameter `v`.
+shadowed := fn(T : type, v : T, o : Option(u64)) -> u64 {
+  match o {
+    Some(v) => { comptime match typeinfo(typeof(v)) { Scalar(_) => { return 2 } _ => { return 9 } } }
+    None => { return 8 }
+  }
+}
+through := fn(T : type) -> u64 { comptime match typeinfo(T) { Tuple(_) => { return 4 } _ => { return 9 } } }
+locals := fn() -> u64 {
+  s := S(a = 1, b = 2)
+  t := s
+  e : E = E.A(3)
+  mut r : u64 = 0
+  comptime match typeinfo(typeof(t)) { Struct(_) => { r = 1 } _ => { r = 9 } }
+  comptime match typeinfo(typeof(e)) { Enum(_) => { r = r * 10 + 3 } _ => { r = r * 10 + 9 } }
+  r
+}
+aliases := fn() -> u64 {
+  mut r : u64 = 0
+  comptime match typeinfo(Pair) { Tuple(_) => { r = 4 } _ => { r = 9 } }
+  comptime match typeinfo(Again) { Tuple(_) => { r = r * 10 + 4 } _ => { r = r * 10 + 9 } }
+  comptime match typeinfo(Three) { Array(_) => { r = r * 10 + 5 } _ => { r = r * 10 + 9 } }
+  r
+}
+main := fn() -> u64 {
+  s := S(a = 1, b = 2)
+  if of_value(S, s, 5) != 12 or of_value(u64, 7, 5) != 22 or of_value(E, E.A(3), 5) != 32 { return 1 }
+  if guarded(S, s) != 1 or second(S, u64, s, 3) != 2 { return 2 }
+  if shadowed(S, s, Option(u64).Some(3)) != 2 { return 3 }
+  if through(Pair) != 4 or aliases() != 445 { return 4 }
+  if locals() != 13 { return 5 }
+  42
+}
+AL
+  cat > "$d/comptime_bare_enum_compare.al" <<'AL'
+## Comptime §5.5, Stdlib §2.6 — `==` on a generic enum whose type arguments no text gives (`o := Option.Some(20)`)
+## compares the payload at its own type, read from the constructor, from the other operand or from the enclosing
+## instance. The payload was compared at the name `T`, which fell to the `_` arm of `eq`.
+C := enum { Red, Blue }
+P := struct { x : u64, y : u64 }
+R := struct { o : Option(u64), k : u64 }
+of := fn(x : u64) -> Option(u64) { Option.Some(x) }
+params := fn(T : type, in a : Option(T), in b : Option(T)) -> bool { a == b }
+payloads := fn(T : type, x : T, y : T) -> bool {
+  a := Option.Some(x)
+  a == Option.Some(y)
+}
+main := fn() -> u64 {
+  a := Option.Some(20)
+  if not (a == Option.Some(20)) or a == Option.Some(21) or not eq(a, a) { return 1 }
+  c := Option.Some(C.Red)
+  if not (c == Option.Some(C.Red)) or c == Option.Some(C.Blue) { return 2 }
+  b := Option.Some(u8(7))
+  f := Option.Some(1.5)
+  if not (b == Option.Some(u8(7))) or f == Option.Some(2.5) { return 3 }
+  p : Option(P) = Option.Some(P(x = 1, y = 2))
+  if not (Option.Some(P(x = 1, y = 2)) == p) or Option.Some(P(x = 1, y = 3)) == p { return 4 }
+  r := R(o = Option.Some(5), k = 5)
+  if not (Option.Some(5) == r.o) or Option.Some(r.k) == Option.Some(6) or not (Option.Some(5) == of(5)) { return 5 }
+  g : Option(u64) = Option.Some(3)
+  h : Option(u64) = Option.Some(4)
+  if not params(u64, g, g) or params(u64, g, h) { return 6 }
+  if not payloads(u64, 3, 3) or payloads(u64, 3, 4) { return 7 }
+  42
+}
+AL
+  ## The bare value holds a tag and one word; `Option(ptr(u64))` is one word and `Option(str)` three.
+  cat > "$d/reject_bare_enum_compare_ptr.al" <<'AL'
+main := fn() -> u64 {
+  x : u64 = 1
+  a := Option.Some(ptr(x))
+  if a == Option.Some(ptr(x)) { return 2 }
+  1
+}
+AL
+  cat > "$d/reject_bare_enum_compare_wide.al" <<'AL'
+main := fn() -> u64 {
+  a := Option.Some("ab")
+  if a == Option.Some("ab") { return 2 }
+  1
+}
+AL
+  ## The type of `v.a` is not read here, and `G` is a value: no arm is right, so none is taken.
+  cat > "$d/reject_comptime_match_typeof_expr.al" <<'AL'
+S := struct { a : u64, b : u64 }
+k := fn(T : type, v : T) -> u64 { comptime match typeinfo(typeof(v.a)) { Struct(_) => { return 2 } _ => { return 1 } } }
+main := fn() -> u64 { return k(S, S(a = 12, b = 30)) }
+AL
+  cat > "$d/reject_comptime_match_value.al" <<'AL'
+G := (1, 2)
+main := fn() -> u64 { comptime match typeinfo(G) { Tuple(_) => { return 2 } _ => { return 1 } } }
+AL
   local E2E_TEST="$d"
-  for n in comptime_loop_nested_members comptime_field_name_compare comptime_match_member_type comptime_typeinfo_count_value; do
+  for n in comptime_loop_nested_members comptime_field_name_compare comptime_match_member_type comptime_typeinfo_count_value comptime_match_resolved_type; do
     run "$n" 42
     run_a64 "$n" 42
     run_rv64 "$n" 42
@@ -8633,6 +8778,14 @@ EOF
   check_ir_took comptime_typeinfo_count_value direct
   ## An implicit generic call on a projection. The twins trap on it, as they do on every implicit one (#1193).
   run comptime_loop_implicit_generic 42
+  run comptime_uncalled_instance 42
+  run comptime_bare_enum_compare 42
+  for n in reject_bare_enum_compare_ptr reject_bare_enum_compare_wide; do
+    build_reject_has "$n" 'the type argument of this generic enum value is not read from its payload'
+  done
+  for n in reject_comptime_match_typeof_expr reject_comptime_match_value; do
+    build_reject_has "$n" 'this scrutinee is not comptime-known here'
+  done
 }
 
 ir_inline_instance_no_call_held_test() {
