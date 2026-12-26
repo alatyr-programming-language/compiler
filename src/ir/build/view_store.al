@@ -85,7 +85,7 @@ pub vs_repoint := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt),
   match wo {
     Some(w) => {
       wl := ib_vobj_el(w)
-      if not ib_vel_same(el, wl) or not av_same(bp, a, el, wl) { ib_refuse_assign(bp, h, Construct.SAssignView); return }
+      if not ib_vel_same(el, wl) { ib_refuse_assign(bp, h, Construct.SAssignView); return }
       ib_copy_obj(bp, a, fr, w.fr, 16)
     }
     None => { ib_refuse_assign(bp, h, Construct.SAssignView) }
