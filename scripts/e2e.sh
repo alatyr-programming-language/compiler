@@ -2194,6 +2194,7 @@ EOF
 ## Programs of issues that later work fixed. Each goes to `held_program` as a file, or as a package where `@@ path`
 ## opens each source. It is judged on the targets the row names, on the default route on x86_64. They are held here
 ## and not in `test/`, where a function the shared IR does not build would raise the legacy corpus ceiling.
+## `want` is the exit status, or `refused` (x86_64 only): the compiler says why and builds nothing.
 held_program() { # label, want, target...  (sources on stdin)
   local label="$1" want="$2" d="$T/held_program_$1" t in="prog.al" tri got
   shift 2
@@ -2204,6 +2205,12 @@ held_program() { # label, want, target...  (sources on stdin)
   for t in "$@"; do
     case "$t" in
       x86_64)
+        if [ "$want" = refused ]; then
+          if ( cd "$d" && "$CC" -o prog "$in" ) >"$d/refused.log" 2>&1; then echo "FAIL $label($t): accepted, want a refusal"; fail=1
+          elif grep -Eq '^(alatyr: check|selfhost): ' "$d/refused.log"; then echo "ok   $label($t): refused"
+          else echo "FAIL $label($t): no message"; fail=1; fi
+          continue
+        fi
         ( cd "$d" && "$CC" -o prog "$in" ) >/dev/null 2>&1 || { echo "FAIL $label($t): compile/link"; fail=1; continue; }
         _e2e_exec "$d/prog" >/dev/null 2>&1; got=$? ;;
       aarch64|riscv64)
@@ -9249,6 +9256,165 @@ S := struct { a : u64, b : u64 }
 V := enum { N, A(S) }
 f := fn(v : V) -> u64 { match v { V.N => { 0 } ; V.A(x) => { x.a + x.b } } }
 main := fn() -> u64 { s := S(a = 5, b = 6) ; f(V.A(s)) }
+EOF
+  held_program issue1172_alias 7 x86_64 aarch64 riscv64 <<'EOF'
+@@ m.al
+## a struct through an alias in its module
+pub S := struct { a : u64, b : u64 }
+pub T := S
+@@ main.al
+V := enum { N, A(m::T) }
+f := fn(v : V) -> u64 { match v { V.N => { 60 } ; V.A(x) => { x.a + x.b } } }
+main := fn() -> u64 { f(V.A(m::S(a = 3, b = 4))) }
+EOF
+  ## an alias of a view, of an enum: refused, not laid out as one word
+  held_program issue1172_alias_view refused x86_64 <<'EOF'
+@@ m.al
+pub View := Slice(u64)
+@@ main.al
+V := enum { N, A(m::View) }
+f := fn(v : V) -> u64 { match v { V.N => { 60 } ; V.A(xs) => { xs[1] } } }
+main := fn() -> u64 { a : [u64; 3] = [3, 7, 9] ; f(V.A(a[0..2])) }
+EOF
+  local t want
+  for t in x86_64 aarch64 riscv64; do
+    want=133; if [ "$t" = x86_64 ]; then want=refused; fi
+    held_program "issue1172_alias_enum" "$want" "$t" <<'EOF'
+@@ m.al
+pub S := enum { N, A(u64, u64) }
+pub T := S
+@@ main.al
+V := enum { N, A(m::T) }
+f := fn(v : V) -> u64 {
+  match v {
+    V.N => { 60 }
+    V.A(x) => { match x { m::S.A(q, r) => { q * 2 + r } ; m::S.N => { 50 } } }
+  }
+}
+main := fn() -> u64 { f(V.A(m::S.A(3, 4))) }
+EOF
+    ## fields that share a word: the twins, which give each field a word, still trap
+    if [ "$t" = x86_64 ]; then want=18; fi
+    held_program "issue1172_narrow_fields" "$want" "$t" <<'EOF'
+@@ m.al
+pub S := struct { a : u8, b : u32, c : u16 }
+@@ main.al
+V := enum { N, A(m::S) }
+f := fn(v : V) -> u64 { match v { V.N => { 60 } ; V.A(x) => { u64(x.a) + u64(x.b) + u64(x.c) } } }
+main := fn() -> u64 { f(V.A(m::S(a = 5, b = 6, c = 7))) }
+EOF
+  done
+  held_program issue1172_narrow_alone 18 x86_64 aarch64 riscv64 <<'EOF'
+@@ m.al
+## narrow fields, each with a word of its own
+pub S := struct { a : u8, b : u64, c : u16 }
+@@ main.al
+V := enum { N, A(m::S) }
+f := fn(v : V) -> u64 { match v { V.N => { 60 } ; V.A(x) => { u64(x.a) + x.b + u64(x.c) } } }
+main := fn() -> u64 { f(V.A(m::S(a = 5, b = 6, c = 7))) }
+EOF
+}
+## #1846: the walk writes an allocator in only for a call of the function that lacks it. A namesake with an
+## allocator is in the program, and the call means another: in every position, 4 each.
+issue1846_callee_names_held_test() {
+  local v call pre par mods own
+  local alloc_f='f := fn(ar : ptr(mut Arena), x : u64) -> u64 { x + 50 }'
+  local plain_f='f := fn(x : u64) -> u64 { x + 1 }'
+  for v in module qualified parameter local inner overload method field step2 reexport; do
+    call='f(3)' pre='' par='' mods='' own=''
+    case "$v" in
+      module) mods="@@ m.al
+pub $alloc_f" own="$plain_f" ;;
+      qualified) mods="@@ m.al
+pub $alloc_f
+@@ k.al
+pub $plain_f" call='k::f(3)' ;;
+      parameter) par='f : fn(u64) -> u64' own="$alloc_f" ;;
+      local) pre="$plain_f" own="$alloc_f" ;;
+      inner) own="$alloc_f" ;;
+      overload) own="$plain_f
+f := fn(ar : ptr(mut Arena), s : str) -> u64 { 9 }" ;;
+      method) pre='b := B(k = 1)' call='b.f(3)' own='B := struct { k : u64 }
+f := fn(b : B, x : u64) -> u64 { b.k + x }
+f := fn(ar : ptr(mut Arena), b : B, x : u64) -> u64 { b.k + x + 50 }' ;;
+      field) pre='b := B(f = inc)' call='b.f(3)' own="B := struct { f : fn(u64) -> u64 }
+$alloc_f" ;;
+      step2) par='ar : ptr(mut Arena), f : fn(u64) -> u64' own="$alloc_f" ;;
+      reexport) mods='@@ m.al
+pub take := fn(ar : ptr(mut Arena), x : u64) -> u64 { x + 1 }' own='take := m::take' call='take(3)' ;;
+    esac
+    {
+      if [ -n "$mods" ]; then printf '%s\n' "$mods"; fi
+      echo '@@ main.al'
+      printf '%s\n' "$own"
+      echo 'S := struct { mut x : u64 }'
+      echo 'E := enum { N, V(u64) }'
+      echo 'inc := fn(x : u64) -> u64 { x + 1 }'
+      echo "g := fn($par) -> u64 {"
+      if [ "$v" != step2 ]; then
+        echo '  mem := std::os::arena(65536).expect("arena")'
+        echo '  mut ar := mem.region()'
+      fi
+      echo "  $pre"
+      echo '  mut n : u64 = 0'
+      echo '  zs : [u64; 8] = [0, 1, 2, 3, 4, 5, 6, 7]'
+      if [ "$v" = step2 ]; then echo '  if true {'; else echo '  alloc::with(ar) {'; fi
+      if [ "$v" = inner ]; then echo "    $plain_f"; fi
+      cat <<EOF
+    s := S(x = $call)
+    n += s.x
+    a : [u64; 2] = [$call, 1]
+    n += a[0]
+    e : E = E.V($call)
+    match e { V(q) => { n += q } ; N => {} }
+    n += zs[usize($call)]
+    w := zs[0..usize($call)]
+    n += u64(w.len)
+    l := loop { break $call }
+    n += l
+    mut t := S(x = 0)
+    t.x = $call
+    n += t.x
+    mut b2 : [u64; 2] = [0, 1]
+    b2[0] = $call
+    n += b2[0]
+    mut c : u64 = 0
+    p := ptr(mut c)
+    deref(p) = $call
+    n += c
+    n += S(x = $call).x
+  }
+  n
+}
+EOF
+      case "$v" in
+        parameter) echo 'main := fn() -> u64 { g(inc) }' ;;
+        step2) echo 'main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  g(ptr(mut ar), inc)
+}' ;;
+        *) echo 'main := fn() -> u64 { g() }' ;;
+      esac
+    } | held_program "issue1846_callee_$v" 40 x86_64
+  done
+  ## a `loop` value that allocates
+  held_program issue1846_loop_value 10 x86_64 <<'EOF'
+vec := alloc::vec
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  mut n : u64 = 0
+  alloc::with(ar) {
+    n = loop {
+      mut v : vec::Vec(u32) = vec::with_capacity(u32, 4)
+      vec::push(u32, ptr(mut v), 3).expect("p")
+      q := u64(vec::at(u32, ptr(v), 0)) + 7
+      break q
+    }
+  }
+  n
+}
 EOF
 }
 ## #1846, #1401, #1240 (Functions §5.5 step 1, Memory §5.2.1): the ambient of `alloc::with` reaches a call wherever it stands.
@@ -18113,6 +18279,7 @@ ir_view_of_str_oob_held_test
 ## #1172, #1846, #2442, #1591: values that kept the wrong size, type or bound in one position.
 issue1172_foreign_struct_payload_held_test
 issue1846_ambient_allocator_positions_held_test
+issue1846_callee_names_held_test
 issue2442_option_field_from_call_held_test
 issue1591_array_range_bounds_held_test
 ## #2359: a range slice of a view is checked against its length, and its bounds against each other. The

@@ -193,7 +193,7 @@ collect_struct_table := fn(decls : rt::Vec, src : ptr(u8), in out sv : rt::Vec) 
   mut di : usize = 0
   while di < dcnt {
     d := deref(decl_at(Decl, rt::vec_get(decls, di)))
-    if d.kind == 2 {
+    if d.kind == lower_layout::DECL_KIND_STRUCT {
       nf := d_struct_nfields(d)
       rt::vec_push(sv, d.name_start)
       rt::vec_push(sv, d.name_len)
@@ -2486,13 +2486,285 @@ d_param_default_at := fn(d : Decl, q : usize, src : ptr(u8)) -> ptr(Expr) {
   ## unchecked-ok: the parser keeps a default's arena-linked `Expr` in `pps` (`lower::fill_call` reads it the same way)
   unchecked bitcast(ptr(Expr), pm.pps)
 }
+## What the walk below carries: the ambient allocator `amb` (see `d_amb_arg`; 0 for none) and the function it is
+## in: its parameters, its body and its tail. `sure`: the walk is under a form that was not walked before
+## #1846. `d_alloc_callee` finds a callee by the last segment of its name alone, and there a call that was
+## right would be given an allocator that belongs to a namesake.
+DAmbW := struct { amb : usize, sure : bool, ph : Option(ptr(mut Param)), body : Option(ptr(mut Stmt)), tail : ptr(Expr) }
+d_amb_new := fn(w : DAmbW) -> DAmbW { DAmbW(amb = w.amb, sure = true, ph = w.ph, body = w.body, tail = w.tail) }
+
+## Whether the function `w` is in binds the name `[s, s+n)` anywhere: a parameter, a local, a loop variable or a
+## payload. A call by such a name may mean that binding.
+d_amb_binds := fn(w : DAmbW, s : usize, n : usize, src : ptr(u8)) -> bool {
+  mut p := w.ph
+  loop {
+    match p {
+      Some(pq) => { pm := deref(param_p(pq)); if streq(src, pm.ns, pm.nl, s, n) { return true }; p = pm.next }
+      None => { break }
+    }
+  }
+  d_binds_stmts(w.body, s, n, src) or d_binds_expr(w.tail, s, n, src)
+}
+d_binds_args := fn(ah : Option(ptr(mut Arg)), s : usize, n : usize, src : ptr(u8)) -> bool {
+  mut g : Option(ptr(mut Arg)) = ah
+  loop { match g { Some(gq) => { ga := deref(arg_p(gq)); if d_binds_expr(ga.e, s, n, src) { return true }; g = ga.next }; None => { break } } }
+  false
+}
+d_binds_arms := fn(ah : Option(ptr(mut Arm)), s : usize, n : usize, src : ptr(u8)) -> bool {
+  mut m : Option(ptr(mut Arm)) = ah
+  loop {
+    match m {
+      Some(mq) => {
+        am := deref(arm_p(mq))
+        mut bd : Option(ptr(mut Bind)) = am.binds_head
+        loop { match bd { Some(bq) => { if streq(src, ast::bnd_ns(bq), ast::bnd_nl(bq), s, n) { return true }; bd = ast::bnd_next(bq) }; None => { break } } }
+        if d_binds_stmts(am.body_stmts, s, n, src) or d_binds_expr(am.body, s, n, src) { return true }
+        m = am.next
+      }
+      None => { break }
+    }
+  }
+  false
+}
+d_binds_expr := fn(e : ptr(Expr), s : usize, n : usize, src : ptr(u8)) -> bool {
+  ## null-ok: an arm with a statement body, a bare `return` or `break` and an open range carry a null expression (ast.al)
+  if unchecked bitcast(usize, e) == 0 { return false }
+  match deref(e) {
+    Expr::Bin(_op, l, r) => { d_binds_expr(l, s, n, src) or d_binds_expr(r, s, n, src) }
+    Expr::If(c, th, el) => { d_binds_expr(c, s, n, src) or d_binds_expr(th, s, n, src) or d_binds_expr(el, s, n, src) }
+    Expr::Match(sc, ah) => { d_binds_expr(sc, s, n, src) or d_binds_arms(ah, s, n, src) }
+    Expr::Call(_cs, _cl, _na, ah) => { d_binds_args(ah, s, n, src) }
+    Expr::StructLit(_ss, _sl, _nf, fh) => { d_binds_args(fh, s, n, src) }
+    Expr::EnumLit(_es, _el, _vs, _vl, _np, ph) => { d_binds_args(ph, s, n, src) }
+    Expr::ArrayLit(_nel, eh) => { d_binds_args(eh, s, n, src) }
+    Expr::Field(b, _fs, _fl) => { d_binds_expr(b, s, n, src) }
+    Expr::Index(b, ix) => { d_binds_expr(b, s, n, src) or d_binds_expr(ix, s, n, src) }
+    Expr::Slice(b, lo, hi) => { d_binds_expr(b, s, n, src) or d_binds_expr(lo, s, n, src) or d_binds_expr(hi, s, n, src) }
+    Expr::Unchecked(x) => { d_binds_expr(x, s, n, src) }
+    Expr::Try(x) => { d_binds_expr(x, s, n, src) }
+    Expr::AddrOf(x) => { d_binds_expr(x, s, n, src) }
+    Expr::Deref(x) => { d_binds_expr(x, s, n, src) }
+    Expr::Bitcast(x, _ts, _tl) => { d_binds_expr(x, s, n, src) }
+    Expr::Loop(lb) => { d_binds_stmts(lb, s, n, src) }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::StrLit | Expr::FloatLit | Expr::CompField | Expr::Lambda
+      | Expr::FnRef => { false }
+  }
+}
+d_binds_stmts := fn(head : Option(ptr(mut Stmt)), s : usize, n : usize, src : ptr(u8)) -> bool {
+  mut st : Option(ptr(mut Stmt)) = head
+  loop {
+    match st {
+      Some(stq) => {
+        x := deref(stmt_p(Stmt, stq))
+        hit := match x {
+          Stmt::Assign(ns, nl, v, _nx) => { streq(src, ns, nl, s, n) or d_binds_expr(v, s, n, src) }
+          Stmt::Return(rv, _nx) => { d_binds_expr(rv, s, n, src) }
+          Stmt::ExprStmt(e, _nx) => { d_binds_expr(e, s, n, src) }
+          Stmt::If(c, th, el, _nx) => { d_binds_expr(c, s, n, src) or d_binds_stmts(th, s, n, src) or d_binds_stmts(el, s, n, src) }
+          Stmt::While(c, b, _nx) => { d_binds_expr(c, s, n, src) or d_binds_stmts(b, s, n, src) }
+          Stmt::Loop(b, _nx) => { d_binds_stmts(b, s, n, src) }
+          Stmt::For(fns, fnl, lo, hi, b, _nx) => { streq(src, fns, fnl, s, n) or d_binds_expr(lo, s, n, src) or d_binds_expr(hi, s, n, src) or d_binds_stmts(b, s, n, src) }
+          Stmt::Unchecked(b, _nx) => { d_binds_stmts(b, s, n, src) }
+          Stmt::AllocWith(ae, b, _nx) => { d_binds_expr(ae, s, n, src) or d_binds_stmts(b, s, n, src) }
+          Stmt::Match(sc, ah, _nx) => { d_binds_expr(sc, s, n, src) or d_binds_arms(ah, s, n, src) }
+          Stmt::FieldAssign(_bs, _bl, _fs, _fl, v, _nx) => { d_binds_expr(v, s, n, src) }
+          Stmt::DerefAssign(p, v, _nx) => { d_binds_expr(p, s, n, src) or d_binds_expr(v, s, n, src) }
+          Stmt::FieldPathAssign(p, v, _nx) => { d_binds_expr(p, s, n, src) or d_binds_expr(v, s, n, src) }
+          Stmt::IndexAssign(b, ix, v, _nx) => { d_binds_expr(b, s, n, src) or d_binds_expr(ix, s, n, src) or d_binds_expr(v, s, n, src) }
+          Stmt::IndexFieldAssign(b, ix, _fs, _fl, v, _nx) => { d_binds_expr(b, s, n, src) or d_binds_expr(ix, s, n, src) or d_binds_expr(v, s, n, src) }
+          Stmt::Break(v, _d, _nx) => { d_binds_expr(v, s, n, src) }
+          Stmt::CompIf(_c, th, el, _nx) => { d_binds_stmts(th, s, n, src) or d_binds_stmts(el, s, n, src) }
+          Stmt::CompFor(vs, vl, _k, b, _nx) => { streq(src, vs, vl, s, n) or d_binds_stmts(b, s, n, src) }
+          Stmt::CompMatch(_sc, ah, _nx) => { d_binds_arms(ah, s, n, src) }
+          Stmt::CompForRange(vs, vl, _lo, _hi, b, _nx) => { streq(src, vs, vl, s, n) or d_binds_stmts(b, s, n, src) }
+          Stmt::Continue => { false }
+        }
+        if hit { return true }
+        st = stmt_next(stq)
+      }
+      None => { break }
+    }
+  }
+  false
+}
+
+## Whether a call of `d` with `nargs` positional arguments may be complete as written: from every parameter that
+## is no type parameter and has no default, up to all of them.
+d_takes_as_written := fn(d : Decl, nargs : usize, src : ptr(u8)) -> bool {
+  if sema::decl_is_variadic(d, src) or sema::decl_is_slice_variadic(d) { return true }
+  mut need : usize = 0
+  mut all : usize = 0
+  mut p := d.params_head
+  loop {
+    match p {
+      Some(pq) => {
+        pm := deref(param_p(pq))
+        all += 1
+        if str_at((src + pm.ts), pm.tl) != "type" and not ast::param_has_default(pm, src) { need += 1 }
+        p = pm.next
+      }
+      None => { break }
+    }
+  }
+  nargs >= need and nargs <= all
+}
+
+## The module whose declaration a call by the name `[cs, cs+cl)` means when that is known before the check: the
+## one its path names, or the caller's own when it declares a function of the name; None for a method call and
+## for a name found in any other way.
+d_callee_module := fn(decls : rt::Vec, cs : usize, cl : usize, src : ptr(u8)) -> Option(lower_layout::ModSpan) {
+  none := Option(lower_layout::ModSpan).None
+  mut dv := decls
+  cp := d_colon_pos(src, cs, cl)
+  if cp >= 0 { return lower_layout::head_module_at(ptr(dv), src, cs, usize(cp)) }
+  if d_after_dot(cs, src) { return none }
+  own := lower_layout::spelling_module_at(src, cs)
+  match own {
+    Some(m) => { if d_module_has_fn(decls, m, cs, cl, src) { return own } }
+    None => {}
+  }
+  none
+}
+d_module_has_fn := fn(decls : rt::Vec, m : lower_layout::ModSpan, s : usize, n : usize, src : ptr(u8)) -> bool {
+  mut i : usize = 0
+  while i < rt::vec_len(decls) {
+    d := deref(decl_at(Decl, rt::vec_get(decls, i)))
+    if d.is_fn and streq(src, d.name_start, d.name_len, s, n) and streq(src, d.mod_start, d.mod_len, m.s, m.l) { return true }
+    i += 1
+  }
+  false
+}
+
+## Whether the name at `cs` is a method's, `x.f`; the end of a range, `a..f(1)`, is not.
+d_after_dot := fn(cs : usize, src : ptr(u8)) -> bool {
+  cs > 1 and str_at((src + cs - 1), 1) == "." and str_at((src + cs - 2), 1) != "."
+}
+## Whether some struct has a field of the name `c`: `x.f(3)` may then call the value in it.
+d_names_field := fn(decls : rt::Vec, c : CSpan, src : ptr(u8)) -> bool {
+  mut i : usize = 0
+  while i < rt::vec_len(decls) {
+    d := deref(decl_at(Decl, rt::vec_get(decls, i)))
+    if d.kind == lower_layout::DECL_KIND_STRUCT {
+      mut f := d.fields_head
+      loop { match f { Some(fq) => { fd := deref(fld_p(fq)); if streq(src, fd.ns, fd.nl, c.s, c.n) { return true }; f = fd.next }; None => { break } } }
+    }
+    i += 1
+  }
+  false
+}
+
+## `d_alloc_callee` for a call that must not be given an allocator by mistake (`DAmbW.sure`): the index plus one
+## of the function to write one in for, or 0. No local has the name, no declaration it may mean takes the
+## call as it is written, and every function that lacks only its allocator takes that in one place.
+d_sure_alloc_callee := fn(decls : rt::Vec, cs : usize, cl : usize, nargs : usize, w : DAmbW, na : ptr(mut rt::Arena), src : ptr(u8)) -> usize {
+  ct := d_span_tail(src, cs, cl)
+  if d_amb_binds(w, ct.s, ct.n, src) { return 0 }
+  if d_after_dot(cs, src) and d_names_field(decls, ct, src) { return 0 }
+  md := d_callee_module(decls, cs, cl, src)
+  mut r : usize = 0
+  mut i : usize = 0
+  while i < rt::vec_len(decls) {
+    d := deref(decl_at(Decl, rt::vec_get(decls, i)))
+    if d.name_len != 0 and streq(src, d.name_start, d.name_len, ct.s, ct.n) and d_in_module(d, md, src) {
+      if not d.is_fn {
+        ## `take := m::take` (the path is in the `ret` span) names a function that is looked at itself
+        mut av := d_var_span(d.value)
+        if av.n == 0 { av = CSpan(s = d.ret_ts, n = d.ret_tl) }
+        if av.n == 0 { return 0 }
+        at := d_span_tail(src, av.s, av.n)
+        if not streq(src, at.s, at.n, ct.s, ct.n) { return 0 }
+      } else if d_arena_param_idx(decls, i, na, src) >= 0 and sema::fn16_splices(d, nargs, src) {
+        if r != 0 {
+          f := deref(decl_at(Decl, rt::vec_get(decls, r - 1)))
+          same := d_arena_param_idx(decls, i, na, src) == d_arena_param_idx(decls, r - 1, na, src) and d.arity == nargs + 1 and f.arity == nargs + 1
+          if not same { return 0 }
+        }
+        r = i + 1
+      } else if d_takes_as_written(d, nargs, src) { return 0 }
+    }
+    i += 1
+  }
+  r
+}
+d_in_module := fn(d : Decl, md : Option(lower_layout::ModSpan), src : ptr(u8)) -> bool {
+  match md { Some(m) => { streq(src, d.mod_start, d.mod_len, m.s, m.l) }; None => { true } }
+}
+
+## Whether the statements hold a `for` over a container (one with no upper bound), at any depth of blocks.
+d_walks_container := fn(head : Option(ptr(mut Stmt))) -> bool {
+  mut st : Option(ptr(mut Stmt)) = head
+  loop {
+    match st {
+      Some(stq) => {
+        x := deref(stmt_p(Stmt, stq))
+        hit := match x {
+          ## null-ok: a `for` over a container has no upper bound (ast.al)
+          Stmt::For(_ns, _nl, _lo, hi, b, _nx) => { unchecked bitcast(usize, hi) == 0 or d_walks_container(b) }
+          Stmt::If(_c, th, el, _nx) => { d_walks_container(th) or d_walks_container(el) }
+          Stmt::While(_c, b, _nx) => { d_walks_container(b) }
+          Stmt::Loop(b, _nx) => { d_walks_container(b) }
+          Stmt::Unchecked(b, _nx) => { d_walks_container(b) }
+          Stmt::AllocWith(_ae, b, _nx) => { d_walks_container(b) }
+          Stmt::Match(_sc, ah, _nx) => { d_arms_walk_container(ah) }
+          Stmt::Assign(_ns, _nl, v, _nx) => { d_loop_value_walks(v) }
+          Stmt::Break(v, _d, _nx) => { d_loop_value_walks(v) }
+          Stmt::CompIf(_c, th, el, _nx) => { d_walks_container(th) or d_walks_container(el) }
+          Stmt::CompFor(_vs, _vl, _k, b, _nx) => { d_walks_container(b) }
+          Stmt::CompMatch(_sc, ah, _nx) => { d_arms_walk_container(ah) }
+          Stmt::CompForRange(_vs, _vl, _lo, _hi, b, _nx) => { d_walks_container(b) }
+          Stmt::Return | Stmt::ExprStmt | Stmt::FieldAssign | Stmt::DerefAssign | Stmt::FieldPathAssign
+            | Stmt::IndexAssign | Stmt::IndexFieldAssign | Stmt::Continue => { false }
+        }
+        if hit { return true }
+        st = stmt_next(stq)
+      }
+      None => { break }
+    }
+  }
+  false
+}
+d_arms_walk_container := fn(ah : Option(ptr(mut Arm))) -> bool {
+  mut m : Option(ptr(mut Arm)) = ah
+  loop { match m { Some(mq) => { am := deref(arm_p(mq)); if d_walks_container(am.body_stmts) { return true }; m = am.next }; None => { break } } }
+  false
+}
+d_loop_value_walks := fn(e : ptr(Expr)) -> bool {
+  ## null-ok: a bare `break` carries a null expression (ast.al)
+  if unchecked bitcast(usize, e) == 0 { return false }
+  match deref(e) {
+    Expr::Loop(b) => { d_walks_container(b) }
+    Expr::If(_c, th, el) => { d_loop_value_walks(th) or d_loop_value_walks(el) }
+    Expr::Match(_sc, ah) => { d_arms_walk_container(ah) }
+    Expr::Unchecked(x) => { d_loop_value_walks(x) }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::Call | Expr::StructLit | Expr::Field | Expr::EnumLit
+      | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice
+      | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Bitcast => { false }
+  }
+}
+
+## Whether a named call of `[ss, ss+sl)` may be given the ambient allocator: outside `DAmbW.sure` always, else
+## when no local and only one function has the name.
+d_amb_named_ok := fn(w : DAmbW, ss : usize, sl : usize, decls : rt::Vec, src : ptr(u8)) -> bool {
+  if not w.sure { return true }
+  ct := d_span_tail(src, ss, sl)
+  if d_amb_binds(w, ct.s, ct.n, src) { return false }
+  mut k : usize = 0
+  mut i : usize = 0
+  while i < rt::vec_len(decls) {
+    d := deref(decl_at(Decl, rt::vec_get(decls, i)))
+    if d.name_len != 0 and streq(src, d.name_start, d.name_len, ct.s, ct.n) { k += 1 }
+    i += 1
+  }
+  k == 1
+}
+
 ## If Call `e` (span cs,cl; nargs; arg head ah) omits its allocator param, splice the ambient at it.
-## `amb` is an arena-linked expression pointer. When bit 0 is CLEAR (step 1, `alloc::with`), the
+## `w.amb` is an arena-linked expression pointer. When bit 0 is CLEAR (step 1, `alloc::with`), the
 ## ambient is a `mut Arena` local and needs `AddrOf` to become `ptr(mut Arena)`. When bit 0 is SET
 ## (step 2, enclosing function's own parameter, #1468), the ambient IS the `ptr(mut Arena)` — inject
 ## directly, no `AddrOf`.
-d_elide_call := fn(e : ptr(Expr), cs : usize, cl : usize, nargs : usize, ah : Option(ptr(mut Arg)), amb : usize, decls : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8)) {
-  di1 := d_alloc_callee(decls, cs, cl, na, src)
+d_elide_call := fn(e : ptr(Expr), cs : usize, cl : usize, nargs : usize, ah : Option(ptr(mut Arg)), w : DAmbW, decls : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8)) {
+  di1 := if w.sure { d_sure_alloc_callee(decls, cs, cl, nargs, w, na, src) } else { d_alloc_callee(decls, cs, cl, na, src) }
   if di1 != 0 {
     k := d_arena_param_idx(decls, di1 - 1, na, src)
     d := deref(decl_at(Decl, rt::vec_get(decls, di1 - 1)))
@@ -2505,7 +2777,7 @@ d_elide_call := fn(e : ptr(Expr), cs : usize, cl : usize, nargs : usize, ah : Op
         h = d_insert_arg(h, n, d_param_default_at(d, n, src), na)
         n += 1
       }
-      h = d_insert_arg(h, usize(k), d_amb_arg(amb, na), na)
+      h = d_insert_arg(h, usize(k), d_amb_arg(w.amb, na), na)
       n += 1
       ## and the defaults after it, so the call sema judges is complete (read again with the allocator
       ## written, a call short of defaults would be FN-16 ambiguous)
@@ -2519,90 +2791,95 @@ d_elide_call := fn(e : ptr(Expr), cs : usize, cl : usize, nargs : usize, ah : Op
     }
   }
 }
-d_elide_alloc_expr := fn(e : ptr(Expr), amb : usize, decls : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8)) {
+d_elide_alloc_expr := fn(e : ptr(Expr), w : DAmbW, decls : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8)) {
   match deref(e) {
-    Expr::Bin(op, l, r) => { d_elide_alloc_expr(l, amb, decls, na, src); d_elide_alloc_expr(r, amb, decls, na, src) }
-    Expr::Unchecked(inner) => { d_elide_alloc_expr(inner, amb, decls, na, src) }
-    Expr::Try(inner) => { d_elide_alloc_expr(inner, amb, decls, na, src) }
-    Expr::AddrOf(inner) => { d_elide_alloc_expr(inner, amb, decls, na, src) }
-    Expr::If(c, th, el) => { d_elide_alloc_expr(c, amb, decls, na, src); d_elide_alloc_expr(th, amb, decls, na, src); d_elide_alloc_expr(el, amb, decls, na, src) }
+    Expr::Bin(op, l, r) => { d_elide_alloc_expr(l, w, decls, na, src); d_elide_alloc_expr(r, w, decls, na, src) }
+    Expr::Unchecked(inner) => { d_elide_alloc_expr(inner, w, decls, na, src) }
+    Expr::Try(inner) => { d_elide_alloc_expr(inner, w, decls, na, src) }
+    Expr::AddrOf(inner) => { d_elide_alloc_expr(inner, w, decls, na, src) }
+    Expr::If(c, th, el) => { d_elide_alloc_expr(c, w, decls, na, src); d_elide_alloc_expr(th, w, decls, na, src); d_elide_alloc_expr(el, w, decls, na, src) }
     Expr::Call(cs, cl, nargs, ah) => {
-      d_elide_alloc_args(ah, amb, decls, na, src)
-      if amb != 0 { d_elide_call(e, cs, cl, nargs, ah, amb, decls, na, src) }
+      d_elide_alloc_args(ah, w, decls, na, src)
+      if w.amb != 0 { d_elide_call(e, cs, cl, nargs, ah, w, decls, na, src) }
     }
     ## #992 — a `match` is lexical scope like any block (Memory §5.2.1): its scrutinee and its arms are
     ## inside the enclosing `alloc::with`, and an `alloc::with` written in an arm is reached through it.
-    Expr::Match(sc, ah) => { d_elide_alloc_expr(sc, amb, decls, na, src); d_elide_alloc_arms(ah, amb, decls, na, src) }
+    Expr::Match(sc, ah) => { d_elide_alloc_expr(sc, w, decls, na, src); d_elide_alloc_arms(ah, w, decls, na, src) }
     ## #1914 — a named call (a `StructLit` naming a value function, see `d_rewrite_named_call`) is
     ## rewritten HERE, where the ambient is known, so an allocator it omits takes it.
     Expr::StructLit(ss, sl, nf, fhead) => {
-      d_elide_alloc_args(fhead, amb, decls, na, src)
       di := d_value_fn_idx(decls, ss, sl, na, src)
-      if di != 0 { d_rewrite_named_call(e, ss, sl, nf, fhead, di - 1, decls, na, src, amb) }
+      if di == 0 { d_elide_alloc_args(fhead, d_amb_new(w), decls, na, src) }
+      else {
+        d_elide_alloc_args(fhead, w, decls, na, src)
+        d_rewrite_named_call(e, ss, sl, nf, fhead, di - 1, decls, na, src, if d_amb_named_ok(w, ss, sl, decls, src) { w.amb } else { 0 })
+      }
     }
-    ## #1846, #1240 — the scope is lexical (Memory §5.2.1): every other form that holds an expression.
-    Expr::EnumLit(es, el, vs, vl, np, ph) => { d_elide_alloc_args(ph, amb, decls, na, src) }
-    Expr::ArrayLit(nel, eh) => { d_elide_alloc_args(eh, amb, decls, na, src) }
-    Expr::Field(b, fs, fl) => { d_elide_alloc_expr(b, amb, decls, na, src) }
-    Expr::Deref(inner) => { d_elide_alloc_expr(inner, amb, decls, na, src) }
-    Expr::Bitcast(inner, ts, tl) => { d_elide_alloc_expr(inner, amb, decls, na, src) }
-    Expr::Index(b, ix) => { d_elide_alloc_expr(b, amb, decls, na, src); d_elide_alloc_expr(ix, amb, decls, na, src) }
-    Expr::Slice(b, lo, hi) => { d_elide_alloc_expr(b, amb, decls, na, src); d_elide_alloc_expr(lo, amb, decls, na, src); d_elide_alloc_expr(hi, amb, decls, na, src) }
-    Expr::Loop(lb) => { d_elide_alloc_stmts(lb, amb, decls, na, src) }
+    ## #1846, #1240 — the scope is lexical (Memory §5.2.1): every other form that holds an expression. Here an
+    ## allocator is written in only for a callee that is known (`DAmbW.sure`).
+    Expr::EnumLit(es, el, vs, vl, np, ph) => { d_elide_alloc_args(ph, d_amb_new(w), decls, na, src) }
+    Expr::ArrayLit(nel, eh) => { d_elide_alloc_args(eh, d_amb_new(w), decls, na, src) }
+    Expr::Field(b, fs, fl) => { d_elide_alloc_expr(b, d_amb_new(w), decls, na, src) }
+    Expr::Deref(inner) => { d_elide_alloc_expr(inner, d_amb_new(w), decls, na, src) }
+    Expr::Bitcast(inner, ts, tl) => { d_elide_alloc_expr(inner, d_amb_new(w), decls, na, src) }
+    Expr::Index(b, ix) => { d_elide_alloc_expr(b, d_amb_new(w), decls, na, src); d_elide_alloc_expr(ix, d_amb_new(w), decls, na, src) }
+    Expr::Slice(b, lo, hi) => { d_elide_alloc_expr(b, d_amb_new(w), decls, na, src); d_elide_alloc_expr(lo, d_amb_new(w), decls, na, src); d_elide_alloc_expr(hi, d_amb_new(w), decls, na, src) }
+    ## a `loop` that walks a container stays as it was: the walk reads narrow elements a word wide (#1925)
+    Expr::Loop(lb) => { if not d_walks_container(lb) { d_elide_alloc_stmts(lb, d_amb_new(w), decls, na, src) } }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::StrLit | Expr::FloatLit | Expr::CompField | Expr::Lambda
       | Expr::FnRef => {}
   }
 }
 ## `d_elide_alloc_expr` across an argument, field or element list.
-d_elide_alloc_args := fn(ah : Option(ptr(mut Arg)), amb : usize, decls : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8)) {
+d_elide_alloc_args := fn(ah : Option(ptr(mut Arg)), w : DAmbW, decls : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8)) {
   mut g : Option(ptr(mut Arg)) = ah
-  loop { match g { Some(gq) => { ga := deref(arg_p(gq)); d_elide_alloc_expr(ga.e, amb, decls, na, src); g = ga.next }; None => { break } } }
+  loop { match g { Some(gq) => { ga := deref(arg_p(gq)); d_elide_alloc_expr(ga.e, w, decls, na, src); g = ga.next }; None => { break } } }
 }
 ## #992 — `d_elide_alloc_*` across a match arm list: each arm's statements and its value.
-d_elide_alloc_arms := fn(ah : Option(ptr(mut Arm)), amb : usize, decls : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8)) {
+d_elide_alloc_arms := fn(ah : Option(ptr(mut Arm)), w : DAmbW, decls : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8)) {
   mut arm : Option(ptr(mut Arm)) = ah
   loop {
     match arm {
       Some(armq) => {
         am := deref(arm_p(armq))
-        d_elide_alloc_stmts(am.body_stmts, amb, decls, na, src)
+        d_elide_alloc_stmts(am.body_stmts, w, decls, na, src)
         ## null-ok: #1069 — Arm.body — an arm with a statement body carries a null value expression (ast.al), as in `d_lift_arms`.
-        if unchecked bitcast(usize, am.body) != 0 { d_elide_alloc_expr(am.body, amb, decls, na, src) }
+        if unchecked bitcast(usize, am.body) != 0 { d_elide_alloc_expr(am.body, w, decls, na, src) }
         arm = am.next
       }
       None => { break }
     }
   }
 }
-d_elide_alloc_stmts := fn(head : Option(ptr(mut Stmt)), amb : usize, decls : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8)) {
+d_elide_alloc_stmts := fn(head : Option(ptr(mut Stmt)), w : DAmbW, decls : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8)) {
   mut st : Option(ptr(mut Stmt)) = head
   loop {
     match st {
       Some(stq) => {
         x := deref(stmt_p(Stmt, stq))
         match x {
-          Stmt::Assign(ns, nl, v, nx) => { d_elide_alloc_expr(v, amb, decls, na, src) }
-          Stmt::Return(rv, nx) => { if unchecked bitcast(usize, rv) != 0 { d_elide_alloc_expr(rv, amb, decls, na, src) } }
-          Stmt::ExprStmt(e, nx) => { d_elide_alloc_expr(e, amb, decls, na, src) }
-          Stmt::If(c, th, el, nx) => { d_elide_alloc_expr(c, amb, decls, na, src); d_elide_alloc_stmts(th, amb, decls, na, src); d_elide_alloc_stmts(el, amb, decls, na, src) }
-          Stmt::While(c, b, nx) => { d_elide_alloc_expr(c, amb, decls, na, src); d_elide_alloc_stmts(b, amb, decls, na, src) }
-          Stmt::Loop(b, nx) => { d_elide_alloc_stmts(b, amb, decls, na, src) }
-          Stmt::For(fns, fnl, lo, hi, b, nx) => { if unchecked bitcast(usize, lo) != 0 { d_elide_alloc_expr(lo, amb, decls, na, src) }; if unchecked bitcast(usize, hi) != 0 { d_elide_alloc_expr(hi, amb, decls, na, src) }; d_elide_alloc_stmts(b, amb, decls, na, src) }
-          Stmt::Unchecked(b, nx) => { d_elide_alloc_stmts(b, amb, decls, na, src) }
-          Stmt::AllocWith(ae, b, nx) => { d_elide_alloc_stmts(b, unchecked bitcast(usize, ae), decls, na, src) }
-          Stmt::Match(sc, ah, nx) => { d_elide_alloc_expr(sc, amb, decls, na, src); d_elide_alloc_arms(ah, amb, decls, na, src) }
+          Stmt::Assign(ns, nl, v, nx) => { d_elide_alloc_expr(v, w, decls, na, src) }
+          Stmt::Return(rv, nx) => { if unchecked bitcast(usize, rv) != 0 { d_elide_alloc_expr(rv, w, decls, na, src) } }
+          Stmt::ExprStmt(e, nx) => { d_elide_alloc_expr(e, w, decls, na, src) }
+          Stmt::If(c, th, el, nx) => { d_elide_alloc_expr(c, w, decls, na, src); d_elide_alloc_stmts(th, w, decls, na, src); d_elide_alloc_stmts(el, w, decls, na, src) }
+          Stmt::While(c, b, nx) => { d_elide_alloc_expr(c, w, decls, na, src); d_elide_alloc_stmts(b, w, decls, na, src) }
+          Stmt::Loop(b, nx) => { d_elide_alloc_stmts(b, w, decls, na, src) }
+          Stmt::For(fns, fnl, lo, hi, b, nx) => { if unchecked bitcast(usize, lo) != 0 { d_elide_alloc_expr(lo, w, decls, na, src) }; if unchecked bitcast(usize, hi) != 0 { d_elide_alloc_expr(hi, w, decls, na, src) }; d_elide_alloc_stmts(b, w, decls, na, src) }
+          Stmt::Unchecked(b, nx) => { d_elide_alloc_stmts(b, w, decls, na, src) }
+          Stmt::AllocWith(ae, b, nx) => { d_elide_alloc_stmts(b, DAmbW(amb = unchecked bitcast(usize, ae), sure = w.sure, ph = w.ph, body = w.body, tail = w.tail), decls, na, src) }
+          Stmt::Match(sc, ah, nx) => { d_elide_alloc_expr(sc, w, decls, na, src); d_elide_alloc_arms(ah, w, decls, na, src) }
           ## #1401 — an assignment's place and its value
-          Stmt::FieldAssign(bs, bl, fs, fl, v, nx) => { d_elide_alloc_expr(v, amb, decls, na, src) }
-          Stmt::DerefAssign(p, v, nx) => { d_elide_alloc_expr(p, amb, decls, na, src); d_elide_alloc_expr(v, amb, decls, na, src) }
-          Stmt::FieldPathAssign(p, v, nx) => { d_elide_alloc_expr(p, amb, decls, na, src); d_elide_alloc_expr(v, amb, decls, na, src) }
-          Stmt::IndexAssign(b, ix, v, nx) => { d_elide_alloc_expr(b, amb, decls, na, src); d_elide_alloc_expr(ix, amb, decls, na, src); d_elide_alloc_expr(v, amb, decls, na, src) }
-          Stmt::IndexFieldAssign(b, ix, fs, fl, v, nx) => { d_elide_alloc_expr(b, amb, decls, na, src); d_elide_alloc_expr(ix, amb, decls, na, src); d_elide_alloc_expr(v, amb, decls, na, src) }
+          Stmt::FieldAssign(bs, bl, fs, fl, v, nx) => { d_elide_alloc_expr(v, d_amb_new(w), decls, na, src) }
+          Stmt::DerefAssign(p, v, nx) => { d_elide_alloc_expr(p, d_amb_new(w), decls, na, src); d_elide_alloc_expr(v, d_amb_new(w), decls, na, src) }
+          Stmt::FieldPathAssign(p, v, nx) => { d_elide_alloc_expr(p, d_amb_new(w), decls, na, src); d_elide_alloc_expr(v, d_amb_new(w), decls, na, src) }
+          Stmt::IndexAssign(b, ix, v, nx) => { d_elide_alloc_expr(b, d_amb_new(w), decls, na, src); d_elide_alloc_expr(ix, d_amb_new(w), decls, na, src); d_elide_alloc_expr(v, d_amb_new(w), decls, na, src) }
+          Stmt::IndexFieldAssign(b, ix, fs, fl, v, nx) => { d_elide_alloc_expr(b, d_amb_new(w), decls, na, src); d_elide_alloc_expr(ix, d_amb_new(w), decls, na, src); d_elide_alloc_expr(v, d_amb_new(w), decls, na, src) }
           ## null-ok: a bare `break` carries a null value expression (ast.al)
-          Stmt::Break(v, d, nx) => { if unchecked bitcast(usize, v) != 0 { d_elide_alloc_expr(v, amb, decls, na, src) } }
-          Stmt::CompIf(c, th, el, nx) => { d_elide_alloc_stmts(th, amb, decls, na, src); d_elide_alloc_stmts(el, amb, decls, na, src) }
-          Stmt::CompFor(vs, vl, k, b, nx) => { d_elide_alloc_stmts(b, amb, decls, na, src) }
-          Stmt::CompMatch(sc, ah, nx) => { d_elide_alloc_arms(ah, amb, decls, na, src) }
-          Stmt::CompForRange(vs, vl, lo, hi, b, nx) => { d_elide_alloc_stmts(b, amb, decls, na, src) }
+          Stmt::Break(v, d, nx) => { if unchecked bitcast(usize, v) != 0 { d_elide_alloc_expr(v, d_amb_new(w), decls, na, src) } }
+          Stmt::CompIf(c, th, el, nx) => { if not (d_walks_container(th) or d_walks_container(el)) { d_elide_alloc_stmts(th, d_amb_new(w), decls, na, src); d_elide_alloc_stmts(el, d_amb_new(w), decls, na, src) } }
+          Stmt::CompFor(vs, vl, k, b, nx) => { if not d_walks_container(b) { d_elide_alloc_stmts(b, d_amb_new(w), decls, na, src) } }
+          Stmt::CompMatch(sc, ah, nx) => { if not d_arms_walk_container(ah) { d_elide_alloc_arms(ah, d_amb_new(w), decls, na, src) } }
+          Stmt::CompForRange(vs, vl, lo, hi, b, nx) => { if not d_walks_container(b) { d_elide_alloc_stmts(b, d_amb_new(w), decls, na, src) } }
           Stmt::Continue => {}
         }
         st = stmt_next(stq)
@@ -3393,11 +3670,111 @@ d_desugar_index_ops := fn(decls : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8
   }
 }
 
+## #1172 — an enum variant's payload named by a path (`A(m::S)`) has the whole path as its span. Only a path
+## that leads to a struct, or straight to an enum, is laid out from it. Any other (an alias of an enum or of a
+## view, a brand, a name that is not found) keeps the head segment, so the program is refused as before instead of being given a payload one
+## word wide. With `twin` (aarch64, riscv64, wasm) so does a type with fields narrower than a word that share
+## one: those emitters keep each field in a word of its own.
+d_settle_payload_paths := fn(decls : rt::Vec, src : ptr(u8), twin : bool) {
+  mut i : usize = 0
+  while i < rt::vec_len(decls) {
+    d := deref(decl_at(Decl, rt::vec_get(decls, i)))
+    if d.kind == lower_layout::DECL_KIND_ENUM {
+      mut f := d.fields_head
+      loop {
+        match f {
+          Some(fq) => {
+            fp := fld_p(fq)
+            fd := deref(fp)
+            hn := d_path_head_len(src, fd.ts, fd.tl)
+            if fd.arity > 0 and hn < fd.tl and not d_payload_laid_out(decls, src, fd.ts, fd.tl, twin) { deref(fp).tl = hn }
+            f = fd.next
+          }
+          None => { break }
+        }
+      }
+    }
+    i += 1
+  }
+}
+## The length of the first segment of the path `[s, s+n)`; `n` for any other type.
+d_path_head_len := fn(src : ptr(u8), s : usize, n : usize) -> usize {
+  mut k : usize = 0
+  while k + 1 < n {
+    c := str_at((src + s + k), 1)
+    if c == "(" or c == "[" { return n }
+    if str_at((src + s + k), 2) == "::" { return k }
+    if c == " " or c == "\n" or c == "\t" { return k }
+    k += 1
+  }
+  n
+}
+d_payload_laid_out := fn(decls : rt::Vec, src : ptr(u8), s : usize, n : usize, twin : bool) -> bool {
+  mut dv := decls
+  bo : Option(u64) = lower_layout::type_name_decl(ptr(dv), src, s, n)
+  match bo {
+    Some(b) => {
+      d := deref(decl_at(Decl, rt::vec_get(decls, usize(b))))
+      if d.kind == lower_layout::DECL_KIND_STRUCT or d.kind == lower_layout::DECL_KIND_ENUM { return not twin or d_fields_in_words(decls, src, d, true, 0) }
+    }
+    None => { return false }
+  }
+  ## an alias of a struct; the variants of an enum are not found through one
+  tn := lower_layout::type_name_own(ptr(dv), src, s, n)
+  match tn {
+    lower_layout::TypeName.Decl(i) => {
+      a := deref(decl_at(Decl, rt::vec_get(decls, i)))
+      a.kind == lower_layout::DECL_KIND_STRUCT and not a.is_generic and (not twin or d_fields_in_words(decls, src, a, true, 0))
+    }
+    lower_layout::TypeName.Path | lower_layout::TypeName.Free => { false }
+  }
+}
+## Whether every field of the struct or enum `d` has words of its own. `narrow`: a scalar narrower than a word
+## counts when no field beside it is one too.
+d_fields_in_words := fn(decls : rt::Vec, src : ptr(u8), d : Decl, narrow : bool, depth : usize) -> bool {
+  if depth > 8 or d.is_generic { return false }
+  en := d.kind == lower_layout::DECL_KIND_ENUM
+  mut before := false
+  mut f := d.fields_head
+  loop {
+    match f {
+      Some(fq) => {
+        fd := deref(fld_p(fq))
+        t := str_at((src + fd.ts), fd.tl)
+        sub := t == "u8" or t == "i8" or t == "bool" or t == "u16" or t == "i16" or t == "u32" or t == "i32" or t == "f32" or t == "char"
+        if sub {
+          if not narrow or before or en and fd.arity > 1 { return false }
+        } else if not (en and fd.arity == 0) {
+          word := t == "u64" or t == "i64" or t == "usize" or t == "isize" or t == "f64" or t == "str"
+          if en and fd.arity > 1 and not word { return false }
+          if not word and not d_type_in_words(decls, src, fd.ts, fd.tl, depth) { return false }
+        }
+        before = sub and not en
+        f = fd.next
+      }
+      None => { break }
+    }
+  }
+  true
+}
+d_type_in_words := fn(decls : rt::Vec, src : ptr(u8), s : usize, n : usize, depth : usize) -> bool {
+  mut dv := decls
+  bo : Option(u64) = lower_layout::type_name_decl(ptr(dv), src, s, n)
+  match bo {
+    Some(b) => {
+      d := deref(decl_at(Decl, rt::vec_get(decls, usize(b))))
+      (d.kind == lower_layout::DECL_KIND_STRUCT or d.kind == lower_layout::DECL_KIND_ENUM) and d_fields_in_words(decls, src, d, false, depth + 1)
+    }
+    None => { false }
+  }
+}
+
 ## Entry point: scan every fn decl (incl. synthetic ones appended during the walk — the loop re-reads
 ## the count) for lambdas. Require-typed aliases are not functions, but their inline predicate is an
 ## Expr::Lambda stored in `Decl.value`, so lift that value too. Reads decls the WORKING driver way
 ## (`decl_at` bitcast over `vec_get`).
 d_lift_lambdas := fn(in out decls : rt::Vec, na : ptr(mut rt::Arena), tar : ptr(mut rt::Arena), src : ptr(u8)) {
+  d_settle_payload_paths(decls, src, false)
   mut i : usize = 0
   while i < rt::vec_len(decls) {
     d := deref(decl_at(Decl, rt::vec_get(decls, i)))
@@ -3432,11 +3809,12 @@ d_lift_lambdas := fn(in out decls : rt::Vec, na : ptr(mut rt::Arena), tar : ptr(
           }
         }
       }
-      d_elide_alloc_stmts(d.body_stmts, s2amb, decls, na, src)
+      s2w := DAmbW(amb = s2amb, sure = false, ph = d.params_head, body = d.body_stmts, tail = d.value)
+      d_elide_alloc_stmts(d.body_stmts, s2w, decls, na, src)
       ## §5.5 step 2 (#1468): when the function's body has a trailing return expression (d.value), that
       ## expression is NOT part of body_stmts — the parser stores it separately (parser.al line 6724).
       ## Walk it too: a call in `fn(a : ptr(mut Arena)) -> T { callee(x) }` is in d.value, not stmts.
-      if s2amb != 0 { d_elide_alloc_expr(d.value, s2amb, decls, na, src) }
+      if s2amb != 0 { d_elide_alloc_expr(d.value, s2w, decls, na, src) }
       d_capture_pass(d.body_stmts, d.value, decls, na, d.params_head, src)
       d_lift_stmts(d.body_stmts, d.mod_start, d.mod_len, decls, na, tar)
     }
@@ -5500,7 +5878,7 @@ d_call_binding_msg := fn(code : usize, base : usize, in out a : rt::Arena) {
     if pk == DIAG_CALL_UNBOUND_KIND_ALLOC_OR_DEFAULT {
       w11 := rt::fd_str(2, "`, or the allocator is elided and a parameter with a default takes it; both readings bind every parameter and differ, so the call is ill-formed (Functions §5.5, FN-16) — write the defaulted argument out to pass the allocator, or name the arguments")
     } else if pk == DIAG_CALL_UNBOUND_KIND_ALLOC {
-      w9 := rt::fd_str(2, "` unbound: the call elides this allocator parameter (Functions §5.5, FN-16), and no ambient allocator reaches the call (Memory §5.2.1) — pass the allocator, or enclose the call in `alloc::with`; inside one, a call in a lambda body is not reached yet (#1846)")
+      w9 := rt::fd_str(2, "` unbound: the call elides this allocator parameter (Functions §5.5, FN-16), and no ambient allocator reaches the call (Memory §5.2.1) — pass the allocator, or enclose the call in `alloc::with`; inside one, a call in a lambda body, and one by a name that means more than one thing, is not reached yet (#1846)")
     } else if pk == DIAG_CALL_UNBOUND_KIND_PLACE {
       w2 := rt::fd_str(2, "` unbound: an `out` / `in out` parameter needs a mutable place argument — an `in out` parameter is always bound by one, and binding an `out` by projection is not implemented yet, #1702 (Functions §2.3)")
     } else {
@@ -8031,6 +8409,7 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
   wa0 := sema::set_walk_all(backend == 3 or D_A64_IR)
   checked := d_checked_decls(decls, na)
   sema::set_checked_decls(ptr(checked))
+  d_settle_payload_paths(decls, srcb, backend != 3 and not D_A64_IR)
   styped := sema::check_program(ptr(decls), srcb, ptr(na))
   wa1 := sema::set_walk_all(wa0)
   ## Match the ordinary compile paths: lift parsed local lambdas before any lowering-side
