@@ -4587,6 +4587,17 @@ member_by_address := fn(mp : ptr(CtMember), cx : ptr(LCtx)) -> bool {
   own := lower::place::own_param_targ(cx.decls, cx.src, hd, CSpan(s = m.ts, n = m.tl), deref(cx.mar))
   own.n != 0 and ct_reflect::ct_holds_address(own.s, own.n, cx.decls, cx.src)
 }
+## Is `mp` the only member of its struct?
+member_alone := fn(mp : ptr(CtMember), cx : ptr(LCtx)) -> bool {
+  m := deref(mp)
+  hd := base_type_name(cx.src, m.cs, m.cl)
+  di := struct_decl_of(cx.decls, cx.src, hd.s, hd.n)
+  if di < 0 or m.k != 0 { return false }
+  match deref(lower_ctx::decl_get(cx.decls, usize(di))).fields_head {
+    Some(f) => { match deref(fld_p(f)).next { Some(_) => { return false }; None => { return true } } }
+    None => { return false }
+  }
+}
 ## Is a comptime field projection safe in VALUE position? The bounded projection slice emits scalar
 ## reads only. Aggregate projections remain valid as CALL ARGUMENTS because `emit_arg` handles them by
 ## address above; reaching `emit_gas` here for an aggregate would load only word zero and silently
@@ -11865,8 +11876,9 @@ reject_misread_member := fn(cx : ptr(LCtx), s : usize, n : usize) {
 }
 ## The own type parameters in the declared type of the struct member `mp` stand for what the struct type spells. The
 ## text is passed on as it is declared, so it is misread where the enclosing generic has a parameter of the same name
-## with another argument (`base::derive::eq` at `T` = `Box(u64)`), and where a generic enum in it holds an argument
-## wider than the one word its open payload is read as. A pointer is its address whatever it points to.
+## with another argument (`base::derive::eq` at `T` = `Box(u64)`), where a generic struct in it would read
+## the parameter's name as its own (`ct_reflect::ct_carried`), and where a generic enum in it holds an argument wider
+## than the one word its open payload is read as, or one passed by address. A pointer is its address whatever it points to.
 member_misread := fn(mp : ptr(CtMember), cx : ptr(LCtx)) -> bool {
   m := deref(ct_mem_p(mp))
   hd := base_type_name(cx.src, m.cs, m.cl)
@@ -11882,6 +11894,8 @@ member_misread := fn(mp : ptr(CtMember), cx : ptr(LCtx)) -> bool {
   if lower_layout::param_pos(cx.decls, usize(di), cx.src, m.ts, m.tl, deref(cx.mar)) >= 0 { return false }
   mut wide := false
   mut in_enum := false
+  mut in_struct := false
+  mut named := false
   mut i : usize = 0
   while i < m.tl {
     w := type_text_word(cx.src, m.ts + i, m.tl - i)
@@ -11890,11 +11904,13 @@ member_misread := fn(mp : ptr(CtMember), cx : ptr(LCtx)) -> bool {
       own := typearg_at(cx.src, hd.s, hd.n, usize(pos))
       enc := call_tparam_targ(cx, m.ts + i, w)
       if enc.n != 0 and not lower_ctx::streq(cx.src, own.s, own.n, enc.s, enc.n) { return true }
-      if own.n != 0 and targ_is_wide(cx, own.s, own.n) { wide = true }
+      named = true
+      if own.n != 0 and (targ_is_wide(cx, own.s, own.n) or ct_reflect::ct_holds_address(own.s, own.n, cx.decls, cx.src)) { wide = true }
     } else if enum_decl_of(cx.decls, cx.src, m.ts + i, w) >= 0 { in_enum = true }
+    else if struct_decl_of(cx.decls, cx.src, m.ts + i, w) >= 0 { in_struct = true }
     i = i + w
   }
-  wide and in_enum
+  (wide and in_enum) or (named and in_struct)
 }
 ## Does the type argument `[s, s+n)` take more than one word?
 targ_is_wide := fn(cx : ptr(LCtx), s : usize, n : usize) -> bool {
@@ -26422,6 +26438,13 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
       match mp {
         Some(q) => {
           cprm := deref(q)
+          ## `base::derive::eq` at `S1((u64, u64))`, whose one member is declared with a parameter named like `eq`'s: the
+          ## payload arm of a comparison with `None`, which is right and never gets here. It stops if it does.
+          if member_by_address(q, cx) and member_alone(q, cx) and lower_ctx::streq(cx.src, cprm.ts, cprm.tl, cx.gp_s, cx.gp_l) {
+            push_str(sb, "  ud2\n  pushq $0\n")
+            return
+          }
+          if not comp_field_scalar_value(q, cx) and cprm.named and lower_layout::spelled_in_file(cx.src, cprm.ns) { lower_show_src_line(cx.src, cprm.ns) }
           if not comp_field_scalar_value(q, cx) { panic("selfhost: comptime field projection of an aggregate is unsupported in value position; pass the field to an aggregate-aware callee") }
           if cprm.named {
             cprf := mk_expr(deref(cx.mar), Expr.Field(base, cprm.ns, cprm.nl))
@@ -33829,12 +33852,11 @@ ivec_push := fn(in out v : IVec, x : Inst) {
     v.base = nbase
     v.cap = new_cap
   }
-  p : ptr(mut Inst) = unchecked bitcast(ptr(mut Inst), v.base + v.len * st)
-  deref(p) = x
+  ivec_put(v, v.len, x)
   v.len = v.len + 1
 }
 
-## Replace the `i`-th instance: its two marks change after it is recorded.
+## Write the `i`-th instance: a new one, or a recorded one whose marks change.
 ivec_put := fn(in out v : IVec, i : usize, x : Inst) {
   p : ptr(mut Inst) = unchecked bitcast(ptr(mut Inst), v.base + i * ivec_stride())
   deref(p) = x
@@ -36273,26 +36295,50 @@ guard_targ_span := fn(tp : ptr(GuardTP), src : ptr(u8), s : usize, n : usize, ma
 ## instance of a generic function (`tp`) a struct type written with its parameter (`a : Two(T, u64)`) would name it by
 ## `T`, which `eq` reads as its own parameter: the whole struct. Then the head of the type is returned, and the
 ## comparison passes the application as its type argument, spelled over the instance's arguments as in
-## `eq(Two(T, u64), a, b)`. An empty span keeps the text: it names no parameter of this function, or its argument is
+## `eq(Two(T, u64), a, b)`. So for an enum that holds such a struct (`Option(Two(T, u64))`). An empty
+## span keeps the text: it names no parameter of this function, or its argument is
 ## one `ct_reflect::ct_carried` leaves alone.
 pub cmp_targ := fn(tp : ptr(GuardTP), s : usize, n : usize, decls : ptr(rt::Vec), src : ptr(u8), mar : ptr(mut rt::Arena)) -> CSpan {
   none := CSpan(s = 0, n = 0)
   if n == 0 or tp.gp_l == 0 or ast::span_is_synthetic(s) { return none }
   hd := base_type_name(src, s, n)
-  if struct_decl_of(decls, src, hd.s, hd.n) < 0 or not ct_reflect::ct_same_decl(hd.s, tp.gp_s, decls) { return none }
+  if not ct_reflect::ct_same_decl(hd.s, tp.gp_s, decls) { return none }
   full := full_app_span(src, hd.s, hd.n)
   sp := guard_targ_span(tp, src, full.s, full.n, mar)
-  if sp.n == 0 or sp.s == full.s or not ct_reflect::ct_carried(sp.s, sp.n, 0, decls, src) { return none }
+  if sp.n == 0 or sp.s == full.s { return none }
+  if struct_decl_of(decls, src, hd.s, hd.n) >= 0 {
+    if not ct_reflect::ct_carried(sp.s, sp.n, 0, decls, src) { return none }
+  } else if not holds_struct_of_param(tp, full, decls, src, mar) { return none }
   CSpan(s = hd.s, n = hd.n)
+}
+## Is a generic struct at a parameter of the instance `tp` written inside the type `t` (`Option(Two(T, u64))`)? An enum
+## without one compares its payload under its own text (`ct_reflect::ct_open_word`).
+holds_struct_of_param := fn(tp : ptr(GuardTP), t : CSpan, decls : ptr(rt::Vec), src : ptr(u8), mar : ptr(mut rt::Arena)) -> bool {
+  mut i : usize = 0
+  while i < t.n {
+    w := type_text_word(src, t.s + i, t.n - i)
+    if i != 0 and str_at((src + t.s + i + w), 1) == "(" and struct_decl_of(decls, src, t.s + i, w) >= 0 {
+      app := full_app_span(src, t.s + i, w)
+      if guard_targ_span(tp, src, app.s, app.n, mar).s != app.s { return true }
+    }
+    i = i + w
+  }
+  false
 }
 ## The call `eq(a0, a1)` a bare comparison is lowered to, `eq(<type of a0>, a0, a1)` where `cmp_targ` asks for it.
 cmp_call := fn(dd : Decl, a0 : ptr(Expr), arg0 : ptr(mut Arg), cx : ptr(LCtx)) -> usize {
   if not (struct_lit_info(a0).is_s or enum_lit_info(a0).is_e) {
-    t := expr_type_span(a0, cx)
+    mut t := expr_type_span(a0, cx)
+    ## the slot of an enum spells its own copy of the type: read the declared one, as the pre-pass does
+    if ast::span_is_synthetic(t.s) {
+      full := recv_full_emit(a0, cx.decls, cx.src, deref(cx.mar))
+      if full.n != 0 { t = full }
+    }
     tp := cx_guard_tp(cx)
     ct := cmp_targ(ptr(tp), t.s, t.n, cx.decls, cx.src, cx.mar)
     if ct.n != 0 {
-      ti := mk_expr(deref(cx.mar), Expr.Var(ct.s, ct.n))
+      ## `Two(T, u64)` is parsed as a call, and the readers of a type argument take its `(…)` from the source
+      ti := mk_expr(deref(cx.mar), Expr.Call(ct.s, ct.n, 0, Option.None))
       targ := mk_arg(deref(cx.mar), Arg(e = node_ptr(Expr, deref(cx.mar), ti), next = Option.Some(arg0)))
       return mk_expr(deref(cx.mar), Expr.Call(dd.name_start, dd.name_len, 3, Option.Some(targ)))
     }

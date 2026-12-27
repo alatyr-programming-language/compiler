@@ -9656,6 +9656,16 @@ main := fn() -> u64 {
   1
 }
 AL
+  cat > "$d/reject_generic_struct_compare_own_struct.al" <<'AL'
+In := fn(T : type) -> type { struct { v : T, w : u64 } }
+Box := fn(U : type) -> type { struct { i : In(U), n : u64 } }
+main := fn() -> u64 {
+  a := Box(u64)(i = In(u64)(v = 5, w = 2), n = 1)
+  b := Box(u64)(i = In(u64)(v = 6, w = 2), n = 1)
+  if a == b { return 2 }
+  1
+}
+AL
   cat > "$d/reject_generic_struct_compare_own_tuple.al" <<'AL'
 Box := fn(T : type) -> type { struct { v : (T,u64) } }
 main := fn() -> u64 {
@@ -9719,6 +9729,7 @@ nes := fn(T : type, x : Two(T, u64), y : Two(T, u64)) -> bool { x != y }
 second := fn(T : type, x : Two(u64, T), y : Two(u64, T)) -> bool { x == y }
 ones := fn(T : type, x : One(T), y : One(T)) -> bool { x == y }
 both := fn(T : type, x : Two(T, T), y : Two(T, T)) -> bool { x == y }
+opts := fn(T : type, x : Option(One(T)), y : Option(One(T))) -> bool { x == y }
 built := fn(T : type, a : T, b : T) -> bool {
   x := Two(T, u64)(a = a, b = 1)
   y := Two(T, u64)(a = b, b = 1)
@@ -9735,6 +9746,8 @@ main := fn() -> u64 {
   if not second(i32, Two(u64, i32)(a = 5, b = 3), Two(u64, i32)(a = 5, b = 3)) { return 8 }
   if second(i32, Two(u64, i32)(a = 5, b = 1), Two(u64, i32)(a = 5, b = 2)) { return 9 }
   if not built(u8, 5, 5) { return 10 }
+  o := Option(One(u8)).Some(One(u8)(v = u8(5), n = 1))
+  if not opts(u8, o, o) or opts(u8, o, Option(One(u8)).Some(One(u8)(v = u8(6), n = 1))) or opts(u8, o, Option(One(u8)).None) { return 11 }
   42
 }
 AL
@@ -9746,12 +9759,14 @@ none := fn(o : Option(Box(u64))) -> bool { o == Option(Box(u64)).None }
 some := fn(o : Option(Box(u64))) -> bool { o != Option(Box(u64)).None }
 err := fn(r : Result(Box(u8), u64)) -> bool { r == Result(Box(u8), u64).Err(3) }
 same := fn(o : Option(Box(u64)), p : Option(Box(u64))) -> bool { o == p }
+pair := fn(o : Option(Box((u64, u64)))) -> bool { o == Option(Box((u64, u64))).None }
 main := fn() -> u64 {
   five := Option(Box(u64)).Some(Box(u64)(v = 5))
   if not none(Option(Box(u64)).None) or none(five) { return 1 }
   if some(Option(Box(u64)).None) or not some(five) { return 2 }
   if not err(Result(Box(u8), u64).Err(3)) or err(Result(Box(u8), u64).Err(4)) or err(Result(Box(u8), u64).Ok(Box(u8)(v = 3))) { return 3 }
   if not same(five, Option(Box(u64)).Some(Box(u64)(v = 5))) or same(five, Option(Box(u64)).Some(Box(u64)(v = 6))) { return 4 }
+  if not pair(Option(Box((u64, u64))).None) { return 5 }
   42
 }
 AL
@@ -9875,7 +9890,7 @@ AL
            comptime_generic_struct_payload_compare comptime_loop_member_compare; do
     run "$n" 42
   done
-  for n in reject_generic_struct_compare_own_opt reject_generic_struct_compare_own_tuple; do
+  for n in reject_generic_struct_compare_own_opt reject_generic_struct_compare_own_struct reject_generic_struct_compare_own_tuple; do
     build_reject_has "$n" "declared with a type built from the struct's own type parameter"
   done
   for n in array tuple brand; do
