@@ -600,6 +600,156 @@ pub slice_elem_span := fn(src : ptr(u8), s : usize, n : usize) -> CSpan {
   CSpan(s = es, n = ee - es)
 }
 
+## ── The members the enclosing `comptime for` loops are at (Comptime §8.3) ───────────────────────────
+##
+## `comptime for f in typeinfo(X).<members>` emits its body once per member with `f` bound to that member.
+## Loops nest, so the bindings are a list of frames, innermost first: a loop enters a frame per member and
+## leaves it after the body, and a read of `f.name` / `f.type` / `f.offset` / `v.(f)` finds ITS loop by the
+## variable's name. The x86_64 lowering and the three twin emitters read this one list. Each kept a single
+## slot before, which an inner loop overwrote: an outer variable read inside it had no binding (#2371).
+##
+## A frame lives in the loop that enters it (`emit_st_comp_for` and its twins), like sema's `CfMember`.
+## `named` tells a struct field or an enum variant, which has a name, from a tuple component or an array
+## element, which has only its ordinal `k`. `[ts, ts+tl)` is the member's type in this instance and
+## `[cs, cs+cl)` the type the loop iterates, both already concrete.
+pub CtMember := struct {
+  vs : usize, vl : usize, named : bool, ns : usize, nl : usize, k : usize,
+  ts : usize, tl : usize, cs : usize, cl : usize, up : Option(ptr(CtMember)),
+}
+mut CT_MEMBERS : Option(ptr(CtMember)) = Option.None
+## The innermost frame, for a loop to link its own frames to and to restore when it is done.
+pub ct_members_top := fn() -> Option(ptr(CtMember)) { CT_MEMBERS }
+pub ct_members_set := fn(m : Option(ptr(CtMember))) { CT_MEMBERS = m }
+pub ct_mem_p := fn(p : ptr(CtMember)) -> ptr(CtMember) { p }
+## The member the loop variable `[s, s+n)` is bound to; `None` when no enclosing loop binds that name.
+pub ct_member_of := fn(src : ptr(u8), s : usize, n : usize) -> Option(ptr(CtMember)) {
+  if n == 0 { return Option(ptr(CtMember)).None }
+  mut c : Option(ptr(CtMember)) = CT_MEMBERS
+  loop {
+    match c {
+      Some(q) => {
+        m := deref(ct_mem_p(q))
+        if streq(src, m.vs, m.vl, s, n) { return c }
+        c = m.up
+      }
+      None => { break }
+    }
+  }
+  Option(ptr(CtMember)).None
+}
+## The member the bare variable `e` is bound to: the `f` of a projection `v.(f)`.
+pub ct_member_of_var := fn(e : ptr(Expr), src : ptr(u8)) -> Option(ptr(CtMember)) {
+  vn := var_name_span(e)
+  ct_member_of(src, vn.s, vn.n)
+}
+## The name of the field or variant the variable `[s, s+n)` is bound to; empty for any other name, and for
+## a tuple component or an array element, which have no name.
+pub ct_member_named := fn(src : ptr(u8), s : usize, n : usize) -> CSpan {
+  m := ct_member_of(src, s, n)
+  match m { Some(q) => { d := deref(ct_mem_p(q)); CSpan(s = d.ns, n = d.nl) }; None => { CSpan(s = 0, n = 0) } }
+}
+## The member `f` of a descriptor read `f.<part>` where `f` is a loop variable; `None` for any other read.
+pub ct_member_read := fn(e : ptr(Expr), src : ptr(u8), part : str) -> Option(ptr(CtMember)) {
+  match deref(e) {
+    Expr::Field(base, fs, fl) => {
+      if str_at((src + fs), fl) != part { return Option(ptr(CtMember)).None }
+      vn := var_name_span(base)
+      return ct_member_of(src, vn.s, vn.n)
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
+      | Expr::StructLit | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
+      | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
+      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { return Option(ptr(CtMember)).None }
+  }
+}
+## Is `e` the read `f.name` of an enclosing loop's variable? The slot collection asks this: it walks a
+## loop's body once, before any member is known, and needs only that the value is a `str`.
+pub ct_name_read := fn(e : ptr(Expr), src : ptr(u8)) -> bool {
+  m := ct_member_read(e, src, "name")
+  match m { Some(_q) => { true }; None => { false } }
+}
+## `f.type` in a type position: the member's type; an empty span when `e` is not that read.
+pub ct_member_type := fn(e : ptr(Expr), src : ptr(u8)) -> CSpan {
+  m := ct_member_read(e, src, "type")
+  match m { Some(q) => { d := deref(ct_mem_p(q)); CSpan(s = d.ts, n = d.tl) }; None => { CSpan(s = 0, n = 0) } }
+}
+## The type of a projection `v.(f)` over a loop variable: the member's; an empty span for any other `e`.
+pub ct_projection_type := fn(e : ptr(Expr), src : ptr(u8)) -> CSpan {
+  match deref(e) {
+    Expr::CompField(base, idx) => {
+      m := ct_member_of_var(idx, src)
+      match m { Some(q) => { d := deref(ct_mem_p(q)); return CSpan(s = d.ts, n = d.tl) }; None => { return CSpan(s = 0, n = 0) } }
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
+      | Expr::StructLit | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit
+      | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::Unchecked
+      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { return CSpan(s = 0, n = 0) }
+  }
+}
+## `f.name`: the field's or variant's name; an empty span when `e` is not that read, or the member has none.
+pub ct_member_name := fn(e : ptr(Expr), src : ptr(u8)) -> CSpan {
+  m := ct_member_read(e, src, "name")
+  match m { Some(q) => { d := deref(ct_mem_p(q)); CSpan(s = d.ns, n = d.nl) }; None => { CSpan(s = 0, n = 0) } }
+}
+## ── The bindings of the `comptime match typeinfo(X)` arms being emitted (Comptime §8.2) ─────────────
+##
+## A pattern binding of such an arm is a comptime value: `under` in `Brand(under, _)` is a type and `k` in
+## `Scalar(b, k)` a `ScalarKind`. An arm enters one frame for the binding that has a comptime reading and
+## leaves it after its body. `[ts, ts+tl)` is the bound type; for a kind, the scalar type the kind is of.
+## A lone binding (`Brand(b)`, `Scalar(s)`) names the case's whole descriptor (`b.underlying`, `s.kind`),
+## as the specification writes it.
+pub CtBindSort := enum { BTy, BKind, BDesc }
+pub CtBound := struct { ns : usize, nl : usize, sort : CtBindSort, ts : usize, tl : usize, up : Option(ptr(CtBound)) }
+mut CT_BOUND : Option(ptr(CtBound)) = Option.None
+pub ct_bound_top := fn() -> Option(ptr(CtBound)) { CT_BOUND }
+pub ct_bound_set := fn(b : Option(ptr(CtBound))) { CT_BOUND = b }
+ct_bound_p := fn(p : ptr(CtBound)) -> ptr(CtBound) { p }
+## Is `[s, s+n)` the read of a type (`kind == false`) or of a scalar kind out of the binding `b`?
+ct_bound_reads := fn(b : ptr(CtBound), src : ptr(u8), s : usize, n : usize, kind : bool) -> bool {
+  d := deref(b)
+  so : CtBindSort = d.sort
+  match so {
+    CtBindSort::BTy => { return not kind and streq(src, d.ns, d.nl, s, n) }
+    CtBindSort::BKind => { return kind and streq(src, d.ns, d.nl, s, n) }
+    CtBindSort::BDesc => {
+      if n <= d.nl + 1 or not streq(src, d.ns, d.nl, s, d.nl) { return false }
+      if str_at((src + s + d.nl), 1) != "." { return false }
+      part := str_at((src + s + d.nl + 1), n - d.nl - 1)
+      if kind { return part == "kind" }
+      return part == "underlying" or part == "elem" or part == "pointee"
+    }
+  }
+}
+## The type an enclosing arm's binding gives the spelling `[s, s+n)`; empty when none does. With `kind`,
+## the scalar type whose `ScalarKind` the spelling names.
+pub ct_bound_type := fn(src : ptr(u8), s : usize, n : usize, kind : bool) -> CSpan {
+  mut c : Option(ptr(CtBound)) = CT_BOUND
+  loop {
+    match c {
+      Some(q) => {
+        if ct_bound_reads(q, src, s, n, kind) { b := deref(ct_bound_p(q)); return CSpan(s = b.ts, n = b.tl) }
+        b := deref(ct_bound_p(q))
+        c = b.up
+      }
+      None => { break }
+    }
+  }
+  CSpan(s = 0, n = 0)
+}
+## The type a source-scanned type argument `[s, s+n)` spells: `f.type` over a loop variable is the
+## member's type, an arm's type binding is the type it is bound to, any other spelling itself. The header
+## of a nested loop is read from the source, not the AST (`compfor_iter_arg`, `typeinfo_arg_span`), so
+## `typeinfo(f.type)` there is this text.
+pub ct_type_text := fn(src : ptr(u8), s : usize, n : usize) -> CSpan {
+  if n > 5 and str_at((src + s + n - 5), 5) == ".type" {
+    m := ct_member_of(src, s, n - 5)
+    match m { Some(q) => { d := deref(ct_mem_p(q)); return CSpan(s = d.ts, n = d.tl) }; None => {} }
+  }
+  b := ct_bound_type(src, s, n, false)
+  if b.n != 0 { return b }
+  CSpan(s = s, n = n)
+}
+
 ## The element-type span of the parameter named `ns/nl`, if it is a `Slice(T)`. One walk for the three
 ## twin emitters (x86_64's `lower.al:6273` scans spans, not a parameter list, and adds a variadic case):
 ## the three twins' copies were byte-identical once `slice_elem_span` was shared — same body,
@@ -655,6 +805,9 @@ pub typeinfo_arg_span := fn(src : ptr(u8), field_s : usize, generic1_s : usize, 
       while n != 0 and (str_at((src + s), 1) == " " or str_at((src + s), 1) == "\n" or str_at((src + s), 1) == "\t") { s = s + 1 ; n = n - 1 }
       while n != 0 and (str_at((src + s + n - 1), 1) == " " or str_at((src + s + n - 1), 1) == "\n" or str_at((src + s + n - 1), 1) == "\t") { n = n - 1 }
       if n != 0 {
+        mt := ct_type_text(src, s, n)
+        s = mt.s
+        n = mt.n
         if generic1_n != 0 and streq(src, s, n, generic1_s, generic1_n) { s = instance1_s ; n = instance1_n }
         else if generic2_n != 0 and streq(src, s, n, generic2_s, generic2_n) { s = instance2_s ; n = instance2_n }
         else if generic3_n != 0 and streq(src, s, n, generic3_s, generic3_n) { s = instance3_s ; n = instance3_n }
@@ -853,19 +1006,6 @@ pub LCtx := struct {
   ## THIRD type-parameter (3-type-param generic `Result::map(T, E, U, …)`): name span + instance type.
   gp3_s : usize, gp3_l : usize,
   it3_s : usize, it3_l : usize,
-  ## COMPTIME-FOR binding: while unrolling `comptime for <var> in typeinfo(T).fields`, `cf_var` is
-  ## the loop-var name, `cf_fld` the CURRENT member's name, `cf_ty` its type. `v.(<var>)` (CompField)
-  ## resolves to `Field(v, cf_fld)` and `<var>.type` (a generic type-arg) to `cf_ty`. cf_var_l == 0
-  ## when not unrolling (single-level — nested comptime-for is not used by the stdlib).
-  ## While unrolling a TUPLE `comptime for c in typeinfo(T).components` (T a tuple `(…)` — detected
-  ## by `cx.it` starting `(`), `cf_fld_s` carries the CURRENT component INDEX and `cf_fld_l` is 0 (a
-  ## tuple member has no name), so `v.(c)` resolves to a component word read at `-(cf_fld_s*8)(ptr)`
-  ## and `c.type` to `cf_ty`. Reusing `cf_fld` (vs a new field) keeps LCtx's word count unchanged —
-  ## growing the largest struct enlarges every function's aggregate scratch, and a bigger frame
-  ## perturbs a latent uninitialised-stack read elsewhere in the compiler (flips unrelated checks).
-  cf_var_s : usize, cf_var_l : usize,
-  cf_fld_s : usize, cf_fld_l : usize,
-  cf_ty_s : usize, cf_ty_l : usize,
   ## COMPTIME enum-arm PAYLOAD binding: inside a `match` arm, `cf_pay` names the (single) payload
   ## binding and `cf_pay_ty` its type. A generic call `g(cf_pay)` (derive's `hash(p)` — an IMPLICIT
   ## type-arg: the payload's own type) then routes to `g__<cf_pay_ty>` with the payload as the value

@@ -1434,6 +1434,21 @@ bce_note := fn(k : usize, op : usize, s : usize, n : usize) {
   rt::wtab_set(BCE_BASE, rt::wtab_at(BCE_LEN, 4, 3), n)
   BCE_LEN = BCE_LEN + 1
 }
+## The target text `[s, s+n)` of the identity-class bitcast the node at `p` was written as, or 0/0 when it was
+## none: an erased node reads as its operand, whose type is another one (`bitcast(u64, f)` over an `f64`).
+pub BitcastTarget := struct { s : usize, n : usize }
+pub bitcast_identity_target := fn(p : ptr(Expr)) -> BitcastTarget {
+  ## unchecked-ok: a node's address is its key in the erased set.
+  k := unchecked bitcast(usize, p)
+  mut i := BCE_LEN
+  while i > 0 {
+    i = i - 1
+    if rt::wtab_get(BCE_BASE, rt::wtab_at(i, 4, 0)) == k {
+      return BitcastTarget(s = rt::wtab_get(BCE_BASE, rt::wtab_at(i, 4, 2)), n = rt::wtab_get(BCE_BASE, rt::wtab_at(i, 4, 3)))
+    }
+  }
+  BitcastTarget(s = 0, n = 0)
+}
 ## Word `w` of the 64-byte node slot at address `k` (`parser::newnode` allocates every `Expr` in one).
 bci_slot_word := fn(k : usize, w : usize) -> ptr(mut usize) {
   ## unchecked-ok: `k` is the address of a live 64-byte `Expr` slot of the arena being lowered.
