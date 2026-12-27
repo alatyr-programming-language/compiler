@@ -9760,6 +9760,8 @@ some := fn(o : Option(Box(u64))) -> bool { o != Option(Box(u64)).None }
 err := fn(r : Result(Box(u8), u64)) -> bool { r == Result(Box(u8), u64).Err(3) }
 same := fn(o : Option(Box(u64)), p : Option(Box(u64))) -> bool { o == p }
 pair := fn(o : Option(Box((u64, u64)))) -> bool { o == Option(Box((u64, u64))).None }
+Two := fn(T : type, U : type) -> type { struct { a : T, b : U } }
+held := fn(T : type, o : Option(Two(u64, T))) -> bool { o == Option(Two(u64, T)).None }
 main := fn() -> u64 {
   five := Option(Box(u64)).Some(Box(u64)(v = 5))
   if not none(Option(Box(u64)).None) or none(five) { return 1 }
@@ -9767,7 +9769,22 @@ main := fn() -> u64 {
   if not err(Result(Box(u8), u64).Err(3)) or err(Result(Box(u8), u64).Err(4)) or err(Result(Box(u8), u64).Ok(Box(u8)(v = 3))) { return 3 }
   if not same(five, Option(Box(u64)).Some(Box(u64)(v = 5))) or same(five, Option(Box(u64)).Some(Box(u64)(v = 6))) { return 4 }
   if not pair(Option(Box((u64, u64))).None) { return 5 }
+  if held((u64, u64), Option(Two(u64, (u64, u64))).Some(Two(u64, (u64, u64))(a = 1, b = (1, 2)))) { return 6 }
   42
+}
+AL
+  ## The one member of a generic struct at a tuple: no reader carries it, so the loop over it is refused.
+  cat > "$d/reject_comptime_loop_one_member_compare.al" <<'AL'
+Box := fn(T : type) -> type { struct { v : T } }
+same := fn(T : type, a : T, b : T) -> bool { a == b }
+all := fn(T : type, a : T, b : T) -> bool {
+  comptime for f in typeinfo(T).fields { if not same(f.type, a.(f), b.(f)) { return false } }
+  true
+}
+main := fn() -> u64 {
+  x := Box((u64, u64))(v = (1, 2))
+  if all(Box((u64, u64)), x, x) { return 2 }
+  1
 }
 AL
   ## A comptime loop hands a member to a generic that compares it as a whole. A scalar, a `str` and a pointer are
@@ -9897,6 +9914,7 @@ AL
     build_reject_has "reject_comptime_loop_member_compare_$n" 'to this generic function, which compares two values of that type whole'
     legacy_reject_has "reject_comptime_loop_member_compare_$n" 'to this generic function, which compares two values of that type whole'
   done
+  build_reject_has reject_comptime_loop_one_member_compare 'comptime field projection of an aggregate is unsupported'
   build_reject_has reject_comptime_projection_by_name "a projection by the member's name"
   build_reject_has reject_comptime_projection_by_name 'at line 4 in reject_comptime_projection_by_name'
   build_reject reject_option_ptr_param_compare

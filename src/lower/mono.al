@@ -496,7 +496,7 @@ pub collect_insts_expr := fn(e : ptr(Expr), in out insts : IVec, decls : ptr(rt:
           gi := derive_cmp_decl(decls, src, not (op == 20 or op == 28))
           if not (struct_lit_info(l).is_s or enum_lit_info(l).is_e) {
             match COLLECT_TP {
-              Some(tp) => { ct := lower::cmp_targ(tp, lty.s, lty.n, decls, src, insts.arena) ; if ct.n != 0 { lty = full_app_span(src, ct.s, ct.n) } }
+              Some(tp) => { ct := lower::cmp_targ(tp, lty.s, lty.n, r, decls, src, insts.arena) ; if ct.n != 0 { lty = full_app_span(src, ct.s, ct.n) } }
               None => {}
             }
           }

@@ -104,7 +104,7 @@ ecallee_is := ast::ecallee_is
 ## serialized `CLAYOUT` lanes S3(a)-S3(d) touched. The types (`AggFld`, `FPParts`, `FieldAgg`,
 ## `IFPlace`, `StdFieldPath`, `StdIdxOne`, `StdIdxPath`) stay HERE — the parent constructs and reads
 ## them too, and the child builds them through the §3/TYPE-ANCESTOR chain.
-(agg_field_of, agg_base_struct_span, emit_ptr_root_addr, agg_arr_fill_count, slot_elem_stride_bytes, field_place_parts, standard_field_path, std_idx_path, std_idx_leaf_is_agg, std_idx_byte_field_eek, std_idx_one, resolve_idx_field_place, emit_addr_of, field_read_agg, emit_elem_copy_in, emit_index_addr, index_base_blame_off) := place
+(agg_field_of, own_param_targ, agg_base_struct_span, emit_ptr_root_addr, agg_arr_fill_count, slot_elem_stride_bytes, field_place_parts, standard_field_path, std_idx_path, std_idx_leaf_is_agg, std_idx_byte_field_eek, std_idx_one, resolve_idx_field_place, emit_addr_of, field_read_agg, emit_elem_copy_in, emit_index_addr, index_base_blame_off) := place
 (emit_rodata_decl) := rodata
 (scan_str_arg_expr, scan_str_arg_stmts, scan_agg_width_expr, scan_agg_width_stmts, scan_agg_arg_expr, scan_agg_arg_stmts, agg_unbound_sret_block) := scratch
 
@@ -4583,9 +4583,15 @@ agg_field_arg_parts := fn(e : ptr(Expr), cx : ptr(LCtx)) -> AggFld {
 member_by_address := fn(mp : ptr(CtMember), cx : ptr(LCtx)) -> bool {
   m := deref(mp)
   if not m.named { return false }
-  hd := base_type_name(cx.src, m.cs, m.cl)
-  own := lower::place::own_param_targ(cx.decls, cx.src, hd, CSpan(s = m.ts, n = m.tl), deref(cx.mar))
+  st := CSpan(s = m.cs, n = m.cl)
+  ft := CSpan(s = m.ts, n = m.tl)
+  own := own_param_targ(cx.decls, cx.src, st, ft, deref(cx.mar))
   own.n != 0 and ct_reflect::ct_holds_address(own.s, own.n, cx.decls, cx.src)
+}
+## Is an instance of `base::derive::eq` being emitted?
+in_derived_eq := fn(cx : ptr(LCtx)) -> bool {
+  di := derive_cmp_decl(cx.decls, cx.src, false)
+  di >= 0 and ct_reflect::ct_same_decl(cx.gp_s, deref(lower_ctx::decl_get(cx.decls, usize(di))).name_start, cx.decls)
 }
 ## Is `mp` the only member of its struct?
 member_alone := fn(mp : ptr(CtMember), cx : ptr(LCtx)) -> bool {
@@ -23315,7 +23321,7 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
             a1 := if swap { l } else { r }
             arg1 := mk_arg(deref(cx.mar), Arg(e = a1, next = Option.None))
             arg0 := mk_arg(deref(cx.mar), Arg(e = a0, next = Option.Some(arg1)))
-            cidx := cmp_call(dd, a0, arg0, cx)
+            cidx := cmp_call(dd, a0, a1, arg0, cx)
             cptr := node_ptr(Expr, deref(cx.mar), cidx)
             emit_gas(cptr, sb, cx, a, nl)
             ## `!=` / `<=` / `>=` are the boolean NEGATION of `eq` / `lt(b,a)` / `lt(a,b)`.
@@ -26440,7 +26446,7 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
           cprm := deref(q)
           ## `base::derive::eq` at `S1((u64, u64))`, whose one member is declared with a parameter named like `eq`'s: the
           ## payload arm of a comparison with `None`, which is right and never gets here. It stops if it does.
-          if member_by_address(q, cx) and member_alone(q, cx) and lower_ctx::streq(cx.src, cprm.ts, cprm.tl, cx.gp_s, cx.gp_l) {
+          if member_by_address(q, cx) and member_alone(q, cx) and lower_ctx::streq(cx.src, cprm.ts, cprm.tl, cx.gp_s, cx.gp_l) and in_derived_eq(cx) {
             push_str(sb, "  ud2\n  pushq $0\n")
             return
           }
@@ -36297,8 +36303,9 @@ guard_targ_span := fn(tp : ptr(GuardTP), src : ptr(u8), s : usize, n : usize, ma
 ## comparison passes the application as its type argument, spelled over the instance's arguments as in
 ## `eq(Two(T, u64), a, b)`. So for an enum that holds such a struct (`Option(Two(T, u64))`). An empty
 ## span keeps the text: it names no parameter of this function, or its argument is
-## one `ct_reflect::ct_carried` leaves alone.
-pub cmp_targ := fn(tp : ptr(GuardTP), s : usize, n : usize, decls : ptr(rt::Vec), src : ptr(u8), mar : ptr(mut rt::Arena)) -> CSpan {
+## one `ct_reflect::ct_carried` leaves alone. A tuple, an array or a `brand(str)` in such an enum keeps the text too
+## where `other`, the right operand, is a variant without it (`x == Option(Two(u64, T)).None`): the tags decide.
+pub cmp_targ := fn(tp : ptr(GuardTP), s : usize, n : usize, other : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), mar : ptr(mut rt::Arena)) -> CSpan {
   none := CSpan(s = 0, n = 0)
   if n == 0 or tp.gp_l == 0 or ast::span_is_synthetic(s) { return none }
   hd := base_type_name(src, s, n)
@@ -36309,7 +36316,15 @@ pub cmp_targ := fn(tp : ptr(GuardTP), s : usize, n : usize, decls : ptr(rt::Vec)
   if struct_decl_of(decls, src, hd.s, hd.n) >= 0 {
     if not ct_reflect::ct_carried(sp.s, sp.n, 0, decls, src) { return none }
   } else if not holds_struct_of_param(tp, full, decls, src, mar) { return none }
+  else if ct_reflect::ct_holds_address(sp.s, sp.n, decls, src) and lit_without_address(other, sp, decls, src, deref(mar)) { return none }
   CSpan(s = hd.s, n = hd.n)
+}
+## Is `e` a variant of the enum type `t` whose payload holds no tuple, array or `brand(str)`?
+lit_without_address := fn(e : ptr(Expr), t : CSpan, decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> bool {
+  el := enum_lit_full(e)
+  if not el.is_e { return false }
+  pt := lower_layout::variant_payload_span(decls, src, t.s, t.n, el.vs, el.vl, a)
+  pt.n == 0 or not ct_reflect::ct_holds_address(pt.s, pt.n, decls, src)
 }
 ## Is a generic struct at a parameter of the instance `tp` written inside the type `t` (`Option(Two(T, u64))`)? An enum
 ## without one compares its payload under its own text (`ct_reflect::ct_open_word`).
@@ -36326,7 +36341,7 @@ holds_struct_of_param := fn(tp : ptr(GuardTP), t : CSpan, decls : ptr(rt::Vec), 
   false
 }
 ## The call `eq(a0, a1)` a bare comparison is lowered to, `eq(<type of a0>, a0, a1)` where `cmp_targ` asks for it.
-cmp_call := fn(dd : Decl, a0 : ptr(Expr), arg0 : ptr(mut Arg), cx : ptr(LCtx)) -> usize {
+cmp_call := fn(dd : Decl, a0 : ptr(Expr), a1 : ptr(Expr), arg0 : ptr(mut Arg), cx : ptr(LCtx)) -> usize {
   if not (struct_lit_info(a0).is_s or enum_lit_info(a0).is_e) {
     mut t := expr_type_span(a0, cx)
     ## the slot of an enum spells its own copy of the type: read the declared one, as the pre-pass does
@@ -36335,7 +36350,7 @@ cmp_call := fn(dd : Decl, a0 : ptr(Expr), arg0 : ptr(mut Arg), cx : ptr(LCtx)) -
       if full.n != 0 { t = full }
     }
     tp := cx_guard_tp(cx)
-    ct := cmp_targ(ptr(tp), t.s, t.n, cx.decls, cx.src, cx.mar)
+    ct := cmp_targ(ptr(tp), t.s, t.n, a1, cx.decls, cx.src, cx.mar)
     if ct.n != 0 {
       ## `Two(T, u64)` is parsed as a call, and the readers of a type argument take its `(…)` from the source
       ti := mk_expr(deref(cx.mar), Expr.Call(ct.s, ct.n, 0, Option.None))
