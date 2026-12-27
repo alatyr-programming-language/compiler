@@ -36168,14 +36168,13 @@ pub set_x86_ir_select := fn() { X86_IR_SELECT = true }
 pub clear_x86_ir_select := fn() { X86_IR_SELECT = false }
 pub x86_ir_select_on := fn() -> bool { X86_IR_SELECT }
 ## A context in `d`'s module with no frame, no enclosing instance and no loop: what a naked body's raw
-## instructions and a module constant's capability query read. It lives in the arena behind `mar`: a caller
-## that holds only its address can be built from the shared IR, which does not lay out an `LCtx` value.
+## instructions and a module constant's capability query read. It lives in the arena behind `mar`, so a
+## caller holds its address and not a copy of the record.
 bare_lctx := fn(d : Decl, src : ptr(u8), decls : ptr(rt::Vec), mar : ptr(mut rt::Arena), slots : ptr(SVec), comps : ptr(SVec)) -> ptr(mut LCtx) {
   ## unchecked-ok: a fresh arena block of `size(LCtx)` bytes is exactly one `LCtx` record.
   cx : ptr(mut LCtx) = unchecked bitcast(ptr(mut LCtx), rt::bump(deref(mar), size(LCtx)))
-  v := LCtx(src = src, slots = slots, decls = decls, mar = mar, epi = 0, ret_enum = false, ret_struct = false, ret_tuple = false, ret_str = false, ret_float = false, ret_ss = 0, ret_sl = 0, tslot = -1, str_tmp = -1, agg_tmp = -1, inl_tmp = -1, mod_s = d.mod_start, mod_l = d.mod_len, brk = -1, cont = -1, gp_s = 0, gp_l = 0, it_s = 0, it_l = 0, gp2_s = 0, gp2_l = 0, it2_s = 0, it2_l = 0, gp3_s = 0, gp3_l = 0, it3_s = 0, it3_l = 0, cf_var_s = 0, cf_var_l = 0, cf_fld_s = 0, cf_fld_l = 0, cf_ty_s = 0, cf_ty_l = 0, cf_pay_s = 0, cf_pay_l = 0, cf_pay_ty_s = 0, cf_pay_ty_l = 0, cf_curvar_s = 0, cf_curvar_l = 0, cf_vloop_s = 0, cf_vloop_l = 0, pack_args = Option.None, agg_next = -1, agg_peak = -1, agg_w = 0, tcomps = comps, tail = false, call_cidx = -1, mdepth = 0, swidth = 0, ret_sret = false, sret_slot = 0, sret_call = -1, vchk = true, vinst = false, defer_active = false, defer_n = 0, defer_sp = 0, defer_inner = [0; 128], defer_blk = [0; 128], defer_blk_head = [Option.None; 128], defer_map = [0; 128], defer_map_len = [0; 128], defer_frame = [0; 64], loop_sp = 0, loop_tab = rt::WTab(0), loop_cap = rt::Words(0), ir_stop = Option.None, ind_fn_fmask = 0)
+  v := LCtx(src = src, slots = slots, decls = decls, mar = mar, epi = 0, ret_enum = false, ret_struct = false, ret_tuple = false, ret_str = false, ret_float = false, ret_ss = 0, ret_sl = 0, tslot = -1, str_tmp = -1, agg_tmp = -1, inl_tmp = -1, mod_s = d.mod_start, mod_l = d.mod_len, brk = -1, cont = -1, gp_s = 0, gp_l = 0, it_s = 0, it_l = 0, gp2_s = 0, gp2_l = 0, it2_s = 0, it2_l = 0, gp3_s = 0, gp3_l = 0, it3_s = 0, it3_l = 0, cf_var_s = 0, cf_var_l = 0, cf_fld_s = 0, cf_fld_l = 0, cf_ty_s = 0, cf_ty_l = 0, cf_pay_s = 0, cf_pay_l = 0, cf_pay_ty_s = 0, cf_pay_ty_l = 0, cf_curvar_s = 0, cf_curvar_l = 0, cf_vloop_s = 0, cf_vloop_l = 0, pack_args = Option.None, agg_next = -1, agg_peak = -1, agg_w = 0, tcomps = comps, tail = false, call_cidx = -1, mdepth = 0, swidth = 0, ret_sret = false, sret_slot = 0, sret_call = -1, vchk = true, vinst = false, defer_active = false, defer_n = 0, defer_sp = 0, defer_inner = [0; 128], defer_blk = [0; 128], defer_blk_head = [Option.None; 128], defer_map = [0; 128], defer_map_len = [0; 128], defer_frame = [0; 64], loop_sp = 0, loop_tab = rt::WTab(0), loop_cap = rt::Words(0), ir_stop = Option.None, ind_fn_fmask = 0, fn_id = 0, ctslots = comps)
   deref(cx) = v
-  deref(cx).ctslots = comps
   cx
 }
 ## #1992: the word of a module constant that has no cell (`global_needs_storage`): `B := A + 1`,
@@ -36959,7 +36958,10 @@ pub emit_program := fn(decls : ptr(rt::Vec), in out sb : strbuf::StrBuf, src : p
   if ucap > 0 {
     uoff := node_alloc(deref(mar), size(rt::Vec))
     up := node_ptr(rt::Vec, deref(mar), uoff)
-    deref(up) = rt::Vec(data = rt::bump(deref(mar), ucap * 8), len = 0, cap = ucap)
+    ## Bound first: the legacy emitter, which still builds this function, stores one word of a struct that a
+    ## call returns straight into `deref(up)` (#1838).
+    uv := rt::vec_cap(deref(mar), ucap)
+    deref(up) = uv
     UNCHECKED_INSTANCES = Option.Some(up)
   }
   ## #1622: x86's narrow-view boundary (`x86_isel_plan`): which functions with a narrow-element view in

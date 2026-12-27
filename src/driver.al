@@ -7997,7 +7997,7 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
   ## sema's per-instance walk fills, so it collects the set and hands it over. A call the desugars below
   ## create is not in the list: an instance only such a call names is refused at that call.
   if D_A64_IR {
-    lower::collect_program(ptr(decls), base, ptr(na), na)
+    lower::collect_program(ptr(decls), srcb, ptr(na), na)
     io := lower::mono_insts_opt()
     match io { Some(iv) => { sih := sema::set_insts(iv) }; None => {} }
   }
