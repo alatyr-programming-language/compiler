@@ -478,6 +478,10 @@ whose type arguments are inferred, more than eight arguments, an extern callee, 
 `...T` rest argument, which share the parameter type-or-mode label. It also builds one generic call
 whose type arguments are written (below).
 
+A refused name, field, element, address, range or indexed store is labelled by what it is rooted in — a local, a
+parameter, a view, a module value, a pointee, another place, a value with no place (`src/ir/build/why.al`,
+#1992). Raw assembly has the label `call: raw assembly (never IR)`: it stays with the target's own path.
+
 An assignment or declaration the builder does not build is refused the same way (#1758), one `assign: …`
 or `declaration: …` label per cause instead of one `stmt Assign` for all of them (`ib_refuse_assign`): a
 whole value into an unannotated array local, an `out` / `in out` parameter of a type the builder does
@@ -1319,6 +1323,12 @@ the call need.
   where every emitter reads the elements at one stride (`ib_vel_agreed`).
 - the address of an enum object (`ib_enum_addr_ok`) and of a struct with unsigned or `bool` fields narrower than their
   words, whose words are made canonical first (`ib_ret_canon`). A signed narrow field keeps the refusal.
+- a capability query as a `comptime if` condition (Comptime §6.1, `src/ir/build/ctquery.al`): `compiles(e)`,
+  `resolves(e)` and `resolves(f, x)`. The emitters' evaluator answers (`lower::comptime_query_in`), and the answer is
+  taken only for operand forms it decides: literals, plain functions, undeclared names, a struct literal.
+- through a view of scalars, the store `s[i] = v`, the copy `r := s` and the re-pointing `s = r` (Types §6.4, §7,
+  `src/ir/build/view_store.al`). The base and the index are read before the value; a value that may write a local
+  is built after both are copied.
 
 **Slice 23 (a library overload with its type argument left out).** `hash(k)`, `eq(a, b)` and `lt(a, b)`
 (Stdlib appendix §2.6) name one generic and several concrete functions, all in library modules, and nothing on

@@ -26,6 +26,12 @@ param_p := ast::param_p
 streq := lower_ctx::streq
 ## #1992: `==` of two structs or two enums (`src/ir/build/agg_eq.al`).
 (agg_eq_bx, agg_eq_type) := agg_eq
+## #1992: `compiles(…)` and `resolves(…)` as a condition (`src/ir/build/ctquery.al`).
+(cq_answer) := ctquery
+## What a refused place, slice or name is rooted in (`src/ir/build/why.al`).
+(wy_expr, wy_stmt) := why
+## Stores through a view, and copies of a view local (`src/ir/build/view_store.al`).
+(vs_copy, vs_repoint, vs_store) := view_store
 ## What a module global holds, and `str` fields behind a pointer or a result (`src/ir/build/globals.al`).
 (dp_agarr_global, dp_arr_at, dp_arr_field, dp_field_type, dp_global_assign, dp_image, dp_is_str_field, dp_str_field) := globals
 ## Array places below a name: fields of places, elements' fields (`src/ir/build/deep.al`).
@@ -248,12 +254,14 @@ ib_refuse := fn(bp : ptr(mut IbB), c : Construct, w : NyWhy, s : Option(u64)) {
   deref(bp) = bv
 }
 ib_refuse_expr := fn(bp : ptr(mut IbB), e : ptr(Expr), w : NyWhy) {
-  c : Construct = expr_construct(e)
+  if ib_b_failed(bp) { return }
+  c : Construct = wy_expr(bp, e)
   sp : Option(u64) = expr_span(e)
   ib_refuse(bp, c, w, sp)
 }
 ib_refuse_stmt := fn(bp : ptr(mut IbB), h : ptr(mut Stmt), w : NyWhy) {
-  c : Construct = stmt_construct(h)
+  if ib_b_failed(bp) { return }
+  c : Construct = wy_stmt(bp, h)
   sp : Option(u64) = stmt_span(h)
   ib_refuse(bp, c, w, sp)
 }
@@ -4367,6 +4375,7 @@ ib_name_local := fn(bp : ptr(mut IbB), cs : usize, cl : usize) -> bool {
 ib_callee_none_why := fn(bp : ptr(mut IbB), cs : usize, cl : usize) -> Construct {
   bv : IbB = deref(bp)
   src := bv.src
+  if sema::is_asm_instr_name(src, cs, cl) { return Construct.ECallAsm }
   if sema::is_builtin_callee(src, cs, cl) { return Construct.ECallBuiltin }
   ## `defer e` / `defer { … }` reach the builder as the parser's marker calls (`__defer(e)`,
   ## `__deferblk()`, `__deferblkend()`, `parser.al`'s defer desugar): a statement, not a callee.
@@ -10714,6 +10723,7 @@ ib_bs_index_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut St
   if ib_bs_agarr_index_assign(bp, a, b, ix, v) { return }
   if ib_bs_fcell_assign(bp, a, b, ix, v) { return }
   if ib_bs_tup_assign(bp, a, b, ix, v) { return }
+  if vs_store(bp, a, b, ix, v) { return }
   dao : Option(IbArrAt) = dp_arr_at(bp, a, b)
   match dao { Some(da) => { ib_bs_arr_store(bp, a, da, ix, v); return }; None => { if ib_b_failed(bp) { return } } }
   if ib_bs_index_global(bp, a, h, b, ix, v) { return }
@@ -13326,7 +13336,7 @@ ib_ans_neg := fn(x : IbAns, neg : bool) -> IbAns {
 ## A `comptime if` condition the builder folds (Comptime §9.1): `verify.checked`; a `build.*` flag or a
 ## `target.*` facet, by the emitters' own readers (`lower::ctfold`); a kind test `match typeinfo(X) {
 ## <Kind>(_) => true; _ => false }` (either polarity); a comparison of two types or of two comptime
-## integers (`ib_ct_cmp`); a `bool` module constant; and `not`, `and`, `or` over them. A `false` operand
+## integers (`ib_ct_cmp`); a `bool` module constant; a capability query (`cq_answer`); and `not`, `and`, `or` over them. A `false` operand
 ## decides an `and`, a `true` one an `or`, whatever the other is.
 ib_ct_cond := fn(bp : ptr(mut IbB), in out a : rt::Arena, c : ptr(Expr)) -> IbAns {
   match deref(c) {
@@ -13375,7 +13385,8 @@ ib_ct_cond := fn(bp : ptr(mut IbB), in out a : rt::Arena, c : ptr(Expr)) -> IbAn
       vo : Option(ptr(Expr)) = ib_ct_const(bp, s, n)
       match vo { Some(v) => { return ib_ct_const_cond(bp, a, v) }; None => {} }
     }
-    Expr::Num | Expr::If | Expr::Call | Expr::StructLit | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit
+    Expr::Call(cs, cl, na, ah) => { return cq_answer(bp, a, cs, cl, na, ah) }
+    Expr::Num | Expr::If | Expr::StructLit | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit
       | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Lambda
       | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
   }
@@ -14165,6 +14176,7 @@ ib_bs_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), n
     if ib_bs_fn_decl(bp, a, h, ns, nl, v) { return }
     if ib_b_failed(bp) { return }
     if ib_vty_is_agg(sty_bind_get_cur(ns)) { ib_bs_agg_decl(bp, a, h, ns, nl, v); return }
+    if ast::local_type_span(src, ns, nl).n == 0 and vs_copy(bp, a, h, ns, nl, v) { return }
     nvo : Option(VRegId) = ib_decl_value(bp, a, h, ns, v)
     match nvo {
       Some(nv) => {
@@ -14202,8 +14214,14 @@ ib_bs_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), n
     ## Re-assigning an unannotated array local is not built yet (#1622 builds it at its declaration).
     BdArrI(xf, xn, xes, xen) => { ib_refuse_assign(bp, h, Construct.SAssignArrInf) }
     BdRef(rv, rsd, rts, rtn) => { ib_bs_ref_assign(bp, a, h, rv, rsd, rts, rtn, v) }
-    ## Re-pointing a view local is not built yet (#1576 step 1 builds a view only at its declaration).
-    BdView(wf, wes, wen) => { ib_refuse_assign(bp, h, Construct.SAssignView) }
+    BdView(wf, wes, wen) => {
+      mut el := ib_bytes_el()
+      if wen != 0 {
+        elo : Option(IbVEl) = ib_view_elem(bp, a, wes, wen)
+        match elo { Some(e0) => { el = e0 }; None => { ib_refuse_assign(bp, h, Construct.SAssignView); return } }
+      }
+      vs_repoint(bp, a, h, wf, el, v)
+    }
     ## Re-pointing a `str` local: evaluate the new value as a view, then copy its `{ptr, len}` into the
     ## existing frame object — the same 16 bytes `ib_view_owned` copies for a fresh declaration.
     BdStr(sf) => { ib_bs_str_assign(bp, a, h, sf, v) }
