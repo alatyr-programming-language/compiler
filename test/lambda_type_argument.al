@@ -10,6 +10,8 @@ main := fn() -> u64 {
     y
   }
   h := fn(s : str) -> usize { chars(str, s, s) }
+  w := fn(x : u64) -> u64 { size(u32) + x }
+  if w(1) != 5 { return 3 }
   if g(200) != 200 { return 1 }
   if h("abc") != 3 { return 2 }
   f(40)
