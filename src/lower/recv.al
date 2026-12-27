@@ -173,7 +173,7 @@ pub fill_namesake_callee := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8
 ## binds the name to; what its module or an enclosing one binds it to; a function that takes the call. Where
 ## this cannot tell, it answers yes, and the call stays with the resolvers of `lower.al`.
 meant_elsewhere := fn(e : ptr(Expr), cp : CallParts, decls : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : usize, rd : usize, nk : Namesakes, a : rt::Arena) -> bool {
-  if local_callable(e, cp, decls, src, ms, ml, a) { return true }
+  if local_callable(e, cp, src) { return true }
   hit : i64 = if nk.hits == 1 { i64(nk.hit) } else { -1 }
   if binding_takes(cp, decls, src, ms, ml, rd, hit, a) { return true }
   cnt := rt::vec_len(deref(decls))
@@ -197,9 +197,9 @@ meant_elsewhere := fn(e : ptr(Expr), cp : CallParts, decls : ptr(rt::Vec), src :
   }
   false
 }
-## Does the function being walked bind the callee's name, where the call `e` stands, to something that may be
-## called? A binding of a type that is no function's (`len := v.len()`) does not count.
-local_callable := fn(e : ptr(Expr), cp : CallParts, decls : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : usize, a : rt::Arena) -> bool {
+## Does the function being walked bind the callee's name where the call `e` stands? A local or parameter of
+## any type shadows the module's functions; even an ill-formed call stays with the resolvers, as on `main`.
+local_callable := fn(e : ptr(Expr), cp : CallParts, src : ptr(u8)) -> bool {
   if driver::d_ovl_bind_count(cp.cs, cp.cl, src) == 0 { return false }
   ## the scope walk looks for an occurrence of a variable: the callee stands in for one while it is asked
   call : Expr = deref(e)
@@ -215,9 +215,7 @@ local_callable := fn(e : ptr(Expr), cp : CallParts, decls : ptr(rt::Vec), src : 
             match p {
               Some(pq) => {
                 pm := deref(param_p(pq))
-                if lower_ctx::streq(src, pm.ns, pm.nl, cp.cs, cp.cl) {
-                  return not type_is_no_fn(decls, src, pm.ts, pm.tl)
-                }
+                if lower_ctx::streq(src, pm.ns, pm.nl, cp.cs, cp.cl) { return true }
                 p = pm.next
               }
               None => { return false }
@@ -225,22 +223,13 @@ local_callable := fn(e : ptr(Expr), cp : CallParts, decls : ptr(rt::Vec), src : 
           }
           false
         }
-        UfcsBind::Typed(ts, tn) => { not type_is_no_fn(decls, src, ts, tn) }
-        UfcsBind::Init(v) => {
-          t := recv_ty_of(v, decls, src, ms, ml, a, 0)
-          t.n == 0 or not type_is_no_fn(decls, src, t.s, t.n)
-        }
+        UfcsBind::Typed(_, _) => { true }
+        UfcsBind::Init(_) => { true }
         UfcsBind::Unread => { true }
       }
     }
     None => { true }
   }
-}
-## Is `[s, s+n)` a type no value of which is called: a scalar, a `str`, a struct or an enum?
-type_is_no_fn := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
-  b := base_type_name(src, s, n)
-  lower_layout::type_is_scalar_or_str(decls, src, b.s, b.n)
-    or lower_layout::struct_decl_of(decls, src, b.s, b.n) >= 0 or lower_layout::enum_decl_of(decls, src, b.s, b.n) >= 0
 }
 ## Does the module `[ms, ms+ml)`, or one around it, bind the callee's name by an import, an alias or a value
 ## that may take the call, and that is not `hit` itself?
