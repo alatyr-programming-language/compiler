@@ -8291,6 +8291,9 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
   ## optional: `SEMA_INSTS` outlives one `check_program` call, and a list left over from an earlier
   ## program would index THIS tree's `decls` with another tree's `gi` — a wrong decl, or a crash.
   sic := sema::set_insts_clear()
+  ## #2422 — before any instance is collected: a default's own function takes its instances and records with
+  ## the rest.
+  d_lift_defaults(decls, ptr(na), ptr(tar), srcb)
   ## The IR-only emission has no private list: it emits mono's instances, each built in the record context
   ## sema's per-instance walk fills, so it collects the set and hands it over. A call the desugars below
   ## create is not in the list: an instance only such a call names is refused at that call.
@@ -8307,8 +8310,6 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
   ## used to leave every later declaration without records — measured on `src/`, a refusal at `cli`'s
   ## `app.version` (the manifest's module, absent from a raw list) cost every later module its records.
   ## The emitting backends keep the early return, so what they select from the IR does not move.
-  ## #2422 — a default's own function takes its records with the rest
-  d_lift_defaults(decls, ptr(na), ptr(tar), srcb)
   ## #2188: the IR-only emission needs every reachable function's records too; its program was checked first.
   wa0 := sema::set_walk_all(backend == 3 or D_A64_IR)
   checked := d_checked_decls(decls, na)
