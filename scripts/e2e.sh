@@ -8733,6 +8733,238 @@ EOF
   run deref_store_branch 42
   legacy_reject_has deref_store_branch "whole-STRUCT store through a pointer"
 }
+## #1992: the sibling forms of a place: a field, an element, a view's element, a field through a pointer, two
+## and three structs down, in a global and in a local. Held here: legacy functions of the corpus count
+## against its ceiling.
+place_forms_held_test() {
+  local d="$T/place_forms_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL place_forms_held_test: scratch"; fail=1; return; }
+  ## An array field of narrow elements lies at its bytes in every struct a pointer can name, a module
+  ## global and a local one alike; the pointer read and wrote it at the word offset of a struct of words.
+  cat > "$d/place_narrow_array_field.al" <<'EOF'
+X := struct { p : u8, xs : [u8; 3], q : u8 }
+Y := struct { on : bool, hs : [u16; 3], t : i8 }
+mut G := X(p = 1, xs = [2, 3, 4], q = 5)
+mut H := Y(on = true, hs = [300, 400, 500], t = -3)
+get := fn(v : ptr(X), i : usize) -> u8 { v.xs[i] }
+set := fn(v : ptr(mut X), i : usize, b : u8) { v.xs[i] = b }
+one := fn(v : ptr(mut X)) { v.xs[1] = 9 }
+add := fn(v : ptr(mut X)) { deref(v).xs[2] += 5 }
+own := fn(in out v : X) { v.xs[0] = 8 }
+hset := fn(v : ptr(mut Y)) -> u16 { v.hs[1] = 65000; v.hs[2] }
+main := fn() -> i32 {
+  if get(ptr(G), 0) != 2 or get(ptr(G), 2) != 4 { return 1 }
+  one(ptr(mut G))
+  if G.p != 1 or G.xs[0] != 2 or G.xs[1] != 9 or G.xs[2] != 4 or G.q != 5 { return 2 }
+  set(ptr(mut G), 2, 250)
+  if G.xs[1] != 9 or G.xs[2] != 250 or G.q != 5 { return 3 }
+  add(ptr(mut G))
+  if G.xs[1] != 9 or G.xs[2] != 255 or G.q != 5 { return 4 }
+  own(G)
+  if G.p != 1 or G.xs[0] != 8 or G.xs[1] != 9 { return 5 }
+  if hset(ptr(mut H)) != 500 { return 7 }
+  if not H.on or H.hs[0] != 300 or H.hs[1] != 65000 or H.hs[2] != 500 or H.t != -3 { return 8 }
+  mut l := X(p = 1, xs = [2, 3, 4], q = 5)
+  one(ptr(mut l))
+  if l.p != 1 or l.xs[0] != 2 or l.xs[1] != 9 or l.xs[2] != 4 or l.q != 5 { return 9 }
+  42
+}
+EOF
+  ## An enum field two and three structs down takes tag and payload; in a global the payload was lost.
+  cat > "$d/place_deep_payload.al" <<'EOF'
+W := struct { p : u64, s : Option(u8), q : u64 }
+O := struct { j : i64, w : W, z : i64 }
+R := struct { k : i64, o : O, y : i64 }
+mut G := O(j = 1, w = W(p = 2, s = Option(u8).None, q = 5), z = 6)
+mut D := R(k = 3, o = O(j = 1, w = W(p = 2, s = Option(u8).None, q = 5), z = 6), y = 8)
+mut H := W(p = 2, s = Option(u8).Some(12), q = 5)
+mk := fn(k : u8) -> Option(u8) { Option(u8).Some(k) }
+val := fn(e : Option(u8)) -> u64 { match e { None => { 0 }; Some(x) => { x } } }
+clean := fn() -> bool { G.j == 1 and G.w.p == 2 and G.w.q == 5 and G.z == 6 }
+lit := fn(v : ptr(mut O)) { v.w.s = Option(u8).Some(13) }
+der := fn(v : ptr(mut O)) { deref(v).w.s = mk(14) }
+main := fn() -> i32 {
+  G.w.s = Option(u8).Some(9)
+  a : Option(u8) = G.w.s
+  if val(a) != 9 or not clean() { return 1 }
+  G.w.s = mk(11)
+  b : Option(u8) = G.w.s
+  if val(b) != 11 or not clean() { return 2 }
+  G.w.s = H.s
+  c : Option(u8) = G.w.s
+  if val(c) != 12 or not clean() { return 3 }
+  lit(ptr(mut G))
+  d : Option(u8) = G.w.s
+  if val(d) != 13 or not clean() { return 4 }
+  der(ptr(mut G))
+  e : Option(u8) = G.w.s
+  if val(e) != 14 or not clean() { return 5 }
+  D.o.w.s = Option(u8).Some(15)
+  f : Option(u8) = D.o.w.s
+  if val(f) != 15 { return 6 }
+  if D.k != 3 or D.o.j != 1 or D.o.w.p != 2 or D.o.w.q != 5 or D.o.z != 6 or D.y != 8 { return 7 }
+  42
+}
+EOF
+  ## Memory §1.6: the place of a store is evaluated before its value, for every kind of place.
+  cat > "$d/place_before_value.al" <<'EOF'
+N := struct { a : u8, b : u8 }
+L := struct { a : i64, b : i64 }
+E := enum { None, A(i64) }
+B := struct { k : i64, s : L, xs : [L; 2] }
+mut T : i64 = 0
+mut I : usize = 0
+mut gn := [N(a = 1, b = 2), N(a = 1, b = 2), N(a = 1, b = 2)]
+mut ge := [E.A(1), E.A(2), E.A(3)]
+mut one := L(a = 1, b = 2)
+ix := fn() -> usize { T = T * 10 + 1; 1 }
+at := fn(p : ptr(mut L)) -> ptr(mut L) { T = T * 10 + 1; p }
+mn := fn() -> N { T = T * 10 + 2; I = 2; N(a = 7, b = 8) }
+ml := fn() -> L { T = T * 10 + 2; L(a = 7, b = 8) }
+me := fn() -> E { T = T * 10 + 2; E.A(9) }
+main := fn() -> i32 {
+  mut a := [N(a = 1, b = 2), N(a = 1, b = 2), N(a = 1, b = 2)]
+  a[I] = mn()
+  if a[0].a != 7 or a[2].a != 1 { return 1 }
+  I = 0
+  gn[I] = mn()
+  if gn[0].b != 8 or gn[2].b != 2 { return 2 }
+  T = 0
+  ge[ix()] = me()
+  if T != 12 { return 3 }
+  match ge[1] { None => { return 4 }; A(x) => { if x != 9 { return 5 } } }
+  mut b := [B(k = 3, s = L(a = 1, b = 2), xs = [L(a = 1, b = 2), L(a = 1, b = 2)]), B(k = 4, s = L(a = 1, b = 2), xs = [L(a = 1, b = 2), L(a = 1, b = 2)])]
+  T = 0
+  b[ix()].s = ml()
+  if T != 12 or b[1].s.a != 7 or b[1].k != 4 or b[0].s.a != 1 { return 6 }
+  T = 0
+  b[0].xs[ix()] = ml()
+  r := b[0].xs[1]
+  r0 := b[0].xs[0]
+  if T != 12 or r.b != 8 or r0.b != 2 { return 7 }
+  T = 0
+  deref(at(ptr(mut one))) = ml()
+  if T != 12 or one.a != 7 or one.b != 8 { return 8 }
+  42
+}
+EOF
+  ## An element of a view of narrow structs, as an `out` / `in out` argument, is the element itself.
+  cat > "$d/place_view_element.al" <<'EOF'
+S := struct { a : u8 }
+P := struct { a : u8, b : u16, c : u8 }
+B := struct { k : i64, v : Slice(S) }
+sf := fn(in out q : S) { q = S(a = 9) }
+sg := fn(in out q : S) { q.a = 8 }
+pf := fn(in out q : P) { q.b = 500 }
+main := fn() -> i32 {
+  mut x : [S; 3] = [S(a = 1), S(a = 2), S(a = 3)]
+  mut v : Slice(S) = x[0..3]
+  sf(v[1])
+  if x[0].a != 1 or x[1].a != 9 or x[2].a != 3 { return 1 }
+  i : usize = 2
+  sg(v[i])
+  if x[0].a != 1 or x[1].a != 9 or x[2].a != 8 { return 2 }
+  mut b := B(k = 1, v = x[0..3])
+  sg(b.v[0])
+  if x[0].a != 8 or x[1].a != 9 or b.k != 1 { return 3 }
+  mut y : [P; 3] = [P(a = 1, b = 2, c = 3), P(a = 4, b = 5, c = 6), P(a = 7, b = 8, c = 9)]
+  mut w : Slice(P) = y[0..3]
+  pf(w[1])
+  if y[0].b != 2 or y[0].c != 3 or y[1].a != 4 or y[1].b != 500 or y[1].c != 6 or y[2].a != 7 { return 4 }
+  42
+}
+EOF
+  ## An empty struct field reached through a pointer is a value like any other.
+  cat > "$d/place_empty_struct.al" <<'EOF'
+Emp := struct { }
+W := struct { p : u8, s : Emp, q : u8 }
+O := struct { j : i64, w : W, z : i64 }
+R := struct { x : i64, y : Emp, z : i64 }
+use1 := fn(e : Emp) -> i64 { 7 }
+let1 := fn(v : ptr(O)) -> i64 { l := v.w.s; v.z }
+ann := fn(v : ptr(O)) -> i64 { l : Emp = v.w.s; v.j }
+ret := fn(v : ptr(O)) -> Emp { return v.w.s }
+arg := fn(v : ptr(O)) -> i64 { use1(v.w.s) }
+lit := fn(v : ptr(O)) -> i64 {
+  r := R(x = 200, y = v.w.s, z = 9)
+  r.x + r.z
+}
+main := fn() -> i32 {
+  mut x := O(j = 1, w = W(p = 2, s = Emp(), q = 3), z = 4)
+  if let1(ptr(x)) != 4 { return 1 }
+  if ann(ptr(x)) != 1 { return 2 }
+  l := ret(ptr(x))
+  if arg(ptr(x)) != 7 { return 3 }
+  if lit(ptr(x)) != 209 { return 4 }
+  if x.w.p != 2 or x.w.q != 3 or x.z != 4 { return 5 }
+  42
+}
+EOF
+  ## A view of a global array of structs or enums points at the elements; it read the first one as an address.
+  cat > "$d/place_global_view.al" <<'EOF'
+W := struct { a : i64, b : i64 }
+E := enum { N, A(i64) }
+M := struct { k : i64, v : Slice(W) }
+mut G := [W(a = 1, b = 5), W(a = 2, b = 5), W(a = 3, b = 5), W(a = 1000, b = 5)]
+mut H := [E.A(1), E.N, E.A(3000)]
+nine := fn(in out q : W) { q.a = 9 }
+last := fn(v : Slice(W)) -> i64 { v[v.len - 1].a }
+tail := fn() -> Slice(W) { G[2..4] }
+main := fn() -> i32 {
+  mut s : Slice(W) = G[1..4]
+  if s.len != 3 or s[0].a != 2 or s[2].a != 1000 { return 1 }
+  nine(s[0])
+  if G[1].a != 9 or G[0].a != 1 or G[2].a != 3 or G[1].b != 5 { return 2 }
+  t := G[2..4]
+  r := t[1]
+  if r.a != 1000 { return 3 }
+  if last(G[0..3]) != 3 or last(tail()) != 1000 { return 4 }
+  m := M(k = 1, v = G[3..4])
+  if last(m.v) != 1000 { return 5 }
+  h := H[1..3]
+  match h[1] { N => { return 6 }; A(x) => { if x != 3000 { return 7 } } }
+  mut sum : i64 = 0
+  for w in s { sum += w.a }
+  if sum != 1012 { return 8 }
+  42
+}
+EOF
+  ## The global keeps narrow structs on whole words and a view steps by their own size: refused with its line.
+  cat > "$d/place_global_view_refused.al" <<'EOF'
+S := struct { a : u8 }
+mut G := [S(a = 1), S(a = 2), S(a = 3)]
+sg := fn(in out q : S) { q.a = 9 }
+main := fn() -> i32 {
+  mut v : Slice(S) = G[0..3]
+  sg(v[1])
+  if G[1].a != 9 { return 1 }
+  42
+}
+EOF
+  ## A pointer to an array of narrow structs does not say at which stride the elements lie, so its element is
+  ## refused as the argument, with its line.
+  cat > "$d/place_pointee_element_refused.al" <<'EOF'
+S := struct { a : u8 }
+sg := fn(in out q : S) { q.a = 9 }
+go := fn(v : ptr(mut [S; 3])) { sg(deref(v)[1]) }
+main := fn() -> i32 {
+  mut x : [S; 3] = [S(a = 1), S(a = 2), S(a = 3)]
+  go(ptr(mut x))
+  if x[1].a != 9 { return 1 }
+  42
+}
+EOF
+  local E2E_TEST="$d"
+  run_x86 place_narrow_array_field 42
+  run_x86 place_deep_payload 42
+  run_x86 place_before_value 42
+  run_x86 place_view_element 42
+  run_x86 place_empty_struct 42
+  run_x86 place_global_view 42
+  build_reject_has place_global_view_refused "this view of a module-global array (the source line above)"
+  build_reject_has place_pointee_element_refused "this \`out\`/\`in out\` argument (the source line above"
+}
 ## #1992: a narrow struct in a module global, in the forms the legacy emitter keeps or answers wrongly (it
 ## hands an `in out` parameter a copy of a global).
 ir_byte_tier_global_held_test() {
@@ -18207,6 +18439,7 @@ ir_cross ir_byte_tier_global 42 direct wide
 ir_cross ir_byte_tier_global 42 main
 ir_byte_tier_global_held_test
 nested_narrow_struct_held_test
+place_forms_held_test
 ## #2457: a `str` from a `match`, a constant struct's field and an array of `str`; its index check; a run
 ## of `Option(ptr(T))` cells in a struct literal. `verlen` is not crossed: legacy reads a length of 0.
 run_x86 ir_str_values 42

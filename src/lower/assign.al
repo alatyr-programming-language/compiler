@@ -1471,9 +1471,9 @@ pub emit_st_deref_assign := fn(dptr : ptr(Expr), val : ptr(Expr), in out sb : st
     ## a `ptr(mut usize)` (ek 0 → 0 words) stays on the scalar path → fixpoint-neutral.
     dw2 := ptr_var_agg_words(dptr, cx)
     srcp := deref_inner_expr(val)
-    emit_gas(srcp, sb, cx, a, nl)
     emit_gas(dptr, sb, cx, a, nl)
-    push_str(sb, "  popq %rax\n  popq %rbx\n")
+    emit_gas(srcp, sb, cx, a, nl)
+    push_str(sb, "  popq %rbx\n  popq %rax\n")
     emit_bytes_to_place(sb, 0, whole_value_bytes(dsty.s, dsty.n, dw2, cx, a))
   } else if ptr_var_agg_words(dptr, cx) > 1 and expr_is_branch(val) {
     ## `deref(p) = if/match …` into a MULTI-WORD pointee — the scalar store path below moves only
@@ -1490,8 +1490,8 @@ pub emit_st_deref_assign := fn(dptr : ptr(Expr), val : ptr(Expr), in out sb : st
     ## leaves in `emit_retreg(k)` into an agg-temp block, then copy the block whole to the pointee at
     ## the ascending offsets every by-reference aggregate read uses. The same two steps the multi-word
     ## FIELD-through-a-pointer store in `emit_st_field_path_assign` uses, and the pointee dual of the
-    ## `vw > 1` struct-local arm above. The RHS is evaluated first and the destination address only
-    ## then, as Memory §1's store order reads.
+    ## `vw > 1` struct-local arm above. The pointer is evaluated first, then the call (Memory §1.6).
+    emit_gas(dptr, sb, cx, a, nl)
     dsave := cx.agg_next
     dabase := agg_alloc_words(cx, dcaws)
     if struct_ret_call(val, cx.decls, cx.src, a) {
@@ -1506,7 +1506,6 @@ pub emit_st_deref_assign := fn(dptr : ptr(Expr), val : ptr(Expr), in out sb : st
       push_int(sb, (dabase - i64(k) + 1) * 8)
       push_str(sb, "(%rbp)\n")
     }
-    emit_gas(dptr, sb, cx, a, nl)
     push_str(sb, "  popq %rax\n")
     emit_frame_block_rbx(sb, dabase)
     emit_bytes_to_place(sb, 0, whole_value_bytes(dsty.s, dsty.n, dcaws, cx, a))
@@ -1815,6 +1814,10 @@ pub emit_st_field_path_assign := fn(pl : ptr(Expr), v : ptr(Expr), in out sb : s
   if fpa_done == false {
     wnpf := resolve_nested_ptr_field(fp.base, fp.fs, fp.fl, cx)
     if wnpf.found {
+      if empty_struct_type(wnpf.tys, wnpf.tyn, cx) {
+        lower_show_src_line(cx.src, fp.fs)
+        panic("selfhost: this store of an empty struct through a pointer (the source line above) is not lowered here — drop the store, it writes no bytes")
+      }
       wnent := deref(svec_at(SlotEntry, cx.slots, wnpf.ent_idx))
       emit_store_value(v, pdt, sb, cx, a, nl)                 ## value → stack
       if wnpf.byte { emit_image_f32_narrow(sb, cx.src, wnpf.tys, wnpf.tyn) }

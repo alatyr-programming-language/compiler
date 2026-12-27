@@ -25,3 +25,10 @@
   g.s`, `for e in v` over a parameter) comes whole. In a variant of several values each value has the one word its
   match arm reads, and a struct that fits it is bound with its fields; before, a value after an empty or a long
   struct was read from another word, and the fields read 0.
+  A field `xs : [u8; N]` of such a struct is read and stored through a pointer at its own bytes, in a global and in a
+  local; it was reached at the word offset, over another field or past the object. An enum stored two or more
+  structs down (`G.w.s = Some(9)`) keeps its payload in a global. Every store evaluates its place before its value
+  (Memory §1.6). An element of a view of such structs (`f(v[1])`, `f(b.v[i])`) is bound as an `out` / `in out`
+  argument; `f(deref(p)[1])` is refused with its line. A view `G[lo..hi]` of a global array of structs or enums
+  points at the elements, where it read the first one as an address; it is refused with its line when the
+  elements are narrow and the global keeps them further apart than a view steps.

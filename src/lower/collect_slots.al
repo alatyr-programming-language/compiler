@@ -53,6 +53,15 @@ folded_bind_span := fn(v : ptr(Expr), slots : ptr(SVec), decls : ptr(rt::Vec), s
   CSpan(s = 0, n = 0)
 }
 
+## Reserve the local `[ns, ns+nl)` as a typed view when `v` is one over a module-global array (`global_view_of`).
+bind_global_view := fn(v : ptr(Expr), in out slots : SVec, decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : usize, a : rt::Arena) -> bool {
+  go : Option(GView) = global_view_of(v, ptr(slots), decls, src, a)
+  match go {
+    None => { false }
+    Some(g) => { bind_slice_slot(slots, src, ns, nl, g.words, g.eek, g.es, g.en); true }
+  }
+}
+
 ## #861 — what `scan_init_from` does at each `x := <b>` / `x := deref(<b>)` it finds for a payload
 ## binding `b`: report a `deref` copy (the arm must type `b` before its locals are sized), or retype a
 ## plain copy `x := b` as the typed pointer `b` is.
@@ -838,6 +847,8 @@ pub collect_slots := fn(in out slots : SVec, head : Option(ptr(mut Stmt)), src :
               ## (ek 5 is_ref + a runtime len word), NOT a str byte-view, so `s[i]` reads elements (§4).
               sesp := slice_arr_espan(v, ptr(slots), src)
               bind_slice_slot(slots, src, ns, nl, slice_arr_stride(v, ptr(slots), src), slice_arr_eek(v, ptr(slots), src), sesp.s, sesp.n)
+            } else if bind_global_view(v, slots, decls, src, ns, nl, a) {
+              ## a `s := G[lo..hi]` binding over a module-global array of structs or enums: the same typed view.
             } else if is_sub_call(v, decls, src, a) or is_strat_call(v, decls, src) or is_bytes_call(v, decls, src) or is_slice_expr(v) {
               ## a `name := sub(s, start, len)` / `str_at(base, len)` / `bytes(x)` / `base[lo..hi]`
               ## binding (a str VIEW) is a str value too — a str slot (ptr + len = 2 reserved words),
