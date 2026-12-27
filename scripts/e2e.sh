@@ -1889,6 +1889,27 @@ held_program() { # label, want, target...  (sources on stdin)
     if [ "$got" = "$want" ]; then echo "ok   $label($t): $got"; else echo "FAIL $label($t): got $got want $want"; fail=1; fi
   done
 }
+## The same, for a program each target must refuse with a diagnostic that holds the needle.
+held_refused() { # label, needle, target...  (sources on stdin)
+  local label="$1" needle="$2" d="$T/held_refused_$1" t in="prog.al" rc
+  shift 2
+  rm -rf "$d"
+  mkdir -p "$d/src" || { echo "FAIL $label: scratch"; fail=1; return; }
+  awk -v d="$d" 'BEGIN { f = d "/prog.al" } /^@@ / { f = d "/src/" $2; g = f; sub("/[^/]*$", "", g); system("mkdir -p \"" g "\""); next } { print > f }' || { echo "FAIL $label: sources"; fail=1; return; }
+  if [ ! -f "$d/prog.al" ]; then in="package.al"; echo 'app := Package(version = "0.1.0")' > "$d/package.al"; fi
+  for t in "$@"; do
+    case "$t" in
+      x86_64) ( cd "$d" && "$CC" -o prog "$in" ) > "$d/$t.out" 2>&1; rc=$? ;;
+      aarch64|riscv64) ( cd "$d" && "$CC" "$t" "$in" ) > "$d/$t.out" 2>&1; rc=$? ;;
+      wasm) ( cd "$d" && "$CC" wat "$in" ) > "$d/$t.out" 2>&1; rc=$? ;;
+      *) echo "FAIL $label: unknown target $t"; fail=1; continue ;;
+    esac
+    if [ "$rc" -eq 0 ]; then echo "FAIL $label($t): accepted"; fail=1
+    elif [ "$rc" -ge 128 ]; then echo "FAIL $label($t): the compiler died, rc $rc"; fail=1
+    elif ! grep -qF -- "$needle" "$d/$t.out"; then echo "FAIL $label($t): refused without \`$needle\`"; fail=1
+    else echo "ok  $label($t) refused"; fi
+  done
+}
 ## #2070: which library functions a program reaches is read from its text. A string runs over newlines to its
 ## closing quote, so a `#` inside one starts no comment, and a quote written as a character opens no string.
 issue2070_library_name_after_string_held_test() {
@@ -2521,6 +2542,341 @@ rd := fn() -> u64 {
 main := fn() -> u64 { rd() + v - 5 }
 EOF
 }
+## #2422 (Functions §5.1, §8): the names in an omitted argument's default are those in scope where the signature
+## is written, whatever the caller calls by them. The twins trap (133, wasm 134) where two modules declare the name.
+issue2422_default_reads_its_module_held_test() {
+  ## a default is judged as an argument is, not as a function's result: an integer constant fills a `u64`,
+  ## and a `char` constant a `char`
+  held_program issue2422_default_of_a_constant 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+N5 := 40
+W : u8 = 2
+f := fn(x : u64 = N5, y : i64 = W) -> u64 { x + u64(y) }
+main := fn() -> u64 { f() }
+EOF
+  held_program issue2422_default_of_a_char 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+K := '*'
+f := fn(x : char = K, y : u8 = K) -> u64 { u64(u32(x)) + u64(y) - 42 }
+main := fn() -> u64 { f() }
+EOF
+  held_program issue2422_constant 42 x86_64 <<'EOF'
+@@ m.al
+W : u64 = 40
+g := fn() -> u64 { 40 }
+pub show := fn(on : bool, width : u64 = W) -> u64 { width + 2 }
+@@ main.al
+(show) := m
+W : u64 = 5
+g := fn() -> u64 { 5 }
+main := fn() -> u64 { a : u64 = 3
+  show(a == 3) }
+EOF
+  held_program issue2422_constant_twins 133 aarch64 riscv64 <<'EOF'
+@@ m.al
+W : u64 = 40
+g := fn() -> u64 { 40 }
+pub show := fn(on : bool, width : u64 = W) -> u64 { width + 2 }
+@@ main.al
+(show) := m
+W : u64 = 5
+g := fn() -> u64 { 5 }
+main := fn() -> u64 { a : u64 = 3
+  show(a == 3) }
+EOF
+  held_program issue2422_constant_wasm 134 wasm <<'EOF'
+@@ m.al
+W : u64 = 40
+g := fn() -> u64 { 40 }
+pub show := fn(on : bool, width : u64 = W) -> u64 { width + 2 }
+@@ main.al
+(show) := m
+W : u64 = 5
+g := fn() -> u64 { 5 }
+main := fn() -> u64 { a : u64 = 3
+  show(a == 3) }
+EOF
+  held_program issue2422_constant_qualified 42 x86_64 <<'EOF'
+@@ m.al
+W : u64 = 40
+g := fn() -> u64 { 40 }
+pub show := fn(on : bool, width : u64 = W) -> u64 { width + 2 }
+@@ main.al
+
+W : u64 = 5
+g := fn() -> u64 { 5 }
+main := fn() -> u64 { a : u64 = 3
+  m::show(a == 3) }
+EOF
+  held_program issue2422_constant_alone 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+@@ m.al
+W : u64 = 40
+g := fn() -> u64 { 40 }
+pub show := fn(on : bool, width : u64 = W) -> u64 { width + 2 }
+@@ main.al
+(show) := m
+main := fn() -> u64 { a : u64 = 3
+  show(a == 3) }
+EOF
+  held_program issue2422_caller_local 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+W : u64 = 40
+g := fn() -> u64 { 40 }
+pub show := fn(on : bool, width : u64 = W) -> u64 { width + 2 }
+main := fn() -> u64 { a : u64 = 3
+  W : u64 = 6
+  show(a == 3) + W - 6 }
+EOF
+  held_program issue2422_expression 42 x86_64 <<'EOF'
+@@ m.al
+W : u64 = 40
+g := fn() -> u64 { 40 }
+pub show := fn(on : bool, width : u64 = W + g() - 40) -> u64 { width + 2 }
+@@ main.al
+(show) := m
+W : u64 = 5
+g := fn() -> u64 { 5 }
+main := fn() -> u64 { a : u64 = 3
+  W : u64 = 6
+  show(a == 3) + W - 6 }
+EOF
+  held_program issue2422_function 42 x86_64 <<'EOF'
+@@ m.al
+W : u64 = 40
+g := fn() -> u64 { 40 }
+pub show := fn(on : bool, width : u64 = g()) -> u64 { width + 2 }
+@@ main.al
+(show) := m
+W : u64 = 5
+g := fn() -> u64 { 5 }
+main := fn() -> u64 { a : u64 = 3
+  show(a == 3) }
+EOF
+  held_program issue2422_generic 42 x86_64 <<'EOF'
+@@ m.al
+W : u64 = 40
+pub show := fn(T : type, on : T, width : u64 = W) -> u64 { width + 2 }
+@@ main.al
+(show) := m
+W : u64 = 5
+main := fn() -> u64 { show(u64, 1) }
+EOF
+  held_program issue2422_mutable 42 x86_64 <<'EOF'
+@@ m.al
+mut W : u64 = 30
+pub bump := fn() { W = 40 }
+pub show := fn(on : bool, width : u64 = W) -> u64 { width + 2 }
+@@ main.al
+(show, bump) := m
+W : u64 = 5
+main := fn() -> u64 { bump()
+  show(true) }
+EOF
+  held_program issue2422_field 42 x86_64 <<'EOF'
+@@ m.al
+S := struct { a : u64, b : u64 }
+W := S(a = 40, b = 1)
+pub show := fn(on : bool, width : u64 = W.a) -> u64 { width + 2 }
+@@ main.al
+(show) := m
+S := struct { b : u64, a : u64 }
+W := S(a = 7, b = 1)
+main := fn() -> u64 { show(true) }
+EOF
+  held_program issue2422_two_modules 42 x86_64 <<'EOF'
+@@ m.al
+W : u64 = 40
+pub show := fn(on : bool, width : u64 = W) -> u64 { width + 2 }
+@@ n.al
+W : u64 = 9
+pub f := fn() -> u64 { m::show(true) + W - 9 }
+@@ main.al
+W : u64 = 5
+main := fn() -> u64 { (n::f() + m::show(false)) / 2 }
+EOF
+  held_program issue2422_aggregate 42 x86_64 <<'EOF'
+@@ m.al
+pub S := struct { a : u64, b : u64 }
+N : u64 = 40
+pub sum := fn(x : u64, s : S = S(a = N, b = 2)) -> u64 { s.a + s.b + x }
+@@ main.al
+(sum) := m
+N : u64 = 5
+main := fn() -> u64 { sum(0) }
+EOF
+  held_program issue2422_function_value 42 x86_64 <<'EOF'
+@@ m.al
+g := fn(x : u64) -> u64 { x + 40 }
+pub ap := fn(x : u64, f : fn(u64) -> u64 = g) -> u64 { f(x) }
+@@ main.al
+(ap) := m
+g := fn(x : u64) -> u64 { x + 1 }
+main := fn() -> u64 { ap(2) }
+EOF
+  held_program issue2422_function_value_of_two_parameters 42 x86_64 <<'EOF'
+@@ m.al
+g := fn(x : u64, y : u64) -> u64 { x + y }
+W : u64 = 40
+pub ap := fn(x : u64, f : fn(u64, u64) -> u64 = g, k : u64 = W) -> u64 { f(x, k) }
+@@ main.al
+(ap) := m
+W : u64 = 1
+g := fn(x : u64, y : u64) -> u64 { 5 }
+main := fn() -> u64 { ap(2) }
+EOF
+  held_program issue2422_function_value_from_a_projection 42 x86_64 <<'EOF'
+@@ o.al
+pub h := fn(x : u64) -> u64 { x + 40 }
+@@ m.al
+(h) := o
+pub ap := fn(x : u64, f : fn(u64) -> u64 = h) -> u64 { f(x) }
+@@ main.al
+(ap) := m
+h := fn(x : u64) -> u64 { x + 1 }
+main := fn() -> u64 { ap(2) }
+EOF
+  held_program issue2422_function_value_hidden_by_a_local 42 x86_64 <<'EOF'
+g := fn(x : u64) -> u64 { x + 40 }
+ap := fn(x : u64, f : fn(u64) -> u64 = g) -> u64 { f(x) }
+main := fn() -> u64 { g : u64 = 2
+  ap(g) }
+EOF
+  held_program issue2422_two_type_arguments 42 x86_64 <<'EOF'
+@@ m.al
+W : u64 = 40
+pub show := fn(k : u64, r : Result(u64, u64) = Result(u64, u64).Ok(W)) -> u64 { match r { Ok(v) => { v + k }; Err(e) => { 9 } } }
+@@ main.al
+(show) := m
+W : u64 = 1
+main := fn() -> u64 { show(2) }
+EOF
+  held_program issue2422_branches 42 x86_64 <<'EOF'
+@@ m.al
+W : u64 = 40
+B : bool = true
+pub show := fn(on : bool, width : u64 = if B { W } else { 1 }) -> u64 { width + 2 }
+@@ main.al
+(show) := m
+W : u64 = 5
+B : bool = false
+main := fn() -> u64 { show(false) }
+EOF
+  held_program issue2422_default_in_default 42 x86_64 <<'EOF'
+@@ m.al
+W : u64 = 40
+base0 := fn(x : u64 = W) -> u64 { x }
+pub show := fn(on : bool, width : u64 = base0()) -> u64 { width + 2 }
+@@ main.al
+(show) := m
+W : u64 = 5
+base0 := fn(x : u64 = W) -> u64 { x }
+main := fn() -> u64 { if base0() != 5 { return 1 }
+ show(true) }
+EOF
+  held_program issue2422_text 42 x86_64 <<'EOF'
+@@ m.al
+N : str = "forty two"
+pub len := fn(x : u64, s : str = N) -> u64 { s.len + x }
+@@ main.al
+(len) := m
+N : str = "q"
+main := fn() -> u64 { len(33) }
+EOF
+  held_program issue2422_method 42 x86_64 <<'EOF'
+@@ m.al
+W : u64 = 40
+pub S := struct { a : u64 }
+pub grow := fn(self : S, by : u64 = W) -> u64 { self.a + by }
+@@ main.al
+(S, grow) := m
+W : u64 = 5
+main := fn() -> u64 { s := S(a = 2)
+ s.grow() }
+EOF
+  held_program issue2422_local_hides_constant 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+W : u64 = 42
+show := fn(on : bool, v : u64 = W) -> u64 { v }
+main := fn() -> u64 {
+  W : u32 = 5
+  show(true) + u64(W) - 5
+}
+EOF
+  held_program issue2422_parameter_hides_constant 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+W : u64 = 42
+show := fn(on : bool, v : u64 = W) -> u64 { v }
+g := fn(W : u32) -> u64 { show(true) + u64(W) - 5 }
+main := fn() -> u64 { g(5) }
+EOF
+  held_program issue2422_named_call_in_default 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+@@ m.al
+pub S := struct { a : u64, b : u64 }
+pub mk := fn(a : u64) -> S { S(a = a, b = 2) }
+@@ o.al
+pub S := fn(a : u64, b : u64) -> u64 { a * 10 + b }
+pub show := fn(x : u64 = S(b = 2, a = 4)) -> u64 { x }
+@@ main.al
+main := fn() -> u64 { v := m::mk(1)
+  o::show() + v.a - 1 }
+EOF
+  held_program issue2422_named_call_in_body 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+@@ m.al
+pub S := struct { a : u64, b : u64 }
+pub mk := fn(a : u64) -> S { S(a = a, b = 2) }
+@@ o.al
+pub S := fn(a : u64, b : u64) -> u64 { a * 10 + b }
+pub show := fn() -> u64 { S(b = 2, a = 4) }
+@@ main.al
+main := fn() -> u64 { v := m::mk(1)
+  o::show() + v.a - 1 }
+EOF
+  held_program issue2422_mutable_struct 42 x86_64 <<'EOF'
+S := struct { a : u64, b : u64 }
+mut W : S = S(a = 40, b = 2)
+show := fn(on : bool, v : S = W) -> u64 { v.a + v.b }
+main := fn() -> u64 { show(true) }
+EOF
+  held_program issue2422_field_of_a_constant 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+S := struct { a : u64, b : u64 }
+W : S = S(a = 40, b = 2)
+show := fn(on : bool, v : u64 = W.a + W.b) -> u64 { v }
+main := fn() -> u64 { show(true) }
+EOF
+  held_refused issue2422_struct_constant 'takes the whole value of a module-level struct, enum or array' x86_64 aarch64 riscv64 wasm <<'EOF'
+S := struct { a : u64, b : u64 }
+W : S = S(a = 40, b = 2)
+show := fn(on : bool, v : S = W) -> u64 { v.a + v.b }
+main := fn() -> u64 { show(true) }
+EOF
+  held_refused issue2422_enum_constant 'takes the whole value of a module-level struct, enum or array' x86_64 aarch64 riscv64 wasm <<'EOF'
+mut W : Option(u64) = Option(u64).Some(42)
+show := fn(on : bool, v : Option(u64) = W) -> u64 { match v { Some(x) => { x }; None => { 0 } } }
+main := fn() -> u64 { show(true) }
+EOF
+  held_refused issue2422_struct_constant_passed_on 'takes the whole value of a module-level struct, enum or array' x86_64 aarch64 riscv64 wasm <<'EOF'
+S := struct { a : u64, b : u64 }
+W : S = S(a = 40, b = 2)
+sum := fn(s : S) -> u64 { s.a + s.b }
+show := fn(on : bool, v : u64 = sum(W)) -> u64 { v }
+main := fn() -> u64 { show(true) }
+EOF
+  held_refused issue2422_struct_field_of_a_constant 'takes the whole value of a module-level struct, enum or array' x86_64 aarch64 riscv64 wasm <<'EOF'
+S := struct { a : u64, b : u64 }
+O := struct { s : S, k : u64 }
+W : O = O(s = S(a = 40, b = 2), k = 1)
+show := fn(on : bool, v : S = W.s) -> u64 { v.a + v.b }
+main := fn() -> u64 { show(true) }
+EOF
+  held_program issue2422_counted 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+@@ m.al
+mut C : u64 = 0
+nextc := fn() -> u64 { C = C + 1
+  C }
+pub add := fn(a : u64, b : u64 = nextc()) -> u64 { a * 10 + b }
+@@ main.al
+(add) := m
+main := fn() -> u64 { if add(0) != 1 { return 1 }
+  if add(0, 7) != 7 { return 2 }
+  if add(1) != 12 { return 3 }
+  add(add(0)) + 8 }
+EOF
+}
 ## #2382 (Modules §3, Declarations §6.1): a bare call through a brand that a listed projection, the calling
 ## module or its ancestor binds, beside a function of that name elsewhere; and a call after `..`.
 issue2382_nearer_binding_held_test() {
@@ -2602,33 +2958,7 @@ pub run := fn(x : u64) -> u64 { mut s : u64 = 0
 @@ main.al
 main := fn() -> u64 { geo::child::run(10) }
 EOF
-  held_program issue2382_after_dots_slice 15 x86_64 <<'EOF'
-@@ geo.al
-f := fn(x : u64) -> u64 { x + 10 }
-@@ lib.al
-pub h := fn(x : u64) -> u64 { x + 5 }
-@@ geo/child.al
-f := lib::h
-pub run := fn(x : u64) -> u64 { a : [u64; 20] = [1; 20]
-  s := a[0..f(x)]
-  s.len }
-@@ main.al
-main := fn() -> u64 { geo::child::run(10) }
-EOF
-  held_program issue2382_after_dots_slice_twins 133 aarch64 riscv64 <<'EOF'
-@@ geo.al
-f := fn(x : u64) -> u64 { x + 10 }
-@@ lib.al
-pub h := fn(x : u64) -> u64 { x + 5 }
-@@ geo/child.al
-f := lib::h
-pub run := fn(x : u64) -> u64 { a : [u64; 20] = [1; 20]
-  s := a[0..f(x)]
-  s.len }
-@@ main.al
-main := fn() -> u64 { geo::child::run(10) }
-EOF
-  held_program issue2382_after_dots_slice_wasm 134 wasm <<'EOF'
+  held_program issue2382_after_dots_slice 15 x86_64 aarch64 riscv64 wasm <<'EOF'
 @@ geo.al
 f := fn(x : u64) -> u64 { x + 10 }
 @@ lib.al
@@ -2698,7 +3028,7 @@ pub run := fn(x : u64) -> u64 { f(x) }
 @@ main.al
 main := fn() -> u64 { geo::child::run(10) }
 EOF
-  held_program issue2382_outer_alias_slice 15 x86_64 <<'EOF'
+  held_program issue2382_outer_alias_slice 15 x86_64 aarch64 riscv64 wasm <<'EOF'
 @@ h.al
 pub h7 := fn(x : u64) -> u64 { x + 5 }
 @@ geo.al
@@ -2712,63 +3042,63 @@ pub run := fn(x : u64) -> u64 { a : [u64; 200] = [1; 200]
 @@ main.al
 main := fn() -> u64 { geo::child::run(10) }
 EOF
-  held_program issue2382_outer_alias_slice_twins 133 aarch64 riscv64 <<'EOF'
+  held_program issue2382_alias_of_a_projected_name_in_slice_wasm 134 wasm <<'EOF'
 @@ h.al
 pub h7 := fn(x : u64) -> u64 { x + 5 }
 @@ geo.al
-f := h::h7
+(h7) := h
+f := h7
 @@ other.al
 pub f := fn(x : u64) -> u64 { x + 100 }
 @@ geo/child.al
 pub run := fn(x : u64) -> u64 { a : [u64; 200] = [1; 200]
-  s := a[0..f(x)]
-  s.len }
+  s := a[f(x)..200]
+  200 - u64(s.len) }
 @@ main.al
 main := fn() -> u64 { geo::child::run(10) }
 EOF
-  held_program issue2382_outer_alias_slice_wasm 134 wasm <<'EOF'
+  held_program issue2382_alias_of_a_projected_name_wasm 134 wasm <<'EOF'
 @@ h.al
 pub h7 := fn(x : u64) -> u64 { x + 5 }
 @@ geo.al
-f := h::h7
+(h7) := h
+f := h7
+@@ other.al
+pub f := fn(x : u64) -> u64 { x + 100 }
+@@ geo/child.al
+pub run := fn(x : u64) -> u64 { f(x) }
+@@ main.al
+main := fn() -> u64 { geo::child::run(10) }
+EOF
+  held_program issue2382_alias_of_a_projected_name_in_slice_twins 133 aarch64 riscv64 <<'EOF'
+@@ h.al
+pub h7 := fn(x : u64) -> u64 { x + 5 }
+@@ geo.al
+(h7) := h
+f := h7
 @@ other.al
 pub f := fn(x : u64) -> u64 { x + 100 }
 @@ geo/child.al
 pub run := fn(x : u64) -> u64 { a : [u64; 200] = [1; 200]
-  s := a[0..f(x)]
-  s.len }
+  s := a[f(x)..200]
+  200 - u64(s.len) }
 @@ main.al
 main := fn() -> u64 { geo::child::run(10) }
 EOF
-  held_program issue2382_outer_alias_in_literal 15 x86_64 <<'EOF'
+  held_program issue2382_alias_of_a_projected_name_twins 133 aarch64 riscv64 <<'EOF'
 @@ h.al
 pub h7 := fn(x : u64) -> u64 { x + 5 }
 @@ geo.al
-f := h::h7
+(h7) := h
+f := h7
 @@ other.al
 pub f := fn(x : u64) -> u64 { x + 100 }
 @@ geo/child.al
-S := struct { a : u64 }
-pub run := fn(x : u64) -> u64 { s := S(a = f(x))
-  s.a }
+pub run := fn(x : u64) -> u64 { f(x) }
 @@ main.al
 main := fn() -> u64 { geo::child::run(10) }
 EOF
-  held_program issue2382_outer_alias_in_literal_twins 133 aarch64 riscv64 <<'EOF'
-@@ h.al
-pub h7 := fn(x : u64) -> u64 { x + 5 }
-@@ geo.al
-f := h::h7
-@@ other.al
-pub f := fn(x : u64) -> u64 { x + 100 }
-@@ geo/child.al
-S := struct { a : u64 }
-pub run := fn(x : u64) -> u64 { s := S(a = f(x))
-  s.a }
-@@ main.al
-main := fn() -> u64 { geo::child::run(10) }
-EOF
-  held_program issue2382_outer_alias_in_literal_wasm 134 wasm <<'EOF'
+  held_program issue2382_outer_alias_in_literal 15 x86_64 aarch64 riscv64 wasm <<'EOF'
 @@ h.al
 pub h7 := fn(x : u64) -> u64 { x + 5 }
 @@ geo.al
@@ -2795,6 +3125,179 @@ pub run := fn(x : u64) -> u64 { h : f64 = 2.0
   f(x) }
 @@ main.al
 main := fn() -> u64 { geo::child::run(10) }
+EOF
+}
+## #2379 (Functions §1.4 FN-7, Modules §4.1): one generic type name and one method name in two modules. The
+## receiver's type, or the written path, decides which function runs. The twins trap on the package.
+issue2379_generic_namesake_types_held_test() {
+  held_program issue2379_path_and_method 27 x86_64 <<'EOF'
+@@ b.al
+pub Box := fn(T : type) -> type { struct { v : T } }
+pub mk := fn(T : type, x : T) -> Box(T) { return Box(T)(v = x) }
+pub id := fn(T : type, b : Box(T)) -> u64 { return 2 }
+@@ z.al
+pub Box := fn(T : type) -> type { struct { v : T } }
+pub mk := fn(T : type, x : T) -> Box(T) { return Box(T)(v = x) }
+pub id := fn(T : type, b : Box(T)) -> u64 { return 7 }
+@@ main.al
+fb := fn(v : b::Box(u64)) -> u64 { return b::id(v) }
+fz := fn(v : z::Box(u64)) -> u64 { return v.id() }
+main := fn() -> u64 { return fb(b::mk(u64, 1)) * 10 + fz(z::mk(u64, 1)) }
+EOF
+  held_program issue2379_methods 27 x86_64 <<'EOF'
+@@ b.al
+pub Box := fn(T : type) -> type { struct { v : T } }
+pub mk := fn(T : type, x : T) -> Box(T) { return Box(T)(v = x) }
+pub id := fn(T : type, b : Box(T)) -> u64 { return 2 }
+@@ z.al
+pub Box := fn(T : type) -> type { struct { v : T } }
+pub mk := fn(T : type, x : T) -> Box(T) { return Box(T)(v = x) }
+pub id := fn(T : type, b : Box(T)) -> u64 { return 7 }
+@@ main.al
+fb := fn(v : b::Box(u64)) -> u64 { return v.id() }
+fz := fn(v : z::Box(u64)) -> u64 { return v.id() }
+main := fn() -> u64 { return fb(b::mk(u64, 1)) * 10 + fz(z::mk(u64, 1)) }
+EOF
+  held_program issue2379_alias 27 x86_64 <<'EOF'
+@@ b.al
+pub Box := fn(T : type) -> type { struct { v : T } }
+pub mk := fn(T : type, x : T) -> Box(T) { return Box(T)(v = x) }
+pub id := fn(T : type, b : Box(T)) -> u64 { return 2 }
+@@ z.al
+pub Box := fn(T : type) -> type { struct { v : T } }
+pub mk := fn(T : type, x : T) -> Box(T) { return Box(T)(v = x) }
+pub id := fn(T : type, b : Box(T)) -> u64 { return 7 }
+@@ main.al
+BB := b::Box
+ZB := z::Box
+main := fn() -> u64 { p : BB(u64) = b::mk(u64, 1)
+  q : ZB(u64) = z::mk(u64, 1)
+  return p.id() * 10 + q.id() }
+EOF
+  held_program issue2379_inferred_local 27 x86_64 <<'EOF'
+@@ b.al
+pub Box := fn(T : type) -> type { struct { v : T } }
+pub mk := fn(T : type, x : T) -> Box(T) { return Box(T)(v = x) }
+pub id := fn(T : type, b : Box(T)) -> u64 { return 2 }
+@@ z.al
+pub Box := fn(T : type) -> type { struct { v : T } }
+pub mk := fn(T : type, x : T) -> Box(T) { return Box(T)(v = x) }
+pub id := fn(T : type, b : Box(T)) -> u64 { return 7 }
+@@ main.al
+main := fn() -> u64 { p := b::mk(u64, 1)
+  q := z::mk(u64, 1)
+  return p.id() * 10 + q.id() }
+EOF
+  held_program issue2379_pointer 27 x86_64 <<'EOF'
+@@ b.al
+pub Box := fn(T : type) -> type { struct { v : T } }
+pub mk := fn(T : type, x : T) -> Box(T) { return Box(T)(v = x) }
+pub id := fn(T : type, b : ptr(Box(T))) -> u64 { return 2 }
+@@ z.al
+pub Box := fn(T : type) -> type { struct { v : T } }
+pub mk := fn(T : type, x : T) -> Box(T) { return Box(T)(v = x) }
+pub id := fn(T : type, b : ptr(Box(T))) -> u64 { return 7 }
+@@ main.al
+main := fn() -> u64 { p := b::mk(u64, 1)
+  q := z::mk(u64, 1)
+  return p.id() * 10 + q.id() }
+EOF
+  held_program issue2379_call_result 27 x86_64 <<'EOF'
+@@ b.al
+pub Box := fn(T : type) -> type { struct { v : T } }
+pub mk := fn(T : type, x : T) -> Box(T) { return Box(T)(v = x) }
+pub id := fn(T : type, b : Box(T)) -> u64 { return 2 }
+@@ z.al
+pub Box := fn(T : type) -> type { struct { v : T } }
+pub mk := fn(T : type, x : T) -> Box(T) { return Box(T)(v = x) }
+pub id := fn(T : type, b : Box(T)) -> u64 { return 7 }
+@@ main.al
+main := fn() -> u64 { return b::mk(u64, 1).id() * 10 + z::mk(u64, 1).id() }
+EOF
+  held_program issue2379_paths 27 x86_64 <<'EOF'
+@@ b.al
+pub Box := fn(T : type) -> type { struct { v : T } }
+pub mk := fn(T : type, x : T) -> Box(T) { return Box(T)(v = x) }
+pub id := fn(T : type, b : Box(T)) -> u64 { return 2 }
+@@ z.al
+pub Box := fn(T : type) -> type { struct { v : T } }
+pub mk := fn(T : type, x : T) -> Box(T) { return Box(T)(v = x) }
+pub id := fn(T : type, b : Box(T)) -> u64 { return 7 }
+@@ main.al
+fb := fn(v : b::Box(u64)) -> u64 { return b::id(v) }
+fz := fn(v : z::Box(u64)) -> u64 { return z::id(v) }
+main := fn() -> u64 { return fb(b::mk(u64, 1)) * 10 + fz(z::mk(u64, 1)) }
+EOF
+  held_program issue2379_own_generic_local 42 x86_64 <<'EOF'
+@@ b.al
+pub Box := fn(T : type) -> type { struct { v : T, g : u64 } }
+pub mk := fn(T : type, x : T) -> Box(T) { return Box(T)(v = x, g = 1) }
+pub id := fn(T : type, b : Box(T)) -> u64 { return 2 }
+@@ z.al
+pub Box := fn(T : type) -> type { struct { v : T, g : u64 } }
+pub mk := fn(T : type, x : T) -> Box(T) { return Box(T)(v = x, g = 1) }
+pub id := fn(T : type, b : Box(T)) -> u64 { return 7 }
+@@ main.al
+g := fn(U : type, p : U) -> u64 { q := p
+ return q.id() }
+main := fn() -> u64 { return g(b::Box(u64), b::mk(u64, 1)) * 10 + g(z::Box(u64), z::mk(u64, 1)) + 15 }
+EOF
+  held_program issue2379_own_generic_parameter 42 x86_64 <<'EOF'
+@@ b.al
+pub Box := fn(T : type) -> type { struct { v : T, g : u64 } }
+pub mk := fn(T : type, x : T) -> Box(T) { return Box(T)(v = x, g = 1) }
+pub id := fn(T : type, b : Box(T)) -> u64 { return 2 }
+@@ z.al
+pub Box := fn(T : type) -> type { struct { v : T, g : u64 } }
+pub mk := fn(T : type, x : T) -> Box(T) { return Box(T)(v = x, g = 1) }
+pub id := fn(T : type, b : Box(T)) -> u64 { return 7 }
+@@ main.al
+g := fn(U : type, p : U) -> u64 { return p.id() }
+main := fn() -> u64 { return g(b::Box(u64), b::mk(u64, 1)) * 10 + g(z::Box(u64), z::mk(u64, 1)) + 15 }
+EOF
+  held_program issue2379_own_generic_pointer 42 x86_64 <<'EOF'
+@@ b.al
+pub Box := fn(T : type) -> type { struct { v : T, g : u64 } }
+pub mk := fn(T : type, x : T) -> Box(T) { return Box(T)(v = x, g = 1) }
+pub id := fn(T : type, b : Box(T)) -> u64 { return 2 }
+@@ z.al
+pub Box := fn(T : type) -> type { struct { v : T, g : u64 } }
+pub mk := fn(T : type, x : T) -> Box(T) { return Box(T)(v = x, g = 1) }
+pub id := fn(T : type, b : Box(T)) -> u64 { return 7 }
+@@ main.al
+g := fn(U : type, p : ptr(U)) -> u64 { return p.id() }
+main := fn() -> u64 { x := b::mk(u64, 1)
+ y := z::mk(u64, 1)
+ return g(b::Box(u64), ptr(x)) * 10 + g(z::Box(u64), ptr(y)) + 15 }
+EOF
+  held_program issue2379_own_method 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+@@ b.al
+pub Box := fn(T : type) -> type { struct { v : T, g : u64 } }
+pub mk := fn(T : type, x : T) -> Box(T) { return Box(T)(v = x, g = 1) }
+pub id := fn(T : type, b : Box(T)) -> u64 { return 2 }
+@@ z.al
+pub Box := fn(T : type) -> type { struct { v : T, g : u64 } }
+pub mk := fn(T : type, x : T) -> Box(T) { return Box(T)(v = x, g = 1) }
+pub id := fn(T : type, b : Box(T)) -> u64 { return 7 }
+@@ main.al
+S := struct { a : u64 }
+id := fn(s : S) -> u64 { s.a }
+main := fn() -> u64 { xs := [S(a = 41), S(a = 42)]
+  xs[1].id() }
+EOF
+  held_program issue2379_projection 2 x86_64 <<'EOF'
+@@ b.al
+pub Box := fn(T : type) -> type { struct { v : T } }
+pub mk := fn(T : type, x : T) -> Box(T) { return Box(T)(v = x) }
+pub id := fn(T : type, b : Box(T)) -> u64 { return 2 }
+@@ z.al
+pub Box := fn(T : type) -> type { struct { v : T } }
+pub mk := fn(T : type, x : T) -> Box(T) { return Box(T)(v = x) }
+pub id := fn(T : type, b : Box(T)) -> u64 { return 7 }
+@@ main.al
+(Box, mk) := b
+f := fn(v : Box(u64)) -> u64 { return v.id() }
+main := fn() -> u64 { return f(mk(u64, 1)) }
 EOF
 }
 ## #2297 (Declarations §6.1): an inner declaration hides the outer name inside its own scope only. In a function
@@ -13109,8 +13612,8 @@ AL
 ## member its arguments select, and the argument's type is that of the binding in scope. Before, the default was
 ## dropped (2 for 42), a set with a default failed at link or answered another member's 7, and a name another
 ## block binds with another type selected that type's member. Each program is a package of two modules, due 42,
-## built and run. The last eight may not answer a wrong value: a default that reads a name of its own module (the
-## caller's `W` would take its place) is refused, a call two members fit is not linked, and neither is one whose
+## built and run; `default_name`'s default reads a name of its own module that the caller has too (#2422). The
+## last seven may not answer a wrong value: a call two members fit is not linked, and neither is one whose
 ## argument reads a module-level value that shares its name with a local of another block, which outlives its
 ## block there (#432): bare, in an expression, or through a local.
 check_qualified_defaults_run() {
@@ -13174,7 +13677,8 @@ main := fn() -> u64 { f(false) }'
   local addr='main := fn() -> u64 { x := m::S(v = 41) ; p := ptr(x) ; m::pick(p) }'
   _qd_program pointer_first "$s"$'\n'"$byptr"$'\n'"$byval" "$addr"
   _qd_program pointer_last "$s"$'\n'"$byval"$'\n'"$byptr" "$addr"
-  for n in default_first default_last default_no_set default_local default_str default_float default_byte \
+  _qd_program default_name $'W : u64 = 40\n'"${dflt/= 40/= W}"$'\n'"$plain" $'W : u64 = 5\n'"$cmp"
+  for n in default_first default_last default_no_set default_local default_str default_float default_byte default_name \
       shadow_wide_first shadow_narrow_first shadow_param pointer_first pointer_last; do
     count=$((count+1))
     if ! "$CC" -o "$d/$n.out" "$d/$n/package.al" >/dev/null 2>"$d/$n.err"; then
@@ -13187,12 +13691,6 @@ main := fn() -> u64 { f(false) }'
     if _e2e_runtime_failure "qualified defaults $n (alatyr run)" "$got"; then return; fi
     [ "$got" = 42 ] || { echo "FAIL qualified defaults: alatyr run $n got $got want 42"; bad=1; }
   done
-  _qd_program default_name $'W : u64 = 40\n'"${dflt/= 40/= W}"$'\n'"$plain" $'W : u64 = 5\n'"$cmp"
-  if "$CC" -o "$d/default_name.out" "$d/default_name/package.al" >/dev/null 2>"$d/default_name.err"; then
-    echo "FAIL qualified defaults: default_name builds; its default would read the caller's W"; bad=1
-  elif ! grep -qF 'a default that reads a name of its own module is not supported' "$d/default_name.err"; then
-    echo "FAIL qualified defaults: default_name is refused without its diagnostic"; head -4 "$d/default_name.err" | sed 's/^/     /'; bad=1
-  fi
   _qd_program two_fit "${dflt/on : bool/on : u64}"$'\n'"$plain" 'main := fn() -> u64 { a : u64 = 3 ; m::show(a) }'
   if "$CC" -o "$d/two_fit.out" "$d/two_fit/package.al" >/dev/null 2>&1; then echo "FAIL qualified defaults: two_fit builds, and two members fit its call"; bad=1; fi
   for n in shadow_global shadow_global_expr shadow_global_expr_last shadow_global_local shadow_global_bare shadow_global_bare_last; do
@@ -13201,7 +13699,7 @@ main := fn() -> u64 { f(false) }'
     if _e2e_runtime_failure "qualified defaults $n" "$got"; then return; fi
     [ "$got" = 42 ] || { echo "FAIL qualified defaults: $n builds and answers $got, not 42"; bad=1; }
   done
-  if [ "$bad" = 0 ]; then echo "ok   qualified defaults: $count programs answer 42 on x86_64, built and run; 8 answer no wrong value"; else fail=1; fi
+  if [ "$bad" = 0 ]; then echo "ok   qualified defaults: $count programs answer 42 on x86_64, built and run; 7 answer no wrong value"; else fail=1; fi
 }
 
 ## #2056: the store `G[i] = v` into the same module-global word array (`op13_store_global_cells`). The
@@ -22979,7 +23477,9 @@ issue1756_alias_argument_type_held_test
 issue2347_alias_beside_same_name_held_test
 issue2490_string_in_value_loop_held_test
 issue1860_local_beside_module_mut_held_test
+issue2422_default_reads_its_module_held_test
 issue2382_nearer_binding_held_test
+issue2379_generic_namesake_types_held_test
 issue2297_inner_local_of_other_type_held_test
 
 ## #2027 / Declarations §5, §6.1 — a call through a local that holds a value is refused wherever the local is
