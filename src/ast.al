@@ -105,6 +105,35 @@ pub synth_origin_mark := fn(syn : usize, orig : usize) {
   SYNTH_ORIGIN_N = SYNTH_ORIGIN_N + 1
 }
 
+## The type a synthesized binding is declared with, as the source spells it elsewhere: the driver's copy of a
+## captured variable has the variable's own (`driver::captures`). `local_type_span` cannot read one after a
+## name that is not in the source, and asks here. Three words per entry.
+mut SYNTH_TYPE_BASE : rt::WTab = rt::WTab(0)
+mut SYNTH_TYPE_CAP : rt::Words = rt::Words(0)
+mut SYNTH_TYPE_N : usize = 0
+
+pub synth_type_mark := fn(syn : usize, ts : usize, tl : usize) {
+  mut sb := SYNTH_TYPE_BASE
+  mut sc := SYNTH_TYPE_CAP
+  rt::wtab_reserve(sb, sc, rt::wtab_words(SYNTH_TYPE_N, 3), rt::wtab_words(SYNTH_TYPE_N + 1, 3))
+  SYNTH_TYPE_BASE = sb
+  SYNTH_TYPE_CAP = sc
+  rt::wtab_set(SYNTH_TYPE_BASE, rt::wtab_at(SYNTH_TYPE_N, 3, 0), syn)
+  rt::wtab_set(SYNTH_TYPE_BASE, rt::wtab_at(SYNTH_TYPE_N, 3, 1), ts)
+  rt::wtab_set(SYNTH_TYPE_BASE, rt::wtab_at(SYNTH_TYPE_N, 3, 2), tl)
+  SYNTH_TYPE_N = SYNTH_TYPE_N + 1
+}
+synth_type := fn(off : usize) -> LocalTypeSpan {
+  mut i : usize = 0
+  while i < SYNTH_TYPE_N {
+    if rt::wtab_get(SYNTH_TYPE_BASE, rt::wtab_at(i, 3, 0)) == off {
+      return LocalTypeSpan(s = rt::wtab_get(SYNTH_TYPE_BASE, rt::wtab_at(i, 3, 1)), n = rt::wtab_get(SYNTH_TYPE_BASE, rt::wtab_at(i, 3, 2)))
+    }
+    i = i + 1
+  }
+  LocalTypeSpan(s = 0, n = 0)
+}
+
 pub span_origin := fn(off : usize) -> usize {
   mut i : usize = 0
   while i < SYNTH_ORIGIN_N {
@@ -314,6 +343,7 @@ pub proj_head_of := fn(src : ptr(u8), s : usize, n : usize, ns : usize, nl : usi
 ## locals.
 pub local_type_span := fn(src : ptr(u8), s : usize, n : usize) -> LocalTypeSpan {
   end := AST_SRC_N
+  if SYNTH_TYPE_N != 0 and span_is_synthetic(s) { return synth_type(s) }
   mut p := ast_skip_trivia(src, end, s + n)
   if ast_scan_has(src, end, p, ":") == false { return LocalTypeSpan(s = 0, n = 0) }
   p += 1

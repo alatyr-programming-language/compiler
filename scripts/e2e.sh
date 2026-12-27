@@ -2222,6 +2222,193 @@ held_program() { # label, want, target...  (sources on stdin)
     if [ "$got" = "$want" ]; then echo "ok   $label($t): $got"; else echo "FAIL $label($t): got $got want $want"; fail=1; fi
   done
 }
+## #2598 / Memory §6.1: these programs still contain legacy functions, so they are held here rather than in
+## test/, where the shared-IR corpus ceiling would rise. The basic shape runs on every backend; the other
+## three retain x86_64 coverage and explicitly assert their known twin traps under #1195.
+issue2598_capture_held_test() {
+  local d="$T/issue2598_capture_sources"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL issue2598_capture: scratch"; fail=1; return; }
+  cat > "$d/basic.al" <<'EOF'
+## #2598 / Memory §6.1 — a capture is a copy made where the closure is built, and every call passes it.
+O := enum { A(u64), B }
+main := fn() -> u64 {
+  mut c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  c = 5
+  if f(10) != 11 { return 1 }
+  d : u64 = 1
+  g := fn(n : u64) -> u64 { return n + d }
+  if c == 5 {
+    d : u64 = 7
+    if g(10) + d != 18 { return 2 }
+  }
+  o : O = O.A(3)
+  mut r : u64 = 0
+  match o { O::A(v) => { r = g(v) }; O::B => { r = 9 } }
+  if r != 4 { return 3 }
+  arr := [g(3), g(4)]
+  if arr[0] + arr[1] != 9 { return 4 }
+  return 42
+}
+EOF
+  held_program issue2598_capture_basic 42 x86_64 aarch64 riscv64 wasm < "$d/basic.al"
+  cat > "$d/copy.al" <<'EOF'
+## #2598 / Memory §6.1 — a capture is a copy placed in the environment where the closure is built. Each closure
+## below is used after its variable changed, where an inner scope binds the name again, or in a function that has
+## a local of that name; the value it reads is the one it was built with.
+twice := fn(g : fn(u64) -> u64, x : u64) -> u64 { return g(x) + g(x) }
+twice_own := fn(g : fn(u64) -> u64, x : u64) -> u64 {
+  c : u64 = 100
+  return g(x) + g(x) + c
+}
+step := fn(x : u64, in out acc : u64) -> u64 {
+  f := fn(n : u64) -> u64 { return n + acc }
+  acc = acc + 10
+  f(x)
+}
+main := fn() -> u64 {
+  mut c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  c = 5
+  if f(10) != 11 { return 1 }
+
+  d : u64 = 1
+  g := fn(n : u64) -> u64 { return n + d }
+  if c == 5 {
+    d : u64 = 7
+    if g(10) + d != 18 { return 2 }
+  }
+
+  mut h : u64 = 1
+  k := fn(n : u64) -> u64 { return n + h }
+  h = 5
+  if twice(k, 10) != 22 { return 3 }
+
+  mut acc : u64 = 1
+  mut s : u64 = 0
+  for i in 0..3 { s += step(1, acc) }
+  if s != 36 or acc != 31 { return 4 }
+
+  mut t : u64 = 1
+  w := fn(n : u64) -> u64 { return n + t }
+  s = 0
+  while t < 5 { t += 1 ; s += w(0) }
+  if s != 4 { return 5 }
+
+  mut a8 : u8 = 200
+  fa := fn(n : u64) -> u64 { return n + u64(a8) }
+  a8 = 1
+  if fa(1) != 201 { return 6 }
+  mut b : i64 = -5
+  fb := fn(n : i64) -> i64 { return n + b }
+  b = 100
+  if fb(7) != 2 { return 7 }
+  mut on : bool = true
+  fc := fn(n : u64) -> u64 { if on { return n }; return 0 }
+  on = false
+  if fc(3) != 3 { return 8 }
+  mut x : f64 = 2.5
+  fd := fn(n : u64) -> u64 { return n + u64(x * 2.0) }
+  x = 9.0
+  if fd(1) != 6 { return 9 }
+  mut i : i32 = -7
+  fi := fn(n : i32) -> i32 { return n + i }
+  i = 1
+  if fi(9) != 2 { return 10 }
+  if hidden_type() != 0 { return 12 }
+  return named()
+}
+## the name has another type in an earlier inner scope
+hidden_type := fn() -> u64 {
+  mut r : u64 = 0
+  if r == 0 {
+    c : u8 = 1
+    r = u64(c)
+  }
+  mut c : u64 = 300
+  f := fn(n : u64) -> u64 { return n + c }
+  c = 0
+  return f(r) - 301
+}
+## the function the closure is handed to has a `c` of its own
+named := fn() -> u64 {
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  if twice_own(f, 10) != 122 { return 11 }
+  return 42
+}
+EOF
+  held_program issue2598_capture_copy 42 x86_64 < "$d/copy.al"
+  held_program issue2598_capture_copy_twins 133 aarch64 riscv64 < "$d/copy.al"
+  held_program issue2598_capture_copy_wasm 134 wasm < "$d/copy.al"
+  cat > "$d/agg.al" <<'EOF'
+## #2598 / Memory §6.1 — a captured struct, enum and array is copied where the closure is built, as a scalar is.
+P := struct { a : u64, b : u64 }
+E := enum { X(u64), Y }
+main := fn() -> u64 {
+  mut p := P(a = 1, b = 2)
+  f := fn(n : u64) -> u64 { return n + p.a + p.b }
+  p.a = 50
+  if f(1) != 4 { return 1 }
+  mut q : P = P(a = 3, b = 4)
+  g := fn(n : u64) -> u64 { return n + q.a * q.b }
+  q = P(a = 9, b = 9)
+  if g(1) != 13 { return 2 }
+  mut arr : [u64; 3] = [1, 2, 3]
+  h := fn(n : u64) -> u64 { return n + arr[1] }
+  arr[1] = 90
+  if h(1) != 3 { return 3 }
+  mut e : E = E.X(5)
+  k := fn(n : u64) -> u64 { match e { E::X(v) => { return n + v }; E::Y => { return 0 } } }
+  e = E.Y
+  if k(1) != 6 { return 4 }
+  return 42
+}
+EOF
+  held_program issue2598_capture_copy_agg 42 x86_64 < "$d/agg.al"
+  held_program issue2598_capture_copy_agg_twins 133 aarch64 riscv64 < "$d/agg.al"
+  held_program issue2598_capture_copy_agg_wasm 134 wasm < "$d/agg.al"
+  cat > "$d/positions.al" <<'EOF'
+## #2598 — a call of a capturing closure passes the captures wherever it stands: in a struct literal, an enum
+## payload, an array literal, a `match` arm, a value `loop`, a `bitcast`, the index of an assigned element.
+P := struct { a : u64, b : u64 }
+O := enum { A(u64), B }
+apply := fn(g : fn(u64) -> u64, x : u64) -> u64 { return g(x) }
+main := fn() -> u64 {
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  p := P(a = f(1), b = 0)
+  if p.a != 2 { return 1 }
+  o := O.A(f(2))
+  match o { O::A(v) => { if v != 3 { return 2 } }; O::B => { return 2 } }
+  arr := [f(3), f(4)]
+  if arr[0] != 4 or arr[1] != 5 { return 3 }
+  m : u64 = match o { O::A(v) => f(v); O::B => 0 }
+  if m != 4 { return 4 }
+  l := loop { break f(9) }
+  if l != 10 { return 5 }
+  b := unchecked bitcast(i64, f(5))
+  if b != 6 { return 6 }
+  mut z : [u64; 9] = [0, 0, 0, 0, 0, 0, 7, 0, 0]
+  z[f(5)] = 8
+  if z[6] != 8 { return 7 }
+  return handed(o)
+}
+## a closure handed to a function inside a `match` arm
+handed := fn(o : O) -> u64 {
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  mut r : u64 = 0
+  match o { O::A(v) => { r = apply(f, v) }; O::B => { r = 9 } }
+  if r != 4 { return 8 }
+  return 42
+}
+EOF
+  held_program issue2598_capture_call_positions 42 x86_64 < "$d/positions.al"
+  held_program issue2598_capture_call_positions_twins 133 aarch64 riscv64 < "$d/positions.al"
+  held_program issue2598_capture_call_positions_wasm 134 wasm < "$d/positions.al"
+}
 ## #2070: which library functions a program reaches is read from its text. A string runs over newlines to its
 ## closing quote, so a `#` inside one starts no comment, and a quote written as a character opens no string.
 issue2070_library_name_after_string_held_test() {
@@ -18983,6 +19170,10 @@ run lambda_capture_call_result 42
 check_accept lambda_capture_call_result
 run lambda_capture_enum 42
 check_accept lambda_capture_enum
+## #2598 / Memory §6.1: the legacy capture programs are held above; unassigned capture is refused where the
+## closure is built, where Memory §6.1 reads it, rather than at a later call.
+issue2598_capture_held_test
+check_build_located issue2598_capture_unassigned 5 "unbound name"
 run struct_array_param 42
 check_accept struct_array_param
 run lambda_capture_via_apply 42

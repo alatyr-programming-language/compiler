@@ -41,6 +41,8 @@ arg_any := ast::arg_any
 stmt_p := ast::stmt_p
 stmt_any := ast::stmt_any
 stmt_next := ast::stmt_next
+## the uses of a capturing closure (`src/driver/captures.al`)
+capt := driver::captures
 WordKind := lexrt::WordKind
 ## Local aliases for the cross-module state types — a struct constructed through a
 ## fully-`::` qualified path does not lower in construction position (the documented
@@ -991,8 +993,9 @@ d_cap_locals := fn(head : Option(ptr(mut Stmt)), na : ptr(mut rt::Arena), locals
       Some(stq) => {
         x := deref(stmt_p(Stmt, stq))
         match x {
-          Stmt::Assign(ns, nl, v, nx) => { rt::vec_push(deref(locals), ns * 1024 + nl) }
-          Stmt::For(fns, fnl, lo, hi, b, nx) => { rt::vec_push(deref(locals), fns * 1024 + fnl); d_cap_locals(b, na, locals, unhandled) }
+          ## a synthesized name (`driver::captures::copies`) is no name of the author's, and its span does not fit the packing
+          Stmt::Assign(ns, nl, v, nx) => { if not ast::span_is_synthetic(ns) { capt::push_grow(deref(locals), na, ns * 1024 + nl) } }
+          Stmt::For(fns, fnl, lo, hi, b, nx) => { capt::push_grow(deref(locals), na, fns * 1024 + fnl); d_cap_locals(b, na, locals, unhandled) }
           Stmt::If(c, th, el, nx) => { d_cap_locals(th, na, locals, unhandled); d_cap_locals(el, na, locals, unhandled) }
           Stmt::While(c, b, nx) => { d_cap_locals(b, na, locals, unhandled) }
           Stmt::Loop(b, nx) => { d_cap_locals(b, na, locals, unhandled) }
@@ -1006,7 +1009,7 @@ d_cap_locals := fn(head : Option(ptr(mut Stmt)), na : ptr(mut rt::Arena), locals
                 Some(armq) => {
                   am := deref(arm_p(armq))
                   mut bd := am.binds_head
-                  loop { match bd { Some(bdq) => { rt::vec_push(deref(locals), bnd_ns(bdq) * 1024 + bnd_nl(bdq)); bd = bnd_next(bdq) }; None => { break } } }
+                  loop { match bd { Some(bdq) => { capt::push_grow(deref(locals), na, bnd_ns(bdq) * 1024 + bnd_nl(bdq)); bd = bnd_next(bdq) }; None => { break } } }
                   d_cap_locals(am.body_stmts, na, locals, unhandled)
                   arm = am.next
                 }
@@ -1078,157 +1081,6 @@ d_cap_free_stmts := fn(head : Option(ptr(mut Stmt)), ph : Option(ptr(mut Param))
     }
   }
 }
-## ESCAPE: does name `[s,n)` appear as an `Expr::Var` in `e`? (Call callee is a name span, not a Var.)
-d_expr_uses_var := fn(e : ptr(Expr), s : usize, n : usize, na : ptr(mut rt::Arena), src : ptr(u8), found : ptr(mut bool)) {
-  match deref(e) {
-    Expr::Var(vs, vn) => { if str_at((src + vs), vn) == str_at((src + s), n) { deref(found) = true } }
-    Expr::Bin(op, l, r) => { d_expr_uses_var(l, s, n, na, src, found); d_expr_uses_var(r, s, n, na, src, found) }
-    Expr::Unchecked(inner) => { d_expr_uses_var(inner, s, n, na, src, found) }
-    Expr::AddrOf(inner) => { d_expr_uses_var(inner, s, n, na, src, found) }
-    Expr::Deref(inner) => { d_expr_uses_var(inner, s, n, na, src, found) }
-    Expr::Try(inner) => { d_expr_uses_var(inner, s, n, na, src, found) }
-    Expr::Field(b, fs, fl) => { d_expr_uses_var(b, s, n, na, src, found) }
-    Expr::Index(b, ix) => { d_expr_uses_var(b, s, n, na, src, found); d_expr_uses_var(ix, s, n, na, src, found) }
-    Expr::Slice(b, lo, hi) => { d_expr_uses_var(b, s, n, na, src, found); d_expr_uses_var(lo, s, n, na, src, found); d_expr_uses_var(hi, s, n, na, src, found) }
-    Expr::If(c, th, el) => { d_expr_uses_var(c, s, n, na, src, found); d_expr_uses_var(th, s, n, na, src, found); d_expr_uses_var(el, s, n, na, src, found) }
-    Expr::Call(cs, cl, nargs, ah) => {
-      mut g : Option(ptr(mut Arg)) = ah
-      loop {
-        match g {
-          Some(gq) => {
-            ga := deref(arg_p(gq))
-            d_expr_uses_var(ga.e, s, n, na, src, found)
-            g = ga.next
-          }
-          None => { break }
-        }
-      }
-    }
-    Expr::Num | Expr::BoolLit | Expr::Match | Expr::StructLit | Expr::EnumLit | Expr::StrLit
-      | Expr::ArrayLit | Expr::FloatLit | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Bitcast
-      | Expr::Loop => {}
-  }
-}
-d_stmts_use_var := fn(head : Option(ptr(mut Stmt)), s : usize, n : usize, na : ptr(mut rt::Arena), src : ptr(u8), found : ptr(mut bool)) {
-  mut st : Option(ptr(mut Stmt)) = head
-  loop {
-    match st {
-      Some(stq) => {
-        x := deref(stmt_p(Stmt, stq))
-        match x {
-          Stmt::Assign(ns, nl, v, nx) => { d_expr_uses_var(v, s, n, na, src, found) }
-          Stmt::Return(rv, nx) => { if unchecked bitcast(usize, rv) != 0 { d_expr_uses_var(rv, s, n, na, src, found) } }
-          Stmt::ExprStmt(e, nx) => { d_expr_uses_var(e, s, n, na, src, found) }
-          Stmt::If(c, th, el, nx) => { d_expr_uses_var(c, s, n, na, src, found); d_stmts_use_var(th, s, n, na, src, found); d_stmts_use_var(el, s, n, na, src, found) }
-          Stmt::While(c, b, nx) => { d_expr_uses_var(c, s, n, na, src, found); d_stmts_use_var(b, s, n, na, src, found) }
-          Stmt::For(fns, fnl, lo, hi, b, nx) => { if unchecked bitcast(usize, lo) != 0 { d_expr_uses_var(lo, s, n, na, src, found) }; if unchecked bitcast(usize, hi) != 0 { d_expr_uses_var(hi, s, n, na, src, found) }; d_stmts_use_var(b, s, n, na, src, found) }
-          Stmt::Loop(b, nx) => { d_stmts_use_var(b, s, n, na, src, found) }
-          Stmt::Unchecked(b, nx) => { d_stmts_use_var(b, s, n, na, src, found) }
-          Stmt::AllocWith(ae, b, nx) => { d_stmts_use_var(b, s, n, na, src, found) }
-          Stmt::DerefAssign(p, v, nx) => { d_expr_uses_var(p, s, n, na, src, found); d_expr_uses_var(v, s, n, na, src, found) }
-          Stmt::IndexAssign(b, ix, v, nx) => { d_expr_uses_var(b, s, n, na, src, found); d_expr_uses_var(ix, s, n, na, src, found); d_expr_uses_var(v, s, n, na, src, found) }
-          Stmt::FieldAssign(bns, bnl, fns, fnl, fv, nx) => { d_expr_uses_var(fv, s, n, na, src, found) }
-          Stmt::FieldPathAssign(pl, fpv, nx) => { d_expr_uses_var(fpv, s, n, na, src, found) }
-          Stmt::IndexFieldAssign(b, ix, fs, fl, v, nx) => { d_expr_uses_var(v, s, n, na, src, found) }
-          Stmt::Match(sc, ah, nx) => { d_expr_uses_var(sc, s, n, na, src, found) }
-          Stmt::Break | Stmt::Continue | Stmt::CompIf | Stmt::CompFor | Stmt::CompMatch
-            | Stmt::CompForRange => {}
-        }
-        st = stmt_next(stq)
-      }
-      None => { break }
-    }
-  }
-}
-## CALL REWRITE — append a trailing `Var(cap)` Arg per capture to every direct call `f(...)` in `e`.
-d_expr_rw_calls := fn(e : ptr(Expr), fs : usize, fl : usize, caps : ptr(rt::Vec), na : ptr(mut rt::Arena), src : ptr(u8)) {
-  match deref(e) {
-    Expr::Bin(op, l, r) => { d_expr_rw_calls(l, fs, fl, caps, na, src); d_expr_rw_calls(r, fs, fl, caps, na, src) }
-    Expr::Unchecked(inner) => { d_expr_rw_calls(inner, fs, fl, caps, na, src) }
-    Expr::AddrOf(inner) => { d_expr_rw_calls(inner, fs, fl, caps, na, src) }
-    Expr::Deref(inner) => { d_expr_rw_calls(inner, fs, fl, caps, na, src) }
-    Expr::Try(inner) => { d_expr_rw_calls(inner, fs, fl, caps, na, src) }
-    Expr::Field(b, ffs, ffl) => { d_expr_rw_calls(b, fs, fl, caps, na, src) }
-    Expr::Index(b, ix) => { d_expr_rw_calls(b, fs, fl, caps, na, src); d_expr_rw_calls(ix, fs, fl, caps, na, src) }
-    Expr::If(c, th, el) => { d_expr_rw_calls(c, fs, fl, caps, na, src); d_expr_rw_calls(th, fs, fl, caps, na, src); d_expr_rw_calls(el, fs, fl, caps, na, src) }
-    Expr::Call(cs, cl, nargs, ah) => {
-      mut g : Option(ptr(mut Arg)) = ah
-      loop {
-        match g {
-          Some(gq) => {
-            ga := deref(arg_p(gq))
-            d_expr_rw_calls(ga.e, fs, fl, caps, na, src)
-            g = ga.next
-          }
-          None => { break }
-        }
-      }
-      if str_at((src + cs), cl) == str_at((src + fs), fl) {
-        ncaps := rt::vec_len(deref(caps))
-        ## build a chain of `Var(cap)` Args via the PARSER's node builders (`newnode`/`gnode`) + linker
-        ## (`set_arg_next`) — the stores must run in the parser module (they mis-lower in the driver,
-        ## writing a pointer instead of copying); the Call-node OVERWRITE below is a local-enum store via
-        ## an inline bitcast, which DOES work in the driver (the Lambda→FnRef rewrite uses the same shape).
-        mut chain_head : Option(ptr(mut Arg)) = Option.None
-        mut chain_tail : Option(ptr(mut Arg)) = Option.None
-        mut k : usize = 0
-        while k < ncaps {
-          pk := rt::vec_get(deref(caps), k)
-          vptr := parser::newnode(na, Expr.Var(pk / 1024, pk % 1024))
-          argh := parser::gnode(na, Arg(e = vptr, next = Option.None))
-          match chain_tail { Some(ct0) => { parser::set_arg_next(na, ct0, Option.Some(argh)) }; None => { chain_head = Option.Some(argh) } }
-          chain_tail = Option.Some(argh)
-          k = k + 1
-        }
-        match ah {
-          None => {
-            nc := Expr.Call(cs, cl, nargs + ncaps, chain_head)
-            deref(unchecked bitcast(ptr(mut Expr), e)) = nc
-          }
-          Some(ahq) => {
-            d_args_append(na, ahq, chain_head)
-            nc := Expr.Call(cs, cl, nargs + ncaps, ah)
-            deref(unchecked bitcast(ptr(mut Expr), e)) = nc
-          }
-        }
-      }
-    }
-    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Match | Expr::StructLit | Expr::EnumLit
-      | Expr::StrLit | Expr::ArrayLit | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Lambda
-      | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
-  }
-}
-d_stmts_rw_calls := fn(head : Option(ptr(mut Stmt)), fs : usize, fl : usize, caps : ptr(rt::Vec), na : ptr(mut rt::Arena), src : ptr(u8)) {
-  mut st : Option(ptr(mut Stmt)) = head
-  loop {
-    match st {
-      Some(stq) => {
-        x := deref(stmt_p(Stmt, stq))
-        match x {
-          Stmt::Assign(ns, nl, v, nx) => { d_expr_rw_calls(v, fs, fl, caps, na, src) }
-          Stmt::Return(rv, nx) => { if unchecked bitcast(usize, rv) != 0 { d_expr_rw_calls(rv, fs, fl, caps, na, src) } }
-          Stmt::ExprStmt(e, nx) => { d_expr_rw_calls(e, fs, fl, caps, na, src) }
-          Stmt::If(c, th, el, nx) => { d_expr_rw_calls(c, fs, fl, caps, na, src); d_stmts_rw_calls(th, fs, fl, caps, na, src); d_stmts_rw_calls(el, fs, fl, caps, na, src) }
-          Stmt::While(c, b, nx) => { d_expr_rw_calls(c, fs, fl, caps, na, src); d_stmts_rw_calls(b, fs, fl, caps, na, src) }
-          Stmt::For(fns, fnl, lo, hi, b, nx) => { if unchecked bitcast(usize, lo) != 0 { d_expr_rw_calls(lo, fs, fl, caps, na, src) }; if unchecked bitcast(usize, hi) != 0 { d_expr_rw_calls(hi, fs, fl, caps, na, src) }; d_stmts_rw_calls(b, fs, fl, caps, na, src) }
-          Stmt::Loop(b, nx) => { d_stmts_rw_calls(b, fs, fl, caps, na, src) }
-          Stmt::Unchecked(b, nx) => { d_stmts_rw_calls(b, fs, fl, caps, na, src) }
-          Stmt::AllocWith(ae, b, nx) => { d_stmts_rw_calls(b, fs, fl, caps, na, src) }
-          Stmt::DerefAssign(p, v, nx) => { d_expr_rw_calls(p, fs, fl, caps, na, src); d_expr_rw_calls(v, fs, fl, caps, na, src) }
-          Stmt::IndexAssign(b, ix, v, nx) => { d_expr_rw_calls(b, fs, fl, caps, na, src); d_expr_rw_calls(ix, fs, fl, caps, na, src); d_expr_rw_calls(v, fs, fl, caps, na, src) }
-          Stmt::FieldAssign(bns, bnl, ffs, ffl, fv, nx) => { d_expr_rw_calls(fv, fs, fl, caps, na, src) }
-          Stmt::FieldPathAssign(pl, fpv, nx) => { d_expr_rw_calls(fpv, fs, fl, caps, na, src) }
-          Stmt::IndexFieldAssign(b, ix, ffs, ffl, v, nx) => { d_expr_rw_calls(v, fs, fl, caps, na, src) }
-          Stmt::Match(sc, ah, nx) => { d_expr_rw_calls(sc, fs, fl, caps, na, src) }
-          Stmt::Break | Stmt::Continue | Stmt::CompIf | Stmt::CompFor | Stmt::CompMatch
-            | Stmt::CompForRange => {}
-        }
-        st = stmt_next(stq)
-      }
-      None => { break }
-    }
-  }
-}
 ## ---- FN-6 §6.2 — capturing closure through a LOOP / NON-FORWARDING higher-order fn (HOF) ----
 ## When a capturing closure `f` escapes as a VALUE argument to a call `H(a, f, b)` where `H` is a
 ## user fn (e.g. `twice(g, x){ g(x) + g(x) }`, `map`, `filter`), the forwarding-inline can't help (H
@@ -1245,163 +1097,6 @@ d_stmts_rw_calls := fn(head : Option(ptr(mut Stmt)), fs : usize, fl : usize, cap
 ## in-place mutation of `H` safe (a second call would see the widened arity); anything outside this
 ## shape returns false → the caller keeps the fail-loud reject (never a silent miscompile). A generic
 ## HOF (`map(T, U, …)`) and multi-call-site specialization (a per-closure CLONE of `H`) are follow-ups.
-## 1 if expr `e` is exactly `Var([fs,fl))`, else 0 — a SINGLE-match helper (kept standalone so the
-## call-argument test below never binds a struct-returning-call local inside a match-arm while, a shape
-## the frozen seed mis-sema's / crashes on; mirrors `d_array_lit`'s single-match style).
-d_is_var_named := fn(e : ptr(Expr), fs : usize, fl : usize, src : ptr(u8)) -> usize {
-  mut r : usize = 0
-  match deref(e) {
-    Expr::Var(vs, vn) => { if str_at((src + vs), vn) == str_at((src + fs), fl) { r = 1 } }
-    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
-      | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
-      | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
-      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
-  }
-  r
-}
-## Scan expr `e` for value-uses of the closure name `[fs,fl)`. SCALAR out-params (no struct ptr): `nt`
-## counts TOTAL `Expr::Var(f)` uses; `nf` counts uses that are a DIRECT ARGUMENT of a `Call`, recording
-## that call's callee span (`hs`/`hl`) + the f-arg position (`ap`). Mirrors `d_expr_uses_var`'s form
-## coverage so `nt` stays consistent with the escape detector.
-d_scan_hof_expr := fn(e : ptr(Expr), fs : usize, fl : usize, na : ptr(mut rt::Arena), src : ptr(u8), nt : ptr(mut usize), nf : ptr(mut usize), hs : ptr(mut usize), hl : ptr(mut usize), ap : ptr(mut usize)) {
-  match deref(e) {
-    Expr::Var(vs, vn) => { if str_at((src + vs), vn) == str_at((src + fs), fl) { n0 := deref(nt); deref(nt) = n0 + 1 } }
-    Expr::Bin(op, l, r) => { d_scan_hof_expr(l, fs, fl, na, src, nt, nf, hs, hl, ap); d_scan_hof_expr(r, fs, fl, na, src, nt, nf, hs, hl, ap) }
-    Expr::Unchecked(inner) => { d_scan_hof_expr(inner, fs, fl, na, src, nt, nf, hs, hl, ap) }
-    Expr::AddrOf(inner) => { d_scan_hof_expr(inner, fs, fl, na, src, nt, nf, hs, hl, ap) }
-    Expr::Deref(inner) => { d_scan_hof_expr(inner, fs, fl, na, src, nt, nf, hs, hl, ap) }
-    Expr::Try(inner) => { d_scan_hof_expr(inner, fs, fl, na, src, nt, nf, hs, hl, ap) }
-    Expr::Field(b, ffs, ffl) => { d_scan_hof_expr(b, fs, fl, na, src, nt, nf, hs, hl, ap) }
-    Expr::Index(b, ix) => { d_scan_hof_expr(b, fs, fl, na, src, nt, nf, hs, hl, ap); d_scan_hof_expr(ix, fs, fl, na, src, nt, nf, hs, hl, ap) }
-    Expr::Slice(b, lo, hi) => { d_scan_hof_expr(b, fs, fl, na, src, nt, nf, hs, hl, ap); d_scan_hof_expr(lo, fs, fl, na, src, nt, nf, hs, hl, ap); d_scan_hof_expr(hi, fs, fl, na, src, nt, nf, hs, hl, ap) }
-    Expr::If(c, th, el) => { d_scan_hof_expr(c, fs, fl, na, src, nt, nf, hs, hl, ap); d_scan_hof_expr(th, fs, fl, na, src, nt, nf, hs, hl, ap); d_scan_hof_expr(el, fs, fl, na, src, nt, nf, hs, hl, ap) }
-    Expr::Call(cs, cl, nargs, ah) => {
-      mut g : Option(ptr(mut Arg)) = ah
-      mut idx := 0
-      loop {
-        match g {
-          Some(gq) => {
-            ga := deref(arg_p(gq))
-            if d_is_var_named(ga.e, fs, fl, src) == 1 { deref(hs) = cs; deref(hl) = cl; deref(ap) = idx; f0 := deref(nf); deref(nf) = f0 + 1 }
-            d_scan_hof_expr(ga.e, fs, fl, na, src, nt, nf, hs, hl, ap)
-            g = ga.next
-            idx = idx + 1
-          }
-          None => { break }
-        }
-      }
-    }
-    Expr::Num | Expr::BoolLit | Expr::Match | Expr::StructLit | Expr::EnumLit | Expr::StrLit
-      | Expr::ArrayLit | Expr::FloatLit | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Bitcast
-      | Expr::Loop => {}
-  }
-}
-d_scan_hof_stmts := fn(head : Option(ptr(mut Stmt)), fs : usize, fl : usize, na : ptr(mut rt::Arena), src : ptr(u8), nt : ptr(mut usize), nf : ptr(mut usize), hs : ptr(mut usize), hl : ptr(mut usize), ap : ptr(mut usize)) {
-  mut st : Option(ptr(mut Stmt)) = head
-  loop {
-    match st {
-      Some(stq) => {
-        x := deref(stmt_p(Stmt, stq))
-        match x {
-          Stmt::Assign(ns, nl, v, nx) => { d_scan_hof_expr(v, fs, fl, na, src, nt, nf, hs, hl, ap) }
-          Stmt::Return(rv, nx) => { if unchecked bitcast(usize, rv) != 0 { d_scan_hof_expr(rv, fs, fl, na, src, nt, nf, hs, hl, ap) } }
-          Stmt::ExprStmt(e, nx) => { d_scan_hof_expr(e, fs, fl, na, src, nt, nf, hs, hl, ap) }
-          Stmt::If(c, th, el, nx) => { d_scan_hof_expr(c, fs, fl, na, src, nt, nf, hs, hl, ap); d_scan_hof_stmts(th, fs, fl, na, src, nt, nf, hs, hl, ap); d_scan_hof_stmts(el, fs, fl, na, src, nt, nf, hs, hl, ap) }
-          Stmt::While(c, b, nx) => { d_scan_hof_expr(c, fs, fl, na, src, nt, nf, hs, hl, ap); d_scan_hof_stmts(b, fs, fl, na, src, nt, nf, hs, hl, ap) }
-          Stmt::For(fns, fnl, lo, hi, b, nx) => { if unchecked bitcast(usize, lo) != 0 { d_scan_hof_expr(lo, fs, fl, na, src, nt, nf, hs, hl, ap) }; if unchecked bitcast(usize, hi) != 0 { d_scan_hof_expr(hi, fs, fl, na, src, nt, nf, hs, hl, ap) }; d_scan_hof_stmts(b, fs, fl, na, src, nt, nf, hs, hl, ap) }
-          Stmt::Loop(b, nx) => { d_scan_hof_stmts(b, fs, fl, na, src, nt, nf, hs, hl, ap) }
-          Stmt::Unchecked(b, nx) => { d_scan_hof_stmts(b, fs, fl, na, src, nt, nf, hs, hl, ap) }
-          Stmt::AllocWith(ae, b, nx) => { d_scan_hof_stmts(b, fs, fl, na, src, nt, nf, hs, hl, ap) }
-          Stmt::DerefAssign(p, v, nx) => { d_scan_hof_expr(p, fs, fl, na, src, nt, nf, hs, hl, ap); d_scan_hof_expr(v, fs, fl, na, src, nt, nf, hs, hl, ap) }
-          Stmt::IndexAssign(b, ix, v, nx) => { d_scan_hof_expr(b, fs, fl, na, src, nt, nf, hs, hl, ap); d_scan_hof_expr(ix, fs, fl, na, src, nt, nf, hs, hl, ap); d_scan_hof_expr(v, fs, fl, na, src, nt, nf, hs, hl, ap) }
-          Stmt::FieldAssign(bns, bnl, ffs, ffl, fv, nx) => { d_scan_hof_expr(fv, fs, fl, na, src, nt, nf, hs, hl, ap) }
-          Stmt::FieldPathAssign(pl, fpv, nx) => { d_scan_hof_expr(fpv, fs, fl, na, src, nt, nf, hs, hl, ap) }
-          Stmt::IndexFieldAssign(b, ix, ffs, ffl, v, nx) => { d_scan_hof_expr(v, fs, fl, na, src, nt, nf, hs, hl, ap) }
-          Stmt::Match(sc, ah, nx) => { d_scan_hof_expr(sc, fs, fl, na, src, nt, nf, hs, hl, ap) }
-          Stmt::Break | Stmt::Continue | Stmt::CompIf | Stmt::CompFor | Stmt::CompMatch
-            | Stmt::CompForRange => {}
-        }
-        st = stmt_next(stq)
-      }
-      None => { break }
-    }
-  }
-}
-## Count `Call` occurrences whose callee is `[cs,cl)` in expr `e` (guards the single-call-site rewrite).
-d_count_calls_expr := fn(e : ptr(Expr), cs : usize, cl : usize, na : ptr(mut rt::Arena), src : ptr(u8), cnt : ptr(mut usize)) {
-  match deref(e) {
-    Expr::Bin(op, l, r) => { d_count_calls_expr(l, cs, cl, na, src, cnt); d_count_calls_expr(r, cs, cl, na, src, cnt) }
-    Expr::Unchecked(inner) => { d_count_calls_expr(inner, cs, cl, na, src, cnt) }
-    Expr::AddrOf(inner) => { d_count_calls_expr(inner, cs, cl, na, src, cnt) }
-    Expr::Deref(inner) => { d_count_calls_expr(inner, cs, cl, na, src, cnt) }
-    Expr::Try(inner) => { d_count_calls_expr(inner, cs, cl, na, src, cnt) }
-    Expr::Field(b, ffs, ffl) => { d_count_calls_expr(b, cs, cl, na, src, cnt) }
-    Expr::Index(b, ix) => { d_count_calls_expr(b, cs, cl, na, src, cnt); d_count_calls_expr(ix, cs, cl, na, src, cnt) }
-    Expr::Slice(b, lo, hi) => { d_count_calls_expr(b, cs, cl, na, src, cnt); d_count_calls_expr(lo, cs, cl, na, src, cnt); d_count_calls_expr(hi, cs, cl, na, src, cnt) }
-    Expr::If(c, th, el) => { d_count_calls_expr(c, cs, cl, na, src, cnt); d_count_calls_expr(th, cs, cl, na, src, cnt); d_count_calls_expr(el, cs, cl, na, src, cnt) }
-    Expr::Call(ecs, ecl, nargs, ah) => {
-      mut g : Option(ptr(mut Arg)) = ah
-      if str_at((src + ecs), ecl) == str_at((src + cs), cl) { c0 := deref(cnt); deref(cnt) = c0 + 1 }
-      loop {
-        match g {
-          Some(gq) => {
-            ga := deref(arg_p(gq))
-            d_count_calls_expr(ga.e, cs, cl, na, src, cnt)
-            g = ga.next
-          }
-          None => { break }
-        }
-      }
-    }
-    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Match | Expr::StructLit | Expr::EnumLit
-      | Expr::StrLit | Expr::ArrayLit | Expr::FloatLit | Expr::CompField | Expr::Lambda | Expr::FnRef
-      | Expr::Bitcast | Expr::Loop => {}
-  }
-}
-d_count_calls_stmts := fn(head : Option(ptr(mut Stmt)), cs : usize, cl : usize, na : ptr(mut rt::Arena), src : ptr(u8), cnt : ptr(mut usize)) {
-  mut st : Option(ptr(mut Stmt)) = head
-  loop {
-    match st {
-      Some(stq) => {
-        x := deref(stmt_p(Stmt, stq))
-        match x {
-          Stmt::Assign(ns, nl, v, nx) => { d_count_calls_expr(v, cs, cl, na, src, cnt) }
-          Stmt::Return(rv, nx) => { if unchecked bitcast(usize, rv) != 0 { d_count_calls_expr(rv, cs, cl, na, src, cnt) } }
-          Stmt::ExprStmt(e, nx) => { d_count_calls_expr(e, cs, cl, na, src, cnt) }
-          Stmt::If(c, th, el, nx) => { d_count_calls_expr(c, cs, cl, na, src, cnt); d_count_calls_stmts(th, cs, cl, na, src, cnt); d_count_calls_stmts(el, cs, cl, na, src, cnt) }
-          Stmt::While(c, b, nx) => { d_count_calls_expr(c, cs, cl, na, src, cnt); d_count_calls_stmts(b, cs, cl, na, src, cnt) }
-          Stmt::For(fns, fnl, lo, hi, b, nx) => { if unchecked bitcast(usize, lo) != 0 { d_count_calls_expr(lo, cs, cl, na, src, cnt) }; if unchecked bitcast(usize, hi) != 0 { d_count_calls_expr(hi, cs, cl, na, src, cnt) }; d_count_calls_stmts(b, cs, cl, na, src, cnt) }
-          Stmt::Loop(b, nx) => { d_count_calls_stmts(b, cs, cl, na, src, cnt) }
-          Stmt::Unchecked(b, nx) => { d_count_calls_stmts(b, cs, cl, na, src, cnt) }
-          Stmt::AllocWith(ae, b, nx) => { d_count_calls_stmts(b, cs, cl, na, src, cnt) }
-          Stmt::DerefAssign(p, v, nx) => { d_count_calls_expr(p, cs, cl, na, src, cnt); d_count_calls_expr(v, cs, cl, na, src, cnt) }
-          Stmt::IndexAssign(b, ix, v, nx) => { d_count_calls_expr(b, cs, cl, na, src, cnt); d_count_calls_expr(ix, cs, cl, na, src, cnt); d_count_calls_expr(v, cs, cl, na, src, cnt) }
-          Stmt::FieldAssign(bns, bnl, ffs, ffl, fv, nx) => { d_count_calls_expr(fv, cs, cl, na, src, cnt) }
-          Stmt::FieldPathAssign(pl, fpv, nx) => { d_count_calls_expr(fpv, cs, cl, na, src, cnt) }
-          Stmt::IndexFieldAssign(b, ix, ffs, ffl, v, nx) => { d_count_calls_expr(v, cs, cl, na, src, cnt) }
-          Stmt::Match(sc, ah, nx) => { d_count_calls_expr(sc, cs, cl, na, src, cnt) }
-          Stmt::Break | Stmt::Continue | Stmt::CompIf | Stmt::CompFor | Stmt::CompMatch
-            | Stmt::CompForRange => {}
-        }
-        st = stmt_next(stq)
-      }
-      None => { break }
-    }
-  }
-}
-d_count_prog_calls := fn(cs : usize, cl : usize, decls : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8)) -> usize {
-  mut cnt : usize = 0
-  mut i : usize = 0
-  while i < rt::vec_len(decls) {
-    d := deref(decl_at(Decl, rt::vec_get(decls, i)))
-    if d.is_fn {
-      d_count_calls_stmts(d.body_stmts, cs, cl, na, src, ptr(cnt))
-      if unchecked bitcast(usize, d.value) != 0 { d_count_calls_expr(d.value, cs, cl, na, src, ptr(cnt)) }
-    }
-    i = i + 1
-  }
-  cnt
-}
 ## Byte offset (0-based) of the LAST `::` separator within span `[cs, cs+cl)`, else -1 (unqualified).
 ## Mirrors lower::colon_pos — splits `a::b::c` into module head `a::b` + tail fn `c`.
 pub d_colon_pos := fn(src : ptr(u8), cs : usize, cl : usize) -> i64 {
@@ -1508,110 +1203,6 @@ d_find_fn_decl := fn(cs : usize, cl : usize, decls : rt::Vec, src : ptr(u8)) -> 
   }
   r
 }
-## CALL-SITE RENAME+APPEND — the SURGICAL counterpart of `d_expr_rw_calls` for the MULTI-call-site
-## clone form: rewrite ONLY the ONE call `H(…, f, …)` whose callee is `[hs,hl)` AND that carries the
-## closure `f` (`Var([fs,fl))`) as an argument → `<clone>(…, f, …, <caps>)` — renaming the callee to
-## the clone's synthesized name span `[ns,nl)` and appending the captures. Other calls to `H` (a
-## non-capturing site sharing the SAME generic `H`) are left UNTOUCHED. `nf == 1` (below) guarantees
-## exactly one such call, so no ambiguity.
-d_expr_rw_hof_site := fn(e : ptr(Expr), hs : usize, hl : usize, fs : usize, fl : usize, ns : usize, nl : usize, caps : ptr(rt::Vec), na : ptr(mut rt::Arena), src : ptr(u8)) {
-  match deref(e) {
-    Expr::Bin(op, l, r) => { d_expr_rw_hof_site(l, hs, hl, fs, fl, ns, nl, caps, na, src); d_expr_rw_hof_site(r, hs, hl, fs, fl, ns, nl, caps, na, src) }
-    Expr::Unchecked(inner) => { d_expr_rw_hof_site(inner, hs, hl, fs, fl, ns, nl, caps, na, src) }
-    Expr::AddrOf(inner) => { d_expr_rw_hof_site(inner, hs, hl, fs, fl, ns, nl, caps, na, src) }
-    Expr::Deref(inner) => { d_expr_rw_hof_site(inner, hs, hl, fs, fl, ns, nl, caps, na, src) }
-    Expr::Try(inner) => { d_expr_rw_hof_site(inner, hs, hl, fs, fl, ns, nl, caps, na, src) }
-    Expr::Field(b, ffs, ffl) => { d_expr_rw_hof_site(b, hs, hl, fs, fl, ns, nl, caps, na, src) }
-    Expr::Index(b, ix) => { d_expr_rw_hof_site(b, hs, hl, fs, fl, ns, nl, caps, na, src); d_expr_rw_hof_site(ix, hs, hl, fs, fl, ns, nl, caps, na, src) }
-    Expr::If(c, th, el) => { d_expr_rw_hof_site(c, hs, hl, fs, fl, ns, nl, caps, na, src); d_expr_rw_hof_site(th, hs, hl, fs, fl, ns, nl, caps, na, src); d_expr_rw_hof_site(el, hs, hl, fs, fl, ns, nl, caps, na, src) }
-    Expr::Call(cs, cl, nargs, ah) => {
-      mut g : Option(ptr(mut Arg)) = ah
-      loop {
-        match g {
-          Some(gq) => {
-            ga := deref(arg_p(gq))
-            d_expr_rw_hof_site(ga.e, hs, hl, fs, fl, ns, nl, caps, na, src)
-            g = ga.next
-          }
-          None => { break }
-        }
-      }
-      if str_at((src + cs), cl) == str_at((src + hs), hl) {
-        mut hasf := false
-        mut g2 : Option(ptr(mut Arg)) = ah
-        loop { match g2 { Some(g2q) => { ga := deref(arg_p(g2q)); if d_is_var_named(ga.e, fs, fl, src) == 1 { hasf = true }; g2 = deref(arg_p(g2q)).next }; None => { break } } }
-        if hasf {
-          ncaps := rt::vec_len(deref(caps))
-          mut chain_head : Option(ptr(mut Arg)) = Option.None
-          mut chain_tail : Option(ptr(mut Arg)) = Option.None
-          mut k : usize = 0
-          while k < ncaps {
-            pk := rt::vec_get(deref(caps), k)
-            vptr := parser::newnode(na, Expr.Var(pk / 1024, pk % 1024))
-            argh := parser::gnode(na, Arg(e = vptr, next = Option.None))
-            match chain_tail { Some(ct0) => { parser::set_arg_next(na, ct0, Option.Some(argh)) }; None => { chain_head = Option.Some(argh) } }
-            chain_tail = Option.Some(argh)
-            k = k + 1
-          }
-          match ah {
-            None => {
-              nc := Expr.Call(ns, nl, nargs + ncaps, chain_head)
-              deref(unchecked bitcast(ptr(mut Expr), e)) = nc
-            }
-            Some(ahq) => {
-              d_args_append(na, ahq, chain_head)
-              nc := Expr.Call(ns, nl, nargs + ncaps, ah)
-              deref(unchecked bitcast(ptr(mut Expr), e)) = nc
-            }
-          }
-        }
-      }
-    }
-    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Match | Expr::StructLit | Expr::EnumLit
-      | Expr::StrLit | Expr::ArrayLit | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Lambda
-      | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
-  }
-}
-## Append the arg chain `chain` after the last node of the non-empty arg list that starts at `ah`.
-d_args_append := fn(na : ptr(mut rt::Arena), ah : ptr(mut Arg), chain : Option(ptr(mut Arg))) {
-  mut cur := ah
-  loop {
-    cn := deref(arg_p(cur))
-    match cn.next { Some(nq) => { cur = nq }; None => { break } }
-  }
-  parser::set_arg_next(na, cur, chain)
-}
-d_stmts_rw_hof_site := fn(head : Option(ptr(mut Stmt)), hs : usize, hl : usize, fs : usize, fl : usize, ns : usize, nl : usize, caps : ptr(rt::Vec), na : ptr(mut rt::Arena), src : ptr(u8)) {
-  mut st : Option(ptr(mut Stmt)) = head
-  loop {
-    match st {
-      Some(stq) => {
-        x := deref(stmt_p(Stmt, stq))
-        match x {
-          Stmt::Assign(vns, vnl, v, nx) => { d_expr_rw_hof_site(v, hs, hl, fs, fl, ns, nl, caps, na, src) }
-          Stmt::Return(rv, nx) => { if unchecked bitcast(usize, rv) != 0 { d_expr_rw_hof_site(rv, hs, hl, fs, fl, ns, nl, caps, na, src) } }
-          Stmt::ExprStmt(e, nx) => { d_expr_rw_hof_site(e, hs, hl, fs, fl, ns, nl, caps, na, src) }
-          Stmt::If(c, th, el, nx) => { d_expr_rw_hof_site(c, hs, hl, fs, fl, ns, nl, caps, na, src); d_stmts_rw_hof_site(th, hs, hl, fs, fl, ns, nl, caps, na, src); d_stmts_rw_hof_site(el, hs, hl, fs, fl, ns, nl, caps, na, src) }
-          Stmt::While(c, b, nx) => { d_expr_rw_hof_site(c, hs, hl, fs, fl, ns, nl, caps, na, src); d_stmts_rw_hof_site(b, hs, hl, fs, fl, ns, nl, caps, na, src) }
-          Stmt::For(fns, fnl, lo, hi, b, nx) => { if unchecked bitcast(usize, lo) != 0 { d_expr_rw_hof_site(lo, hs, hl, fs, fl, ns, nl, caps, na, src) }; if unchecked bitcast(usize, hi) != 0 { d_expr_rw_hof_site(hi, hs, hl, fs, fl, ns, nl, caps, na, src) }; d_stmts_rw_hof_site(b, hs, hl, fs, fl, ns, nl, caps, na, src) }
-          Stmt::Loop(b, nx) => { d_stmts_rw_hof_site(b, hs, hl, fs, fl, ns, nl, caps, na, src) }
-          Stmt::Unchecked(b, nx) => { d_stmts_rw_hof_site(b, hs, hl, fs, fl, ns, nl, caps, na, src) }
-          Stmt::AllocWith(ae, b, nx) => { d_stmts_rw_hof_site(b, hs, hl, fs, fl, ns, nl, caps, na, src) }
-          Stmt::DerefAssign(p, v, nx) => { d_expr_rw_hof_site(p, hs, hl, fs, fl, ns, nl, caps, na, src); d_expr_rw_hof_site(v, hs, hl, fs, fl, ns, nl, caps, na, src) }
-          Stmt::IndexAssign(b, ix, v, nx) => { d_expr_rw_hof_site(b, hs, hl, fs, fl, ns, nl, caps, na, src); d_expr_rw_hof_site(ix, hs, hl, fs, fl, ns, nl, caps, na, src); d_expr_rw_hof_site(v, hs, hl, fs, fl, ns, nl, caps, na, src) }
-          Stmt::FieldAssign(bns, bnl, ffs, ffl, fv, nx) => { d_expr_rw_hof_site(fv, hs, hl, fs, fl, ns, nl, caps, na, src) }
-          Stmt::FieldPathAssign(pl, fpv, nx) => { d_expr_rw_hof_site(fpv, hs, hl, fs, fl, ns, nl, caps, na, src) }
-          Stmt::IndexFieldAssign(b, ix, ffs, ffl, v, nx) => { d_expr_rw_hof_site(v, hs, hl, fs, fl, ns, nl, caps, na, src) }
-          Stmt::Match(sc, ah, nx) => { d_expr_rw_hof_site(sc, hs, hl, fs, fl, ns, nl, caps, na, src) }
-          Stmt::Break | Stmt::Continue | Stmt::CompIf | Stmt::CompFor | Stmt::CompMatch
-            | Stmt::CompForRange => {}
-        }
-        st = stmt_next(stq)
-      }
-      None => { break }
-    }
-  }
-}
 ## Attempt §6.2 HOF specialization for a capturing closure `[fs,fl)` (fnpos = its `fn` src offset =
 ## lifted-fn label id; captures in `caps`) that escapes as an argument to a call recorded by the scan
 ## (`nf` HOF-arg uses, `nt` total value-uses, callee span `hs`/`hl`, arg position `ap`). `body` = the
@@ -1628,7 +1219,7 @@ d_stmts_rw_hof_site := fn(head : Option(ptr(mut Stmt)), hs : usize, hl : usize, 
 ## GENERIC clone keeps `is_generic` + its leading `T : type` params, so the lowerer still MONOMORPHIZES
 ## it over the concrete type-args (the appended captures are ordinary trailing VALUE params after the
 ## value params; the type-args stay positional at the widened call site, arities aligned).
-d_hof_specialize := fn(nf : usize, nt : usize, hs : usize, hl : usize, ap : usize, fs : usize, fl : usize, fnpos : usize, body : Option(ptr(mut Stmt)), fn_val : ptr(Expr), caps : ptr(rt::Vec), in out decls : rt::Vec, na : ptr(mut rt::Arena), eph : Option(ptr(mut Param)), src : ptr(u8)) -> bool {
+d_hof_specialize := fn(nf : usize, nt : usize, hs : usize, hl : usize, ap : usize, fs : usize, fl : usize, fnpos : usize, body : Option(ptr(mut Stmt)), fn_val : ptr(Expr), caps : ptr(rt::Vec), names : ptr(rt::Vec), in out decls : rt::Vec, na : ptr(mut rt::Arena), eph : Option(ptr(mut Param)), src : ptr(u8)) -> bool {
   mut ok := true
   if nf != 1 { ok = false }        ## exactly one HOF call carries f
   if nt != 1 { ok = false }        ## f is used ONLY as that one argument
@@ -1663,10 +1254,9 @@ d_hof_specialize := fn(nf : usize, nt : usize, hs : usize, hl : usize, ap : usiz
       parser::renum_str_stmts(na, cbody, slbase)
       if unchecked bitcast(usize, cval) != 0 { parser::renum_str_expr(na, cval, slbase) }
       ## 1) append f's captures as trailing params of the CLONE; `g` keeps its slot.
-      newph := d_append_cap_params(cph, caps, decls, na, body, eph, src)
+      newph := d_append_cap_params(cph, caps, names, decls, na, body, eph, src)
       ## 2) thread the caps into every `g(cargs)` call inside the CLONE body/value → `g(cargs, <caps>)`.
-      d_stmts_rw_calls(cbody, gs, gl, caps, na, src)
-      if unchecked bitcast(usize, cval) != 0 { d_expr_rw_calls(cval, gs, gl, caps, na, src) }
+      capt::pass_at_calls(cbody, cval, gs, gl, names, na, src)
       ## 3) a unique clone name shared by the new decl AND the rewritten call site.
       mut clen := 0
       cns := parser::synth_hof_name(na, unchecked bitcast(usize, src), fnpos, ptr(clen))
@@ -1675,8 +1265,7 @@ d_hof_specialize := fn(nf : usize, nt : usize, hs : usize, hl : usize, ap : usiz
       deref(unchecked bitcast(ptr(mut Decl), s)) = nd
       rt::vec_push(decls, s)
       ## 4) rewrite ONLY the capturing call site `H(…, f, …)` → `__hoflam<fnpos>(…, f, …, <caps>)`.
-      d_stmts_rw_hof_site(body, hs, hl, fs, fl, cns, clen, caps, na, src)
-      if unchecked bitcast(usize, fn_val) != 0 { d_expr_rw_hof_site(fn_val, hs, hl, fs, fl, cns, clen, caps, na, src) }
+      capt::pass_at_hof(body, fn_val, hs, hl, fs, fl, cns, clen, names, na, src)
     }
   }
   ok
@@ -1693,7 +1282,7 @@ d_set_param_next := fn(na : ptr(mut rt::Arena), h : ptr(mut Param), nx : Option(
 ## Append the captured vars as trailing PARAMS (untyped word) to the lambda's param chain. Each cap
 ## Param is CREATED with `next = 0` (a LITERAL — the working form), then linked by `d_set_param_next`
 ## (the next handle threaded as a PARAMETER) — so no ctor ever sets `.next` from a local var.
-d_append_cap_params := fn(ph : Option(ptr(mut Param)), caps : ptr(rt::Vec), decls : rt::Vec, na : ptr(mut rt::Arena), body : Option(ptr(mut Stmt)), eph : Option(ptr(mut Param)), src : ptr(u8)) -> Option(ptr(mut Param)) {
+d_append_cap_params := fn(ph : Option(ptr(mut Param)), caps : ptr(rt::Vec), names : ptr(rt::Vec), decls : rt::Vec, na : ptr(mut rt::Arena), body : Option(ptr(mut Stmt)), eph : Option(ptr(mut Param)), src : ptr(u8)) -> Option(ptr(mut Param)) {
   ncaps := rt::vec_len(deref(caps))
   if ncaps == 0 { return ph }
   mut head := ph
@@ -1720,7 +1309,8 @@ d_append_cap_params := fn(ph : Option(ptr(mut Param)), caps : ptr(rt::Vec), decl
     ## body `:=` binding, so the body scan returns 0/0 → an untyped word → silent miscompile; see
     ## d_param_type_span). A resolved aggregate type gives the capture a TYPED by-ref param.
     if ct.n == 0 { ct = d_param_type_span(eph, pk / 1024, pk % 1024, decls, src) }
-    nph := d_mk_param(na, Param(ns = pk / 1024, nl = pk % 1024, next = Option.None, ts = ct.s, tl = ct.n, pmode = pm8, pps = 0, ppl = 0))
+    nm := capt::name_at(names, k)
+    nph := d_mk_param(na, Param(ns = nm.s, nl = nm.n, next = Option.None, ts = ct.s, tl = ct.n, pmode = pm8, pps = 0, ppl = 0))
     match tail { Some(tq) => { d_set_param_next(na, tq, Option.Some(nph)) }; None => { head = Option.Some(nph) } }
     tail = Option.Some(nph)
     k = k + 1
@@ -1744,69 +1334,7 @@ d_single_return := fn(bh : Option(ptr(mut Stmt)), na : ptr(mut rt::Arena)) -> pt
   }
   r
 }
-## FN-11: is expr `e` an `AddrOf(Var([fs,fl)))` — i.e. `ptr(mut store)` for the store name? (A single
-## match kept standalone — the child `Var` is read by a helper, not a nested deref-match.)
-d_addr_is_var := fn(e : ptr(Expr), fs : usize, fl : usize, src : ptr(u8)) -> usize {
-  mut r : usize = 0
-  match deref(e) {
-    Expr::AddrOf(inner) => { r = d_is_var_named(inner, fs, fl, src) }
-    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
-      | Expr::StructLit | Expr::Field | Expr::EnumLit | Expr::Deref | Expr::StrLit | Expr::ArrayLit
-      | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
-      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
-  }
-  r
-}
-## FN-11: does expr `e` contain a `dyn_over(ptr(mut store))` for the store name `[fs,fl)`? Sets `res`.
-d_uses_dyn_over_expr := fn(e : ptr(Expr), fs : usize, fl : usize, na : ptr(mut rt::Arena), src : ptr(u8), res : ptr(mut usize)) {
-  match deref(e) {
-    Expr::Bin(op, l, r) => { d_uses_dyn_over_expr(l, fs, fl, na, src, res); d_uses_dyn_over_expr(r, fs, fl, na, src, res) }
-    Expr::Unchecked(inner) => { d_uses_dyn_over_expr(inner, fs, fl, na, src, res) }
-    Expr::AddrOf(inner) => { d_uses_dyn_over_expr(inner, fs, fl, na, src, res) }
-    Expr::Deref(inner) => { d_uses_dyn_over_expr(inner, fs, fl, na, src, res) }
-    Expr::Try(inner) => { d_uses_dyn_over_expr(inner, fs, fl, na, src, res) }
-    Expr::Field(b, ffs, ffl) => { d_uses_dyn_over_expr(b, fs, fl, na, src, res) }
-    Expr::Index(b, ix) => { d_uses_dyn_over_expr(b, fs, fl, na, src, res); d_uses_dyn_over_expr(ix, fs, fl, na, src, res) }
-    Expr::If(c, th, el) => { d_uses_dyn_over_expr(c, fs, fl, na, src, res); d_uses_dyn_over_expr(th, fs, fl, na, src, res); d_uses_dyn_over_expr(el, fs, fl, na, src, res) }
-    Expr::Call(cs, cl, nargs, ah) => {
-      match ah {
-        Some(ahq) => { if str_at((src + cs), cl) == "dyn_over" and d_addr_is_var(deref(arg_p(ahq)).e, fs, fl, src) == 1 { deref(res) = 1 } }
-        None => {}
-      }
-      mut g : Option(ptr(mut Arg)) = ah
-      loop { match g { Some(gq) => { ga := deref(arg_p(gq)); d_uses_dyn_over_expr(ga.e, fs, fl, na, src, res); g = ga.next }; None => { break } } }
-    }
-    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Match | Expr::StructLit | Expr::EnumLit
-      | Expr::StrLit | Expr::ArrayLit | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Lambda
-      | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
-  }
-}
-d_uses_dyn_over_stmts := fn(head : Option(ptr(mut Stmt)), fs : usize, fl : usize, na : ptr(mut rt::Arena), src : ptr(u8), res : ptr(mut usize)) {
-  mut st : Option(ptr(mut Stmt)) = head
-  loop {
-    match st {
-      Some(stq) => {
-        x := deref(stmt_p(Stmt, stq))
-        match x {
-          Stmt::Assign(ns, nl, v, nx) => { d_uses_dyn_over_expr(v, fs, fl, na, src, res) }
-          Stmt::Return(rv, nx) => { if unchecked bitcast(usize, rv) != 0 { d_uses_dyn_over_expr(rv, fs, fl, na, src, res) } }
-          Stmt::ExprStmt(e, nx) => { d_uses_dyn_over_expr(e, fs, fl, na, src, res) }
-          Stmt::If(c, th, el, nx) => { d_uses_dyn_over_expr(c, fs, fl, na, src, res); d_uses_dyn_over_stmts(th, fs, fl, na, src, res); d_uses_dyn_over_stmts(el, fs, fl, na, src, res) }
-          Stmt::While(c, b, nx) => { d_uses_dyn_over_expr(c, fs, fl, na, src, res); d_uses_dyn_over_stmts(b, fs, fl, na, src, res) }
-          Stmt::Loop(b, nx) => { d_uses_dyn_over_stmts(b, fs, fl, na, src, res) }
-          Stmt::Unchecked(b, nx) => { d_uses_dyn_over_stmts(b, fs, fl, na, src, res) }
-          Stmt::AllocWith(ae, b, nx) => { d_uses_dyn_over_stmts(b, fs, fl, na, src, res) }
-          Stmt::FieldAssign | Stmt::Match | Stmt::For | Stmt::DerefAssign | Stmt::IndexAssign
-            | Stmt::IndexFieldAssign | Stmt::FieldPathAssign | Stmt::Break | Stmt::Continue | Stmt::CompIf
-            | Stmt::CompFor | Stmt::CompMatch | Stmt::CompForRange => {}
-        }
-        st = stmt_next(stq)
-      }
-      None => { break }
-    }
-  }
-}
-d_try_capture := fn(fs : usize, fl : usize, v : ptr(Expr), body : Option(ptr(mut Stmt)), fn_val : ptr(Expr), in out decls : rt::Vec, na : ptr(mut rt::Arena), eph : Option(ptr(mut Param)), src : ptr(u8)) {
+d_try_capture := fn(at : ptr(mut Stmt), fs : usize, fl : usize, v : ptr(Expr), body : Option(ptr(mut Stmt)), fn_val : ptr(Expr), in out decls : rt::Vec, na : ptr(mut rt::Arena), eph : Option(ptr(mut Param)), src : ptr(u8)) {
   match deref(v) {
     Expr::Lambda(fnpos, lph, rts, rtl, bh, lval) => {
       ## Collect the lambda body's inner LOCALS (so they aren't mistaken for captures), then its FREE
@@ -1835,36 +1363,26 @@ d_try_capture := fn(fs : usize, fl : usize, v : ptr(Expr), body : Option(ptr(mut
       }
       if unhandled == false {
         if rt::vec_len(caps) > 0 {
-          mut found := false
-          d_stmts_use_var(body, fs, fl, na, src, ptr(found))
-          d_expr_uses_var(fn_val, fs, fl, na, src, ptr(found))
+          uses := capt::scan(body, fn_val, fs, fl, na, src)
+          ## what the lifted body calls each capture, and what the uses of `f` pass for it
+          own := capt::own_names(ptr(caps), na)
+          passed := capt::copies(at, ptr(caps), uses, fnpos, body, decls, na, eph, src)
           ## FN-11: if the closure's escaping value-use is `dyn_over(ptr(mut store))`, it is a type-erased
           ## `dyn` closure over EXPLICIT storage (not a HOF/escape to reject). Append the captures as
           ## trailing params (so the lifted body resolves them) — the lowerer builds the {code, env} fat
           ## pair + adapter — and SKIP the escape reject. `dyn_over` never appears in src/lib → dormant.
-          mut dynuse := 0
-          d_uses_dyn_over_stmts(body, fs, fl, na, src, ptr(dynuse))
-          if unchecked bitcast(usize, fn_val) != 0 { d_uses_dyn_over_expr(fn_val, fs, fl, na, src, ptr(dynuse)) }
-          if found and dynuse == 0 {
+          if uses.values != 0 and uses.erased == 0 {
             ## The closure escapes as a VALUE. §6.2: if it flows into a specializable HOF call, MONOMORPHIZE
             ## that HOF over this concrete closure (append + thread the captures) instead of rejecting; only
             ## a shape outside the first increment falls through to the fail-loud reject.
-            mut hnt := 0
-            mut hnf := 0
-            mut hhs := 0
-            mut hhl := 0
-            mut hap := 0
-            d_scan_hof_stmts(body, fs, fl, na, src, ptr(hnt), ptr(hnf), ptr(hhs), ptr(hhl), ptr(hap))
-            if unchecked bitcast(usize, fn_val) != 0 { d_scan_hof_expr(fn_val, fs, fl, na, src, ptr(hnt), ptr(hnf), ptr(hhs), ptr(hhl), ptr(hap)) }
-            if d_hof_specialize(hnf, hnt, hhs, hhl, hap, fs, fl, fnpos, body, fn_val, ptr(caps), decls, na, eph, src) == false { panic("selfhost: FN-6 — a capturing lambda used as a VALUE (escaping its defining scope) is unsupported; call it directly") }
+            if d_hof_specialize(uses.args, uses.values, uses.hs, uses.hl, uses.ap, fs, fl, fnpos, body, fn_val, ptr(caps), ptr(passed), decls, na, eph, src) == false { panic("selfhost: FN-6 — a capturing lambda used as a VALUE (escaping its defining scope) is unsupported; call it directly") }
           }
-          newph := d_append_cap_params(lph, ptr(caps), decls, na, body, eph, src)
+          newph := d_append_cap_params(lph, ptr(caps), ptr(own), decls, na, body, eph, src)
           if not param_same(newph, lph) {
             nlam := Expr.Lambda(fnpos, newph, rts, rtl, bh, lval)
             deref(unchecked bitcast(ptr(mut Expr), v)) = nlam
           }
-          d_stmts_rw_calls(body, fs, fl, ptr(caps), na, src)
-          d_expr_rw_calls(fn_val, fs, fl, ptr(caps), na, src)
+          capt::pass_at_calls(body, fn_val, fs, fl, ptr(passed), na, src)
         }
       }
     }
@@ -2363,7 +1881,7 @@ d_capture_pass := fn(body : Option(ptr(mut Stmt)), fn_val : ptr(Expr), in out de
       Some(stq) => {
         x := deref(stmt_p(Stmt, stq))
         match x {
-          Stmt::Assign(fs, fl, v, nx) => { d_try_capture(fs, fl, v, body, fn_val, decls, na, eph, src) }
+          Stmt::Assign(fs, fl, v, nx) => { d_try_capture(stq, fs, fl, v, body, fn_val, decls, na, eph, src) }
           Stmt::While | Stmt::FieldAssign | Stmt::Return | Stmt::If | Stmt::Match | Stmt::For
             | Stmt::DerefAssign | Stmt::IndexAssign | Stmt::IndexFieldAssign | Stmt::FieldPathAssign
             | Stmt::Loop | Stmt::Break | Stmt::Continue | Stmt::ExprStmt | Stmt::CompIf | Stmt::CompFor
