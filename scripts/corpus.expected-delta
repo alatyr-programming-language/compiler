@@ -4,8 +4,8 @@
 # the oracle. Inert once the committed manifest is no longer base_sha256. Regenerate, never hand-edit.
 #   EXIT-CHANGED       1 pair(s)  [ aarch64 1 ]
 format=alatyr-corpus-delta-v1
-base_sha256=afd639e67a2b69e26d01f82af4472ced1d08e4649b9ae7660bb1cc807b9675d0
-result_sha256=53a37349f4431c25a97363e4bba9aa1a536d11fd52b0810264c4c1cca37dbce4
+base_sha256=aed93cacdc700622b054bdec107a5da726b25d15b2a382e747ce1fb0b3cab312
+result_sha256=7a7c9bab5e0e9a5859560fd07fe201fded30b7ca8a0d3ff5c612f28cc1952137
 pairs=1
 columns=class<TAB>backend<TAB>path<TAB>before<TAB>after
 EXIT-CHANGED	aarch64	test/fmt_compfor_typeinfo_arg.al	run/133/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855/eaf0528b31c430624b5c4620c9c17389b9f5e75572ddcd4411c932db63e52e76	run/42/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
