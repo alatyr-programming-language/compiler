@@ -4163,7 +4163,12 @@ d_payload_laid_out := fn(decls : rt::Vec, src : ptr(u8), s : usize, n : usize, t
   match bo {
     Some(b) => {
       d := deref(decl_at(Decl, rt::vec_get(decls, usize(b))))
-      if d.kind == lower_layout::DECL_KIND_STRUCT or d.kind == lower_layout::DECL_KIND_ENUM { return not twin or d_fields_in_words(decls, src, d, true, 0) }
+      if d.kind == lower_layout::DECL_KIND_STRUCT or d.kind == lower_layout::DECL_KIND_ENUM {
+        ## an instance (its arguments follow the span) is laid out as its declaration is written, where a type
+        ## parameter is one word
+        if d.is_generic and not (not twin and d_targs_are_words(src, s, n)) { return d_fields_in_words(decls, src, d, true, 0) }
+        return not twin or d_fields_in_words(decls, src, d, true, 0)
+      }
     }
     None => { return false }
   }
@@ -4177,6 +4182,23 @@ d_payload_laid_out := fn(decls : rt::Vec, src : ptr(u8), s : usize, n : usize, t
     lower_layout::TypeName.Path | lower_layout::TypeName.Free => { false }
   }
 }
+## Whether every type argument written after the type name `[s, s+n)` is a scalar of one word.
+d_targs_are_words := fn(src : ptr(u8), s : usize, n : usize) -> bool {
+  mut k : usize = 0
+  loop {
+    a := lower_layout::typearg_at(src, s, n, k)
+    if a.n == 0 { return k != 0 }
+    if not d_word_scalar(str_at((src + a.s), a.n)) { return false }
+    k += 1
+  }
+  false
+}
+d_names_param := fn(ph : Option(ptr(mut Param)), src : ptr(u8), s : usize, n : usize) -> bool {
+  mut p := ph
+  loop { match p { Some(pq) => { pm := deref(param_p(pq)); if streq(src, pm.ns, pm.nl, s, n) { return true }; p = pm.next }; None => { break } } }
+  false
+}
+d_word_scalar := fn(t : str) -> bool { t == "u64" or t == "i64" or t == "usize" or t == "isize" or t == "f64" }
 ## Whether every field of the struct or enum `d` has words of its own. `narrow`: a scalar narrower than a word
 ## counts when no field beside it is one too.
 d_fields_in_words := fn(decls : rt::Vec, src : ptr(u8), d : Decl, narrow : bool, depth : usize) -> bool {
@@ -4193,8 +4215,9 @@ d_fields_in_words := fn(decls : rt::Vec, src : ptr(u8), d : Decl, narrow : bool,
         if sub {
           if not narrow or before or en and fd.arity > 1 { return false }
         } else if not (en and fd.arity == 0) {
-          word := t == "u64" or t == "i64" or t == "usize" or t == "isize" or t == "f64" or t == "str" or fd.tl > 4 and str_at((src + fd.ts), 4) == "ptr("
+          word := d_word_scalar(t) or t == "str" or fd.tl > 4 and str_at((src + fd.ts), 4) == "ptr("
           if en and fd.arity > 1 and not word { return false }
+          if d_names_param(d.params_head, src, fd.ts, fd.tl) { return false }
           if not word and not d_type_in_words(decls, src, fd.ts, fd.tl, depth) { return false }
         }
         before = sub and not en
@@ -4207,7 +4230,8 @@ d_fields_in_words := fn(decls : rt::Vec, src : ptr(u8), d : Decl, narrow : bool,
 }
 d_type_in_words := fn(decls : rt::Vec, src : ptr(u8), s : usize, n : usize, depth : usize) -> bool {
   mut dv := decls
-  bo : Option(u64) = lower_layout::type_name_decl(ptr(dv), src, s, n)
+  h := lower_layout::base_type_name(src, s, n)
+  bo : Option(u64) = lower_layout::type_name_decl(ptr(dv), src, h.s, h.n)
   match bo {
     Some(b) => {
       d := deref(decl_at(Decl, rt::vec_get(decls, usize(b))))

@@ -9357,6 +9357,28 @@ V := enum { N, A(m::T) }
 f := fn(v : V) -> u64 { match v { V.N => { 60 } ; V.A(x) => { x.a + x.b } } }
 main := fn() -> u64 { f(V.A(m::S(a = 3, b = 4))) }
 EOF
+  held_program issue1172_generic_words 9 x86_64 <<'EOF'
+@@ m.al
+## an instance over one-word arguments, by its path
+pub Q := fn(T : type) -> type { struct { p : ptr(T), a : u64, b : T } }
+pub mq := fn(T : type, p : ptr(T), a : u64, b : T) -> Q(T) { Q(T)(p = p, a = a, b = b) }
+@@ main.al
+V := enum { N, A(m::Q(u64)) }
+f := fn(v : V) -> u64 { match v { V.N => { 60 } ; V.A(x) => { x.a + x.b } } }
+main := fn() -> u64 { f(V.A(m::mq(u64, unchecked bitcast(ptr(u64), usize(8)), 6, 3))) }
+EOF
+  ## over an argument of several words, where the parameter shares the name of a type: refused
+  held_program issue1172_generic_wide refused x86_64 <<'EOF'
+@@ m.al
+pub O := fn(T : type) -> type { enum { N, S(T) } }
+pub R := struct { a : u64, b : u64, c : u64 }
+pub T := struct { z : u64 }
+pub mo := fn(T : type, a : T) -> O(T) { O(T).S(a) }
+@@ main.al
+V := enum { N, A(m::O(m::R)) }
+f := fn(v : V) -> u64 { match v { V.N => { 60 } ; V.A(x) => { match x { S(q) => { q.c } ; N => { 50 } } } } }
+main := fn() -> u64 { f(V.A(m::mo(m::R, m::R(a = 1, b = 2, c = 3)))) }
+EOF
   ## an alias of a view, of an enum: refused, not laid out as one word
   held_program issue1172_alias_view refused x86_64 <<'EOF'
 @@ m.al
