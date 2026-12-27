@@ -60,18 +60,34 @@ pub hides_live_local := fn(decls : ptr(rt::Vec), src : ptr(u8), body : Option(pt
 }
 ## The inner declaration `d` and one read `p` of the name it hides, `n` bytes long, in a function.
 HideWalk := struct { src : ptr(u8), body : Option(ptr(mut Stmt)), tail : ptr(Expr), d : usize, p : usize, n : usize }
-## What control does past the inner declaration, over a statement list that holds it: `hit`, it comes to the read
-## with the outer value written over; `out`, it leaves the list at the end with the value still written over;
-## `jump`, it may leave it by a `break` or a `continue` so.
-HideFlow := struct { hit : bool, out : bool, jump : bool }
+## What control does past the inner declaration, over a statement list that holds it, with the outer value written
+## over: it comes to the read, which settles the answer (`Hit`); it leaves the list at its end (`Out`), or by a
+## `break` or a `continue` (`Jump`), or may do either (`OutJump`); or it does none of these (`Stop`).
+HideFlow := enum { Hit, Out, Jump, OutJump, Stop }
+flow_of := fn(hit : bool, out : bool, jump : bool) -> HideFlow {
+  if hit { return HideFlow.Hit }
+  if out and jump { return HideFlow.OutJump }
+  if out { return HideFlow.Out }
+  if jump { return HideFlow.Jump }
+  HideFlow.Stop
+}
+flow_hits := fn(f : HideFlow) -> bool {
+  match f { HideFlow::Hit => { true }; HideFlow::Out | HideFlow::Jump | HideFlow::OutJump | HideFlow::Stop => { false } }
+}
+flow_outs := fn(f : HideFlow) -> bool {
+  match f { HideFlow::Out | HideFlow::OutJump => { true }; HideFlow::Hit | HideFlow::Jump | HideFlow::Stop => { false } }
+}
+flow_jumps := fn(f : HideFlow) -> bool {
+  match f { HideFlow::Jump | HideFlow::OutJump => { true }; HideFlow::Hit | HideFlow::Out | HideFlow::Stop => { false } }
+}
 
 read_after := fn(w : HideWalk, out : UfcsBind) -> bool {
   f := flow_list(w, w.body, out)
-  f.hit or (f.out and expr_holds(w, w.tail, w.p))
+  flow_hits(f) or (flow_outs(f) and expr_holds(w, w.tail, w.p))
 }
 ## Every step is taken on the safe side: what is not read as an end of the path goes on to the next statement.
 flow_list := fn(w : HideWalk, head : Option(ptr(mut Stmt)), out : UfcsBind) -> HideFlow {
-  mut f := HideFlow(hit = false, out = true, jump = false)
+  mut f := HideFlow.Out
   mut past := false
   mut s := head
   loop {
@@ -84,10 +100,10 @@ flow_list := fn(w : HideWalk, head : Option(ptr(mut Stmt)), out : UfcsBind) -> H
             past = true
           }
         } else {
-          if list_holds(w, s, w.p) and not list_holds(w, nx, w.p) { f.hit = true }
+          if list_holds(w, s, w.p) and not list_holds(w, nx, w.p) { f = HideFlow.Hit }
           f = flow_past(w, sq, out, f)
         }
-        if past and (f.hit or not f.out) { return f }
+        if past and (flow_hits(f) or not flow_outs(f)) { return f }
         s = nx
       }
       None => { break }
@@ -99,11 +115,11 @@ flow_list := fn(w : HideWalk, head : Option(ptr(mut Stmt)), out : UfcsBind) -> H
 flow_past := fn(w : HideWalk, sq : ptr(mut Stmt), out : UfcsBind, f : HideFlow) -> HideFlow {
   st : Stmt = deref(stmt_p(Stmt, sq))
   match st {
-    Stmt::Assign(ans, anl, _v, _nx) => { HideFlow(hit = f.hit, out = f.out and not stores_whole(w, ans, anl, out), jump = f.jump) }
-    Stmt::Return => { HideFlow(hit = f.hit, out = false, jump = f.jump) }
-    Stmt::Break | Stmt::Continue => { HideFlow(hit = f.hit, out = false, jump = true) }
+    Stmt::Assign(ans, anl, _v, _nx) => { flow_of(flow_hits(f), flow_outs(f) and not stores_whole(w, ans, anl, out), flow_jumps(f)) }
+    Stmt::Return => { flow_of(flow_hits(f), false, flow_jumps(f)) }
+    Stmt::Break | Stmt::Continue => { flow_of(flow_hits(f), false, true) }
     Stmt::While | Stmt::Loop | Stmt::For | Stmt::If | Stmt::Match | Stmt::Unchecked | Stmt::AllocWith
-      | Stmt::CompIf | Stmt::CompFor | Stmt::CompForRange | Stmt::CompMatch => { HideFlow(hit = f.hit, out = f.out, jump = true) }
+      | Stmt::CompIf | Stmt::CompFor | Stmt::CompForRange | Stmt::CompMatch => { flow_of(flow_hits(f), flow_outs(f), true) }
     Stmt::ExprStmt | Stmt::FieldAssign | Stmt::DerefAssign | Stmt::IndexAssign | Stmt::IndexFieldAssign
       | Stmt::FieldPathAssign => { f }
   }
@@ -112,15 +128,15 @@ flow_past := fn(w : HideWalk, sq : ptr(mut Stmt), out : UfcsBind, f : HideFlow) 
 flow_in := fn(w : HideWalk, sq : ptr(mut Stmt), out : UfcsBind) -> HideFlow {
   st : Stmt = deref(stmt_p(Stmt, sq))
   match st {
-    Stmt::Assign(ans, _al, _v, _nx) => { if ans == w.d { return HideFlow(hit = false, out = true, jump = false) } }
+    Stmt::Assign(ans, _al, _v, _nx) => { if ans == w.d { return HideFlow.Out } }
     Stmt::For(fs, _fl, _lo, _hi, b, _nx) => {
-      if fs == w.d { return HideFlow(hit = false, out = true, jump = false) }
+      if fs == w.d { return HideFlow.Out }
       if list_holds(w, b, w.d) { return flow_loop(w, b, out) }
     }
     Stmt::While(c, b, _nx) => {
       if list_holds(w, b, w.d) {
         mut f := flow_loop(w, b, out)
-        if expr_holds(w, c, w.p) { f.hit = true }
+        if expr_holds(w, c, w.p) { f = HideFlow.Hit }
         return f
       }
     }
@@ -147,13 +163,13 @@ flow_in := fn(w : HideWalk, sq : ptr(mut Stmt), out : UfcsBind) -> HideFlow {
 ## The declaration is in an expression of the statement: a read anywhere in it may follow.
 flow_expr := fn(w : HideWalk, sq : ptr(mut Stmt)) -> HideFlow {
   h := list_holds(w, Option(ptr(mut Stmt)).Some(sq), w.p) and not list_holds(w, stmt_next(sq), w.p)
-  HideFlow(hit = h, out = true, jump = true)
+  flow_of(h, true, true)
 }
 ## The body `b` of a loop: what comes back to its top reads what the body reads before it writes the name again.
 flow_loop := fn(w : HideWalk, b : Option(ptr(mut Stmt)), out : UfcsBind) -> HideFlow {
   f := flow_list(w, b, out)
-  back := f.out or f.jump
-  HideFlow(hit = f.hit or back and read_first(w, b, out), out = true, jump = f.jump)
+  back := flow_outs(f) or flow_jumps(f)
+  flow_of(flow_hits(f) or back and read_first(w, b, out), true, flow_jumps(f))
 }
 read_first := fn(w : HideWalk, b : Option(ptr(mut Stmt)), out : UfcsBind) -> bool {
   mut s := b
@@ -189,7 +205,7 @@ flow_arms := fn(w : HideWalk, sq : ptr(mut Stmt), ah : Option(ptr(mut Arm)), out
         am := deref(arm_p(mq))
         if list_holds(w, am.body_stmts, w.d) {
           mut f := flow_list(w, am.body_stmts, out)
-          if f.out and expr_holds(w, am.body, w.p) { f.hit = true }
+          if flow_outs(f) and expr_holds(w, am.body, w.p) { f = HideFlow.Hit }
           return f
         }
         m = am.next
@@ -251,7 +267,7 @@ place_mixes := fn(at : HideWalk, decls : ptr(rt::Vec), d : Decl, out : UfcsBind,
   }
   o := held_of_bind(k, out, ot)
   i := held_of_inner(k, by, it)
-  if not own_params and is_enum(k, it) and (o == Held.Word or o == Held.Narrow or o == Held.BoolByte or o == Held.FloatWord) { return true }
+  if not own_params and is_enum(k, it) and (is_float(o) or is_one_word(o)) { return true }
   if not own_params and is_item(by) and is_array(k, ot) and is_array(k, it) { return true }
   if is_struct(k, ot) and is_struct(k, it) {
     ow := words_of(k, ot, 0)
@@ -262,8 +278,20 @@ place_mixes := fn(at : HideWalk, decls : ptr(rt::Vec), d : Decl, out : UfcsBind,
     }
   }
   if param and is_item(by) { return false }
-  if o == Held.FloatWord { return is_index(by) or i == Held.Narrow or i == Held.Unread }
-  o == Held.Unread and i == Held.Narrow
+  if is_float(o) { return is_index(by) or is_narrow(i) or is_unread(i) }
+  is_unread(o) and is_narrow(i)
+}
+is_float := fn(h : Held) -> bool {
+  match h { Held::FloatWord => { true }; Held::Narrow | Held::BoolByte | Held::Word | Held::Agg | Held::Unread => { false } }
+}
+is_narrow := fn(h : Held) -> bool {
+  match h { Held::Narrow => { true }; Held::FloatWord | Held::BoolByte | Held::Word | Held::Agg | Held::Unread => { false } }
+}
+is_unread := fn(h : Held) -> bool {
+  match h { Held::Unread => { true }; Held::FloatWord | Held::Narrow | Held::BoolByte | Held::Word | Held::Agg => { false } }
+}
+is_one_word := fn(h : Held) -> bool {
+  match h { Held::Narrow | Held::BoolByte | Held::Word => { true }; Held::FloatWord | Held::Agg | Held::Unread => { false } }
 }
 is_index := fn(by : Inner) -> bool { match by { Inner::Index => { true }; Inner::Local(_v) => { false }; Inner::Item(_c) => { false } } }
 is_item := fn(by : Inner) -> bool { match by { Inner::Item(_c) => { true }; Inner::Index => { false }; Inner::Local(_v) => { false } } }
@@ -282,8 +310,8 @@ same_struct := fn(k : HideTypes, x : CSpan, y : CSpan) -> bool {
 WordCount := struct { n : usize, float : bool, known : bool }
 words_of := fn(k : HideTypes, t : CSpan, depth : usize) -> WordCount {
   h : Held = held_of_type(k, t, depth)
-  if h == Held.FloatWord { return WordCount(n = 1, float = true, known = true) }
-  if h == Held.Word or h == Held.Narrow or h == Held.BoolByte { return WordCount(n = 1, float = false, known = true) }
+  if is_float(h) { return WordCount(n = 1, float = true, known = true) }
+  if is_one_word(h) { return WordCount(n = 1, float = false, known = true) }
   mut r := WordCount(n = 0, float = false, known = false)
   if depth > 8 or not is_struct(k, t) { return r }
   b := base_type_name(k.w.src, t.s, t.n)
@@ -362,7 +390,7 @@ held_of_literal := fn(e : ptr(Expr)) -> Held {
     Expr::Bin(op, l, r) => {
       if lower_layout::ex_is_cmp_op(op) { return Held.BoolByte }
       x := held_of_literal(l)
-      if x == Held.FloatWord { return x }
+      if is_float(x) { return x }
       held_of_literal(r)
     }
     Expr::Unchecked(x) => { held_of_literal(x) }
