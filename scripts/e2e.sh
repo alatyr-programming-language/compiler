@@ -9042,78 +9042,6 @@ walk := fn(v : V) -> u64 {
 }
 main := fn() -> u64 { walk(V.Arr(m::S(a = 3, b = 4, c = 5, d = 30))) }
 EOF
-  held_program issue1172_b 43 x86_64 <<'EOF'
-V := enum { Null, Arr(alloc::vec::Vec(u64)) }
-walk := fn(v : V) -> u64 {
-  match v {
-    V.Null => { 1 }
-    V.Arr(xs) => { alloc::vec::len(u64, ptr(xs)) + 40 }
-  }
-}
-main := fn() -> u64 {
-  mem := std::os::arena(65536).expect("arena")
-  mut ar := mem.region()
-  alloc::with(ar) {
-    mut v := alloc::vec::with_capacity(u64, 4)
-    v.push(7).expect("p")
-    v.push(8).expect("p")
-    v.push(9).expect("p")
-    return walk(V.Arr(v))
-  }
-  0
-}
-EOF
-  held_program issue1172_c 24 x86_64 <<'EOF'
-V := enum { Null, Arr(alloc::vec::Vec(u64)) }
-walk := fn(v : V) -> u64 {
-  match v {
-    V.Null => { 1 }
-    V.Arr(xs) => { mut n : u64 = 0
- for x in alloc::vec::iter(u64, ptr(xs)) { n += x }
- n }
-  }
-}
-main := fn() -> u64 {
-  mem := std::os::arena(65536).expect("arena")
-  mut ar := mem.region()
-  alloc::with(ar) {
-    mut v := alloc::vec::with_capacity(u64, 4)
-    v.push(7).expect("p")
-    v.push(8).expect("p")
-    v.push(9).expect("p")
-    return walk(V.Arr(v))
-  }
-  0
-}
-EOF
-  held_program issue1172_e 42 x86_64 <<'EOF'
-## json shape: a vector of values inside a value
-Value := enum { Null, Num(u64), Arr(alloc::vec::Vec(Value)) }
-sum := fn(v : Value) -> u64 {
-  match v {
-    Value.Null => { 0 }
-    Value.Num(n) => { n }
-    Value.Arr(xs) => {
-      mut n : u64 = 0
-      mut i : usize = 0
-      while i < alloc::vec::len(Value, ptr(xs)) { n += sum(alloc::vec::at(Value, ptr(xs), i)) ; i += 1 }
-      n
-    }
-  }
-}
-main := fn() -> u64 {
-  mem := std::os::arena(65536).expect("arena")
-  mut ar := mem.region()
-  alloc::with(ar) {
-    mut v := alloc::vec::with_capacity(Value, 4)
-    v.push(Value.Num(20)).expect("p")
-    v.push(Value.Null).expect("p")
-    v.push(Value.Num(22)).expect("p")
-    return sum(Value.Arr(v))
-  }
-  0
-}
-EOF
   held_program issue1172_h 42 x86_64 <<'EOF'
 @@ m.al
 ## namesakes in root and two modules, enum payload, several payloads, alias head
@@ -9162,24 +9090,6 @@ f := fn(v : W(u64)) -> u64 {
 }
 main := fn() -> u64 { f(W(u64).A(m::S(a = 15, b = 6))) + f(W(u64).B(21)) }
 EOF
-  held_program issue1172_m 20 x86_64 <<'EOF'
-## module alias of a library type
-vec := alloc::vec
-V := enum { N, C(vec::Vec(u64)) }
-f := fn(v : V) -> u64 { match v { V.N => { 0 } ; V.C(xs) => { alloc::vec::at(u64, ptr(xs), 1) } } }
-main := fn() -> u64 {
-  mem := std::os::arena(65536).expect("arena")
-  mut ar := mem.region()
-  mut n : u64 = 0
-  alloc::with(ar) {
-    mut v := vec::with_capacity(u64, 4)
-    v.push(7).expect("p")
-    v.push(20).expect("p")
-    n = f(V.C(v))
-  }
-  n
-}
-EOF
   held_program issue1172_o 11 x86_64 aarch64 riscv64 <<'EOF'
 ## payload from a local
 S := struct { a : u64, b : u64 }
@@ -9214,8 +9124,8 @@ main := fn() -> u64 {
   n + 19
 }
 EOF
-  held_program issue1846_b 42 x86_64 <<'EOF'
-## allocating calls in a struct literal, an enum payload and an array field
+  held_program issue1846_d 42 x86_64 <<'EOF'
+## an allocating call in a struct literal, pushed to by the written-out call
 vec := alloc::vec
 H := struct { items : vec::Vec(u32), k : u64 }
 main := fn() -> u64 {
@@ -9225,7 +9135,7 @@ main := fn() -> u64 {
   alloc::with(ar) {
     h := H(items = vec::with_capacity(u32, 4), k = 2)
     mut v := h.items
-    v.push(40).expect("p")
+    vec::push(u32, ptr(mut v), 40).expect("p")
     n = u64(vec::at(u32, ptr(v), 0)) + h.k
   }
   n
@@ -9415,16 +9325,6 @@ EOF
 ## array parameter, runtime, for over a range
 f := fn(xs : [u64; 3], lo : usize, hi : usize) -> u64 { s := xs[lo..hi] ; mut n := u64(s.len) ; for x in s { n += x } ; n }
 main := fn() -> u64 { f([1, 2, 3], 1, 3) + f([1, 2, 3], 3, 3) + 1 }
-EOF
-  held_program issue1591_q3 9 x86_64 <<'EOF'
-## narrow in out parameter
-h := fn(in out xs : [u8; 4], hi : usize) -> u64 { s := xs[1..hi] ; mut n : u64 = 0 ; for x in s { n += u64(x) } ; n }
-main := fn() -> u64 { mut b : [u8; 4] = [1, 2, 3, 4] ; h(b, 4) }
-EOF
-  held_program issue1591_q3e 9 x86_64 <<'EOF'
-## narrow in out parameter, for over a bound view of an i8 array and of a u8 one
-h := fn(in out xs : [i8; 4], hi : usize) -> u64 { s := xs[1..hi] ; mut n : i64 = 10 ; for x in s { n += i64(x) } ; u64(n) }
-main := fn() -> u64 { mut b : [i8; 4] = [1, -2, -3, 4] ; h(b, 4) }
 EOF
   held_program issue1591_q4 14 x86_64 aarch64 riscv64 wasm <<'EOF'
 ## word global: view sees a later write

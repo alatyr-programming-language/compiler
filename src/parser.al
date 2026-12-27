@@ -7007,16 +7007,18 @@ parse_struct_members := fn(in out pc : PC, packed : bool) -> Option(ptr(mut Fiel
           ## classify `Some([Row; N])`. The endpoint is captured after the balanced payload scan
           ## below, when the preceding token is the matching `]` for this shape.
           first_array = pt.kind == 14
-          ## #1172 — a path (`m::S`, `alloc::vec::Vec(T)`) names its type with every segment. The head
-          ## token alone sized the payload as the unknown type `m`, one word. Type arguments stay
-          ## outside the span, as for `G(u64)`.
+          ## #1172 — a path (`m::S`) names its type with every segment. The head token alone sized the
+          ## payload as the unknown type `m`, one word. A path with type arguments (`alloc::vec::Vec(T)`)
+          ## keeps its head token: a `for` or an index over such a payload is not lowered yet (#1347), and
+          ## laying it out would turn a refused `xs[0]` into a silent wrong value.
           ## kind-literal-ok: lexer token kinds (1 ident, 7 `::`) have no named form
           if pt.kind == 1 {
             mut pj := pc.idx + 1
             ## kind-literal-ok: lexer token kinds (1 ident, 7 `::`) have no named form
             while tok_at(pc, pj).kind == 7 and tok_at(pc, pj + 1).kind == 1 { pj = pj + 2 }
             last_seg := tok_at(pc, pj - 1)
-            mtl = last_seg.start + last_seg.len - mts
+            ## kind-literal-ok: lexer token kind 10, `(`, has no named form
+            if tok_at(pc, pj).kind != 10 { mtl = last_seg.start + last_seg.len - mts }
           }
         }
         marity += 1
