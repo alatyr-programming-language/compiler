@@ -168,7 +168,7 @@ pub aggregate_bitcast_width_bytes := fn(decls : ptr(rt::Vec), src : ptr(u8), s :
 ## var>` and both arms of the parser-preserved aggregate `bitcast` — so the decision lives here
 ## rather than once per aggregate shape; a shape that copied one word fewer than its neighbour is
 ## precisely the class of silent wrong value these arms exist to remove.
-emit_agg_slot_copy := fn(soff : usize, is_ref : bool, dst : i64, nw : usize, in out sb : strbuf::StrBuf) {
+pub emit_agg_slot_copy := fn(soff : usize, is_ref : bool, dst : i64, nw : usize, in out sb : strbuf::StrBuf) {
   if is_ref {
     push_str(sb, "  movq -")
     push_int(sb, i64((soff + 1) * 8))

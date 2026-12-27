@@ -9892,6 +9892,68 @@ main := fn() -> u64 {
   n
 }
 EOF
+  held_program issue1925_array_of_vec_at 3 x86_64 <<'EOF'
+vec := alloc::vec
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  mut n : u64 = 0
+  mut v := vec::new(u64, ptr(mut ar))
+  v.push(3).expect("p")
+  v.push(7).expect("p")
+  vs : [vec::Vec(u64); 1] = [v]
+  for w in vs { n += u64(w.at(0)) }
+  n
+}
+EOF
+  held_program issue1925_array_of_vec_len 2 x86_64 <<'EOF'
+vec := alloc::vec
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  mut n : u64 = 0
+  mut v := vec::new(u64, ptr(mut ar))
+  v.push(3).expect("p")
+  v.push(7).expect("p")
+  vs : [vec::Vec(u64); 1] = [v]
+  for w in vs { n += u64(w.len()) }
+  n
+}
+EOF
+  held_program issue1925_struct_variable_elements 37 x86_64 <<'EOF'
+P := struct { a : u64, b : u64 }
+main := fn() -> i32 {
+  v := P(a = 1, b = 2)
+  w := P(a = 3, b = 4)
+  xs := [v, w]
+  mut t : u64 = 0
+  for x in xs { t = t * 10 + x.a * 1 + x.b }
+  i32(t)
+}
+EOF
+  held_program issue1925_struct_variable_neighbours 51 x86_64 <<'EOF'
+P := struct { a : u64, b : u64, c : u64 }
+main := fn() -> i32 {
+  v := P(a = 1, b = 2, c = 3)
+  w := P(a = 4, b = 5, c = 6)
+  k : u64 = 7
+  xs := [v, w]
+  z : u64 = 9
+  i32(xs[0].c * 10 + xs[1].b + k + z)
+}
+EOF
+  held_program issue1925_enum_variable_elements 17 x86_64 <<'EOF'
+E := enum { A(u64), B(u64, u64), C }
+f := fn(e : E) -> u64 { match e { E::A(x) => { x } E::B(x, y) => { x * 10 + y } E::C => { 5 } } }
+main := fn() -> i32 {
+  v := E.B(1, 2)
+  w := E.C
+  xs := [v, w]
+  mut t : u64 = 0
+  for x in xs { t += f(x) }
+  i32(t)
+}
+EOF
   held_program issue1925_alias_element 42 x86_64 <<'EOF'
 ## elements named by an alias of a narrow type, from every place a `Vec` is walked in
 vec := alloc::vec

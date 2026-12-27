@@ -2969,6 +2969,8 @@ mut D_ITERFOR_N := 0
 ## and then delegates here.
 d_type_base_span := fn(src : ptr(u8), s : usize, n : usize) -> DSpan {
   if n == 0 { return DSpan(s = 0, n = 0) }
+  ## `[m::S; N]` is an array, not the `S` its element's path ends at
+  if str_at((src + s), 1) == "[" { return DSpan(s = 0, n = 0) }
   mut e := s
   while e < s + n and str_at((src + e), 1) != "(" { e += 1 }
   mut ts := s

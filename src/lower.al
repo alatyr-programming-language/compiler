@@ -64,7 +64,7 @@ ecallee_is := ast::ecallee_is
 ## the WHOLE assignment subsystem in one leaf rather than two files a lane must own together.
 ## Each is called from exactly ONE place (`emit_stmts`); the bare-name import keeps that call site
 ## unchanged and the boundary `@inline`-transparent.
-(emit_packed_load, emit_packed_load_rax, emit_packed_store_rax, emit_packed_assign, emit_struct_assign, emit_standard_value, emit_standard_copy, emit_st_field_assign, emit_st_deref_assign, emit_st_field_path_assign, emit_st_index_field_assign, emit_st_index_assign, emit_st_assign, aggregate_bitcast_width_bytes) := assign
+(emit_packed_load, emit_packed_load_rax, emit_packed_store_rax, emit_packed_assign, emit_agg_slot_copy, emit_struct_assign, emit_standard_value, emit_standard_copy, emit_st_field_assign, emit_st_deref_assign, emit_st_field_path_assign, emit_st_index_field_assign, emit_st_index_assign, emit_st_assign, aggregate_bitcast_width_bytes) := assign
 ## FN-6 CALLS THROUGH A FUNCTION VALUE (`src/lower/fnval.al`) — a CHILD module under MOD-12; the seven
 ## `FNVR_*` memo globals travelled WITH it (nothing outside the band named them). Imported by BARE NAME.
 (fnty_skip_ws, fnty_ret_span, fnval_ty_pos, ind_call_ret_span, ind_call_ret_enum, ind_call_ret_struct_words, fnfield_call_ret_span, fnfield_call_ret_enum, fnval_call_ret_float, fnval_param_fmask, emit_ecallee_call, call_has_float_param, call_param_is_float, fn_field_call_ret_float, dyn_user_arg_is_float, lam_cap_is_float, fn_field_param_fmask) := fnval
@@ -7726,9 +7726,25 @@ arr_elem_info := fn(ehead : Option(ptr(mut Arg)), src : ptr(u8), decls : ptr(rt:
     res = AElem(eek = 7, ess = ase.s, esl = ase.n, stride = 1)
   } else {
     ce := call_elem_info(ga.e, src, decls, a)
-    if ce.eek != 0 { res = ce }
+    if ce.eek != 0 { res = ce } else if unchecked bitcast(usize, slots) != 0 { res = var_elem_info(ga.e, src, decls, a, slots) }
   }
   res
+}
+
+## The element kind of an array literal whose first element is a struct or enum LOCAL (`[v, w]`).
+## `emit_array_assign` copies such an element whole, so the binding must reserve its whole width: at
+## the scalar default the copy ran over the neighbouring slots and `for x in xs` bound one word of it.
+## A packed or byte-layout struct keeps the scalar default, as does every other expression.
+var_elem_info := fn(e : ptr(Expr), src : ptr(u8), decls : ptr(rt::Vec), a : rt::Arena, slots : ptr(SVec)) -> AElem {
+  none := AElem(eek = 0, ess = 0, esl = 0, stride = 1)
+  va := var_agg_info(e, slots, src)
+  if va.n == 0 { return none }
+  if va.ek == 2 {
+    if is_packed(decls, src, va.s, va.n) or std_array_elem_byte_tier(decls, src, va.s, va.n, a) or std_struct_has_byte_layout(decls, src, va.s, va.n, a) { return none }
+    return AElem(eek = 2, ess = va.s, esl = va.n, stride = struct_words(decls, src, va.s, va.n, a))
+  }
+  if va.ek == 3 and not is_niche_folded(src, va.s, va.n) { return AElem(eek = 3, ess = va.s, esl = va.n, stride = enum_elem_words(decls, src, va.s, va.n, a)) }
+  none
 }
 
 ## #1243 — the element kind of an array literal whose first element is an AGGREGATE-RETURNING CALL
@@ -27565,6 +27581,17 @@ array_slot_is_word_layout := fn(base : i64, cx : ptr(LCtx), a : rt::Arena) -> bo
   packed_byte_slot_for_off(base, cx) < 0 and folded_array_elem_for_off(base, cx).n == 0
 }
 
+## Does the array local whose base slot is `base` reserve at least `words` words? True for a base that
+## is no array local (a temporary block or a nested element, sized by its own literal's words).
+array_slot_has_room := fn(base : i64, words : usize, cx : ptr(LCtx)) -> bool {
+  cnt := svec_len(cx.slots)
+  for i in 0..cnt {
+    ent := deref(svec_at(SlotEntry, cx.slots, i))
+    if i64(ent.off) == base and ent.ek == 5 and not ent.is_ref { return words <= agg_arr_fill_count(cx.slots, i) }
+  }
+  true
+}
+
 ## #1243 — the word count `emit_array_assign` stores for the CALL element `e` of the array local whose
 ## base slot is `base`, or 0 when `e` keeps the one-word scalar store. Non-zero only when `e` returns
 ## an aggregate (`call_elem_info`) and the array local at `base` was bound with that same element kind
@@ -27737,7 +27764,14 @@ emit_array_assign := fn(v : ptr(Expr), base : i64, in out sb : strbuf::StrBuf, c
             if esl.is_s {
               emit_struct_assign(ga.e, ebase, sb, cx, a, nl)
             } else if va.ek == 2 {
-              emit_struct_assign(ga.e, ebase, sb, cx, a, nl)
+              ## A struct LOCAL or parameter: copy its words, as `w := v` does. `emit_struct_assign` stores
+              ## a literal only, so this arm stored nothing and the element read 0. An element the binding
+              ## reserved no room for is refused: the copy would land on the neighbouring slots.
+              vaw := struct_words(cx.decls, cx.src, va.s, va.n, a)
+              if not array_slot_has_room(base, usize(cumw) + vaw, cx) { panic("selfhost: a struct variable is wider than the array element reserved for it") }
+              vav := var_name_span(ga.e)
+              vae := deref(svec_at(SlotEntry, cx.slots, entry_of(cx.slots, cx.src, vav.s, vav.n)))
+              emit_agg_slot_copy(vae.off, vae.is_ref, ebase, vaw, sb)
             } else if eil.is_e {
               emit_enum_assign(ga.e, ebase, sb, cx, a, nl)
             } else if va.ek == 3 {
