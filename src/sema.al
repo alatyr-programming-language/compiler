@@ -10341,7 +10341,7 @@ callee_param_ty := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize,
 
 ## Does the decl's LAST parameter use the bare comptime-variadic rest type `...`? The parser records it
 ## as a type span whose first two bytes are `..` (the third dot is consumed, like lower::decl_is_variadic).
-decl_is_variadic := fn(d : Decl, src : ptr(u8)) -> bool {
+pub decl_is_variadic := fn(d : Decl, src : ptr(u8)) -> bool {
   if d.arity == 0 { return false }
   mut p := d.params_head
   mut last := d.params_head
@@ -10354,7 +10354,7 @@ decl_is_variadic := fn(d : Decl, src : ptr(u8)) -> bool {
 ## accepts ANY number of trailing arguments after its fixed params (gathered into one `[T]` slice), so
 ## the arity check treats it like the comptime variadic. (The parser marks it `pmode == 3` with `ts`/`tl`
 ## = the element type — distinct from the comptime `...`, whose `ts` is the `..` span.)
-decl_is_slice_variadic := fn(d : Decl) -> bool {
+pub decl_is_slice_variadic := fn(d : Decl) -> bool {
   if d.arity == 0 { return false }
   mut p := d.params_head
   mut last := d.params_head
@@ -14452,6 +14452,63 @@ sema_spell_iter_elem := fn(isp0 : ir::TySpell, decls : ptr(rt::Vec), src : ptr(u
     }
   }
   sema_spell_none()
+}
+## #1925 — set by a build that has already turned every `for` over an iterable type into the form its
+## `iter` / `next` drives (`driver::d_iterfor_try`): what is left is a range or a counted walk of an array,
+## a slice or a `str`.
+mut SEMA_FOR_DECIDED : bool = false
+pub set_for_decided := fn() { SEMA_FOR_DECIDED = true }
+## Control Flow §6 (CF-11): a `for` over a value of a struct type that provides neither `iter` nor `next` is
+## refused at its loop variable `at`. The counted walk would read the struct's own words as a slice's address and
+## length. A type that provides one, in a form the driver does not resolve, keeps the walk it had.
+sema_for_iterable_check := fn(it : ptr(Expr), at : usize, decls : ptr(rt::Vec), src : ptr(u8)) {
+  sp : ir::TySpell = sema_spell_norm(sema_sty_spell_get(it), decls, src)
+  if not sema_spell_text(sp) { return }
+  ty := lower_layout::targ_unalias(decls, src, sp.s, sp.n)
+  b := base_type_name(src, ty.s, ty.n)
+  t := name_tail(src, b.s, b.n)
+  nm := str_at((src + t.s), t.n)
+  di := struct_decl_of(decls, src, b.s, b.n)
+  if nm == "Slice" or nm == "str" or di < 0 { return }
+  mut i : usize = 0
+  while i < rt::vec_len(deref(decls)) {
+    d := deref(decl_get(decls, i))
+    if d.is_fn and d.name_len != 0 {
+      fnm := str_at((src + d.name_start), d.name_len)
+      if (fnm == "iter" or fnm == "next") and sema_receiver_may_be(d, usize(di), decls, src) { return }
+    }
+    i += 1
+  }
+  sema_alias_call_reject(src, at, "selfhost: this `for` walks a value of a struct type that provides neither `iter` nor `next` (Control Flow §6, Stdlib appendix §2.4) - walk the slice of its elements, or give the type an `iter`")
+}
+## May the first value parameter of `d` take the struct `di`, by value or through a pointer? A parameter whose type
+## names no declaration (a type parameter) may.
+sema_receiver_may_be := fn(d : Decl, di : usize, decls : ptr(rt::Vec), src : ptr(u8)) -> bool {
+  mut p := d.params_head
+  loop {
+    match p {
+      Some(pq) => {
+        pm := deref(param_p(pq))
+        if str_at((src + pm.ts), pm.tl) != "type" {
+          mut ty := lower_layout::targ_unalias(decls, src, pm.ts, pm.tl)
+          hd := base_type_name(src, ty.s, ty.n)
+          if str_at((src + hd.s), hd.n) == "ptr" {
+            ta := typearg_at(src, hd.s, hd.n, 0)
+            mut ps := ta.s
+            mut pn := ta.n
+            if pn > 4 and str_at((src + ps), 4) == "mut " { ps += 4 ; pn -= 4 }
+            ty = lower_layout::targ_unalias(decls, src, ps, pn)
+          }
+          b := base_type_name(src, ty.s, ty.n)
+          pi := struct_decl_of(decls, src, b.s, b.n)
+          return pi < 0 or pi == i64(di)
+        }
+        p = pm.next
+      }
+      None => { break }
+    }
+  }
+  false
 }
 ## Does fn `d`'s first value parameter take a value of the type `rsp` names, by head (`Result(T, E)`
 ## takes a `Result(u64, E2)`)?
@@ -20406,6 +20463,7 @@ check_stmts := fn(head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), upto : usi
             mut fel : ir::TySpell = sema_spell_elem(sema_sty_spell_get(flo), decls, src)
             if not sema_spell_known(fel) { fel = sema_spell_iter_elem(sema_sty_spell_get(flo), decls, src) }
             sema_spell_bind(fns, fel, decls, src)
+            if SEMA_FOR_DECIDED { sema_for_iterable_check(flo, fns, decls, src) }
           }
         }
         ## bind the loop variable (int for a range; the element type — left UNKNOWN, poison-tolerant —

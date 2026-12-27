@@ -6354,6 +6354,15 @@ emit_a64_match_arms := fn(arm : Option(ptr(mut Arm)), ens : usize, enl : usize, 
   push_str(sb, "  brk #0 // no matching arm\n")
 }
 
+## The bounds check of a range `xs[lo..hi]` over an array of `nel` elements (Stdlib appendix §3.5): `hi` in
+## x0 and `lo` in x1, both kept; `brk` unless `lo <= hi <= nel`, unsigned. Dropped under `unchecked` (CG-7).
+emit_a64_range_chk := fn(nel : i64, in out sb : rt::StrBuf) {
+  if A64_CHK and nel > 0 {
+    push_str(sb, "  ldr x2, =") ; push_int(sb, nel)
+    push_str(sb, "\n  cmp x0, x2\n  b.ls 1f\n  brk #0 // bounds\n1:\n  cmp x1, x0\n  b.ls 1f\n  brk #0 // bounds\n1:\n")
+  }
+}
+
 ## Materialize a SLICE ARGUMENT `xs[lo..hi]` into a reserved agg block and leave the block's ADDRESS in
 ## x0 (the by-reference slice-arg convention — the callee's `Slice(T)` param derefs this pointer). The
 ## block is byte-identical to the slice-VIEW binding: word0 = &base[lo] (= x29 + array-base-off + lo*8),
@@ -6368,15 +6377,16 @@ emit_a64_slice_arg := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, s
   if sliceok {
     blk := A64_AGG
     ## word1 = hi - lo → [x29, blk+8]
-    emit_a64_expr(ex_slice_hi(e), sb, a, src, params_head, pcount, body_head, decls, bind_head, bind_base)
-    push_str(sb, "  str x0, [sp, #-16]!\n")
     emit_a64_expr(ex_slice_lo(e), sb, a, src, params_head, pcount, body_head, decls, bind_head, bind_base)
-    push_str(sb, "  mov x1, x0\n  ldr x0, [sp], #16\n  sub x0, x0, x1\n  str x0, [x29, #")
-    push_int(sb, blk + 8) ; push_str(sb, "]\n")
+    push_str(sb, "  str x0, [sp, #-16]!\n")
+    emit_a64_expr(ex_slice_hi(e), sb, a, src, params_head, pcount, body_head, decls, bind_head, bind_base)
+    push_str(sb, "  ldr x1, [sp], #16\n")
+    emit_a64_range_chk(a64_array_nel(body_head, src, bns, bnl, a), sb)
+    push_str(sb, "  sub x0, x0, x1\n  str x0, [x29, #")
+    push_int(sb, blk + 8) ; push_str(sb, "]\n  mov x0, x1\n")
     ## word0 = &base[lo] = x29 + aoff + lo*estride*8 → [x29, blk] (estride = the base array's element
     ## words — 1 for a scalar array, byte-identical `lsl #3`; struct/enum element scales lo by estride*8).
     estrideSA := a64_iter_stride(body_head, src, sbase, a, decls)
-    emit_a64_expr(ex_slice_lo(e), sb, a, src, params_head, pcount, body_head, decls, bind_head, bind_base)
     if estrideSA == 1 { push_str(sb, "  lsl x0, x0, #3\n") }
     if estrideSA != 1 { push_str(sb, "  mov x1, #") ; push_int(sb, estrideSA * 8) ; push_str(sb, "\n  mul x0, x0, x1\n") }
     push_str(sb, "  add x0, x0, x29\n  add x0, x0, #")
@@ -8033,7 +8043,7 @@ emit_a64_stmts := fn(list_head : Option(ptr(mut Stmt)), in out sb : rt::StrBuf, 
             }
             if isalit and (not alitok) { push_str(sb, "  brk #0 // unsupported array construct\n") }
             ## range-slice binding `s := base[lo..hi]` — store a 2-word {ptr, len} view (word0 = &base[lo] =
-            ## x29 + base-array byte-off + lo*8; word1 = hi - lo). Bounds are re-evaluated per use (pure).
+            ## x29 + base-array byte-off + lo*8; word1 = hi - lo). Each bound is evaluated once, checked.
             ## Only a scalar frame-array base is supported (`aoff >= 0`); anything else is fail-loud.
             if isslice {
               sbase := ex_slice_base(v)
@@ -8043,15 +8053,16 @@ emit_a64_stmts := fn(list_head : Option(ptr(mut Stmt)), in out sb : rt::StrBuf, 
               sliceok := poff >= 0 and bnl != 0 and a64_is_array_local(body_head, src, bns, bnl, a) and aoff >= 0
               if sliceok {
                 ## word1 = hi - lo
-                emit_a64_expr(ex_slice_hi(v), sb, a, src, params_head, pcount, body_head, decls, bind_head, bind_base)
-                push_str(sb, "  str x0, [sp, #-16]!\n")
                 emit_a64_expr(ex_slice_lo(v), sb, a, src, params_head, pcount, body_head, decls, bind_head, bind_base)
-                push_str(sb, "  mov x1, x0\n  ldr x0, [sp], #16\n  sub x0, x0, x1\n  str x0, [x29, #")
-                push_int(sb, poff + 8) ; push_str(sb, "]\n")
+                push_str(sb, "  str x0, [sp, #-16]!\n")
+                emit_a64_expr(ex_slice_hi(v), sb, a, src, params_head, pcount, body_head, decls, bind_head, bind_base)
+                push_str(sb, "  ldr x1, [sp], #16\n")
+                emit_a64_range_chk(a64_array_nel(body_head, src, bns, bnl, a), sb)
+                push_str(sb, "  sub x0, x0, x1\n  str x0, [x29, #")
+                push_int(sb, poff + 8) ; push_str(sb, "]\n  mov x0, x1\n")
                 ## word0 = &base[lo] = x29 + aoff + lo*estride*8 (estride = the base array's element words —
                 ## 1 for a scalar array, byte-identical `lsl #3`; struct/enum element scales lo by estride*8).
                 estrideS := a64_iter_stride(body_head, src, sbase, a, decls)
-                emit_a64_expr(ex_slice_lo(v), sb, a, src, params_head, pcount, body_head, decls, bind_head, bind_base)
                 if estrideS == 1 { push_str(sb, "  lsl x0, x0, #3\n") }
                 if estrideS != 1 { push_str(sb, "  mov x1, #") ; push_int(sb, estrideS * 8) ; push_str(sb, "\n  mul x0, x0, x1\n") }
                 push_str(sb, "  add x0, x0, x29\n  add x0, x0, #")

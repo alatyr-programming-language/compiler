@@ -7904,6 +7904,10 @@ spells_instance := fn(src : ptr(u8), s : usize, n : usize) -> bool {
 type_name_of := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> TypeName {
   type_name_at(decls, src, s, n, true)
 }
+## The same, a brand answering as itself.
+pub type_name_own := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> TypeName {
+  type_name_at(decls, src, s, n, false)
+}
 type_name_at := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, through_brand : bool) -> TypeName {
   if spells_instance(src, s, n) { return TypeName.Free }
   nmod := type_naming_at(src, s)
@@ -7915,7 +7919,7 @@ type_name_at := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, th
 
 ## The declaration the module that spells `[s, s+n)` binds the name to, a projection followed and an alias
 ## not; None when no module binds it.
-type_name_decl := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> Option(u64) {
+pub type_name_decl := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> Option(u64) {
   if spells_instance(src, s, n) { return Option(u64).None }
   nmod := type_naming_at(src, s)
   match nmod {
@@ -9232,8 +9236,9 @@ pub variant_payload_span := fn(decls : ptr(rt::Vec), src : ptr(u8), es : usize, 
   variant_payload_type(decls, src, es, en, vs, vn, a)
 }
 
-## #768 / #858 — what binding `bi` (0-based) of a match arm over variant `[vs, vn)` that binds `nbind`
-## names POINTS AT: the pointee span when its declared type is `ptr(T)` / `ptr(mut T)`, else `{0,0}`.
+## The declared type of binding `bi` (0-based) of a match arm over variant `[vs, vn)` that binds `nbind`
+## names (`variant_bind_type`), and what it POINTS AT (#768 / #858, `variant_bind_pointee`): the pointee
+## span when that type is `ptr(T)` / `ptr(mut T)`, else `{0,0}`.
 ## The component type is read in FULL from the variant's own `( … )` group in source: the parser keeps
 ## only the HEAD token of a payload type in the `FieldDecl` (`B(ptr(N))` records `ptr`), so
 ## `variant_payload_type` sees a pointee only when a generic instance substitutes the whole argument
@@ -9242,7 +9247,7 @@ pub variant_payload_span := fn(decls : ptr(rt::Vec), src : ptr(u8), es : usize, 
 ## type parameter (`Some(T)` at `T = ptr(N)`) or a pointer to one (`B(ptr(T))` at `T = N`) resolves
 ## through the instance's type argument. One name over a multi-component variant binds a tuple, not a
 ## component, so a binding count that differs from the variant's arity answers `{0,0}`.
-pub variant_bind_pointee := fn(decls : ptr(rt::Vec), src : ptr(u8), es : usize, en : usize, vs : usize, vn : usize, nbind : usize, bi : usize, a : rt::Arena) -> LSpan {
+pub variant_bind_type := fn(decls : ptr(rt::Vec), src : ptr(u8), es : usize, en : usize, vs : usize, vn : usize, nbind : usize, bi : usize, a : rt::Arena) -> LSpan {
   z := LSpan(s = 0, n = 0)
   ar := alias_rhs(decls, src, es, en)
   mut inst_s := es
@@ -9275,14 +9280,7 @@ pub variant_bind_pointee := fn(decls : ptr(rt::Vec), src : ptr(u8), es : usize, 
               tl = ta.n
             }
           }
-          ps := ptr_target_pointee_s(src, ts, tl)
-          pn := ptr_target_pointee_n(src, ts, tl)
-          if pn == 0 { return z }
-          if d.is_generic {
-            ppos := param_pos(decls, usize(di), src, ps, pn, a)
-            if ppos >= 0 { return typearg_at(src, ebn.s, ebn.n, usize(ppos)) }
-          }
-          return LSpan(s = ps, n = pn)
+          return LSpan(s = ts, n = tl)
         }
         f = fd.next
       }
@@ -9290,6 +9288,25 @@ pub variant_bind_pointee := fn(decls : ptr(rt::Vec), src : ptr(u8), es : usize, 
     }
   }
   z
+}
+
+pub variant_bind_pointee := fn(decls : ptr(rt::Vec), src : ptr(u8), es : usize, en : usize, vs : usize, vn : usize, nbind : usize, bi : usize, a : rt::Arena) -> LSpan {
+  z := LSpan(s = 0, n = 0)
+  c := variant_bind_type(decls, src, es, en, vs, vn, nbind, bi, a)
+  if c.n == 0 { return z }
+  ps := ptr_target_pointee_s(src, c.s, c.n)
+  pn := ptr_target_pointee_n(src, c.s, c.n)
+  if pn == 0 { return z }
+  ar := alias_rhs(decls, src, es, en)
+  mut inst := LSpan(s = es, n = en)
+  if ar.n != 0 { inst = LSpan(s = ar.s, n = ar.n) }
+  ebn := base_type_name(src, inst.s, inst.n)
+  di := enum_decl_of(decls, src, ebn.s, ebn.n)
+  if di >= 0 and deref(decl_at(Decl, rt::vec_get(deref(decls), usize(di)))).is_generic {
+    ppos := param_pos(decls, usize(di), src, ps, pn, a)
+    if ppos >= 0 { return typearg_at(src, ebn.s, ebn.n, usize(ppos)) }
+  }
+  LSpan(s = ps, n = pn)
 }
 
 ## The max payload arity over **all** enum decls in the program. Sizes the enum-materialization

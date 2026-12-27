@@ -6360,17 +6360,26 @@ emit_wat_expr := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, src : 
         abidx := name_local_index(body_head, src, bn.s, bn.n, pcount, a, decls)
         ## element stride of the base array (1 for scalar → lo*8; struct/enum → lo*stride*8).
         estrideS := array_local_stride(body_head, src, bn.s, bn.n, a, decls)
-        push_str(sb, "(block (result i64) (global.set $__tmp (global.get $__sp)) (global.set $__sp (i64.add (global.get $__sp) (i64.const 16))) ")
-        push_str(sb, "(i64.store ") ; emit_wat_tmp_addr(sb, 0)
-        push_str(sb, " (i64.add (local.get ") ; push_int(sb, abidx) ; push_str(sb, ") (i64.mul ")
+        ## `lo` waits on the value stack while `hi` is evaluated, so each is evaluated once and in order. Then `hi`
+        ## goes to the view's second word and `lo` to the bounds scratch local. `$__tmp` is not used: a literal this
+        ## range is a field of holds its own address there.
+        sc := pcount + count_locals(body_head, src, a, decls)
+        push_str(sb, "(block (result i64) ")
         emit_wat_expr(slo, sb, a, src, params_head, pcount, body_head, decls, bind_head, bind_base)
-        push_str(sb, " (i64.const ") ; push_int(sb, estrideS * 8) ; push_str(sb, ")))) ")
-        push_str(sb, "(i64.store ") ; emit_wat_tmp_addr(sb, 8)
-        push_str(sb, " (i64.sub ")
+        push_str(sb, " (local.set ") ; push_int(sb, sc) ; push_str(sb, " ")
         emit_wat_expr(shi, sb, a, src, params_head, pcount, body_head, decls, bind_head, bind_base)
-        push_str(sb, " ")
-        emit_wat_expr(slo, sb, a, src, params_head, pcount, body_head, decls, bind_head, bind_base)
-        push_str(sb, ")) (global.get $__tmp))")
+        push_str(sb, ") (i64.store offset=8 (i32.wrap_i64 (global.get $__sp)) (local.get ") ; push_int(sb, sc)
+        push_str(sb, ")) (local.set ") ; push_int(sb, sc) ; push_str(sb, ") ")
+        nel := array_local_nel(body_head, src, bn.s, bn.n, a)
+        if WAT_CHK and nel > 0 {
+          push_str(sb, "(if (i64.gt_u (i64.load offset=8 (i32.wrap_i64 (global.get $__sp))) (i64.const ") ; push_int(sb, i64(nel))
+          push_str(sb, ")) (then (unreachable))) (if (i64.gt_u (local.get ") ; push_int(sb, sc)
+          push_str(sb, ") (i64.load offset=8 (i32.wrap_i64 (global.get $__sp)))) (then (unreachable))) ")
+        }
+        push_str(sb, "(i64.store (i32.wrap_i64 (global.get $__sp)) (i64.add (local.get ") ; push_int(sb, abidx)
+        push_str(sb, ") (i64.mul (local.get ") ; push_int(sb, sc) ; push_str(sb, ") (i64.const ") ; push_int(sb, estrideS * 8)
+        push_str(sb, ")))) (i64.store offset=8 (i32.wrap_i64 (global.get $__sp)) (i64.sub (i64.load offset=8 (i32.wrap_i64 (global.get $__sp))) (local.get ") ; push_int(sb, sc)
+        push_str(sb, "))) (global.set $__sp (i64.add (global.get $__sp) (i64.const 16))) (i64.sub (global.get $__sp) (i64.const 16)))")
       }
       if not ok { push_str(sb, "(unreachable) (; unsupported slice value ;)\n") }
     }
@@ -7161,18 +7170,26 @@ emit_wat_stmts := fn(list_head : Option(ptr(mut Stmt)), fn_head : Option(ptr(mut
                 estrideS := array_local_stride(fn_head, src, bn.s, bn.n, a, decls)
                 push_str(sb, "    (local.set ") ; push_int(sb, idx) ; push_str(sb, " (global.get $__sp))\n")
                 push_str(sb, "    (global.set $__sp (i64.add (global.get $__sp) (i64.const 16)))\n")
-                ## word0 = &base[lo] = base-array pointer + lo*estride*8
-                push_str(sb, "    (i64.store ") ; emit_wat_addr(sb, idx, 0)
-                push_str(sb, " (i64.add (local.get ") ; push_int(sb, bidx) ; push_str(sb, ") (i64.mul ")
+                ## `lo` and `hi` park in the view's own two words, so each is evaluated once and in order.
+                push_str(sb, "    (i64.store ") ; emit_wat_addr(sb, idx, 0) ; push_str(sb, " ")
                 emit_wat_expr(ex_slice_lo(v), sb, a, src, params_head, pcount, fn_head, decls, bind_head, bind_base)
-                push_str(sb, " (i64.const ") ; push_int(sb, estrideS * 8) ; push_str(sb, "))))\n")
-                ## word1 = hi - lo
-                push_str(sb, "    (i64.store ") ; emit_wat_addr(sb, idx, 8)
-                push_str(sb, " (i64.sub ")
+                push_str(sb, ")\n    (i64.store ") ; emit_wat_addr(sb, idx, 8) ; push_str(sb, " ")
                 emit_wat_expr(ex_slice_hi(v), sb, a, src, params_head, pcount, fn_head, decls, bind_head, bind_base)
-                push_str(sb, " ")
-                emit_wat_expr(ex_slice_lo(v), sb, a, src, params_head, pcount, fn_head, decls, bind_head, bind_base)
-                push_str(sb, "))\n")
+                push_str(sb, ")\n")
+                nel := array_local_nel(fn_head, src, bn.s, bn.n, a)
+                if WAT_CHK and nel > 0 {
+                  push_str(sb, "    (if (i64.gt_u (i64.load ") ; emit_wat_addr(sb, idx, 8)
+                  push_str(sb, ") (i64.const ") ; push_int(sb, i64(nel)) ; push_str(sb, ")) (then (unreachable)))\n")
+                  push_str(sb, "    (if (i64.gt_u (i64.load ") ; emit_wat_addr(sb, idx, 0)
+                  push_str(sb, ") (i64.load ") ; emit_wat_addr(sb, idx, 8) ; push_str(sb, ")) (then (unreachable)))\n")
+                }
+                ## word1 = hi - lo, then word0 = &base[lo] = base-array pointer + lo*estride*8
+                push_str(sb, "    (i64.store ") ; emit_wat_addr(sb, idx, 8)
+                push_str(sb, " (i64.sub (i64.load ") ; emit_wat_addr(sb, idx, 8)
+                push_str(sb, ") (i64.load ") ; emit_wat_addr(sb, idx, 0) ; push_str(sb, ")))\n")
+                push_str(sb, "    (i64.store ") ; emit_wat_addr(sb, idx, 0)
+                push_str(sb, " (i64.add (local.get ") ; push_int(sb, bidx) ; push_str(sb, ") (i64.mul (i64.load ") ; emit_wat_addr(sb, idx, 0)
+                push_str(sb, ") (i64.const ") ; push_int(sb, estrideS * 8) ; push_str(sb, "))))\n")
               }
               if not sliceok { push_str(sb, "    (unreachable) (; unsupported slice binding ;)\n") }
               s = nx
