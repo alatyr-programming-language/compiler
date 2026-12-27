@@ -887,7 +887,64 @@ d_flag_nonscalar_base := fn(b : ptr(Expr), ph : Option(ptr(mut Param)), na : ptr
       | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
   }
 }
-d_cap_free := fn(e : ptr(Expr), ph : Option(ptr(mut Param)), na : ptr(mut rt::Arena), decls : rt::Vec, src : ptr(u8), locals : ptr(rt::Vec), caps : ptr(rt::Vec), body : Option(ptr(mut Stmt)), hardreject : ptr(mut bool)) {
+## Is parameter `i` of the function `d` declared `: type`?
+d_param_is_type := fn(d : Decl, i : usize, src : ptr(u8)) -> bool {
+  mut p := d.params_head
+  mut k : usize = 0
+  loop {
+    match p {
+      Some(pq) => {
+        pm := deref(param_p(pq))
+        if k == i { return str_at((src + pm.ts), pm.tl) == "type" }
+        k += 1
+        p = pm.next
+      }
+      None => { return false }
+    }
+  }
+  false
+}
+## #2570 — is argument `i` of a call to `[cs,cl)` a primitive TYPE's name passed where a type is
+## expected (`pick(u64, x)`, `size(u8)`)? Such a name is not a capture. The name is not a keyword
+## (Grammar §2.3), so one the enclosing function binds (`body`, `eph`) stays a capture. So does one at a
+## position some function of the callee's name does not declare `: type`: unbound there, it is refused,
+## because the call could still be resolved to that function (#1376).
+d_is_type_arg := fn(cs : usize, cl : usize, i : usize, e : ptr(Expr), decls : rt::Vec, na : ptr(mut rt::Arena), body : Option(ptr(mut Stmt)), eph : Option(ptr(mut Param)), src : ptr(u8)) -> bool {
+  match deref(e) {
+    Expr::Var(s, n) => {
+      if str_at((src + s), n) != "str" and not sema::sema_prim_name(src, s, n) { return false }
+      if d_is_param(s, n, eph, na, src) { return false }
+      mut bound := rt::vec_cap(deref(na), 32)
+      mut unhandled := false
+      d_cap_locals(body, na, ptr(bound), ptr(unhandled))
+      if d_cap_has(ptr(bound), s, n, src) { return false }
+      ## the callee by its last path segment
+      mut t := cs
+      mut k : usize = 0
+      while k + 1 < cl {
+        if str_at((src + cs + k), 2) == "::" { t = cs + k + 2 }
+        k += 1
+      }
+      nm := str_at((src + t), cl - (t - cs))
+      mut takes := nm == "size" or nm == "align" or nm == "typeinfo" or nm == "ptr"
+      mut j : usize = 0
+      while j < rt::vec_len(decls) {
+        d := deref(decl_at(Decl, rt::vec_get(decls, j)))
+        if d.is_fn and str_at((src + d.name_start), d.name_len) == nm {
+          if not d_param_is_type(d, i, src) { return false }
+          takes = true
+        }
+        j += 1
+      }
+      takes
+    }
+    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
+      | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
+      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { false }
+  }
+}
+d_cap_free := fn(e : ptr(Expr), ph : Option(ptr(mut Param)), na : ptr(mut rt::Arena), decls : rt::Vec, src : ptr(u8), locals : ptr(rt::Vec), caps : ptr(rt::Vec), body : Option(ptr(mut Stmt)), eph : Option(ptr(mut Param)), hardreject : ptr(mut bool)) {
   match deref(e) {
     Expr::Var(s, n) => {
       mut skip := false
@@ -895,21 +952,25 @@ d_cap_free := fn(e : ptr(Expr), ph : Option(ptr(mut Param)), na : ptr(mut rt::Ar
       if d_cap_has(caps, s, n, src) { skip = true }
       if skip == false { rt::vec_push(deref(caps), s * 1024 + n) }
     }
-    Expr::Bin(op, l, r) => { d_cap_free(l, ph, na, decls, src, locals, caps, body, hardreject); d_cap_free(r, ph, na, decls, src, locals, caps, body, hardreject) }
-    Expr::Unchecked(inner) => { d_cap_free(inner, ph, na, decls, src, locals, caps, body, hardreject) }
-    Expr::AddrOf(inner) => { d_cap_free(inner, ph, na, decls, src, locals, caps, body, hardreject) }
-    Expr::Deref(inner) => { d_cap_free(inner, ph, na, decls, src, locals, caps, body, hardreject) }
-    Expr::Try(inner) => { d_cap_free(inner, ph, na, decls, src, locals, caps, body, hardreject) }
-    Expr::Field(b, fs, fl) => { d_flag_nonscalar_base(b, ph, na, decls, src, locals, body, hardreject); d_cap_free(b, ph, na, decls, src, locals, caps, body, hardreject) }
-    Expr::Index(b, ix) => { d_flag_nonscalar_base(b, ph, na, decls, src, locals, body, hardreject); d_cap_free(b, ph, na, decls, src, locals, caps, body, hardreject); d_cap_free(ix, ph, na, decls, src, locals, caps, body, hardreject) }
-    Expr::If(c, th, el) => { d_cap_free(c, ph, na, decls, src, locals, caps, body, hardreject); d_cap_free(th, ph, na, decls, src, locals, caps, body, hardreject); d_cap_free(el, ph, na, decls, src, locals, caps, body, hardreject) }
+    Expr::Bin(op, l, r) => { d_cap_free(l, ph, na, decls, src, locals, caps, body, eph, hardreject); d_cap_free(r, ph, na, decls, src, locals, caps, body, eph, hardreject) }
+    Expr::Unchecked(inner) => { d_cap_free(inner, ph, na, decls, src, locals, caps, body, eph, hardreject) }
+    Expr::AddrOf(inner) => { d_cap_free(inner, ph, na, decls, src, locals, caps, body, eph, hardreject) }
+    Expr::Deref(inner) => { d_cap_free(inner, ph, na, decls, src, locals, caps, body, eph, hardreject) }
+    Expr::Try(inner) => { d_cap_free(inner, ph, na, decls, src, locals, caps, body, eph, hardreject) }
+    Expr::Field(b, fs, fl) => { d_flag_nonscalar_base(b, ph, na, decls, src, locals, body, hardreject); d_cap_free(b, ph, na, decls, src, locals, caps, body, eph, hardreject) }
+    Expr::Index(b, ix) => { d_flag_nonscalar_base(b, ph, na, decls, src, locals, body, hardreject); d_cap_free(b, ph, na, decls, src, locals, caps, body, eph, hardreject); d_cap_free(ix, ph, na, decls, src, locals, caps, body, eph, hardreject) }
+    Expr::If(c, th, el) => { d_cap_free(c, ph, na, decls, src, locals, caps, body, eph, hardreject); d_cap_free(th, ph, na, decls, src, locals, caps, body, eph, hardreject); d_cap_free(el, ph, na, decls, src, locals, caps, body, eph, hardreject) }
     Expr::Call(cs, cl, nargs, ah) => {
       mut g : Option(ptr(mut Arg)) = ah
+      mut i : usize = 0
       loop {
         match g {
           Some(gq) => {
             ga := deref(arg_p(gq))
-            d_cap_free(ga.e, ph, na, decls, src, locals, caps, body, hardreject)
+            if not d_is_type_arg(cs, cl, i, ga.e, decls, na, body, eph, src) {
+              d_cap_free(ga.e, ph, na, decls, src, locals, caps, body, eph, hardreject)
+            }
+            i += 1
             g = ga.next
           }
           None => { break }
@@ -969,34 +1030,34 @@ d_cap_locals := fn(head : Option(ptr(mut Stmt)), na : ptr(mut rt::Arena), locals
   }
 }
 ## Collect the free vars over a lambda body's STATEMENTS (calls `d_cap_free` on each stmt's exprs).
-d_cap_free_stmts := fn(head : Option(ptr(mut Stmt)), ph : Option(ptr(mut Param)), na : ptr(mut rt::Arena), decls : rt::Vec, src : ptr(u8), locals : ptr(rt::Vec), caps : ptr(rt::Vec), body : Option(ptr(mut Stmt)), hardreject : ptr(mut bool)) {
+d_cap_free_stmts := fn(head : Option(ptr(mut Stmt)), ph : Option(ptr(mut Param)), na : ptr(mut rt::Arena), decls : rt::Vec, src : ptr(u8), locals : ptr(rt::Vec), caps : ptr(rt::Vec), body : Option(ptr(mut Stmt)), eph : Option(ptr(mut Param)), hardreject : ptr(mut bool)) {
   mut st : Option(ptr(mut Stmt)) = head
   loop {
     match st {
       Some(stq) => {
         x := deref(stmt_p(Stmt, stq))
         match x {
-          Stmt::Assign(ns, nl, v, nx) => { d_cap_free(v, ph, na, decls, src, locals, caps, body, hardreject) }
-          Stmt::Return(rv, nx) => { if unchecked bitcast(usize, rv) != 0 { d_cap_free(rv, ph, na, decls, src, locals, caps, body, hardreject) } }
-          Stmt::ExprStmt(e, nx) => { d_cap_free(e, ph, na, decls, src, locals, caps, body, hardreject) }
-          Stmt::If(c, th, el, nx) => { d_cap_free(c, ph, na, decls, src, locals, caps, body, hardreject); d_cap_free_stmts(th, ph, na, decls, src, locals, caps, body, hardreject); d_cap_free_stmts(el, ph, na, decls, src, locals, caps, body, hardreject) }
-          Stmt::While(c, b, nx) => { d_cap_free(c, ph, na, decls, src, locals, caps, body, hardreject); d_cap_free_stmts(b, ph, na, decls, src, locals, caps, body, hardreject) }
-          Stmt::For(fns, fnl, lo, hi, b, nx) => { if unchecked bitcast(usize, lo) != 0 { d_cap_free(lo, ph, na, decls, src, locals, caps, body, hardreject) }; if unchecked bitcast(usize, hi) != 0 { d_cap_free(hi, ph, na, decls, src, locals, caps, body, hardreject) }; d_cap_free_stmts(b, ph, na, decls, src, locals, caps, body, hardreject) }
-          Stmt::Loop(b, nx) => { d_cap_free_stmts(b, ph, na, decls, src, locals, caps, body, hardreject) }
-          Stmt::Unchecked(b, nx) => { d_cap_free_stmts(b, ph, na, decls, src, locals, caps, body, hardreject) }
-          Stmt::AllocWith(ae, b, nx) => { d_cap_free_stmts(b, ph, na, decls, src, locals, caps, body, hardreject) }
-          Stmt::DerefAssign(p, v, nx) => { d_cap_free(p, ph, na, decls, src, locals, caps, body, hardreject); d_cap_free(v, ph, na, decls, src, locals, caps, body, hardreject) }
-          Stmt::IndexAssign(b, ix, v, nx) => { d_cap_free(b, ph, na, decls, src, locals, caps, body, hardreject); d_cap_free(ix, ph, na, decls, src, locals, caps, body, hardreject); d_cap_free(v, ph, na, decls, src, locals, caps, body, hardreject) }
-          Stmt::FieldAssign(bns, bnl, fns, fnl, fv, nx) => { d_cap_free(fv, ph, na, decls, src, locals, caps, body, hardreject) }
+          Stmt::Assign(ns, nl, v, nx) => { d_cap_free(v, ph, na, decls, src, locals, caps, body, eph, hardreject) }
+          Stmt::Return(rv, nx) => { if unchecked bitcast(usize, rv) != 0 { d_cap_free(rv, ph, na, decls, src, locals, caps, body, eph, hardreject) } }
+          Stmt::ExprStmt(e, nx) => { d_cap_free(e, ph, na, decls, src, locals, caps, body, eph, hardreject) }
+          Stmt::If(c, th, el, nx) => { d_cap_free(c, ph, na, decls, src, locals, caps, body, eph, hardreject); d_cap_free_stmts(th, ph, na, decls, src, locals, caps, body, eph, hardreject); d_cap_free_stmts(el, ph, na, decls, src, locals, caps, body, eph, hardreject) }
+          Stmt::While(c, b, nx) => { d_cap_free(c, ph, na, decls, src, locals, caps, body, eph, hardreject); d_cap_free_stmts(b, ph, na, decls, src, locals, caps, body, eph, hardreject) }
+          Stmt::For(fns, fnl, lo, hi, b, nx) => { if unchecked bitcast(usize, lo) != 0 { d_cap_free(lo, ph, na, decls, src, locals, caps, body, eph, hardreject) }; if unchecked bitcast(usize, hi) != 0 { d_cap_free(hi, ph, na, decls, src, locals, caps, body, eph, hardreject) }; d_cap_free_stmts(b, ph, na, decls, src, locals, caps, body, eph, hardreject) }
+          Stmt::Loop(b, nx) => { d_cap_free_stmts(b, ph, na, decls, src, locals, caps, body, eph, hardreject) }
+          Stmt::Unchecked(b, nx) => { d_cap_free_stmts(b, ph, na, decls, src, locals, caps, body, eph, hardreject) }
+          Stmt::AllocWith(ae, b, nx) => { d_cap_free_stmts(b, ph, na, decls, src, locals, caps, body, eph, hardreject) }
+          Stmt::DerefAssign(p, v, nx) => { d_cap_free(p, ph, na, decls, src, locals, caps, body, eph, hardreject); d_cap_free(v, ph, na, decls, src, locals, caps, body, eph, hardreject) }
+          Stmt::IndexAssign(b, ix, v, nx) => { d_cap_free(b, ph, na, decls, src, locals, caps, body, eph, hardreject); d_cap_free(ix, ph, na, decls, src, locals, caps, body, eph, hardreject); d_cap_free(v, ph, na, decls, src, locals, caps, body, eph, hardreject) }
+          Stmt::FieldAssign(bns, bnl, fns, fnl, fv, nx) => { d_cap_free(fv, ph, na, decls, src, locals, caps, body, eph, hardreject) }
           Stmt::Match(sc, ah, nx) => {
-            d_cap_free(sc, ph, na, decls, src, locals, caps, body, hardreject)
+            d_cap_free(sc, ph, na, decls, src, locals, caps, body, eph, hardreject)
             mut arm : Option(ptr(mut Arm)) = ah
             loop {
               match arm {
                 Some(armq) => {
                   am := deref(arm_p(armq))
-                  d_cap_free_stmts(am.body_stmts, ph, na, decls, src, locals, caps, body, hardreject)
-                  if unchecked bitcast(usize, am.body) != 0 { d_cap_free(am.body, ph, na, decls, src, locals, caps, body, hardreject) }
+                  d_cap_free_stmts(am.body_stmts, ph, na, decls, src, locals, caps, body, eph, hardreject)
+                  if unchecked bitcast(usize, am.body) != 0 { d_cap_free(am.body, ph, na, decls, src, locals, caps, body, eph, hardreject) }
                   arm = am.next
                 }
                 None => { break }
@@ -1007,10 +1068,10 @@ d_cap_free_stmts := fn(head : Option(ptr(mut Stmt)), ph : Option(ptr(mut Param))
           ## against its injected param). CompFor/CompForRange/CompMatch stay `unhandled` (set in d_cap_locals)
           ## but their free vars are still collected here, so a CAPTURING one has caps > 0 → d_try_capture
           ## rejects it fail-loud (never a silent miscompile from an un-injected capture in a comptime body).
-          Stmt::CompIf(c, th, el, nx) => { d_cap_free(c, ph, na, decls, src, locals, caps, body, hardreject); d_cap_free_stmts(th, ph, na, decls, src, locals, caps, body, hardreject); d_cap_free_stmts(el, ph, na, decls, src, locals, caps, body, hardreject) }
-          Stmt::CompForRange(vs, vl, lo, hi, b, nx) => { if unchecked bitcast(usize, lo) != 0 { d_cap_free(lo, ph, na, decls, src, locals, caps, body, hardreject) }; if unchecked bitcast(usize, hi) != 0 { d_cap_free(hi, ph, na, decls, src, locals, caps, body, hardreject) }; d_cap_free_stmts(b, ph, na, decls, src, locals, caps, body, hardreject) }
-          Stmt::CompFor(vs, vl, iv, b, nx) => { d_cap_free_stmts(b, ph, na, decls, src, locals, caps, body, hardreject) }
-          Stmt::CompMatch(sc, ah, nx) => { d_cap_free(sc, ph, na, decls, src, locals, caps, body, hardreject) }
+          Stmt::CompIf(c, th, el, nx) => { d_cap_free(c, ph, na, decls, src, locals, caps, body, eph, hardreject); d_cap_free_stmts(th, ph, na, decls, src, locals, caps, body, eph, hardreject); d_cap_free_stmts(el, ph, na, decls, src, locals, caps, body, eph, hardreject) }
+          Stmt::CompForRange(vs, vl, lo, hi, b, nx) => { if unchecked bitcast(usize, lo) != 0 { d_cap_free(lo, ph, na, decls, src, locals, caps, body, eph, hardreject) }; if unchecked bitcast(usize, hi) != 0 { d_cap_free(hi, ph, na, decls, src, locals, caps, body, eph, hardreject) }; d_cap_free_stmts(b, ph, na, decls, src, locals, caps, body, eph, hardreject) }
+          Stmt::CompFor(vs, vl, iv, b, nx) => { d_cap_free_stmts(b, ph, na, decls, src, locals, caps, body, eph, hardreject) }
+          Stmt::CompMatch(sc, ah, nx) => { d_cap_free(sc, ph, na, decls, src, locals, caps, body, eph, hardreject) }
           Stmt::IndexFieldAssign | Stmt::FieldPathAssign | Stmt::Break | Stmt::Continue => {}
         }
         st = stmt_next(stq)
@@ -1759,8 +1820,8 @@ d_try_capture := fn(fs : usize, fl : usize, v : ptr(Expr), body : Option(ptr(mut
       mut unhandled := false
       mut hardreject := false
       d_cap_locals(bh, na, ptr(locals), ptr(unhandled))
-      d_cap_free_stmts(bh, lph, na, decls, src, ptr(locals), ptr(caps), body, ptr(hardreject))
-      d_cap_free(lval, lph, na, decls, src, ptr(locals), ptr(caps), body, ptr(hardreject))
+      d_cap_free_stmts(bh, lph, na, decls, src, ptr(locals), ptr(caps), body, eph, ptr(hardreject))
+      d_cap_free(lval, lph, na, decls, src, ptr(locals), ptr(caps), body, eph, ptr(hardreject))
       ## `hardreject` = a NON-SCALAR capture (field/index-accessed) whose type could NOT be resolved from
       ## its enclosing binding — it would get an untyped-word param + a field access → silent miscompile.
       ## Reject fail-loud. (A non-scalar capture whose type DID resolve is given a typed by-ref param and
@@ -8298,7 +8359,7 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
   ## sema's per-instance walk fills, so it collects the set and hands it over. A call the desugars below
   ## create is not in the list: an instance only such a call names is refused at that call.
   if D_A64_IR {
-    lower::collect_program(ptr(decls), base, ptr(na), na)
+    lower::collect_program(ptr(decls), srcb, ptr(na), na)
     io := lower::mono_insts_opt()
     match io { Some(iv) => { sih := sema::set_insts(iv) }; None => {} }
   }

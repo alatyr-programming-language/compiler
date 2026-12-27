@@ -6835,6 +6835,76 @@ pub enum_repr_ty := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize
   LSpan(s = ts, n = p - ts)
 }
 
+## The keyword that makes the declaration named `[ns, ns+nl)` a type, through a generic's `fn(…) -> type {`.
+## `None` when an attribute that may change the layout (Types §8) stands before the name or the keyword, or
+## the text up to the keyword is not plain: a comment, or no such keyword.
+pub TypeKw := enum { TkStruct, TkEnum, TkUnion }
+pub plain_type_kw := fn(src : ptr(u8), ns : usize, nl : usize) -> Option(TypeKw) {
+  none := Option(TypeKw).None
+  if _decl_prefix_attr(src, ns, "align").s != 0 or _decl_prefix_attr(src, ns, "packed").s != 0 { return none }
+  if _decl_prefix_attr(src, ns, "repr").s != 0 or _decl_prefix_attr(src, ns, "niche").s != 0 { return none }
+  end := ast::src_extent()
+  mut p := ns + nl
+  while p < end {
+    c := str_at((src + p), 1)
+    if c == "#" or c == ";" { return none }
+    mut w : usize = 0
+    at := p
+    if c == "@" { p = p + 1 }
+    while p + w < end and ll_ident_byte(src, p + w) { w = w + 1 }
+    word := str_at((src + p), w)
+    if c == "@" and word != "owning" { return none }
+    if c != "@" and word == "struct" { return Option(TypeKw).Some(TypeKw.TkStruct) }
+    if c != "@" and word == "enum" { return Option(TypeKw).Some(TypeKw.TkEnum) }
+    if c != "@" and word == "union" { return Option(TypeKw).Some(TypeKw.TkUnion) }
+    p = p + w
+    if p == at { p = p + 1 }
+  }
+  none
+}
+## Does the variant named `[ns, ns+nl)` pin its discriminant (`V(T) = N`, Types §6.2)?
+pub variant_is_pinned := fn(src : ptr(u8), ns : usize, nl : usize) -> bool {
+  po : Option(u64) = variant_pin(src, ns, nl)
+  match po { Some(v) => { true }; None => { false } }
+}
+## The length of `[E; N]` when `N` is written as decimal digits and nothing else; `arr_type_lit_len` reads
+## the leading digits of `4 * 2` as 4.
+pub array_len_exact := fn(src : ptr(u8), s : usize, n : usize) -> Option(usize) {
+  l := targ_arr_len(src, s, n)
+  if l.n == 0 or l.n > 15 { return Option(usize).None }
+  b := bytes(str_at((src + l.s), l.n))
+  mut v : usize = 0
+  mut i : usize = 0
+  while i < l.n {
+    d := b[i]
+    if d < 48 or d > 57 { return Option(usize).None }
+    v = v * 10 + usize(d - 48)
+    i = i + 1
+  }
+  Option(usize).Some(v)
+}
+## A field's type as spelled: the parser records `Slice(T)` by its head, and this extends a head across the
+## balanced `( … )` after it on the line. Any other span comes back unchanged.
+pub applied_type_span := fn(src : ptr(u8), ts : usize, tl : usize) -> LSpan {
+  same := LSpan(s = ts, n = tl)
+  end := ast::src_extent()
+  if tl == 0 or ts + tl > end or not ll_ident_byte(src, ts + tl - 1) { return same }
+  mut p := ts + tl
+  while p < end and str_at((src + p), 1) == " " { p = p + 1 }
+  if p >= end or str_at((src + p), 1) != "(" { return same }
+  mut depth : usize = 0
+  while p < end {
+    c := str_at((src + p), 1)
+    if c == "(" { depth = depth + 1 }
+    if c == ")" {
+      depth = depth - 1
+      if depth == 0 { return LSpan(s = ts, n = p + 1 - ts) }
+    }
+    p = p + 1
+  }
+  same
+}
+
 ## Classify a `@repr(T)` tag type `[ts, ts+tl)` for the match-dispatch LOAD width (spec §8: "the tag
 ## is emitted as T's width … each discriminant encoded in T"). Returns a small code:
 ##   0 = word (`u64`/`i64`/`usize`/`bits64`/unknown) — load `movq` (the default, byte-identical);
