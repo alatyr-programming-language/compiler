@@ -368,8 +368,9 @@
 # With main e6b51a8d merged and the delta review's findings repaired, measured on forest the same way:
 # lib 247 -> 235, corpus 1428 -> 1146, pilots 56 -> 39, refused 318 -> 314; src stays at 38.
 # With main 562d7931 merged, measured the same way: corpus 1376 -> 1107; the other counts as above.
-src=38
-lib=235
-corpus=1107
+# With `Option(bool)`, `[T]` parameters and nested `@packed` structs built, measured on forest the same way: src 38 -> 35, lib 235 -> 232, corpus 1107 -> 1092.
+src=35
+lib=232
+corpus=1092
 pilots=39
 refused=314
