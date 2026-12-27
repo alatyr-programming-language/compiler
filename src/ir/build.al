@@ -24,6 +24,9 @@ stmt_any := ast::stmt_any
 stmt_next := ast::stmt_next
 param_p := ast::param_p
 streq := lower_ctx::streq
+(ib_callee_of) := callee
+(lq_bytes) := layoutq
+(ta_omitted) := targs
 
 ## A kernel type with its signedness: what a value of the subset is.
 IbKS := struct { ty : Kty, sg : Sgn }
@@ -2199,7 +2202,7 @@ ib_rotate := fn(bp : ptr(mut IbB), in out a : rt::Arena, sk : ShiftK, k : IbKS, 
 ib_call_user := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs : usize, cl : usize, na : usize, ah : Option(ptr(mut Arg))) -> CallOut {
   tpo : Option(IbTpl) = ib_print_tpl(bp, a, cs, cl, na)
   match tpo { Some(tp) => { return ib_print(bp, a, e, tp, ah) }; None => {} }
-  ce : IbCallee = ib_callee(bp, a, cs, cl)
+  ce : IbCallee = ib_callee_of(bp, a, cs, cl, na, ah)
   match ce { CeFn(x) => { return ib_call_decl(bp, a, e, usize(x), na, ah) }; CeGen(g) => {}; CeNo(c) => {} }
   fo : Option(IbFull) = ib_omitted(bp, a, cs, cl, na, ah)
   match fo { Some(fc) => { return ib_call_full(bp, a, e, cs, cl, fc) }; None => {} }
@@ -2216,7 +2219,11 @@ ib_call_user := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs : 
     }
   }
   match ce {
-    CeGen(g2) => { return ib_call_generic(bp, a, e, cs, cl, usize(g2), na, ah) }
+    CeGen(g2) => {
+      to : Option(IbFull) = ta_omitted(bp, a, usize(g2), na, ah)
+      match to { Some(tc) => { return ib_call_full(bp, a, e, cs, cl, tc) }; None => {} }
+      return ib_call_generic(bp, a, e, cs, cl, usize(g2), na, ah)
+    }
     CeNo(c2) => { ib_refuse_call(bp, e, NyWhy.NwOutside, c2) }
     CeFn(x2) => {}
   }
@@ -2864,18 +2871,165 @@ ib_sig_resolves_here := fn(bp : ptr(mut IbB), d : Decl) -> bool {
   }
   true
 }
+## The next position from `p` on that is neither whitespace nor in a `##` comment.
+ib_attr_skip := fn(src : ptr(u8), p0 : usize) -> usize {
+  mut p := p0
+  loop {
+    c := str_at((src + p), 1)
+    if c == " " or c == "\n" or c == "\t" or c == "\r" { p = p + 1 }
+    else if str_at((src + p), 2) == "##" { while str_at((src + p), 1) != "\n" { p = p + 1 } }
+    else { return p }
+  }
+  p
+}
+## The position just past attribute `want` in the run of attributes before a value, which starts at `p0`.
+pub ib_attr_find := fn(src : ptr(u8), p0 : usize, want : str) -> Option(usize) {
+  mut p := ib_attr_skip(src, p0)
+  while str_at((src + p), 1) == "@" {
+    p = ib_attr_skip(src, p + 1)
+    ws := p
+    while lower_layout::ll_ident_byte(src, p) { p = p + 1 }
+    if str_at((src + ws), p - ws) == want { return Option(usize).Some(p) }
+    p = ib_attr_skip(src, p)
+    if str_at((src + p), 1) == "(" {
+      p = p + 1
+      mut depth := 1
+      while depth > 0 {
+        c := str_at((src + p), 1)
+        if c == "\"" {
+          p = p + 1
+          while str_at((src + p), 1) != "\"" { p = p + 1 }
+        } else if c == "(" { depth = depth + 1 }
+        else if c == ")" { depth = depth - 1 }
+        p = p + 1
+      }
+    }
+    p = ib_attr_skip(src, p)
+  }
+  Option(usize).None
+}
+## The attribute `want` of the value bound to the name `[name_s, name_s+name_l)`, as `ib_attr_find` answers.
+pub ib_value_attr := fn(src : ptr(u8), name_s : usize, name_l : usize, want : str) -> Option(usize) {
+  p := ib_attr_skip(src, name_s + name_l)
+  if str_at((src + p), 2) != ":=" { return Option(usize).None }
+  ib_attr_find(src, p + 2, want)
+}
+## Is the calling convention of the fn named at `[name_s, name_s+name_l)` C's on aarch64 (Functions §6.2): no
+## `@abi` in its attribute run, or `@abi(c)` or `@abi(aapcs64)`? Another selector, a user-defined `Abi` value
+## among them, names other registers, and so may one of those two names that the program declares itself. The
+## parser keeps no selector, so it is read from the source.
+ib_abi_is_aapcs64 := fn(decls : ptr(rt::Vec), src : ptr(u8), name_s : usize, name_l : usize) -> bool {
+  ao : Option(usize) = ib_value_attr(src, name_s, name_l, "abi")
+  match ao {
+    None => { true }
+    Some(q) => {
+      mut p := ib_attr_skip(src, q)
+      if str_at((src + p), 1) != "(" { return false }
+      s := ib_attr_skip(src, p + 1)
+      p = s
+      while lower_layout::ll_ident_byte(src, p) { p = p + 1 }
+      sel := str_at((src + s), p - s)
+      if sel != "c" and sel != "aapcs64" { return false }
+      n : IbNamed = ib_named_values(decls, src, sel)
+      n.hits == 0 and str_at((src + ib_attr_skip(src, p)), 1) == ")"
+    }
+  }
+}
+## How many declarations of the program, functions aside, have the bare name `nm`, and the last of them.
+IbNamed := struct { hits : usize, last : usize }
+ib_named_values := fn(decls : ptr(rt::Vec), src : ptr(u8), nm : str) -> IbNamed {
+  mut r := IbNamed(hits = 0, last = 0)
+  cnt := rt::vec_len(deref(decls))
+  mut i : usize = 0
+  while i < cnt {
+    d : Decl = deref(lower_ctx::decl_get(decls, i))
+    if not d.is_fn and d.name_len == nm.len and str_at((src + d.name_start), d.name_len) == nm { r.hits = r.hits + 1; r.last = i }
+    i = i + 1
+  }
+  r
+}
+## Does the type `[s, s+n)` of a C signature mean one thing in the whole program: a scalar's own name, a
+## pointer, or a brand or alias whose name, and every name down to its scalar, is declared once?
+## `ib_type_ks` asks a name with no regard for the module it is written in, and a struct `Id` here beside an
+## `Id := u64` elsewhere must not be passed as a word.
+ib_callc_ty_one := fn(decls : ptr(rt::Vec), src : ptr(u8), s0 : usize, n0 : usize) -> bool {
+  mut s := s0
+  mut n := n0
+  mut depth : usize = 0
+  while depth < 8 {
+    ko : Option(IbKS) = ib_name_ks(src, s, n)
+    match ko { Some(k) => { return true }; None => {} }
+    if n > 4 and str_at((src + s), 4) == "ptr(" { return true }
+    mut b := n
+    while b > 0 and lower_layout::ll_ident_byte(src, s + b - 1) { b = b - 1 }
+    r : IbNamed = ib_named_values(decls, src, str_at((src + s + b), n - b))
+    if r.hits != 1 { return false }
+    d : Decl = deref(lower_ctx::decl_get(decls, r.last))
+    if d.kind != lower_layout::DECL_KIND_VALUE { return false }
+    if d.arity == 1 and d.ret_tl != 0 { s = d.ret_ts; n = d.ret_tl }
+    else if d.alias_tl != 0 { s = d.alias_ts; n = d.alias_tl }
+    else { return false }
+    depth = depth + 1
+  }
+  false
+}
+## What `call_c` carries of an `@extern` declaration, and what C may call of an `@export`ed function (its body
+## reads its parameters and returns its result by the same rule): C's convention, no generic, at most
+## `call_c_max` parameters, each one integer-class word passed by value (no float, aggregate or `out`
+## parameter), and such a result or none. A C variadic's rest (`args : ...`, Functions §7.3) has no type to
+## judge here: each argument it takes is judged at the call. The instruction keeps the declaration's types on
+## its argument and result vregs, so a selector applies its target's C ABI and decides who extends a narrow
+## integer.
+pub ib_callc_sig_ok := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool {
+  if d.is_generic or d.arity > call_c_max() { return false }
+  if not ib_abi_is_aapcs64(decls, src, d.name_start, d.name_len) { return false }
+  if d.ret_tl != 0 and not ib_callc_ty_ok(decls, src, d.ret_ts, d.ret_tl) { return false }
+  mut pp := d.params_head
+  loop {
+    match pp {
+      Some(pq) => {
+        pm := deref(param_p(pq))
+        rest := lower_attrs::type_is_variadic_rest(src, pm.ts, pm.tl)
+        if not rest and (pm.pmode != 0 or not ib_callc_ty_ok(decls, src, pm.ts, pm.tl)) { return false }
+        pp = pm.next
+      }
+      None => { break }
+    }
+  }
+  true
+}
+ib_callc_ty_ok := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
+  if not ib_callc_ty_one(decls, src, s, n) { return false }
+  ko : Option(IbKS) = ib_type_ks(decls, src, s, n)
+  match ko { Some(k) => { call_c_ty_ok(k.ty) }; None => { false } }
+}
+## Whether the call of the `@extern` declaration `d` is built. Only a program with no legacy function has a
+## selector for `call_c` today (`aarch64-ir`, #2208); another target turns it on here.
+ib_callc_on := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool {
+  ap_all_ir() and ib_callc_sig_ok(decls, src, d)
+}
+## An argument the rest of a C variadic takes: at its own type, and an untyped integer literal at the
+## target's native signed integer. Its slot is canonical, so C's default promotion to `int` is already done.
+ib_callc_rest_arg := fn(bp : ptr(mut IbB), in out a : rt::Arena, ae : ptr(Expr)) -> Option(VRegId) {
+  mut k : IbKS = ib_ks_i64(Sgn.SgS)
+  if not vty_is_lit(sty_get_cur(ae)) { k = ib_ty(bp, ae)? }
+  if not call_c_ty_ok(k.ty) { return ib_no(bp, ae, NyWhy.NwOutside) }
+  ib_value_at(bp, a, ae, k)
+}
 ## The most value arguments the builder passes in one call.
 IB_MAX_ARGS : usize = 32
 ib_call_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), di : usize, na : usize, ah : Option(ptr(mut Arg))) -> CallOut {
   src := ib_b_src(bp)
   d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), di))
-  ## Only an Alatyr function with a body is called through the Alatyr convention; a syscall or an extern
-  ## is slice 2's `syscall` / `call_c`. More than `IB_MAX_ARGS` value arguments are outside the builder's
-  ## subset; each selector has its own limit (x86_64 passes the words past its registers on the stack,
-  ## #2125; aarch64 and riscv64 decline a call past their registers, and the twin stays legacy).
-  if d.arity != na { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallArity); return CallOut.CoRefused }
-  if na > IB_MAX_ARGS { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallManyArgs); return CallOut.CoRefused }
-  if lower::extern_symbol(src, d.name_start, d.name_len).n != 0 {
+  ## Only an Alatyr function with a body is called through the Alatyr convention; an extern is a `call_c`.
+  ## More than `IB_MAX_ARGS` value arguments are outside the builder's subset; each selector has its own
+  ## limit (x86_64 passes the words past its registers on the stack, #2125; aarch64 and riscv64 decline a
+  ## call past their registers, and the twin stays legacy).
+  ext := lower::extern_symbol(src, d.name_start, d.name_len).n != 0
+  va := ext and lower_attrs::decl_is_variadic(d, src, a)
+  if d.arity != na and not (va and na + 1 >= d.arity) { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallArity); return CallOut.CoRefused }
+  if na > IB_MAX_ARGS or va and na > call_c_max() { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallManyArgs); return CallOut.CoRefused }
+  if ext and not ib_callc_on(ib_b_decls(bp), src, d) {
     ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallExtern)
     return CallOut.CoRefused
   }
@@ -2884,7 +3038,8 @@ ib_call_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), di : 
   ## another module whose signature names a struct or enum that does not mean the same declaration from
   ## here, or that is ambiguous from here, is not called from the IR: the caller stays legacy, rather
   ## than resolve another module's `Error` or reject a valid program as ambiguous (#1731's review, B1).
-  if not ib_sig_resolves_here(bp, d) {
+  ## A variadic's rest is no type to resolve, and `call_c` admits no struct or enum anywhere else.
+  if not va and not ib_sig_resolves_here(bp, d) {
     ib_refuse_expr(bp, e, NyWhy.NwOutside)
     return CallOut.CoRefused
   }
@@ -2923,9 +3078,12 @@ ib_call_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), di : 
         match pp {
           Some(pq) => {
             pm := deref(param_p(pq))
-            avo : Option(VRegId) = ib_arg(bp, a, e, d, pm, ga.e)
+            rest := va and lower_attrs::type_is_variadic_rest(src, pm.ts, pm.tl)
+            mut avo : Option(VRegId) = Option(VRegId).None
+            if rest { avo = ib_callc_rest_arg(bp, a, ga.e) } else { avo = ib_arg(bp, a, e, d, pm, ga.e) }
             match avo { Some(av) => { k1 := wb_push(args, a, usize(av)) }; None => { return CallOut.CoRefused } }
-            pp = pm.next
+            ## The rest is the last parameter and takes every argument left.
+            if not rest { pp = pm.next }
           }
           None => { return CallOut.CoRefused }
         }
@@ -2947,7 +3105,9 @@ ib_call_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), di : 
     }
   }
   f := ib_b_f(bp)
-  mut it := inst0(Op.OpCall)
+  mut op := Op.OpCall
+  if ext { op = Op.OpCallC }
+  mut it := inst0(op)
   dnm := str_at((src + d.name_start), d.name_len)
   sym := prog_sym(ib_b_p(bp), a, di, dnm.ptr, dnm.len)
   ocallee := o_sym(sym)
@@ -2998,8 +3158,8 @@ ib_call_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), di : 
 ##   type parameter is a pointer whatever the argument (`ptr(T)`); any other spelling that names a type
 ##   parameter (`Option(T)`, `[T; 4]`) is refused, and so is a signature type of another module that
 ##   does not resolve alike from here (#1731's rule, as `ib_sig_resolves_here`);
-## - the callee is not a member of an overload set, an extern, or guarded by `when`; an `@inline` one is
-##   substituted (`ib_inline_inst`).
+## - the callee is not a member of an overload set, an extern, or behind a `when` guard that does not fold to
+##   true; an `@inline` one is substituted (`ib_inline_inst`).
 ## The value arguments are passed in order with the type arguments left out, as the legacy caller erases
 ## them. The result is checked against sema's record of the call, which substitutes the instance's
 ## arguments (docs/ir.md §3.8 item 8).
@@ -3013,14 +3173,14 @@ ib_call_generic := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs
     ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallOverload)
     return CallOut.CoRefused
   }
-  if lower::extern_symbol(src, d.name_start, d.name_len).n != 0 { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallExtern); return CallOut.CoRefused }
+  ## An instance has no C symbol: `ib_callc_sig_ok` refuses every generic extern.
+  if lower::extern_symbol(src, d.name_start, d.name_len).n != 0 and not ib_callc_on(decls, src, d) { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallExtern); return CallOut.CoRefused }
   ## The legacy emitter routes a generic call to a non-generic function of the same name when the
   ## arguments fit it (`lower::nongen_type_match`), a choice made from the argument's shape; the IR call
   ## would name the generic's instance instead. Such a namesake, in any module, refuses the call when it
   ## takes as many arguments as the call writes, or when it stands beside the callee in one module, which
   ## a qualified call reads as the function meant (`lower::generic_decl_of`).
   if ib_nongen_namesake_fits(decls, src, d, Option(usize).Some(na), ib_span_is_qualified(src, cs, cl)) { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallGenericLegacy); return CallOut.CoRefused }
-  if expr_present(d.when_cond) { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallGeneric); return CallOut.CoRefused }
   if na != d.arity { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallGenericImplicit); return CallOut.CoRefused }
   if na - ntp > IB_MAX_ARGS { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallManyArgs); return CallOut.CoRefused }
   ## The instance a target defines is the one its legacy instance pass collected, and that pass binds a
@@ -3040,6 +3200,15 @@ ib_call_generic := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs
     ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallGenericTArg)
     return CallOut.CoRefused
   }
+  ## The guard fold stops the compiler at `Option(bool)`, whose niche has no layout yet, so such a call is
+  ## refused before it: a target that compiled the program still does.
+  if expr_present(d.when_cond) and (lower_layout::is_bool_niche_pending(src, t.ts, t.tl) or lower_layout::is_bool_niche_pending(src, t.ts2, t.tl2) or lower_layout::is_bool_niche_pending(src, t.ts3, t.tl3)) {
+    ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallGeneric)
+    return CallOut.CoRefused
+  }
+  ## A `when` guard that does not fold to true leaves it open whether the instance exists (CT-4).
+  ## So does one that compares a size the fold gets wrong (`lower::ir_guard_admits`).
+  if expr_present(d.when_cond) and not lower::ir_guard_admits(d, decls, src, t.ts, t.tl, t.ts2, t.tl2, t.ts3, t.tl3, a) { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallGeneric); return CallOut.CoRefused }
   ## The result first, as for a plain call.
   mut res : Option(IbKS) = Option(IbKS).None
   ## Slice 3 of #1994: a `-> T` result at a struct or enum argument is received in a fresh frame object,
@@ -4121,6 +4290,7 @@ ib_span_is_qualified := fn(src : ptr(u8), cs : usize, cl : usize) -> bool {
 ## declaration belongs to a module the head names (`lower::qual_callee_in_head`): the resolver's
 ## fallbacks answer an unmatched head with a same-named function of ANOTHER module, and on a cut-down set
 ## `b::f` would call the entry module's `f` where the legacy emitter traps (review of PR #1748, B1).
+## A head that is no module is followed one hop (`lower::qual_callee_by_hop`): a re-export, or a type.
 ## `None` covers four cases: the span is not a module path, it is a method (UFCS) form (#1366), nothing
 ## resolves, or what resolves is not in the head's module. The caller names the cause in each case
 ## (`ECallQualified` for the last two). A resolved callee is still refused, by name, when its identity is
@@ -4136,8 +4306,13 @@ ib_callee_qual := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : u
   if not ib_span_is_qualified(src, cs, cl) { return Option(IbCallee).None }
   if cs != 0 and str_at((src + cs - 1), 1) == "." { return Option(IbCallee).None }
   ri : i64 = lower::resolve_callee_idx(bv.decls, src, cs, cl, bv.mod_s, bv.mod_n)
-  if not lower::qual_callee_in_head(bv.decls, src, cs, cl, bv.mod_s, bv.mod_n, ri) { return Option(IbCallee).None }
-  ib_callee_at(bp, a, ri)
+  if lower::qual_callee_in_head(bv.decls, src, cs, cl, bv.mod_s, bv.mod_n, ri) { return ib_callee_at(bp, a, ri) }
+  hi : i64 = lower::qual_callee_by_hop(bv.decls, src, cs, cl, bv.mod_s, bv.mod_n)
+  if hi < 0 { return Option(IbCallee).None }
+  ho : Option(IbCallee) = ib_callee_at(bp, a, hi)
+  ## An overload set is picked from by the resolver's own answer (`ib_callee_of`), which is not this one.
+  match ho { Some(c) => { match c { CeNo(w) => { return Option(IbCallee).None }; CeFn(x) => {}; CeGen(g) => {} } }; None => {} }
+  ho
 }
 ## A bare callee `f` whose name more than one module declares (#1772). A module scope binds a name once
 ## (Modules §5, Declarations §6.2), and an overload set is bindings in ONE scope (Functions §1.4), so
@@ -4147,15 +4322,19 @@ ib_callee_qual := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : u
 ## #2292). The function is the one x86's call emission binds the name to (`lower::resolve_callee_idx`, as
 ## for a qualified callee), taken only when `lower::bare_callee_own` confirms that binding: the resolver's
 ## last step answers a name nothing in scope binds with the first-declared function, which is a guess
-## here, refused as `ECallUnbound`. A method (UFCS) form (#1366) and a name the function itself binds (a
-## local or parameter shadows the module's, Declarations §6.1) are refused by their own causes.
+## here, refused as `ECallUnbound`. A method form `x.f(…)` is `f(x, …)` whatever its receiver (Grammar §3.4),
+## so it means the same function; one the module does not bind is refused as `ECallMethod`. A name the function
+## itself binds (a local or parameter shadows the module's, Declarations §6.1) is refused by its own cause.
 ib_callee_bare := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : usize) -> IbCallee {
   bv : IbB = deref(bp)
   src := bv.src
-  if cs != 0 and str_at((src + cs - 1), 1) == "." { return IbCallee.CeNo(Construct.ECallMethod) }
   if ib_name_local(bp, cs, cl) { return IbCallee.CeNo(Construct.ECallFnValue) }
   ri : i64 = lower::resolve_callee_idx(bv.decls, src, cs, cl, bv.mod_s, bv.mod_n)
-  if not lower::bare_callee_own(bv.decls, src, cs, cl, bv.mod_s, bv.mod_n, ri) { return IbCallee.CeNo(Construct.ECallUnbound) }
+  if not lower::bare_callee_own(bv.decls, src, cs, cl, bv.mod_s, bv.mod_n, ri) {
+    ## `parts.len()` names a built-in of the receiver's type, or a library function its type selects.
+    if cs != 0 and str_at((src + cs - 1), 1) == "." { return IbCallee.CeNo(Construct.ECallMethod) }
+    return IbCallee.CeNo(Construct.ECallUnbound)
+  }
   co : Option(IbCallee) = ib_callee_at(bp, a, ri)
   match co { Some(c) => { c }; None => { IbCallee.CeNo(Construct.ECallUnbound) } }
 }
@@ -4627,7 +4806,7 @@ ib_agg_type_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> 
     Expr::Call(cs, cl, na, ah) => {
       ## Slice 3d: the callee's declared struct result (slice 4b: or enum result).
       ## #1994 slice 3: a generic callee's `-> T` at a struct or enum argument names that type.
-      ce : IbCallee = ib_callee(bp, a, cs, cl)
+      ce : IbCallee = ib_callee_of(bp, a, cs, cl, na, ah)
       match ce {
         CeFn(di) => {
           d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), usize(di)))
@@ -4638,7 +4817,15 @@ ib_agg_type_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> 
       }
       fo : Option(IbFull) = ib_omitted(bp, a, cs, cl, na, ah)
       match fo { Some(gc) => { return ib_gen_call_agg_type(bp, a, gc.di, gc.na, Option(ptr(mut Arg)).Some(gc.ah)) }; None => {} }
-      match ce { CeGen(g2) => { return ib_gen_call_agg_type(bp, a, usize(g2), na, ah) }; CeFn(d2) => {}; CeNo(c2) => {} }
+      match ce {
+        CeGen(g2) => {
+          to : Option(IbFull) = ta_omitted(bp, a, usize(g2), na, ah)
+          match to { Some(tc) => { return ib_gen_call_agg_type(bp, a, tc.di, tc.na, Option(ptr(mut Arg)).Some(tc.ah)) }; None => {} }
+          return ib_gen_call_agg_type(bp, a, usize(g2), na, ah)
+        }
+        CeFn(d2) => {}
+        CeNo(c2) => {}
+      }
     }
     ## Slice 4a: an enum literal names its enum; a generic one names no instance, so only an annotation types it.
     Expr::EnumLit(es, el, vs, vl, np, ph) => { return ib_enum_named(bp, a, es, el) }
@@ -4729,7 +4916,7 @@ ib_deref_pointee := fn(bp : ptr(mut IbB), in out a : rt::Arena, pe : ptr(Expr)) 
       }
     }
     Expr::Call(cs, cl, na, ah) => {
-      ci : Option(u64) = ib_ptr_callee(bp, a, cs, cl)
+      ci : Option(u64) = ib_ptr_callee(bp, a, cs, cl, na, ah)
       match ci {
         Some(di) => {
           d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), usize(di)))
@@ -4831,14 +5018,15 @@ ib_gen_ret_pointee := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl
 }
 ## The concrete function a call to `[cs, cs+cl)` names when its declaration spells a result type: a
 ## generic callee's `ptr(T)` names its own parameter, not the instance's type, so it answers `None`.
-ib_ptr_callee := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : usize) -> Option(u64) {
-  ci : Option(u64) = ib_callee_decl(bp, a, cs, cl)
-  match ci {
-    Some(di) => {
+ib_ptr_callee := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : usize, na : usize, ah : Option(ptr(mut Arg))) -> Option(u64) {
+  ce : IbCallee = ib_callee_of(bp, a, cs, cl, na, ah)
+  match ce {
+    CeFn(di) => {
       d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), usize(di)))
-      if d.ret_tl != 0 and not d.is_generic { return ci }
+      if d.ret_tl != 0 and not d.is_generic { return Option(u64).Some(di) }
     }
-    None => {}
+    CeGen(g) => {}
+    CeNo(c) => {}
   }
   Option(u64).None
 }
@@ -4848,7 +5036,7 @@ ib_ptr_callee := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : us
 ib_deref_foreign := fn(bp : ptr(mut IbB), in out a : rt::Arena, pe : ptr(Expr)) -> bool {
   match deref(pe) {
     Expr::Call(cs, cl, na, ah) => {
-      ci : Option(u64) = ib_ptr_callee(bp, a, cs, cl)
+      ci : Option(u64) = ib_ptr_callee(bp, a, cs, cl, na, ah)
       match ci {
         Some(di) => {
           d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), usize(di)))
@@ -5251,7 +5439,7 @@ ib_agg := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), st : IbSt) 
 ib_agg_call_why := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> Construct {
   match deref(e) {
     Expr::Call(cs, cl, na, ah) => {
-      ce : IbCallee = ib_callee(bp, a, cs, cl)
+      ce : IbCallee = ib_callee_of(bp, a, cs, cl, na, ah)
       match ce { CeFn(x) => { Construct.ECallAggPos }; CeGen(g) => { Construct.ECallGenericSig }; CeNo(c) => { c } }
     }
     Expr::Var | Expr::StructLit | Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::EnumLit
@@ -6021,7 +6209,7 @@ ib_enum_may_hold := fn(bp : ptr(mut IbB), in out a : rt::Arena, et : IbSt, pdi :
 ib_decl_init_why := fn(bp : ptr(mut IbB), in out a : rt::Arena, v : ptr(Expr)) -> Construct {
   match deref(v) {
     Expr::Call(cs, cl, na, ah) => {
-      ce : IbCallee = ib_callee(bp, a, cs, cl)
+      ce : IbCallee = ib_callee_of(bp, a, cs, cl, na, ah)
       match ce { CeFn(x) => { Construct.SAssignInitCall }; CeGen(g) => { Construct.ECallGenericSig }; CeNo(c) => { c } }
     }
     Expr::Var(s, n) => { Construct.SAssignInitName }
@@ -9322,7 +9510,7 @@ ib_bind_view_el := fn(bp : ptr(mut IbB), in out a : rt::Arena, ns : usize, nl : 
 ## The element layout of the view the call `[cs, cs+cl)(ah)` returns, when the builder builds that result: a
 ## plain callee's declared one, or, since slice 20, the `str` a generic's instance returns.
 ib_call_view_el := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : usize, na : usize, ah : Option(ptr(mut Arg))) -> Option(IbVEl) {
-  ce : IbCallee = ib_callee(bp, a, cs, cl)
+  ce : IbCallee = ib_callee_of(bp, a, cs, cl, na, ah)
   match ce {
     CeFn(di) => {
       d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), usize(di)))
@@ -11584,8 +11772,8 @@ ib_names_in := fn(src : ptr(u8), ws : ptr(mut WBuf), s : usize, n : usize) -> bo
   false
 }
 ## The declaration a call's scalar place arguments are judged by: a plain callee, or a generic one (#1994).
-ib_place_callee := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : usize) -> Option(u64) {
-  ce : IbCallee = ib_callee(bp, a, cs, cl)
+ib_place_callee := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : usize, na : usize, ah : Option(ptr(mut Arg))) -> Option(u64) {
+  ce : IbCallee = ib_callee_of(bp, a, cs, cl, na, ah)
   match ce { CeFn(x) => { Option(u64).Some(x) }; CeGen(g) => { Option(u64).Some(g) }; CeNo(c) => { Option(u64).None } }
 }
 ## Whether parameter `pm` of declaration `di` takes the place of a scalar argument. One spelled exactly as a
@@ -11605,8 +11793,8 @@ ib_param_takes_place := fn(bp : ptr(mut IbB), in out a : rt::Arena, di : usize, 
 ## address is passed (`ib_scalar_place_arg`), so it lives in a frame object as an address-taken one does.
 ## The callee is resolved as the call resolves it (`ib_callee_decl`); one that does not resolve marks
 ## nothing, and the call is then refused before any argument is passed.
-ib_scan_place_args := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : usize, ah : Option(ptr(mut Arg))) {
-  dio : Option(u64) = ib_place_callee(bp, a, cs, cl)
+ib_scan_place_args := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : usize, na : usize, ah : Option(ptr(mut Arg))) {
+  dio : Option(u64) = ib_place_callee(bp, a, cs, cl, na, ah)
   match dio {
     Some(di) => {
       bv : IbB = deref(bp)
@@ -11722,7 +11910,7 @@ ib_scan_expr := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) {
     }
     Expr::Bin(op, l, r) => { ib_scan_expr(bp, a, l); ib_scan_expr(bp, a, r) }
     Expr::If(c, t, x) => { ib_scan_expr(bp, a, c); ib_scan_expr(bp, a, t); ib_scan_expr(bp, a, x) }
-    Expr::Call(cs, cl, na, ah) => { ib_scan_place_args(bp, a, cs, cl, ah); ib_scan_args(bp, a, ah) }
+    Expr::Call(cs, cl, na, ah) => { ib_scan_place_args(bp, a, cs, cl, na, ah); ib_scan_args(bp, a, ah) }
     Expr::StructLit(ss, sl, nf, fh) => { ib_scan_args(bp, a, fh) }
     Expr::Field(b, fs, fl) => { ib_scan_expr(bp, a, b) }
     Expr::Deref(p) => { ib_scan_expr(bp, a, p) }
@@ -11924,10 +12112,19 @@ ib_fn_named := fn(bp : ptr(mut IbB), cs : usize, cl : usize) -> bool {
 ## `size(T)` / `align(T)` of a type NAME: a kernel scalar by the target-independent scalar table
 ## (`lower_layout::type_byte_size` / `type_byte_align`, the answer x86_64's fold gives), or a struct
 ## 3a lays out (its layout's size; a WORD-tier struct is 8-aligned), or an enum the builder lays out
-## (#1994). Any other operand — a value, an array or view — is outside 3a. The result is sema's record of the call.
+## (#1994). The operands `ir::build::layoutq` lists are answered there; any other is refused. The result is sema's record of the call.
 ib_bx_layout_q := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), q : LayoutQ, ah : Option(ptr(mut Arg))) -> Option(VRegId) {
   a0 := deref(arg_at(ah, "argument list ended early"))
   ae : ptr(Expr) = a0.e
+  oth : Option(usize) = lq_bytes(bp, a, ae, q)
+  match oth {
+    Some(b) => {
+      ok := ib_int_ty(bp, e)?
+      oc := ib_konst(bp, a, ok, i64(b))
+      return Option(VRegId).Some(oc)
+    }
+    None => {}
+  }
   match deref(ae) {
     Expr::Var(s, n) => {
       bd : IbBind = ib_lookup(bp, s, n)
