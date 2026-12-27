@@ -8222,6 +8222,45 @@ name_bound_before := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usiz
   }
   false
 }
+## Does the text name the local `[s, s+n)` again, from its binding there to the end of the block around it? Comments
+## are left out; a literal's words count, and so does another binding of the name. The block's own `}` ends the walk.
+pub named_in_block := fn(src : ptr(u8), s : usize, n : usize) -> bool {
+  mut p := s + n
+  mut depth : usize = 0
+  mut named := false
+  mut open := true
+  while open and not named {
+    c := str_at((src + p), 1)
+    if c == "#" {
+      while str_at((src + p), 1) != "\n" { p += 1 }
+    } else if c == "\"" or c == "'" {
+      q := p + 1
+      p = q
+      while str_at((src + p), 1) != c { p += if str_at((src + p), 1) == "\\" { 2 } else { 1 } }
+      if text_names(src, q, p, s, n) { named = true }
+      p += 1
+    } else if c == "{" {
+      depth += 1
+      p += 1
+    } else if c == "}" {
+      if depth == 0 { open = false } else { depth -= 1 }
+      p += 1
+    } else {
+      if streq(src, p, n, s, n) and not name_byte(src, p - 1) and not name_byte(src, p + n) { named = true }
+      p += 1
+    }
+  }
+  named
+}
+## Does the text `[p, hi)` hold the name `[s, s+n)`?
+text_names := fn(src : ptr(u8), p : usize, hi : usize, s : usize, n : usize) -> bool {
+  mut q := p
+  while q + n <= hi {
+    if streq(src, q, n, s, n) and not name_byte(src, q - 1) and not name_byte(src, q + n) { return true }
+    q += 1
+  }
+  false
+}
 name_byte := fn(src : ptr(u8), p : usize) -> bool {
   c := bytes(str_at((src + p), 1))[0]
   c == 95 or (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122)

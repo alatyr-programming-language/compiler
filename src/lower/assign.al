@@ -1247,6 +1247,7 @@ deref_call_agg_store_words := fn(val : ptr(Expr), dvps : CSpan, cx : ptr(LCtx), 
 ## `dptr` so it cannot shadow the `ptr(T)` type constructor in its own signature. Caller keeps
 ## `s = nx`. Touches no module global.
 pub emit_st_deref_assign := fn(dptr : ptr(Expr), val : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) {
+  DEREF_VALUE = Option(ptr(Expr)).Some(val)
   vw := deref_store_words(val, cx)
   ## §7 VIEW STORE — the destination pointee is a `str` / `[T]`, i.e. the two-word `{dptr, len}`
   ## PAIR itself, so the store must move BOTH words. The scalar path below moves ONE, and for a
@@ -2682,7 +2683,7 @@ pub emit_st_assign := fn(ns : usize, nl2 : usize, v : ptr(Expr), in out sb : str
   csub := cx_subst(cx)
   if not is_module_mut_global(cx.decls, cx.src, ns, nl2) {
     bt := local_type_span(cx.src, ns, nl2)
-    note_bound_call(v, bt.s, bt.n, ast::assign_is_reassign(cx.src, ns, nl2))
+    note_bound_call(v, cx.src, ns, nl2, bt.s, bt.n, ast::assign_is_reassign(cx.src, ns, nl2))
   }
   if is_module_mut_global(cx.decls, cx.src, ns, nl2) {
     ## a write to a MUTABLE module GLOBAL. A multi-word AGGREGATE global (`G = S(…)` / `E.V(…)` /
