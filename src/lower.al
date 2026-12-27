@@ -18515,7 +18515,7 @@ call_stored_by_deref := fn(cs : usize) -> bool {
   match DEREF_VALUE { Some(e) => { call_is_value_of(e, cs) }; None => { false } }
 }
 ## The `@inline` function whose body is being expanded for a result this emitter has accepted (`refuse_array_result`).
-mut HANDING : Option(usize) = Option(usize).None
+mut HANDING : Option(ptr(Decl)) = Option(ptr(Decl)).None
 
 ## Is every value `e` can end in a call?
 expr_hands_on := fn(e : ptr(Expr)) -> bool {
@@ -18569,11 +18569,8 @@ stmt_hands_on := fn(st : Stmt) -> bool {
   }
 }
 ## Does the body being expanded (`HANDING`) hand on the result of the call named at `cs`?
-call_handed_on := fn(decls : ptr(rt::Vec), cs : usize) -> bool {
-  match HANDING {
-    Some(ci) => { d := deref(lower_ctx::decl_get(decls, ci)); call_is_value_of(d.value, cs) or stmts_return_call(d.body_stmts, cs) }
-    None => { false }
-  }
+call_handed_on := fn(cs : usize) -> bool {
+  match HANDING { Some(dp) => { d := deref(dp); call_is_value_of(d.value, cs) or stmts_return_call(d.body_stmts, cs) }; None => { false } }
 }
 stmts_return_call := fn(head : Option(ptr(mut Stmt)), cs : usize) -> bool {
   mut s := head
@@ -18631,7 +18628,7 @@ refuse_array_result := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, ts : 
       ok = if cs == PASSED_CALL { passed } else if cs == BOUND_CALL { byte == 1 or enum_decl_of(decls, src, u.s, u.n) >= 0 and not BOUND_AGAIN } else { not made and span_is_one_word(decls, src, u, a) }
     }
     AvInline => {
-      ok = if cs == PASSED_CALL { false } else if cs == BOUND_CALL { byte > 8 or byte >= 1 and not made } else { not made and (span_is_one_word(decls, src, u, a) or call_handed_on(decls, cs)) }
+      ok = if cs == PASSED_CALL { false } else if cs == BOUND_CALL { byte > 8 or byte >= 1 and not made } else { not made and (span_is_one_word(decls, src, u, a) or call_handed_on(cs)) }
     }
   }
   if not ok and not made and byte >= 1 and byte <= 8 and call_stored_by_deref(cs) { ok = true }
@@ -25049,9 +25046,9 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
         ind := deref(lower_ctx::decl_get(cx.decls, usize(inl_ci)))
         refuse_array_result(cx.decls, cx.src, cs, ind.ret_ts, ind.ret_tl, CSpan(s = 0, n = 0), ArrVia.AvInline, not fn_hands_on(ind), a)
         outer := HANDING
-        HANDING = Option(usize).Some(usize(inl_ci))
+        HANDING = Option(ptr(Decl)).Some(lower_ctx::decl_at(Decl, rt::vec_get(deref(cx.decls), usize(inl_ci))))
         emit_inline_call(inl_ci, args_head, sb, cx, a, nl)
-        match outer { Some(o) => { HANDING = Option(usize).Some(o) }; None => { HANDING = Option(usize).None } }
+        match outer { Some(o) => { HANDING = Option(ptr(Decl)).Some(o) }; None => { HANDING = Option(ptr(Decl)).None } }
         return
       }
       ## §7.2 SLICE-VARIADIC CALL — a callee whose last param is a `...T` rest (`pmode == 3`). Unlike
