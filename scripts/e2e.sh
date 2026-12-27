@@ -9104,9 +9104,10 @@ AL
 ## #1992: tuples and fixed arrays as results and parameters (Types §6.1, §6.4; Functions §4.1), bound, annotated,
 ## forwarded, wider than the result registers, in a loop and out of a generic instance; tuples in tuples. In
 ## `ir_run_mixed` an atomic operation keeps `leg`, `legt` and `legs` on the legacy emitter: both sides of a call must
-## agree. So `sum2` and `sumb`, which take a tuple and an array, stay there with their caller `leg`; the four results
-## cross. A legacy caller has no array convention for a function value, a generic instance and an `@inline` function:
-## the `ir_array_result_*` rows hold it at a located refusal.
+## agree. So `sum2`, which takes a tuple, stays there with its caller `leg`; the two results cross.
+## A fixed-array result does not cross to the legacy emitter: a function with one is built from the IR only when every
+## function that may call it is, and otherwise the program is what the legacy emitter alone makes of it. The
+## `ir_array_result_*` rows hold programs that emitter answers right, and programs it refuses with a located message.
 ir_run_result_test() {
   local d="$T/ir_run_result"
   rm -rf "$d"
@@ -9158,11 +9159,8 @@ AL
   cat > "$d/ir_run_mixed.al" <<'AL'
 mut HELD : u64 = 0
 divmod := fn(a : u64, b : u64) -> (u64, u64) { (a / b, a % b) }
-bytes4 := fn(a : u8) -> [u8; 4] { return [a, 2, 3, 250] }
-bytes9 := fn(a : u8) -> [u8; 9] { return [a, 2, 3, 4, 5, 6, 7, 8, 250] }
 nine := fn(b : u64) -> (u64, u64, u64, u64, u64, u64, u64, u64, u64) { (b, b + 1, b + 2, b + 3, b + 4, b + 5, b + 6, b + 7, b + 8) }
 sum2 := fn(t : (u64, u64)) -> u64 { return t.0 * 10 + t.1 }
-sumb := fn(b : [u8; 4]) -> u64 { return u64(b[0]) + u64(b[3]) }
 legt := fn(x : u64) -> (u64, u64) { y := x + atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst); if y > 100 { return (1, 1) }; return (8, 9) }
 legs := fn(x : u64, t : (u64, u64)) -> u64 { y := x + atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst); if y > 100 { return 0 }; return t.0 * 10 + t.1 }
 leg := fn(x : u64) -> u64 {
@@ -9170,14 +9168,9 @@ leg := fn(x : u64) -> u64 {
   if y > 100 { return 1 }
   t := divmod(47, 10)
   if t.0 != 4 or t.1 != 7 { return 2 }
-  b : [u8; 4] = bytes4(200)
-  if u64(b[0]) != 200 or u64(b[3]) != 250 { return 3 }
-  c := bytes9(200)
-  if u64(c[0]) != 200 or u64(c[8]) != 250 { return 4 }
   w := nine(1)
   if w.0 != 1 or w.8 != 9 { return 5 }
   if sum2(t) != 47 { return 6 }
-  if sumb(b) != 450 { return 7 }
   return 0
 }
 main := fn() -> i64 {
@@ -9231,8 +9224,8 @@ main := fn() -> i64 {
   return 42
 }
 AL
-  ## The atomic operation keeps the called function on the legacy emitter, which has no convention for an array result: no
-  ## caller may read one from it, directly or through another function.
+  ## The atomic operation keeps the called function on the legacy emitter, which has no convention for these array
+  ## results: no caller may read one from it, directly or through another function.
   cat > "$d/ir_array_result_legacy_callee.al" <<'AL'
 mut HELD : u64 = 0
 w3 := fn(b : u64) -> [u64; 3] { z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst); [b, b + 1, b + 2] }
@@ -9261,33 +9254,6 @@ main := fn() -> i64 {
   return 42
 }
 AL
-  cat > "$d/ir_array_result_fn_value.al" <<'AL'
-mk := fn(b : u8) -> [u8; 3] { r : [u8; 3] = [b, 1, b]; r }
-main := fn() -> u64 {
-  g : fn(u8) -> [u8; 3] = mk
-  v : [u8; 3] = g(20)
-  u64(v[0]) + u64(v[1]) + u64(v[2]) + 1
-}
-AL
-  cat > "$d/ir_array_result_fn_field.al" <<'AL'
-Ops := struct { f : fn(u8) -> [u8; 3], n : u64 }
-mk := fn(b : u8) -> [u8; 3] { r : [u8; 3] = [b, 1, b]; r }
-main := fn() -> u64 {
-  o := Ops(f = mk, n = 1)
-  g := o.f
-  v : [u8; 3] = g(20)
-  u64(v[0]) + u64(v[1]) + u64(v[2]) + o.n
-}
-AL
-  cat > "$d/ir_array_result_fn_returned.al" <<'AL'
-mk := fn(b : u8) -> [u8; 3] { r : [u8; 3] = [b, 1, b]; r }
-pick := fn() -> fn(u8) -> [u8; 3] { mk }
-main := fn() -> u64 {
-  g := pick()
-  v : [u8; 3] = g(20)
-  u64(v[0]) + u64(v[1]) + u64(v[2]) + 1
-}
-AL
   cat > "$d/ir_array_result_generic.al" <<'AL'
 mk := fn(b : u8) -> [u8; 3] { [b, 1, b] }
 gid := fn(T : type, x : T) -> T { x }
@@ -9306,8 +9272,9 @@ call := fn(b : u8) -> u64 {
 }
 main := fn() -> u64 { call(20) }
 AL
-  ## A result nobody reads, wide enough to come through the hidden pointer: `leg` stays legacy by its atomic operation, and
-  ## must still pass one, or the callee writes through its first argument.
+  ## A result nobody reads, wide enough to come through the hidden pointer: `leg` stays legacy by its atomic operation. It
+  ## must still pass a pointer for the tuple and the enum, or the callee writes through its first argument; the
+  ## functions with an array result stay legacy with it, and none of them is given a pointer to write through.
   cat > "$d/ir_run_discard.al" <<'AL'
 E9 := enum { X(u64, u64, u64, u64, u64, u64, u64, u64, u64), Y }
 mut HELD : u64 = 0
@@ -9341,7 +9308,7 @@ main := fn() -> u64 {
   42
 }
 AL
-  ## An array of one scalar comes back in `%rax` whole, and so does the array of a discarded generic call.
+  ## An array of one word comes back in `%rax` whole through a function value, a generic call and a struct field.
   cat > "$d/ir_array_result_one_word.al" <<'AL'
 mut HELD : u64 = 0
 mk := fn(b : u64) -> [u64; 1] { r : [u64; 1] = [b]; r }
@@ -9368,7 +9335,7 @@ main := fn() -> u64 {
 }
 AL
   ## The same with a length that is a constant, a literal in another base or a difference, and with an element named by an
-  ## alias or a function type. A local `N` hides the constant: `hid` is not called an array of one word.
+  ## alias or a function type.
   cat > "$d/ir_array_result_one_word_len.al" <<'AL'
 mut HELD : u64 = 0
 N := 1
@@ -9396,19 +9363,6 @@ main := fn() -> u64 {
   a[0] + b[0] + c[0] + d[0] + e[0] + p(26)
 }
 AL
-  cat > "$d/ir_array_result_one_word_hidden.al" <<'AL'
-mut HELD : u64 = 0
-N := 1
-mk := fn(b : u64) -> [u64; 3] { r : [u64; 3] = [b, 1, 2]; r }
-main := fn() -> u64 {
-  N : usize = 3
-  z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst)
-  g : fn(u64) -> [u64; N] = mk
-  v : [u64; N] = g(20)
-  v[0] + v[1] + v[2] + 19
-}
-AL
-  ## One byte is no word: an expanded literal leaves none, and an argument is read through an address.
   cat > "$d/ir_array_result_inline_byte.al" <<'AL'
 mut HELD : u64 = 0
 @inline mk := fn(b : u8) -> [u8; 1] { [b] }
@@ -9416,16 +9370,6 @@ main := fn() -> u64 {
   z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst)
   v : [u8; 1] = mk(42)
   u64(v[0]) + z
-}
-AL
-  cat > "$d/ir_array_result_passed.al" <<'AL'
-mut HELD : u64 = 0
-mk := fn(b : u8) -> [u8; 1] { r : [u8; 1] = [b]; r }
-sm := fn(v : [u8; 1]) -> u64 { u64(v[0]) }
-main := fn() -> u64 {
-  z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst)
-  g : fn(u8) -> [u8; 1] = mk
-  sm(g(42)) + z
 }
 AL
   ## An array nobody reads, through a function value, a generic instance and a `defer`: the call happens and writes nothing
@@ -9472,39 +9416,6 @@ main := fn() -> u64 {
   b := Box(n = 35, r = s(3), q = gst(u64, 1), e = e(2))
   if b.e[0] != E3.B { return 2 }
   b.n + b.r[0].a + b.q[0].a
-}
-AL
-  ## A body that ends in a literal of one element, in each place a value can end a body, with every `defer` still run.
-  cat > "$d/ir_array_of_one_literal.al" <<'AL'
-C := enum { Z, A, B, Y }
-P := struct { a : u64 }
-Box := struct { v : [P; 1], w : [C; 1], x : [P; 1], y : [C; 1] }
-mut HELD : u64 = 0
-mut CNT : u64 = 0
-inc := fn(k : u64) { CNT += k }
-ce := fn(c : C) -> u64 { match c { C.Z => { 7 }; C.A => { 1 }; C.B => { 2 }; C.Y => { 9 } } }
-mq := fn(b : u64) -> P { P(a = b + 3) }
-lit := fn(b : u64) -> [P; 1] { [mq(b)] }
-iff := fn(b : u64) -> [C; 1] { if b == 5 { [C.B] } else { [C.Y] } }
-mat := fn(b : u64) -> [P; 1] { match b { 5 => { [P(a = 4)] }; _ => { [P(a = 3)] } } }
-ret := fn(b : u64) -> [C; 1] {
-  defer inc(1)
-  if b > 3 { defer inc(2); return match b { 5 => { [C.B] }; _ => { [C.A] } } }
-  [C.Y]
-}
-main := fn() -> u64 {
-  z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst)
-  f : fn(u64) -> [P; 1] = lit
-  g : fn(u64) -> [C; 1] = iff
-  h : fn(u64) -> [P; 1] = mat
-  r : fn(u64) -> [C; 1] = ret
-  b := Box(v = f(5), w = g(5), x = h(5), y = r(5))
-  if b.v[0].a != 8 { return 1 }
-  if ce(b.w[0]) != 2 { return 2 }
-  if b.x[0].a != 4 { return 3 }
-  if ce(b.y[0]) != 2 { return 4 }
-  if CNT != 3 { return 5 }
-  42
 }
 AL
   ## A body that hands on an array it was given answers the array's address, which a local written as an array of one
@@ -9560,20 +9471,73 @@ main := fn() -> u64 {
   k + n
 }
 AL
+  ## Programs of the plain shapes above whose array result is handed on, discarded, bound to a name that occurs elsewhere
+  ## or stored: the legacy emitter answers them, and the shared path must not take half of one.
+  cat > "$d/ir_array_result_inline_forward_discard.al" <<'AL'
+gm := fn(T : type, x : T) -> [T; 3] { r : [T; 3] = [x, x, x]; r }
+@inline w := fn(b : u64) -> [u64; 3] { gm(u64, b) }
+main := fn() -> u64 { w(5); 42 }
+AL
+  cat > "$d/ir_array_result_unused_local.al" <<'AL'
+Q := struct { v : u64 }
+mk := fn(b : u64) -> [u64; 3] { r : [u64; 3] = [b, 1, 2]; r }
+main := fn() -> u64 {
+  g : fn(u64) -> [u64; 3] = mk
+  q := Q(v = 42)
+  v := g(7)
+  q.v
+}
+AL
+  cat > "$d/ir_array_result_inline_own_local.al" <<'AL'
+@inline w := fn(b : u64) -> [u64; 1] { r : [u64; 1] = [b]; return r }
+main := fn() -> u64 {
+  mut a : [u64; 1] = [9]
+  p := ptr(mut a)
+  deref(p) = w(42)
+  a[0]
+}
+AL
+  cat > "$d/ir_array_result_fn_value_field.al" <<'AL'
+P := struct { a : u64 }
+H := struct { k : u64, v : [P; 1] }
+mk := fn(b : u64) -> [P; 1] { r : [P; 1] = [P(a = b)]; r }
+main := fn() -> u64 {
+  g : fn(u64) -> [P; 1] = mk
+  v := g(42)
+  h := H(k = 1, v = v)
+  h.v[0].a
+}
+AL
+  ## The same function assigned to a wider `o`: refused, where only its first word would arrive.
+  cat > "$d/ir_array_result_generic_forward.al" <<'AL'
+gm := fn(T : type, x : T) -> [T; 3] { r : [T; 3] = [x, x, x]; r }
+w := fn(b : u8) -> [u8; 3] { gm(u8, b) }
+main := fn() -> u64 {
+  mut o : [u8; 3] = [1, 2, 3]
+  o = w(40)
+  if o[0] == 40 and o[1] == 40 and o[2] == 40 { 42 } else { 7 }
+}
+AL
+  ## A slice read out of an array and changed through a pointer: a legacy `in out` slice of words is a copy.
+  cat > "$d/ir_slice_elem_escapes.al" <<'AL'
+cut := fn(in out s : Slice(u64)) { s.len = 1 }
+szu := fn(s : Slice(u64)) -> u64 { u64(s.len) }
+go := fn(x : Slice(u64)) -> u64 { s : [Slice(u64); 2] = [x, x]; mut t := s[1]; q := ptr(mut t); cut(deref(q)); szu(t) }
+main := fn() -> u64 { a : [u64; 3] = [5, 7, 9]; if go(a[0..3]) == 1 { 42 } else { 7 } }
+AL
   local E2E_TEST="$d"
   run_x86 ir_tuple_result 42
   run_x86 ir_run_discard 42
-  check_ir_took ir_run_discard arr fwd six tup enm
-  check_ir_left ir_run_discard leg tail
+  check_ir_took ir_run_discard tup enm
+  check_ir_left ir_run_discard arr fwd six leg tail
   run_x86 ir_array_result_one_word 42
   run_x86 ir_array_result_one_word_len 42
   run_x86 ir_array_result_unread 42
-  run_x86 ir_array_of_one_literal 42
   run_x86 ir_array_result_handed_on 42
   run_x86 ir_array_inline_discard 42
   check_ir_took ir_tuple_result divmod fwd mix three pick nine sum2 via main
   run_x86 ir_run_mixed 42
-  check_ir_took ir_run_mixed divmod bytes4 bytes9 nine
+  check_ir_took ir_run_mixed divmod nine
   check_ir_left ir_run_mixed leg legt legs
   run_x86 ir_byte_result 42
   check_ir_took ir_byte_result build b16 sb relay fwd one viab main
@@ -9582,9 +9546,14 @@ AL
   build_reject_has ir_array_result_legacy_callee "unsupported fixed-array return shape"
   build_reject_has ir_array_result_legacy_forward "unsupported fixed-array return shape"
   local r
-  for r in fn_value fn_field fn_returned generic inline inline_byte passed one_word_hidden; do
-    build_reject_has ir_array_result_$r "no array result convention"
+  for r in generic inline inline_byte; do
+    build_reject_has ir_array_result_$r "bounded [u8; N] return supports only"
   done
+  for r in inline_forward_discard unused_local inline_own_local fn_value_field; do
+    run_x86 ir_array_result_$r 42
+  done
+  build_reject_has ir_array_result_generic_forward "already bound in this function by a NARROWER binding"
+  build_reject_has ir_slice_elem_escapes "an array or slice element of type Slice(T)"
   run_x86 ir_nested_tuple 42
   check_ir_took ir_nested_tuple main
 }

@@ -30,7 +30,7 @@ streq := lower_ctx::streq
 ## Array places below a name: fields of places, elements' fields (`src/ir/build/deep.al`).
 (ib_bs_agarr_copy_decl, ib_agarr_field_at, ib_agarr_field_ty, ib_agarr_pure_field, ib_arr_pure_field, ib_deep_agarr, ib_deep_agarr_ty, ib_deep_arr, ib_place_steps, ib_roots_global) := deep
 ## Views of structs, enums and views; view fields; array parameters of such elements (`src/ir/build/views.al`).
-(ib_view_ty_el, ib_vel_mem, ib_pair_inner, ib_mark_view, ib_cross_view, ib_call_view, IbVF, ib_vf_el, ib_view_fld, ib_view_fty, ib_view_fld_crosses, ib_view_fld_of, ib_view_fld_value, ib_ref_view_value, ib_st_view_el, ib_is_st_view, ib_st_view_value, ib_st_elem_view_value, ib_bs_view_fld_store, ib_view_expr_el, ib_view_el, ib_pair_elem, ib_pair_elem_value, ib_view_agg_place, ib_view_agg_type, ib_place_in_view, ib_agarr_param_of) := views
+(ib_view_ty_el, ib_vel_mem, ib_pair_inner, ib_mark_st_slice_run, ib_mark_view, ib_cross_view, ib_call_view, IbVF, ib_vf_el, ib_view_fld, ib_view_fty, ib_view_fld_crosses, ib_view_fld_of, ib_view_fld_value, ib_ref_view_value, ib_st_view_el, ib_is_st_view, ib_st_view_value, ib_st_elem_view_value, ib_bs_view_fld_store, ib_view_expr_el, ib_view_el, ib_pair_elem, ib_pair_elem_value, ib_view_agg_place, ib_view_agg_type, ib_place_in_view, ib_agarr_param_of) := views
 ## Raw unions (`src/ir/build/unions.al`).
 (ib_union_named, ib_st_is_union, ib_union_lit_into, ib_union_store_ok) := unions
 ## Tuples and fixed arrays across a call, and unannotated literals (`src/ir/build/tuples.al`).
@@ -3980,6 +3980,7 @@ ib_arg := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cd : Decl, 
         match pso {
           Some(pst) => {
             if ib_st_is_enum(bp, pst) or ib_struct_param_ok(bp, a, pst, IbNk.NkUnsigned) {
+              fn_set_place_out(ib_b_f(bp))
               plo : Option(IbPlace) = ib_by_place_arg(bp, a, ae)
               match plo {
                 Some(pl) => { if pl.di == pst.di { return Option(VRegId).Some(ib_place_ptr(bp, a, pl)) } }
@@ -4105,6 +4106,7 @@ ib_recv_ref_at := fn(bp : ptr(mut IbB), in out a : rt::Arena, po : Option(IbSpan
       match sto {
         Some(st) => {
           if not ib_st_is_enum(bp, st) and not ib_struct_word(bp, a, st) { return none }
+          fn_set_place_out(ib_b_f(bp))
           plo : Option(IbPlace) = ib_by_place_arg(bp, a, ae)
           match plo {
             Some(pl) => { if pl.di == st.di { return Option(VRegId).Some(ib_place_ptr(bp, a, pl)) } }
@@ -11207,6 +11209,7 @@ ib_agarr_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, n : usize, es : usize
       }
       stride : usize = lower_layout::round_up_to(sz, al)
       if stride != sz { return Option(IbAgArr).None }
+      ib_mark_st_slice_run(bp, a, st.s, st.n)
       return Option(IbAgArr).Some(IbAgArr(n = n, di = st.di, s = st.s, sn = st.n, size = sz, align = al, stride = stride, ek = IbEK.EkAgg))
     }
     None => {}
@@ -11855,6 +11858,7 @@ ib_deref_assign_ptr := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut S
 ## scalar local's (`ib_scan_taken` made it one), or a whole array local's (#1995). Sema's record of the
 ## expression must be a pointer.
 ib_bx_addr_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pl : ptr(Expr)) -> Option(VRegId) {
+  fn_set_place_out(ib_b_f(bp))
   match deref(pl) {
     Expr::Var(s, n) => {
       if ib_names_global(bp, s, n) { return ib_addr_global(bp, a, e, s, n) }

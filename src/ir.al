@@ -581,6 +581,9 @@ pub IrFn := struct {
   ## #2000: the builder received a BYTE-tier struct parameter by copying the caller's §6.1 image
   ## (`fn_byte_param`).
   byte_param : bool,
+  ## #1992: whether the function holds an array or a view of slices of scalars or of `str`, and whether an address
+  ## of something wider than a scalar leaves it (`fn_slice_escapes`).
+  slice_run : bool, place_out : bool,
 }
 
 ## A program: its functions, in order (an `OkFn` operand is an index into `fns`), and the symbols its
@@ -764,7 +767,7 @@ pub fn_new := fn(in out a : rt::Arena, name_p : ptr(u8), name_n : usize, has_ret
   pw := wb_new(a, 8)
   nf := IrFn(name_p = name_p, name_n = name_n, nparams = 0, has_ret = has_ret, ret_ty = ret_ty, ret_sg = ret_sg,
              ret_words = 0, vregs = vw, frames = fw, insts = iw, pool = pw, nlabels = 0, folded_comp = false,
-             deref_whole = false, agg_field = false, view_step = false, view_cross = false, f32_cell = false, place_scalar = false, byte_param = false)
+             deref_whole = false, agg_field = false, view_step = false, view_cross = false, f32_cell = false, place_scalar = false, byte_param = false, slice_run = false, place_out = false)
   deref(f) = nf
   f
 }
@@ -829,6 +832,12 @@ pub fn_set_place_scalar := fn(f : ptr(mut IrFn)) { deref(f).place_scalar = true 
 ## callees fence with a trap (#169). Their selectors therefore leave such a function to the legacy emitter.
 pub fn_byte_param := fn(f : ptr(mut IrFn)) -> bool { fv : IrFn = deref(f); fv.byte_param }
 pub fn_set_byte_param := fn(f : ptr(mut IrFn)) { deref(f).byte_param = true }
+## #1992: whether a slice of scalars or of `str` that `f` reads out of an array or a view may be written through an
+## address `f` lets out. x86_64's legacy emitter binds an `in out` parameter of such a slice as a copy, so the store
+## would be lost; it refuses the array itself, and its selector leaves `f` to that refusal.
+pub fn_slice_escapes := fn(f : ptr(mut IrFn)) -> bool { fv : IrFn = deref(f); fv.slice_run and fv.place_out }
+pub fn_set_slice_run := fn(f : ptr(mut IrFn)) { deref(f).slice_run = true }
+pub fn_set_place_out := fn(f : ptr(mut IrFn)) { deref(f).place_out = true }
 fn_nlabels := fn(f : ptr(mut IrFn)) -> usize { fv : IrFn = deref(f); fv.nlabels }
 fn_vregs := fn(f : ptr(mut IrFn)) -> ptr(mut WBuf) { fv : IrFn = deref(f); fv.vregs }
 fn_frames := fn(f : ptr(mut IrFn)) -> ptr(mut WBuf) { fv : IrFn = deref(f); fv.frames }
@@ -2887,7 +2896,6 @@ ap_occur := fn(decls : ptr(rt::Vec), w : ptr(mut WBuf), e : ptr(mut WBuf), ho : 
     ap_hold(w, g)
     return
   }
-  if AP_VALUES { return }
   ro : Option(usize) = ap_owner(decls, lo, p)
   match ro {
     Some(r) => {
@@ -3026,41 +3034,6 @@ pub ap_callers := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Arena, 
   AP_TREE = Option(ptr(mut WBuf)).None
   ap_walk(decls, w, e, cands, src, a)
   AP_TREE = tree
-}
-## Whether `ap_scan` looks for functions named as values alone (`ap_values`).
-mut AP_VALUES : bool = false
-## #1992: set to 2 each declaration `w` marks 1 whose address the program may take: a lambda, and a name the text
-## writes anywhere but in a call. Every one is, when there is no source map to read the text by.
-pub ap_values := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Arena, w : ptr(mut WBuf)) {
-  cands := wb_new(a, 8)
-  mut i : usize = 0
-  while i < wb_len(w) {
-    d : Decl = deref(lower_ctx::decl_get(decls, i))
-    if wb_get(w, i) == 1 {
-      if d.name_len == 0 { ap_hold(w, i) } else { q := wb_push(cands, a, i) }
-    }
-    i = i + 1
-  }
-  if wb_len(cands) == 0 { return }
-  match IR_SM_OFFS {
-    Some(offs) => {
-      match IR_SM_LENS {
-        Some(lens) => {
-          AP_VALUES = true
-          ap_scan(decls, src, w, wb_new(a, 8), a, cands, offs, lens)
-          AP_VALUES = false
-          return
-        }
-        None => {}
-      }
-    }
-    None => {}
-  }
-  i = 0
-  while i < wb_len(cands) {
-    ap_hold(w, wb_get(cands, i))
-    i = i + 1
-  }
 }
 ## The end of the string or character literal that opens at `p` (Grammar §2.4), or `hi`: `lexrt::lex_rt`'s
 ## rule, a backslash taking the next byte with it.
