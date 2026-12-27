@@ -799,8 +799,8 @@ sx_load := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst)) -> bool
   sx_strax(sb, ip)
 }
 ## A direct call: the arguments in the six argument registers, `call` the callee's legacy label, the
-## result from %rax, re-canonicalized from the destination's type. A callee whose label the legacy
-## emitter spells with a suffix is refused (`x86_call_label`).
+## result from %rax, re-canonicalized from the destination's type. A callee without a label
+## of this convention is refused (`x86_call_label`).
 ## `%d = bswap T %a` (slice 3e, `@endian(big)`): the low `T`-width bytes reversed (`bswapq`, `bswapl`,
 ## `rolw $8`; one byte is itself), then canonical at `T`.
 sx_bswap := fn(in out sb : rt::StrBuf, ip : ptr(mut ir::IrInst)) -> bool {
@@ -912,8 +912,7 @@ sx_sret_words := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl, a : rt::Arena
   if fn_returns_sret(d, decls, src, a) { return Option(usize).Some(struct_words(decls, src, d.ret_ts, d.ret_tl, a)) }
   if fn_returns_enum_sret(d, decls, src, a) { return Option(usize).Some(1 + enum_type_payload_words(decls, src, d.ret_ts, d.ret_tl, a)) }
   ## A tuple of eight components or more takes legacy's pointer too (`fn_returns_tuple_sret`). An array that
-  ## wide follows it: legacy refuses to CALL such a function, and one it emits itself is never called from
-  ## here (`sx_ar_held`), so no other convention exists.
+  ## wide follows it: both ends of its call are built here (`SX_AR`).
   rw := ir::run_ret_words(decls, src, d.ret_ts, d.ret_tl)
   if rw >= 8 { return Option(usize).Some(rw) }
   Option(usize).None
@@ -1163,7 +1162,7 @@ sx_call := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), a : rt:
       mut t := ir::IrTArgs(ts = 0, tl = 0, ts2 = 0, tl2 = 0, ts3 = 0, tl3 = 0)
       match ito {
         Some(w) => {
-          if not x86_inst_label_ok(x.decls, x.src, usize(ci), w.ts, w.tl, w.ts2, w.tl2, w.ts3, w.tl3, false) { return false }
+          if not x86_inst_label_ok(x.decls, x.src, usize(ci), w.ts, w.tl, w.ts2, w.tl2, w.ts3, w.tl3, false, a) { return false }
           inst = true
           t = w
           ## #1994 slice 3: a `-> T` result at a struct or enum argument is received at that
@@ -1182,7 +1181,7 @@ sx_call := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), a : rt:
       if inst and ir::f32cell::inst_f32_cell(x.decls, x.src, cd, t) { return false }
       nvw := not inst and sx_own_copy(x.decls, x.src, cd)
       if nvw and not sx_nv_in(usize(ci)) { return false }
-      if not inst and sx_ar_held(usize(ci)) { return false }
+      if sx_ar_result(x.src, cd) and (inst or not sx_ar_in(usize(ci))) { return false }
       ## #1813: an instance has its own rule (`sx_inst_sret`): a wide enum at `-> T` keeps the register
       ## ceiling below (#1324).
       mut srt := false
@@ -1203,7 +1202,10 @@ sx_call := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), a : rt:
       if srt { if not sx_sret_res(sb, x, ip, cd, a) { return false } }
       sx_put(sb, "  call ")
       if inst { emit_generic_label(sb, x.src, cd.mod_start, cd.mod_len, cd.name_start, cd.name_len, t.ts, t.tl, t.ts2, t.tl2, t.ts3, t.tl3) }
-      else if nvw { sx_nv_label(sb, x.src, cd) } else { emit_mangled_def(sb, x.src, cd.mod_start, cd.mod_len, cd.name_start, cd.name_len) }
+      else if nvw { sx_nv_label(sb, x.src, cd) } else {
+        emit_mangled_def(sb, x.src, cd.mod_start, cd.mod_len, cd.name_start, cd.name_len)
+        emit_overload_def_suffix(sb, x.decls, x.src, cd, a)
+      }
       sx_put(sb, "\n")
       ## #2125 slice 2: the caller takes back the words it pushed (SysV); `addq` leaves the result
       ## registers alone.
@@ -1648,7 +1650,7 @@ sx_inst := fn(in out sb : rt::StrBuf, x : SxX, in out a : rt::Arena, i : usize, 
 sx_fn := fn(in out sb : rt::StrBuf, x : SxX, d : Decl, in out a : rt::Arena, lk : SxLbl, t : ir::IrTArgs) -> bool {
   nv := ir::fn_nvregs(x.f)
   np := ir::fn_nparams(x.f)
-  if not sx_label_ok(x, d, lk) { return false }
+  if not sx_label_ok(x, d, lk) or ir::fn_slice_escapes(x.f) { return false }
   ## #1813: sixteen bytes below the objects for the hidden result pointer's slot (`SxX.sret`).
   mut frame := x.ftop
   sro : Option(i64) = x.sret
@@ -1757,7 +1759,7 @@ sx_fn_body := fn(in out sb : rt::StrBuf, x : SxX, d : Decl, in out a : rt::Arena
   ni := ir::fn_ninst(x.f)
   mut i : usize = 0
   while i < ni {
-    if not sx_inst(sb, x, a, i, d) { return false }
+    if not sx_inst(sb, x, a, i, d) { SX_STOPPED = true; SX_STOP = i; return false }
     i = i + 1
   }
   if ir::wb_len(x.stk) != 0 { return false }
@@ -1798,25 +1800,29 @@ x86_isel_try := fn(decls : ptr(rt::Vec), di : usize, in out sb : rt::StrBuf, src
 pub x86_isel_try_inst := fn(decls : ptr(rt::Vec), gi : usize, ii : usize, t : ir::IrTArgs, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena) -> bool {
   ## Slice 5: a member of a generic overload set too (`allow_overload`), defined under its suffixed
   ## label (`sx_fn`); a call site may not name it, so `sx_call` asks with `allow_overload = false`.
-  if not x86_inst_label_ok(decls, src, gi, t.ts, t.tl, t.ts2, t.tl2, t.ts3, t.tl3, true) { return false }
+  if not x86_inst_label_ok(decls, src, gi, t.ts, t.tl, t.ts2, t.tl2, t.ts3, t.tl3, true, a) { x86_inst_why(decls, src, gi, t, "instance: its label is none the selector names"); return false }
   mut ia := a
   ## #1994 slice 3: a `-> T` result at a struct or enum argument is selected at that argument's
   ## convention, through the hidden result pointer where legacy uses one (`sx_inst_sret`); a wide result
   ## legacy returns without it (#1324) keeps the instance legacy.
   d : Decl = ir::inst_result_decl(decls, src, gi, t, ia)
-  if ir::sig_has_narrow_view(decls, src, d) or ir::f32cell::inst_f32_cell(decls, src, d, t) { return false }
-  ## the legacy call of an instance gives an array result no hidden pointer
-  if fixed_array_return_span(src, d.ret_ts, d.ret_tl).n != 0 and ir::run_ret_words(decls, src, d.ret_ts, d.ret_tl) > 7 { return false }
+  if ir::sig_has_narrow_view(decls, src, d) { x86_inst_why(decls, src, gi, t, "instance: a narrow view in its signature"); return false }
+  if ir::f32cell::inst_f32_cell(decls, src, d, t) { x86_inst_why(decls, src, gi, t, "instance: an f32 in memory in its signature"); return false }
+  ## an array result crosses only between functions built here (`SX_AR`), and the plan sees no caller of an instance
+  if sx_ar_result(src, d) { x86_inst_why(decls, src, gi, t, "instance: an array result"); return false }
   match sx_sret_words(decls, src, d, ia) {
     Some(w) => {
       gd : Decl = deref(lower_ctx::decl_get(decls, gi))
-      match sx_inst_sret(decls, src, gd, d, ia) { Some(v) => {}; None => { return false } }
+      match sx_inst_sret(decls, src, gd, d, ia) { Some(v) => {}; None => { x86_inst_why(decls, src, gi, t, "instance: a wide result legacy returns another way"); return false } }
     }
     None => {}
   }
   p := ir::prog_new(ia)
   si : ir::SelIn = ir::select_input_inst(p, decls, src, gi, ii, t, ia)
   x86fn_selected(sx_sel_in(decls, d, p, si, sb, src, ia, SxLbl.SlInst, t))
+}
+x86_inst_why := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : usize, t : ir::IrTArgs, cause : str) {
+  if ir::x86why_open() { ir::x86why_note(src, deref(lower_ctx::decl_get(decls, gi)), t, cause) }
 }
 ## The path of declaration `di` in `emit_program`'s loop: `x86_isel_try` when IR selection is on
 ## (`ir_on`, `X86_IR_SELECT`), else `XeIrOff` (`alatyr x86-legacy`). Not `XeIr`: emit it with `emit_fn`.
@@ -1924,34 +1930,21 @@ sx_nv_cand := fn(decls : ptr(rt::Vec), src : ptr(u8), i : usize) -> bool {
   d : Decl = deref(lower_ctx::decl_get(decls, i))
   x86_plain_label(decls, src, d) and sx_own_copy(decls, src, d)
 }
-## #1992: a fixed-array result has no convention in the legacy emitter, but for the bytes of a `[u8; N]` up to 16:
-## it refuses the call, and emits the called function without a word about its result. So a function with such a
-## result is called from here only when it is IR-built itself. Word `i` is 1 while declaration `i` is such a
-## function assumed so, and 2 once the selector refused it, or a call it makes: `x86_isel_plan`'s fixpoint. A
-## function held to its legacy body from the start (`sx_ar_values`) is 2 or 3.
+## #1992: a fixed-array result crosses only between two functions built here. The legacy emitter has a convention for a
+## few such results and drops words of the rest without a word about it, so a program is either right on this path or
+## exactly what the legacy emitter alone makes of it. A function with such a result is built here when every function
+## that may call it is, and an IR-built function calls no other one. Word `i` is 1 while declaration `i` is such a
+## function, and 2 once the selector refused it, or it or one of its callers may be reached from legacy code. A greatest
+## fixpoint over the callers the text and the tree show (`ir::ap_callers`), made again with the plans of each pass.
 mut SX_AR : Option(ptr(mut ir::WBuf)) = Option(ptr(mut ir::WBuf)).None
-sx_ar_held := fn(di : usize) -> bool {
-  match SX_AR { Some(w) => { ir::wb_get(w, di) == 2 }; None => { false } }
+## The pairs (callee, caller) of those functions.
+mut SX_AR_CALLS : Option(ptr(mut ir::WBuf)) = Option(ptr(mut ir::WBuf)).None
+sx_ar_in := fn(di : usize) -> bool {
+  match SX_AR { Some(w) => { ir::wb_get(w, di) == 1 }; None => { false } }
 }
-sx_ar_cand := fn(decls : ptr(rt::Vec), src : ptr(u8), i : usize) -> bool {
-  d : Decl = deref(lower_ctx::decl_get(decls, i))
-  if not d.is_fn or d.is_generic or d.ret_tl == 0 { return false }
-  if fixed_array_return_span(src, d.ret_ts, d.ret_tl).n == 0 or ir::run_ret_words(decls, src, d.ret_ts, d.ret_tl) == 0 { return false }
-  fixed_array_byte_return_len_span(src, d.ret_ts, d.ret_tl) < 1 and not sx_own_copy(decls, src, d)
-}
-## The words of the fixed-array result that the IR-built function `di` writes through its caller's hidden pointer,
-## else 0: a legacy call that discards the result must still give it one.
-pub x86_array_ptr_words := fn(decls : ptr(rt::Vec), src : ptr(u8), di : i64) -> usize {
-  if di < 0 { return 0 }
-  match SX_AR {
-    Some(w) => {
-      if ir::wb_get(w, usize(di)) != 1 { return 0 }
-      d : Decl = deref(lower_ctx::decl_get(decls, usize(di)))
-      n := ir::run_ret_words(decls, src, d.ret_ts, d.ret_tl)
-      if n <= 7 { 0 } else { n }
-    }
-    None => { 0 }
-  }
+## Does `d` answer a fixed array?
+sx_ar_result := fn(src : ptr(u8), d : Decl) -> bool {
+  d.is_fn and d.ret_tl != 0 and fixed_array_return_span(src, d.ret_ts, d.ret_tl).n != 0
 }
 ## Whether the selector takes declaration `i` under label `lk`; the trial is rewound.
 sx_trial := fn(decls : ptr(rt::Vec), i : usize, in out sb : rt::StrBuf, src : ptr(u8), mar : ptr(mut rt::Arena), lk : SxLbl) -> bool {
@@ -1963,63 +1956,51 @@ sx_trial := fn(decls : ptr(rt::Vec), i : usize, in out sb : rt::StrBuf, src : pt
   SX_FN = fn0
   x86fn_selected(how)
 }
-## One round over the array results: hold each the selector refuses. Answers whether it held one.
-sx_ar_round := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(u8), mar : ptr(mut rt::Arena)) -> bool {
+## One round over the array results: hold each the selector refuses, and each a function it does not emit from the IR
+## alone may call (`sx_caller_ok`). Answers whether it held one.
+sx_ar_round := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(u8), mar : ptr(mut rt::Arena), rb : usize) -> bool {
   mut any := false
   match SX_AR {
     Some(w) => {
       mut i : usize = 0
       while i < ir::wb_len(w) {
-        if ir::wb_get(w, i) == 1 {
-          if not sx_trial(decls, i, sb, src, mar, SxLbl.SlPlain) {
-            q := ir::wb_set(w, i, 2)
-            any = true
-          }
+        if ir::wb_get(w, i) == 1 and not sx_trial(decls, i, sb, src, mar, SxLbl.SlPlain) {
+          q := ir::wb_set(w, i, 2)
+          any = true
         }
         i = i + 1
+      }
+      match SX_AR_CALLS {
+        Some(e) => {
+          mut k : usize = 0
+          while k < ir::wb_len(e) {
+            g := ir::wb_get(e, k)
+            c := ir::wb_get(e, k + 1)
+            if ir::wb_get(w, g) == 1 and rb_get(rb, c) == 1 and not sx_caller_ok(decls, c, sb, src, mar) {
+              q := ir::wb_set(w, g, 2)
+              any = true
+            }
+            k = k + 2
+          }
+        }
+        None => {}
       }
     }
     None => {}
   }
   any
 }
-## Hold to its legacy body each function with a fixed-array result whose address the program may take
-## (`ir::ap_values`): a call through a function value gives a wide result no hidden pointer, and the legacy body
-## refuses the bytes it cannot return. An array of one word, but for a byte, is the same word from either body. `m` is
-## scratch. The `[u8; N]` the legacy emitter returns in registers is 3, not 2: a call of it by name stays here.
-sx_ar_values := fn(decls : ptr(rt::Vec), src : ptr(u8), in out m : rt::Arena, w : ptr(mut ir::WBuf)) {
-  cnt := ir::wb_len(w)
-  v := sx_words0(m, cnt)
-  mut i : usize = 0
-  while i < cnt {
-    d : Decl = deref(lower_ctx::decl_get(decls, i))
-    wide := ir::wb_get(w, i) == 1 and ir::run_ret_words(decls, src, d.ret_ts, d.ret_tl) > 1
-    if wide or sx_ar_bytes(decls, src, d) { k := ir::wb_set(v, i, 1) }
-    i = i + 1
-  }
-  ir::ap_values(decls, src, m, v)
-  i = 0
-  while i < cnt {
-    d : Decl = deref(lower_ctx::decl_get(decls, i))
-    if ir::wb_get(v, i) == 2 { k := ir::wb_set(w, i, if sx_ar_bytes(decls, src, d) { 3 } else { 2 }) }
-    i = i + 1
-  }
-}
-## Does `d` answer a `[u8; N]` the legacy emitter returns in registers?
-sx_ar_bytes := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool {
-  if not d.is_fn or d.is_generic or d.ret_tl == 0 { return false }
-  fixed_array_byte_return_len_span(src, d.ret_ts, d.ret_tl) >= 1 and not sx_own_copy(decls, src, d)
-}
 ## Plan the copies (see `SX_NV`), once per program before `emit_program`'s declaration loop. The table is
 ## reserved from `mar`, below the loop's scratch high-water mark; each trial selection runs in a scratch
 ## copy of `mar` above it and is rewound from `sb`.
 pub x86_isel_plan := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(u8), mar : ptr(mut rt::Arena), rb : usize) {
   SX_AR = Option(ptr(mut ir::WBuf)).None
+  SX_AR_CALLS = Option(ptr(mut ir::WBuf)).None
   cnt := rt::vec_len(deref(decls))
   mut ars := false
   mut i : usize = 0
   while i < cnt and not ars {
-    ars = sx_ar_cand(decls, src, i) or sx_ar_bytes(decls, src, deref(lower_ctx::decl_get(decls, i)))
+    ars = sx_ar_result(src, deref(lower_ctx::decl_get(decls, i)))
     i = i + 1
   }
   if ars {
@@ -2027,12 +2008,15 @@ pub x86_isel_plan := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(
     w := sx_words0(m, cnt)
     i = 0
     while i < cnt {
-      if sx_ar_cand(decls, src, i) { k := ir::wb_set(w, i, 1) }
+      d : Decl = deref(lower_ctx::decl_get(decls, i))
+      if sx_ar_result(src, d) { k := ir::wb_set(w, i, if d.is_generic or sx_own_copy(decls, src, d) or library_root_held(src, d) { 2 } else { 1 }) }
       i = i + 1
     }
+    e := ir::wb_new(m, 16)
+    ir::ap_callers(decls, src, m, w, e)
     mar.off = m.off
     SX_AR = Option(ptr(mut ir::WBuf)).Some(w)
-    sx_ar_values(decls, src, m, w)
+    SX_AR_CALLS = Option(ptr(mut ir::WBuf)).Some(e)
   }
   ## A function held for its array result sends its callers to legacy, which the two plans in the pass counted as
   ## selected: they are made again until nothing more is held.
@@ -2052,7 +2036,7 @@ sx_isel_pass := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(u8), 
     any = sx_nv_cand(decls, src, i)
     i = i + 1
   }
-  if not any { return sx_ar_round(decls, sb, src, mar) }
+  if not any { return sx_ar_round(decls, sb, src, mar, rb) }
   mut m : rt::Arena = deref(mar)
   w := ir::wb_new(m, cnt)
   i = 0
@@ -2080,7 +2064,7 @@ sx_isel_pass := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(u8), 
       i = i + 1
     }
   }
-  if sx_ar_round(decls, sb, src, mar) { return true }
+  if sx_ar_round(decls, sb, src, mar, rb) { return true }
   sx_sole_plan(decls, sb, src, mar, w, rb)
   false
 }
@@ -2337,7 +2321,7 @@ sx_ap_plan := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(u8), ma
 ## Build, verify and select declaration `di` into `sb` under label `lk` (see `SxLbl`).
 ## Answers `XeIr` when it did; otherwise nothing was written, and the answer is why (#1993).
 sx_sel := fn(decls : ptr(rt::Vec), di : usize, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena, lk : SxLbl) -> X86Emit {
-  match SX_AR { Some(w) => { if ir::wb_get(w, di) >= 2 { return X86Emit.XeUnbuilt } }; None => {} }
+  match SX_AR { Some(w) => { if ir::wb_get(w, di) == 2 { return X86Emit.XeUnbuilt } }; None => {} }
   mut ia := a
   p := ir::prog_new(ia)
   si : ir::SelIn = ir::select_input(p, decls, src, di, ia)
@@ -2345,6 +2329,10 @@ sx_sel := fn(decls : ptr(rt::Vec), di : usize, in out sb : rt::StrBuf, src : ptr
   sx_sel_in(decls, d, p, si, sb, src, ia, lk, sx_no_targs())
 }
 
+## The instruction the last `sx_fn` stopped at, when `SX_STOPPED`, for the cause channel (`ir::x86why_sel`);
+## nothing else reads them. Two words, because the IR builder stores no `Option` in a module binding.
+mut SX_STOPPED : bool = false
+mut SX_STOP : usize = 0
 ## Select the built and verified function `si` of declaration `d` into `sb` under label `lk` (`t`: see
 ## `sx_fn`).
 ## Answers `XeIr` when it did; otherwise nothing was written, and the answer is why (#1993).
@@ -2365,11 +2353,15 @@ sx_sel_in := fn(decls : ptr(rt::Vec), d : Decl, p : ir::IrProg, si : ir::SelIn, 
       }
       x := SxX(f = f, p = p, src = src, decls = decls, fid = SX_FN, fspan = d.name_start, stk = ir::wb_new(ia, 16), fobj = fo, ftop = vb + ob, sret = so)
       mark := sb.len
+      SX_STOPPED = false
       if sx_fn(sb, x, d, ia, lk, t) {
         SX_FN = SX_FN + 1
         return X86Emit.XeIr
       }
       sb.len = mark
+      mut stop : Option(usize) = Option(usize).None
+      if SX_STOPPED { stop = Option(usize).Some(SX_STOP) }
+      ir::x86why_sel(p, f, src, d, t, stop)
       X86Emit.XeSelector
     }
     SiLegacy => { X86Emit.XeUnbuilt }

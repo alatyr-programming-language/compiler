@@ -2830,19 +2830,6 @@ pub layout_type_size_bytes := fn(decls : ptr(rt::Vec), src : ptr(u8), ts : usize
   type_byte_size(src, ts, tl)
 }
 
-## The alignment `align(T)` answers for the type `[ts, ts+tl)`, the dual of `layout_type_size_bytes`: a struct by its
-## layout tier (§6.1, §8), where a struct-level `@align(N)` stands above the packed tier (`packed_struct_align`
-## reads field attributes only); an empty struct 1 (§6.5); a scalar its size; a view and any other type 8.
-pub layout_type_align_bytes := fn(decls : ptr(rt::Vec), src : ptr(u8), ts : usize, tl : usize, a : rt::Arena) -> usize {
-  sa := struct_align_attr(decls, src, ts, tl)
-  lk := layout_kind(decls, src, ts, tl, a)
-  if layout_kind_is_byte(lk) { return standard_struct_align(decls, src, ts, tl, a) }
-  if sa >= 1 { return usize(sa) }
-  if layout_kind_is_packed(lk) { return packed_struct_align(decls, src, ts, tl) }
-  if struct_decl_of(decls, src, ts, tl) >= 0 and struct_words(decls, src, ts, tl, a) == 0 { return 1 }
-  type_byte_align(src, ts, tl)
-}
-
 ## The standard byte offset of a field and the total byte size/alignment of the containing struct.
 ## Declaration order and padding are exactly Types §6.1.  Unknown fields return -1; all callers must
 ## keep the existing fail-loud contract rather than falling back to a word offset.
@@ -6875,6 +6862,76 @@ pub enum_repr_ty := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize
   LSpan(s = ts, n = p - ts)
 }
 
+## The keyword that makes the declaration named `[ns, ns+nl)` a type, through a generic's `fn(…) -> type {`.
+## `None` when an attribute that may change the layout (Types §8) stands before the name or the keyword, or
+## the text up to the keyword is not plain: a comment, or no such keyword.
+pub TypeKw := enum { TkStruct, TkEnum, TkUnion }
+pub plain_type_kw := fn(src : ptr(u8), ns : usize, nl : usize) -> Option(TypeKw) {
+  none := Option(TypeKw).None
+  if _decl_prefix_attr(src, ns, "align").s != 0 or _decl_prefix_attr(src, ns, "packed").s != 0 { return none }
+  if _decl_prefix_attr(src, ns, "repr").s != 0 or _decl_prefix_attr(src, ns, "niche").s != 0 { return none }
+  end := ast::src_extent()
+  mut p := ns + nl
+  while p < end {
+    c := str_at((src + p), 1)
+    if c == "#" or c == ";" { return none }
+    mut w : usize = 0
+    at := p
+    if c == "@" { p = p + 1 }
+    while p + w < end and ll_ident_byte(src, p + w) { w = w + 1 }
+    word := str_at((src + p), w)
+    if c == "@" and word != "owning" { return none }
+    if c != "@" and word == "struct" { return Option(TypeKw).Some(TypeKw.TkStruct) }
+    if c != "@" and word == "enum" { return Option(TypeKw).Some(TypeKw.TkEnum) }
+    if c != "@" and word == "union" { return Option(TypeKw).Some(TypeKw.TkUnion) }
+    p = p + w
+    if p == at { p = p + 1 }
+  }
+  none
+}
+## Does the variant named `[ns, ns+nl)` pin its discriminant (`V(T) = N`, Types §6.2)?
+pub variant_is_pinned := fn(src : ptr(u8), ns : usize, nl : usize) -> bool {
+  po : Option(u64) = variant_pin(src, ns, nl)
+  match po { Some(v) => { true }; None => { false } }
+}
+## The length of `[E; N]` when `N` is written as decimal digits and nothing else; `arr_type_lit_len` reads
+## the leading digits of `4 * 2` as 4.
+pub array_len_exact := fn(src : ptr(u8), s : usize, n : usize) -> Option(usize) {
+  l := targ_arr_len(src, s, n)
+  if l.n == 0 or l.n > 15 { return Option(usize).None }
+  b := bytes(str_at((src + l.s), l.n))
+  mut v : usize = 0
+  mut i : usize = 0
+  while i < l.n {
+    d := b[i]
+    if d < 48 or d > 57 { return Option(usize).None }
+    v = v * 10 + usize(d - 48)
+    i = i + 1
+  }
+  Option(usize).Some(v)
+}
+## A field's type as spelled: the parser records `Slice(T)` by its head, and this extends a head across the
+## balanced `( … )` after it on the line. Any other span comes back unchanged.
+pub applied_type_span := fn(src : ptr(u8), ts : usize, tl : usize) -> LSpan {
+  same := LSpan(s = ts, n = tl)
+  end := ast::src_extent()
+  if tl == 0 or ts + tl > end or not ll_ident_byte(src, ts + tl - 1) { return same }
+  mut p := ts + tl
+  while p < end and str_at((src + p), 1) == " " { p = p + 1 }
+  if p >= end or str_at((src + p), 1) != "(" { return same }
+  mut depth : usize = 0
+  while p < end {
+    c := str_at((src + p), 1)
+    if c == "(" { depth = depth + 1 }
+    if c == ")" {
+      depth = depth - 1
+      if depth == 0 { return LSpan(s = ts, n = p + 1 - ts) }
+    }
+    p = p + 1
+  }
+  same
+}
+
 ## Classify a `@repr(T)` tag type `[ts, ts+tl)` for the match-dispatch LOAD width (spec §8: "the tag
 ## is emitted as T's width … each discriminant encoded in T"). Returns a small code:
 ##   0 = word (`u64`/`i64`/`usize`/`bits64`/unknown) — load `movq` (the default, byte-identical);
@@ -7232,8 +7289,16 @@ targ_decl_named := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize)
   0 - 1
 }
 
-## The declaration whose text offset `s` lies in: the one with the greatest `name_start` not after `s`.
-spelling_decl := fn(decls : ptr(rt::Vec), s : usize) -> Option(usize) {
+## Whether the bare name `[s, s+n)` is a type parameter (`T : type`) of the declaration it is spelled in
+## (the one with the greatest `name_start` not after `s`). A parameter shadows a module-level declaration
+## of its name within that declaration (Declarations §6.1), so it is not resolved to one: `T` in
+## `inner(T, h)` within `outer := fn(T : type, …)` beside a module-level `T := u8` is `outer`'s parameter,
+## which the instance's substitution replaces. Resolved as the alias, `inner` was registered at `u8`, the
+## call named `…__inner__u64`, and the link failed (#1808). One scan of the declarations finds the
+## enclosing one; the callers ask only when a module-level declaration of the name answers.
+targ_is_tparam := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
+  tl := targ_tail(src, s, n)
+  if tl.s != s or n == 0 { return false }
   cnt := rt::vec_len(deref(decls))
   mut enc : Option(usize) = Option.None
   mut lo : usize = 0
@@ -7246,20 +7311,6 @@ spelling_decl := fn(decls : ptr(rt::Vec), s : usize) -> Option(usize) {
     }
     i += 1
   }
-  enc
-}
-
-## Whether the bare name `[s, s+n)` is a type parameter (`T : type`) of the declaration it is spelled in
-## (the one with the greatest `name_start` not after `s`). A parameter shadows a module-level declaration
-## of its name within that declaration (Declarations §6.1), so it is not resolved to one: `T` in
-## `inner(T, h)` within `outer := fn(T : type, …)` beside a module-level `T := u8` is `outer`'s parameter,
-## which the instance's substitution replaces. Resolved as the alias, `inner` was registered at `u8`, the
-## call named `…__inner__u64`, and the link failed (#1808). One scan of the declarations finds the
-## enclosing one; the callers ask only when a module-level declaration of the name answers.
-targ_is_tparam := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
-  tl := targ_tail(src, s, n)
-  if tl.s != s or n == 0 { return false }
-  enc := spelling_decl(decls, s)
   mut pq : Option(ptr(mut Param)) = Option.None
   match enc {
     Some(ei) => {
@@ -8219,127 +8270,6 @@ pub targ_arr_len := fn(src : ptr(u8), s : usize, n : usize) -> LSpan {
   mut e := s + n
   if e > semi + 1 and str_at((src + e - 1), 1) == "]" { e = e - 1 }
   targ_trim(src, semi + 1, e - semi - 1)
-}
-## Is the length of the array type `[E; N]` at `[s, s+n)` the constant 1: an integer literal in any base, a
-## module-level constant, or a sum or difference of two of them? Any other length answers no.
-pub targ_arr_len_is_one := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
-  t := targ_arr_len(src, s, n)
-  mut cut := t.n
-  mut i : usize = 1
-  while i < t.n {
-    c := str_at((src + t.s + i), 1)
-    if c == "+" or c == "-" { cut = i }
-    i += 1
-  }
-  l := targ_trim(src, t.s, cut)
-  xo := len_term_value(decls, src, l.s, l.n)
-  mut x : i64 = 0
-  match xo { Some(v) => { x = v }; None => { return false } }
-  if cut == t.n { return x == 1 }
-  r := targ_trim(src, t.s + cut + 1, t.n - cut - 1)
-  yo := len_term_value(decls, src, r.s, r.n)
-  match yo {
-    Some(y) => { return if str_at((src + t.s + cut), 1) == "+" { (x == 1 and y == 0) or (x == 0 and y == 1) } else { y >= 0 and x > 0 and x - 1 == y } }
-    None => { return false }
-  }
-}
-## Does the declaration that spells the name `[s, s+n)` bind that name itself before `s`, as a parameter or a local
-## (`N : usize`, `N := 3`)? Read off the text, so a comment that looks like a binding answers yes too.
-name_bound_before := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
-  if ast::span_is_synthetic(s) { return true }   ## a length no source text holds
-  eo := spelling_decl(decls, s)
-  mut p : usize = 0
-  match eo {
-    Some(ei) => { d := deref(decl_get(decls, ei)); p = d.name_start + d.name_len }
-    None => { return true }
-  }
-  while p + n < s {
-    if streq(src, p, n, s, n) and not name_byte(src, p - 1) and not name_byte(src, p + n) {
-      mut q := p + n
-      while q < s and type_text_blank(src, q) { q += 1 }
-      if str_at((src + q), 1) == ":" and str_at((src + q), 2) != "::" { return true }
-    }
-    p += 1
-  }
-  false
-}
-## Does the text name the local `[s, s+n)` again, from its binding there to the end of the block around it? Comments
-## are left out; a literal's words count, and so does another binding of the name. The block's own `}` ends the walk.
-## A name a pass made (the iterator of a `for`) stands in no text, and what made it reads it.
-pub named_in_block := fn(src : ptr(u8), s : usize, n : usize) -> bool {
-  if ast::span_is_synthetic(s) { return true }
-  mut p := s + n
-  mut depth : usize = 0
-  mut named := false
-  mut open := true
-  while open and not named {
-    c := str_at((src + p), 1)
-    if c == "#" {
-      while str_at((src + p), 1) != "\n" { p += 1 }
-    } else if c == "\"" or c == "'" {
-      q := p + 1
-      p = q
-      while str_at((src + p), 1) != c { p += if str_at((src + p), 1) == "\\" { 2 } else { 1 } }
-      if text_names(src, q, p, s, n) { named = true }
-      p += 1
-    } else if c == "{" {
-      depth += 1
-      p += 1
-    } else if c == "}" {
-      if depth == 0 { open = false } else { depth -= 1 }
-      p += 1
-    } else {
-      if streq(src, p, n, s, n) and not name_byte(src, p - 1) and not name_byte(src, p + n) { named = true }
-      p += 1
-    }
-  }
-  named
-}
-## Does the text `[p, hi)` hold the name `[s, s+n)`?
-text_names := fn(src : ptr(u8), p : usize, hi : usize, s : usize, n : usize) -> bool {
-  mut q := p
-  while q + n <= hi {
-    if streq(src, q, n, s, n) and not name_byte(src, q - 1) and not name_byte(src, q + n) { return true }
-    q += 1
-  }
-  false
-}
-name_byte := fn(src : ptr(u8), p : usize) -> bool {
-  c := bytes(str_at((src + p), 1))[0]
-  c == 95 or (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122)
-}
-## The value of one term of an array length: an integer literal, or the name of a module-level constant that no
-## parameter or local of the enclosing declaration hides.
-len_term_value := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> Option(i64) {
-  if n == 0 { return Option(i64).None }
-  bs := bytes(str_at((src + s), n))
-  if bs[0] < 48 or bs[0] > 57 {
-    if name_bound_before(decls, src, s, n) { return Option(i64).None }
-    di := targ_kind0_decl(decls, src, s, n)
-    if di < 0 { return Option(i64).None }
-    return decl_int_value(decls, src, deref(decl_get(decls, usize(di))))
-  }
-  mut base : i64 = 10
-  mut i : usize = 0
-  if n > 2 and bs[0] == 48 {
-    if bs[1] == 120 { base = 16 ; i = 2 }
-    if bs[1] == 111 { base = 8 ; i = 2 }
-    if bs[1] == 98 { base = 2 ; i = 2 }
-  }
-  mut v : i64 = 0
-  while i < n {
-    c := bs[i]
-    if c != 95 {
-      mut d : i64 = 16
-      if c >= 48 and c <= 57 { d = i64(c - 48) }
-      if c >= 97 and c <= 102 { d = i64(c - 87) }
-      if c >= 65 and c <= 70 { d = i64(c - 55) }
-      if d >= base or v > 1048576 { return Option(i64).None }
-      v = v * base + d
-    }
-    i += 1
-  }
-  Option(i64).Some(v)
 }
 ## The offset of the top-level `;` of `[E; N]`, or the closing bracket's when there is none (a view
 ## `[E]`, whose length text is then empty).
@@ -9809,12 +9739,7 @@ pub const_ref_int_value := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n 
   crm := ModSpan(s = CRM_S, l = CRM_L)
   di := const_ref_decl(decls, src, s, n, crm, CRM_SET)
   if di < 0 { return none }
-  decl_int_value(decls, src, deref(decl_get(decls, usize(di))))
-}
-## The value of the module-level integer constant `d`, its initializer read in its own module; `None` for a `mut`
-## declaration and any other initializer.
-decl_int_value := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> Option(i64) {
-  none := Option(i64).None
+  d := deref(decl_get(decls, usize(di)))
   if ast::local_is_mut(src, d.name_start) { return none }
   isnull := unchecked bitcast(usize, d.value) == 0 ## null-ok: #1069 — `Decl.value` spells "no initializer" as a null ptr(Expr); guarded, never dereferenced.
   if isnull { return none }

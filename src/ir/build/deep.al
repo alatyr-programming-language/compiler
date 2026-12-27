@@ -113,7 +113,7 @@ pub ib_roots_global := fn(bp : ptr(mut IbB), b : ptr(Expr)) -> bool {
   }
   false
 }
-pub ib_bind_is_none := fn(b : IbBind) -> bool {
+ib_bind_is_none := fn(b : IbBind) -> bool {
   match b {
     BdNone => { true }
     BdVal(v, vts, vtn) => { false }

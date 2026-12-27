@@ -1,7 +1,7 @@
 ## #1992: a member of a NON-generic overload set (Functions §1.4) is emitted from the shared IR on x86_64,
-## under the label `emit_fn` gives it: the mangled name and the member's signature suffix. Its callers here
-## stay legacy (an IR-built call to an overload set is refused, `ECallOverload`), so a label that drifted
-## from the legacy one would not link, and a member bound to the wrong body answers its own code.
+## under the label `emit_fn` gives it: the mangled name and the member's signature suffix. A label that
+## drifted from the one its callers name would not link, and a member bound to the wrong body answers its
+## own code.
 ##   * `w`: told apart by the width and the signedness of one parameter, each doing arithmetic only its
 ##     own type gets right (Types §9.1): `200 / 100` is 2 for `u8`, and `-56 / 8` is -7 for `i8`;
 ##   * `s`: told apart by the SECOND parameter, and by a struct against a scalar;

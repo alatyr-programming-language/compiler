@@ -70,7 +70,18 @@ pub ib_view_ty_el := fn(bp : ptr(mut IbB), in out a : rt::Arena, ts : usize, tn 
 ## The element layout of the view that element `i` of a view (or array) of views is: `[es, es+en)` spells it.
 pub ib_pair_inner := fn(bp : ptr(mut IbB), in out a : rt::Arena, es : usize, en : usize) -> Option(IbVEl) {
   if ib_spells_str(ib_b_src(bp), es, en) { return Option(IbVEl).Some(ib_str_el()) }
-  ib_view_ty_el(bp, a, es, en)
+  ro : Option(IbVEl) = ib_view_ty_el(bp, a, es, en)
+  ib_mark_slice_run(bp, ro)
+  ro
+}
+## The function holds a run of views of `eo` (`fn_slice_escapes`).
+ib_mark_slice_run := fn(bp : ptr(mut IbB), eo : Option(IbVEl)) {
+  match eo { Some(el) => { if ib_vel_legacy_copy(ib_b_src(bp), el) { fn_set_slice_run(ib_b_f(bp)) } }; None => {} }
+}
+## The same for an array whose elements are the library's struct `[s, s+n)`, when that is a slice.
+pub ib_mark_st_slice_run := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : usize) {
+  eo : Option(IbVEl) = ib_st_view_el(bp, a, s, n)
+  ib_mark_slice_run(bp, eo)
 }
 ## Is a run of `el` one the twins' legacy emitters are not measured on (above)?
 vw_run_marked := fn(el : IbVEl) -> bool {
