@@ -364,8 +364,10 @@
 # src 39 -> 7, lib 248 -> 232, corpus 1438 -> 1408; pilots and refused do not move.
 # Merged with main `3dbf5b8b`, whose own ceilings are 38, 247, 1428, 56 and 318, measured on omen the same way
 # (`--jobs 4`). The refused program that leaves the count is the removed test/global_enum_array_call_rhs_reject.al.
+# Merged with main `e6b51a8d`, at the same ceilings, with the place of a store evaluated first: measured on forest
+# (`--jobs 4`), corpus 1398 -> 1393; the other counts do not move.
 src=6
 lib=231
-corpus=1398
+corpus=1393
 pilots=56
 refused=317
