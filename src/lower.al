@@ -34854,6 +34854,13 @@ mark_qualified_name := fn(rb : usize, decls : ptr(rt::Vec), src : ptr(u8), cs : 
   tl := cl - hl - 2
   if tl == 0 { return false }
   idx := callee_decl_idx_qual(decls, src, ts, tl, cs, hl, _mark_ms, _mark_ml)
+  ## The shared IR calls what a head that is no module leads to (`qual_callee_by_hop`), and asks in this order
+  ## (`ir::build::ib_callee_qual`); the legacy emission of the same function calls `idx`. Which of the two a
+  ## function gets is not known here, so both stay.
+  if not qual_callee_in_head(decls, src, cs, cl, _mark_ms, _mark_ml, idx) {
+    hi := qual_callee_by_hop(decls, src, cs, cl, _mark_ms, _mark_ml)
+    if hi >= 0 { rb_set(rb, usize(hi), 1) }
+  }
   if idx < 0 { return false }
   mark_overload_set(rb, decls, src, usize(idx), ah)
   true

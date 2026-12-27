@@ -10390,6 +10390,30 @@ EOF
   local E2E_TEST="$d"
   run_x86 omitted_targ_call_receiver 42
 }
+## Grammar §3.3: a program's own `get`, called through a type of the program (`S::get`), while the library `print`
+## brings in has a `get` too. The function the call reaches is emitted, in a branch that runs and in one that never
+## does (#1992). Held here and not in test/: the legacy emitter calls the library's `get`.
+own_name_qualified_call_held_test() {
+  local d="$T/own_name_qualified_call_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL own_name_qualified_call_held_test: scratch"; fail=1; return; }
+  cat > "$d/own_name_qualified_call.al" <<'EOF'
+S := struct { v : u64 }
+get := fn(x : u64) -> u64 { x + 100 }
+runs := fn(k : u64) -> u64 { if k == 9 { return S::get(1) }  k }
+never := fn(k : u64) -> u64 { if k == 9 { return S::get(2) }  k }
+main := fn() -> u64 {
+  print("a={}\n", never(1))
+  if runs(9) == 101 and runs(3) == 3 { 42 } else { 1 }
+}
+## expect: run 42
+EOF
+  local E2E_TEST="$d"
+  run_x86 own_name_qualified_call 42
+  run_a64 own_name_qualified_call 42
+  run_rv64 own_name_qualified_call 42
+  run_wat own_name_qualified_call 42
+}
 ## Control Flow §5: a `match` on an enum parameter, an array element or through a pointer to an enum reads the payload its type has.
 ## The legacy emitter copies the value into a scratch block sized by the payloads the DECLARATIONS write, so an
 ## instance at a wider struct ran down over the locals (`last` answered 9), or killed the compiler (`tag`).
@@ -17299,6 +17323,7 @@ byte_array_address_held_test
 omitted_targ_call_receiver_refused_held_test
 omitted_targ_call_receiver_held_test
 wide_enum_parameter_match_held_test
+own_name_qualified_call_held_test
 ## #2502: `print` with a `{}` template.
 print_template_ir_held_test
 print_char_hole_held_test

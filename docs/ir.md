@@ -570,7 +570,8 @@ here`), and the legacy emitter keeps its undefined-callee trap. The fixture `iss
 holds that: before the check, the twins answered the root's `f` for `b::f`. A head that is no module of the
 tree is followed one hop (`lower::qual_callee_by_hop`, #1992): a module's re-export of another
 (`facade::math::floor` where `facade` says `pub math := std::math`), else a type or its alias, which stands for the
-module that declares the type (`Option::unwrap`; Grammar §3.3). A name that module overloads is still refused.
+module that declares the type (`Option::unwrap`; Grammar §3.3). The dead-code pass marks the function
+found that way (`lower::mark_qualified_name`), so it is defined. A name that module overloads is still refused.
 
 A resolved callee is still refused by name when it is generic and the call does not meet the
 conditions for an instance call (below). A callee that is one of an **overload set** (Functions §1.4) is the
