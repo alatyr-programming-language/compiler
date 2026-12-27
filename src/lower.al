@@ -2046,7 +2046,7 @@ variadic_hole_place_span := fn(e : ptr(Expr), body : Option(ptr(mut Stmt)), tail
           if bs.n != 0 { return bs }
           return variadic_hole_type_span(v, Option(ptr(mut Stmt)).None, decls, src, a)
         }
-        UfcsBind::Payload | UfcsBind::Each | UfcsBind::Unread => { return none }
+        UfcsBind::Unread => { return none }
       }
     }
     None => {}
@@ -2056,7 +2056,7 @@ variadic_hole_place_span := fn(e : ptr(Expr), body : Option(ptr(mut Stmt)), tail
 ## Is the binding a name of the enclosing scope: a parameter or a global?
 ufcs_is_outer := fn(b : Option(UfcsBind)) -> bool {
   match b {
-    Some(u) => { match u { UfcsBind::Outer => { true }; UfcsBind::Typed | UfcsBind::Init | UfcsBind::Payload | UfcsBind::Each | UfcsBind::Unread => { false } } }
+    Some(u) => { match u { UfcsBind::Outer => { true }; UfcsBind::Typed | UfcsBind::Init | UfcsBind::Unread => { false } } }
     None => { false }
   }
 }
@@ -12251,7 +12251,7 @@ ufcs_gen_struct_ret_span := fn(v : ptr(Expr), slots : ptr(SVec), decls : ptr(rt:
         ta := typearg_at(src, bn.s, bn.n, k)
         if ta.n == 0 { go = false }
         else {
-          rta := ufcs_recv_slot_targ(decls, CSpan(s = ta.s, n = ta.n), xs, xn, CSpan(s = xbn.s, n = xbn.n), rent.sns, rent.snl, src)
+          rta := ufcs_recv_slot_targ(CSpan(s = ta.s, n = ta.n), xs, xn, CSpan(s = xbn.s, n = xbn.n), rent.sns, rent.snl, src)
           if rta.n != 0 and (ty_is_agg_span(decls, src, rta.s, rta.n) or slice_elem_w_known(src, rta.s, rta.n)) { anyp = true }
           k += 1
         }
@@ -12267,7 +12267,7 @@ ufcs_gen_struct_ret_span := fn(v : ptr(Expr), slots : ptr(SVec), decls : ptr(rt:
           if ta.n == 0 { go2 = false }
           else {
             if k2 > 0 { push_str(msb, ", ") }
-            rta := ufcs_recv_slot_targ(decls, CSpan(s = ta.s, n = ta.n), xs, xn, CSpan(s = xbn.s, n = xbn.n), rent.sns, rent.snl, src)
+            rta := ufcs_recv_slot_targ(CSpan(s = ta.s, n = ta.n), xs, xn, CSpan(s = xbn.s, n = xbn.n), rent.sns, rent.snl, src)
             if rta.n != 0 { push_str(msb, str_at((src + rta.s), rta.n)) }
             else { push_str(msb, str_at((src + ta.s), ta.n)) }
             k2 += 1
@@ -12291,10 +12291,10 @@ ufcs_gen_struct_ret_span := fn(v : ptr(Expr), slots : ptr(SVec), decls : ptr(rt:
 ## #1257 — the type the receiver's slot type `[rs, rn)` (`Vec(str)`) supplies for the callee type
 ## parameter `ta` (`T`), read at `T`'s position in the receiver parameter's type `[xs, xn)` (`Vec(T)`,
 ## head `xbn`). 0/0 when that type does not take `T` directly or the slot has another head.
-ufcs_recv_slot_targ := fn(decls : ptr(rt::Vec), ta : CSpan, xs : usize, xn : usize, xbn : CSpan, rs : usize, rn : usize, src : ptr(u8)) -> CSpan {
+ufcs_recv_slot_targ := fn(ta : CSpan, xs : usize, xn : usize, xbn : CSpan, rs : usize, rn : usize, src : ptr(u8)) -> CSpan {
   match ufcs_param_tpos(src, xs, xn, ta.s, ta.n) {
     Some(tp) => {
-      r := ufcs_head_targ(decls, rs, rn, tp, xbn.s, xbn.n, src)
+      r := ufcs_head_targ(rs, rn, tp, xbn.s, xbn.n, src)
       if r.n == 0 { return r }
       return full_app_span(src, r.s, r.n)
     }
@@ -14326,7 +14326,6 @@ emit_call_dispatch := fn(cs : usize, cl : usize, nargs : usize, args_head : Opti
       ip_vn := var_name_span(ip_a0)
       if ip_vn.n != 0 and lower_ctx::streq(cx.src, ip_vn.s, ip_vn.n, cx.cf_pay_s, cx.cf_pay_l) {
         ta = CSpan(s = cx.cf_pay_ty_s, n = cx.cf_pay_ty_l); did_impl = true
-        if ufcs_payload_no_inst(usize(gi), ip_a0, ta, cx.decls, cx.src, a) { ufcs_refuse_receiver(cx.src, ip_vn.s) }
       }
     }
     if did_impl == false and ntpc == 1 and gdd.arity != 0 and nargs == gdd.arity - ntpc {
@@ -15875,15 +15874,8 @@ ufcs_autoref_targ := fn(e : ptr(Expr), ps : usize, pl : usize, ts : usize, tl : 
 ## `ufcs_scope_stmts` walks the body in source order to the occurrence `e` and hands back that one
 ## binding. Its type is the parameter's, a local's annotation, the GENERIC call that initialises it
 ## (`v := vec::new(u32, ar)` → `new`'s `-> Vec(T)` → `u32`), or — for a copy `v := w` — the type of the
-## occurrence `w`, read the same way — or a field's declared type, the payload component a match arm
-## binds, or the element of the array a `for` walks (#1402).
-## `deep`: the walk also enters every operand, and counts a qualified read of the name (`q::o`), which this back
-## end takes from the local's slot (#2036). `arms`: a match arm's payload binding is noted. `skip` > 0: a `for` over an iterable that binds the name is no
-## binding noted but the `skip`th of them is left in `each`; 0 notes it as any other.
-UfcsBindAcc := struct { s : usize, n : usize, unread : bool, deep : bool, arms : bool, skip : usize, seen : usize, each : Option(ptr(mut Stmt)) }
-ufcs_bind_acc := fn(deep : bool, arms : bool, skip : usize) -> UfcsBindAcc {
-  UfcsBindAcc(s = 0, n = 0, unread = false, deep = deep, arms = arms, skip = skip, seen = 0, each = Option(ptr(mut Stmt)).None)
-}
+## occurrence `w`, read the same way. A `for` variable or a match binding stays unread.
+UfcsBindAcc := struct { s : usize, n : usize, unread : bool }
 ufcs_recv_targ := fn(e : ptr(Expr), tpos : usize, body : Option(ptr(mut Stmt)), tail : Option(ptr(Expr)), params : Option(ptr(mut Param)), ps : usize, pl : usize, decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> UfcsTarg {
   pbn := base_type_name(src, ps, pl)
   ufcs_recv_targ_at(e, tpos, body, tail, params, pbn.s, pbn.n, decls, src, a, 0)
@@ -15891,9 +15883,8 @@ ufcs_recv_targ := fn(e : ptr(Expr), tpos : usize, body : Option(ptr(mut Stmt)), 
 
 ## #1230 — the binding a name occurrence sees: not bound in the body (a parameter, or a module-level
 ## name), a type span (a local's annotation, a lambda parameter's type), an unannotated local's
-## initialiser, a match arm's payload binding (#1402: the matched value and the arm), the variable of a `for`
-## statement over an iterable (#1402), or a binding whose type this does not read.
-UfcsBind := enum { Outer, Typed(usize, usize), Init(ptr(Expr)), Payload(ptr(Expr), ptr(mut Arm)), Each(ptr(mut Stmt)), Unread }
+## initialiser, or a binding whose type this does not read (a `for` variable, a match payload).
+UfcsBind := enum { Outer, Typed(usize, usize), Init(ptr(Expr)), Unread }
 
 ## #1230 — what the receiver lookup learned: the type argument's span; a receiver type read with ANOTHER
 ## head than the parameter's (`ok : Result(u64, u64)` against `option::unwrap`'s `self : Option(T)` — the
@@ -15901,264 +15892,19 @@ UfcsBind := enum { Outer, Typed(usize, usize), Init(ptr(Expr)), Payload(ptr(Expr
 ## not read at all, which the emit side refuses.
 UfcsTarg := enum { Read(usize, usize), OtherHead, Unread }
 
-## #1402 — do the type heads `h` and `[hs, hs+hn)` name one type? `vec::Vec` in one module and `Vec` in the
-## module that declares it do: two spellings that end in one name are compared by their declarations.
-ufcs_same_head := fn(decls : ptr(rt::Vec), src : ptr(u8), h : CSpan, hs : usize, hn : usize) -> bool {
-  if lower_ctx::streq(src, h.s, h.n, hs, hn) { return true }
-  ht := lower_layout::name_tail(src, h.s, h.n)
-  pt := lower_layout::name_tail(src, hs, hn)
-  if not lower_ctx::streq(src, ht.s, ht.n, pt.s, pt.n) { return false }
-  hd := lower_layout::targ_decl(decls, src, h.s, h.n)
-  hd >= 0 and hd == lower_layout::targ_decl(decls, src, hs, hn)
-}
-
 ## #1230 — `ufcs_head_targ` with a head mismatch told apart from a missing type argument.
-ufcs_type_targ := fn(decls : ptr(rt::Vec), ts : usize, tn : usize, tpos : usize, hs : usize, hn : usize, src : ptr(u8)) -> UfcsTarg {
-  ty := lower_layout::targ_unalias(decls, src, ts, tn)   ## an alias is the type it names (Declarations §1.3)
-  rbn := base_type_name(src, ty.s, ty.n)
-  if not ufcs_same_head(decls, src, CSpan(s = rbn.s, n = rbn.n), hs, hn) { return UfcsTarg.OtherHead }
+ufcs_type_targ := fn(ts : usize, tn : usize, tpos : usize, hs : usize, hn : usize, src : ptr(u8)) -> UfcsTarg {
+  rbn := base_type_name(src, ts, tn)
+  if not lower_ctx::streq(src, rbn.s, rbn.n, hs, hn) { return UfcsTarg.OtherHead }
   ta := typearg_at(src, rbn.s, rbn.n, tpos)
   if ta.n == 0 { return UfcsTarg.Unread }
   UfcsTarg.Read(ta.s, ta.n)
 }
 
-## #1402 — the pointee of the type `[s, n)` when it is `ptr( … )` / `ptr(mut … )`, else the type itself: a
-## field is read through a pointer as it is through the value.
-ufcs_seen_through := fn(src : ptr(u8), s : usize, n : usize) -> CSpan {
-  match ufcs_ref_pointee(src, s, n) { Some(x) => { return x }; None => {} }
-  CSpan(s = s, n = n)
-}
-## #1402 — does the type text `[s, s+n)`, a member's of the type declaration `di`, still name a type
-## parameter of it (`items : Vec(T)` in a generic struct)? Read in a fn, that `T` would mean another type.
-ufcs_names_tparam := fn(decls : ptr(rt::Vec), di : i64, src : ptr(u8), s : usize, n : usize, a : rt::Arena) -> bool {
-  if di < 0 { return false }
-  mut i : usize = 0
-  while i < n {
-    w := type_text_word(src, s + i, n - i)
-    if lower_layout::param_pos(decls, usize(di), src, s + i, w, a) >= 0 { return true }
-    i += w
-  }
-  false
-}
-## The depth of the read of the initialiser `v`: a copy `v := w` adds none, because `w` stands before the
-## declaration and the chain of copies ends by itself.
-ufcs_init_depth := fn(v : ptr(Expr), depth : usize) -> usize { if var_name_span(v).n != 0 { depth } else { depth + 1 } }
-
-## #1402 — the DECLARED type, with its type arguments, of a place written as a name, a field of a place or a
-## dereference of one, read at the occurrence (`ufcs_scope_body`); 0/0 for anything else, and for a name
-## whose binding does not say it. A text naming a type parameter of the fn it was read in is only good
-## there, so nothing is read through a generic call's result.
-ufcs_place_type := fn(e : ptr(Expr), body : Option(ptr(mut Stmt)), tail : Option(ptr(Expr)), params : Option(ptr(mut Param)), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, depth : usize) -> CSpan {
-  none := CSpan(s = 0, n = 0)
-  if depth > 8 { return none }
-  match deref(e) {
-    Expr::Field(b, fs, fl) => {
-      bt := ufcs_place_type(b, body, tail, params, decls, src, a, depth + 1)
-      if bt.n == 0 { return none }
-      st := ufcs_seen_through(src, bt.s, bt.n)
-      ft := field_type_span(decls, src, st.s, st.n, fs, fl, a)
-      if ft.n == 0 or ufcs_names_tparam(decls, struct_decl_of(decls, src, st.s, st.n), src, ft.s, ft.n, a) { return none }
-      return ft
-    }
-    Expr::Deref(p) => {
-      pt := ufcs_place_type(p, body, tail, params, decls, src, a, depth + 1)
-      if pt.n == 0 { return none }
-      match ufcs_ref_pointee(src, pt.s, pt.n) { Some(x) => { return x }; None => { return none } }
-    }
-    Expr::StructLit(ls, ln, nf, fh) => { return CSpan(s = ls, n = ln) }
-    Expr::Unchecked(inner) => { return ufcs_place_type(inner, body, tail, params, decls, src, a, depth + 1) }
-    Expr::Call => { return ufcs_call_ret_type(e, decls, src, a) }
-    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::EnumLit | Expr::AddrOf
-      | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice
-      | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
-  }
-  vn := var_name_span(e)
-  if vn.n == 0 or ast::span_is_synthetic(vn.s) { return none }
-  fb : Option(UfcsBind) = ufcs_scope_body(body, tail, vn.s, vn.n, src)
-  match fb {
-    Some(b) => {
-      match b {
-        UfcsBind::Outer => { recv_full_in(e, Option(ptr(mut Stmt)).None, params, decls, src, a) }
-        UfcsBind::Typed(ts, tn) => { CSpan(s = ts, n = tn) }
-        UfcsBind::Init(v) => { ufcs_place_type(v, body, tail, params, decls, src, a, ufcs_init_depth(v, depth)) }
-        UfcsBind::Payload(sc, aq) => { ufcs_payload_type(sc, aq, vn.s, vn.n, body, tail, params, decls, src, a, depth) }
-        UfcsBind::Each(fs) => { ufcs_each_type(e, fs, body, tail, params, decls, src, a, depth) }
-        UfcsBind::Unread => { none }
-      }
-    }
-    None => { none }
-  }
-}
-## #1402 — the type of the variable of the `for` statement `fs` the name `e` means, an element of what `fs` walks.
-## 0/0 for a variable that hides a parameter or a module's value, or is itself hidden in the loop's body: this back
-## end keeps one slot for a name in a function, so the other binding would be read as the last element, or the
-## variable as the other binding (Declarations §6.1).
-ufcs_each_type := fn(e : ptr(Expr), fs : ptr(mut Stmt), body : Option(ptr(mut Stmt)), tail : Option(ptr(Expr)), params : Option(ptr(mut Param)), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, depth : usize) -> CSpan {
-  none := CSpan(s = 0, n = 0)
-  if recv_full_in(e, Option(ptr(mut Stmt)).None, params, decls, src, a).n != 0 { return none }
-  vn := var_name_span(e)
-  if ufcs_module_value(decls, src, vn.s, vn.n) { return none }
-  et := ufcs_each_elem(fs, vn.s, vn.n, body, tail, params, decls, src, a, depth)
-  if et.n == 0 { return none }
-  ## the name's other bindings in the function: only `for`s over elements of the same type share the slot
-  mut k : usize = 1
-  loop {
-    acc := ufcs_other_binds(vn.s, vn.n, k, body, tail, decls, src, a)
-    if acc.unread or acc.n != 0 { return none }
-    match acc.each {
-      Some(o) => {
-        ot := ufcs_each_elem(o, vn.s, vn.n, body, tail, params, decls, src, a, depth)
-        if not lower_ctx::streq(src, ot.s, ot.n, et.s, et.n) { return none }
-      }
-      None => { return et }
-    }
-    k += 1
-  }
-  none
-}
-## The bindings of the name `[ns, ns+nl)` in a function that share one slot with a payload or a `for` variable of the
-## name: all but match arms' payloads, which have slots of their own. `k` is `UfcsBindAcc.skip`.
-ufcs_other_binds := fn(ns : usize, nl : usize, k : usize, body : Option(ptr(mut Stmt)), tail : Option(ptr(Expr)), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> UfcsBindAcc {
-  mut acc := ufcs_bind_acc(true, false, k)
-  ufcs_bind_stmts(body, ns, nl, 0, 0, 0, acc, decls, src, a)
-  match tail { Some(t) => { ufcs_bind_expr(t, ns, nl, 0, 0, 0, acc, decls, src, a) }; None => {} }
-  acc
-}
-## The element type of the `for` statement `fs`, whose variable is `[ns, ns+nl)`; 0/0 when its body binds the name again.
-ufcs_each_elem := fn(fs : ptr(mut Stmt), ns : usize, nl : usize, body : Option(ptr(mut Stmt)), tail : Option(ptr(Expr)), params : Option(ptr(mut Param)), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, depth : usize) -> CSpan {
-  none := CSpan(s = 0, n = 0)
-  match deref(stmt_p(Stmt, fs)) {
-    Stmt::For(_vs, _vl, lo, _hi, fb, _nx) => {
-      if ufcs_bound_in(fb, ns, nl, decls, src, a) { return none }
-      ufcs_elem_type(lo, body, tail, params, decls, src, a, depth)
-    }
-    Stmt::Assign | Stmt::While | Stmt::If | Stmt::Match | Stmt::Loop | Stmt::Unchecked | Stmt::AllocWith | Stmt::CompIf
-      | Stmt::CompFor | Stmt::CompForRange | Stmt::CompMatch | Stmt::ExprStmt | Stmt::Return | Stmt::Break
-      | Stmt::FieldAssign | Stmt::DerefAssign | Stmt::IndexAssign | Stmt::IndexFieldAssign | Stmt::FieldPathAssign
-      | Stmt::Continue => { none }
-  }
-}
-## #1402 — does the statement list `head`, or a block or an expression in it, bind the name `[ns, ns+nl)`?
-ufcs_bound_in := fn(head : Option(ptr(mut Stmt)), ns : usize, nl : usize, decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> bool {
-  mut acc := ufcs_bind_acc(true, true, 0)
-  ufcs_bind_stmts(head, ns, nl, 0, 0, 0, acc, decls, src, a)
-  acc.unread or acc.n != 0
-}
-## #1402 — is the bare name `[ns, ns+nl)` also a value of the module it is written in, or of one around it
-## (Modules §3, §4.1.1)?
-ufcs_module_value := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : usize) -> bool {
-  m := lower_layout::type_naming_at(src, ns)
-  match m {
-    Some(x) => { if lower_layout::module_binds(decls, src, x.s, x.l, ns, nl) { return true } }
-    None => {}
-  }
-  mut i : usize = 0
-  while i < rt::vec_len(deref(decls)) {
-    d := deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), i)))
-    if not d.is_fn and lower_ctx::streq(src, d.name_start, d.name_len, ns, nl) {
-      if lower_layout::type_mod_rank_in(src, d.mod_start, d.mod_len, m) >= 0 { return true }
-      match m { Some(x) => {}; None => { return true } }
-    }
-    i += 1
-  }
-  false
-}
-## #1402 — the declared element type of the array `it` a `for` walks; 0/0 for any other iterable. A view and a
-## range are among those: the loop over one does not bind an aggregate element yet, so a method on it is refused.
-ufcs_elem_type := fn(it : ptr(Expr), body : Option(ptr(mut Stmt)), tail : Option(ptr(Expr)), params : Option(ptr(mut Param)), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, depth : usize) -> CSpan {
-  none := CSpan(s = 0, n = 0)
-  if lower_layout::ex_is_slice(it) { return none }
-  tt := ufcs_place_type(it, body, tail, params, decls, src, a, depth + 1)
-  if tt.n == 0 { return none }
-  ty := lower_layout::targ_unalias(decls, src, tt.s, tt.n)
-  es := lower_layout::arr_field_elem_span(src, ty.s, ty.n)
-  if es.n == 0 or es.s + es.n >= ty.s + ty.n { return none }
-  mut k := es.s + es.n
-  while k < ty.s + ty.n and str_at((src + k), 1) == " " { k += 1 }
-  if str_at((src + k), 1) != ";" { return none }
-  CSpan(s = es.s, n = es.n)
-}
-## Refuses a method call, at the line of its receiver's name, whose type argument is not read from that receiver.
-ufcs_refuse_receiver := fn(src : ptr(u8), s : usize) {
-  lower_show_src_line(src, s)
-  panic("selfhost: the type argument of this method call cannot be inferred from its receiver (bound by a `for` or a match arm, or copied from an expression whose type is not read); write the type argument explicitly")
-}
-## #1402 — is the name `[ts, ts+tn)` of a match arm's payload also a module's value, or bound in another way in the function?
-ufcs_payload_shares := fn(ts : usize, tn : usize, body : Option(ptr(mut Stmt)), tail : Option(ptr(Expr)), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> bool {
-  if ufcs_module_value(decls, src, ts, tn) { return true }
-  oth := ufcs_other_binds(ts, tn, 0, body, tail, decls, src, a)
-  oth.unread or oth.n != 0
-}
-## #1402 — a method call of the generic `gi` on such a payload, whose type argument `t` is the payload's own type
-## (`cf_pay_ty`): with no instance of `gi` at `t` the call names a function nothing defines. A generic of one type
-## parameter only: `t` alone does not name an instance of another.
-ufcs_payload_no_inst := fn(gi : usize, e : ptr(Expr), t : CSpan, decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> bool {
-  vn := var_name_span(e)
-  if vn.n == 0 or ast::span_is_synthetic(vn.s) { return false }
-  fb : Option(UfcsBind) = ufcs_scope_body(EMIT_BODY, EMIT_TAIL, vn.s, vn.n, src)
-  mut pay := false
-  match fb {
-    Some(b) => {
-      match b { UfcsBind::Payload => { pay = true } ; UfcsBind::Outer | UfcsBind::Typed | UfcsBind::Init | UfcsBind::Each | UfcsBind::Unread => {} }
-    }
-    None => {}
-  }
-  if not pay or not ufcs_payload_shares(vn.s, vn.n, EMIT_BODY, EMIT_TAIL, decls, src, a) { return false }
-  mut nt : usize = 0
-  mut pc := deref(lower_ctx::decl_get(decls, gi)).params_head
-  loop {
-    match pc {
-      Some(pcq) => {
-        pm := deref(param_p(pcq))
-        if str_at((src + pm.ts), pm.tl) == "type" { nt += 1 }
-        pc = pm.next
-      }
-      None => { break }
-    }
-  }
-  if nt != 1 { return false }
-  ii : Option(usize) = mono_inst_index_at(src, gi, ir::IrTArgs(ts = t.s, tl = t.n, ts2 = 0, tl2 = 0, ts3 = 0, tl3 = 0))
-  match ii { Some(_i) => { false }; None => { true } }
-}
-## #1402 — the declared type of the name `[ts, ts+tn)` that the arm `aq` of a match over `sc` binds: the
-## component of the variant's `( … )` group it stands for, or, where that is a type parameter of a generic
-## enum, the argument the matched value's type gives it. One name over several components binds a tuple: 0/0. So is
-## a name the function binds in another way too, or one that is a module's value: they would share one slot.
-ufcs_payload_type := fn(sc : ptr(Expr), aq : ptr(mut Arm), ts : usize, tn : usize, body : Option(ptr(mut Stmt)), tail : Option(ptr(Expr)), params : Option(ptr(mut Param)), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, depth : usize) -> CSpan {
-  none := CSpan(s = 0, n = 0)
-  if ufcs_payload_shares(ts, tn, body, tail, decls, src, a) { return none }
-  et := ufcs_place_type(sc, body, tail, params, decls, src, a, depth + 1)
-  if et.n == 0 { return none }
-  am := deref(arm_p(aq))
-  mut nb : usize = 0
-  mut bi : usize = 0
-  mut b : Option(ptr(mut Bind)) = am.binds_head
-  loop {
-    match b {
-      Some(bq) => {
-        if lower_ctx::streq(src, ast::bnd_ns(bq), ast::bnd_nl(bq), ts, tn) { bi = nb }
-        nb += 1
-        b = ast::bnd_next(bq)
-      }
-      None => { break }
-    }
-  }
-  c := lower_layout::variant_bind_type(decls, src, et.s, et.n, am.vs, am.vl, nb, bi, a)
-  eb := base_type_name(src, et.s, et.n)
-  if c.n == 0 or ufcs_names_tparam(decls, enum_decl_of(decls, src, eb.s, eb.n), src, c.s, c.n, a) { return none }
-  CSpan(s = c.s, n = c.n)
-}
-
 ## #1230 — `ufcs_recv_targ` for the receiver `e` with the parameter head `[hs, hn)`, `depth` copies deep.
 ufcs_recv_targ_at := fn(e : ptr(Expr), tpos : usize, body : Option(ptr(mut Stmt)), tail : Option(ptr(Expr)), params : Option(ptr(mut Param)), hs : usize, hn : usize, decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, depth : usize) -> UfcsTarg {
-  if depth > 8 { return UfcsTarg.Unread }
   vn := var_name_span(e)
-  if vn.n == 0 {
-    ## #1402 — a field (or a dereference): its declared type
-    pt := ufcs_place_type(e, body, tail, params, decls, src, a, depth)
-    if pt.n == 0 { return UfcsTarg.Unread }
-    return ufcs_type_targ(decls, pt.s, pt.n, tpos, hs, hn, src)
-  }
+  if vn.n == 0 or depth > 8 { return UfcsTarg.Unread }
   if not ast::span_is_synthetic(vn.s) {
     fb : Option(UfcsBind) = ufcs_scope_body(body, tail, vn.s, vn.n, src)
     match fb {
@@ -16167,27 +15913,17 @@ ufcs_recv_targ_at := fn(e : ptr(Expr), tpos : usize, body : Option(ptr(mut Stmt)
           UfcsBind::Outer => {
             prt0 := recv_full_in(e, Option(ptr(mut Stmt)).None, params, decls, src, a)
             if prt0.n == 0 { return UfcsTarg.Unread }
-            return ufcs_type_targ(decls, prt0.s, prt0.n, tpos, hs, hn, src)
+            return ufcs_type_targ(prt0.s, prt0.n, tpos, hs, hn, src)
           }
-          UfcsBind::Typed(ts, tn) => { return ufcs_type_targ(decls, ts, tn, tpos, hs, hn, src) }
+          UfcsBind::Typed(ts, tn) => { return ufcs_type_targ(ts, tn, tpos, hs, hn, src) }
           UfcsBind::Init(v) => {
             gr := generic_call_ret_targ(v, tpos, hs, hn, decls, src, a)
             if gr.n != 0 { return UfcsTarg.Read(gr.s, gr.n) }
             cr := ufcs_call_ret_type(v, decls, src, a)
-            if cr.n != 0 { return ufcs_type_targ(decls, cr.s, cr.n, tpos, hs, hn, src) }
+            if cr.n != 0 { return ufcs_type_targ(cr.s, cr.n, tpos, hs, hn, src) }
             mr : Option(UfcsTarg) = ufcs_method_ret_targ(v, tpos, body, tail, params, hs, hn, decls, src, a, depth)
             match mr { Some(m) => { return m }; None => {} }
-            return ufcs_recv_targ_at(v, tpos, body, tail, params, hs, hn, decls, src, a, ufcs_init_depth(v, depth))
-          }
-          UfcsBind::Payload(sc, aq) => {
-            pt := ufcs_payload_type(sc, aq, vn.s, vn.n, body, tail, params, decls, src, a, depth)
-            if pt.n == 0 { return UfcsTarg.Unread }
-            return ufcs_type_targ(decls, pt.s, pt.n, tpos, hs, hn, src)
-          }
-          UfcsBind::Each(fs) => {
-            et := ufcs_each_type(e, fs, body, tail, params, decls, src, a, depth)
-            if et.n == 0 { return UfcsTarg.Unread }
-            return ufcs_type_targ(decls, et.s, et.n, tpos, hs, hn, src)
+            return ufcs_recv_targ_at(v, tpos, body, tail, params, hs, hn, decls, src, a, depth + 1)
           }
           UfcsBind::Unread => { return UfcsTarg.Unread }
         }
@@ -16198,9 +15934,9 @@ ufcs_recv_targ_at := fn(e : ptr(Expr), tpos : usize, body : Option(ptr(mut Stmt)
   ## the occurrence is not in the body's own tree (a node the compiler made): every binding of the
   ## name in the whole fn must agree
   pbn := CSpan(s = hs, n = hn)
-  mut acc := ufcs_bind_acc(false, true, 0)
+  mut acc := UfcsBindAcc(s = 0, n = 0, unread = false)
   prt := recv_full_in(e, Option(ptr(mut Stmt)).None, params, decls, src, a)
-  if prt.n != 0 { ufcs_bind_note(ufcs_head_targ(decls, prt.s, prt.n, tpos, pbn.s, pbn.n, src), acc, src) }
+  if prt.n != 0 { ufcs_bind_note(ufcs_head_targ(prt.s, prt.n, tpos, pbn.s, pbn.n, src), acc, src) }
   ufcs_bind_stmts(body, vn.s, vn.n, tpos, pbn.s, pbn.n, acc, decls, src, a)
   if acc.unread or acc.n == 0 { return UfcsTarg.Unread }
   UfcsTarg.Read(acc.s, acc.n)
@@ -16254,7 +15990,7 @@ ufcs_method_ret_targ := fn(v : ptr(Expr), tpos : usize, body : Option(ptr(mut St
 ## type parameter read from the receiver `re`.
 ufcs_method_recv_targ := fn(dts : usize, dtl : usize, dph : Option(ptr(mut Param)), rq : ptr(mut Param), re : ptr(Expr), tpos : usize, body : Option(ptr(mut Stmt)), tail : Option(ptr(Expr)), params : Option(ptr(mut Param)), hs : usize, hn : usize, decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, depth : usize) -> UfcsTarg {
   rp := deref(param_p(rq))
-  rt0 := ufcs_type_targ(decls, dts, dtl, tpos, hs, hn, src)
+  rt0 := ufcs_type_targ(dts, dtl, tpos, hs, hn, src)
   match rt0 {
     UfcsTarg::Read(ra, rn) => {
       if not ufcs_is_tparam(dph, ra, rn, src) { return rt0 }
@@ -16289,10 +16025,9 @@ ufcs_is_tparam := fn(ph : Option(ptr(mut Param)), ns : usize, nl : usize, src : 
 }
 
 ## #988 — the type argument at `tpos` of the type `[ts, tn)` when its head is `[hs, hn)`, else 0/0.
-ufcs_head_targ := fn(decls : ptr(rt::Vec), ts : usize, tn : usize, tpos : usize, hs : usize, hn : usize, src : ptr(u8)) -> CSpan {
-  ty := lower_layout::targ_unalias(decls, src, ts, tn)   ## an alias is the type it names (Declarations §1.3)
-  rbn := base_type_name(src, ty.s, ty.n)
-  if not ufcs_same_head(decls, src, CSpan(s = rbn.s, n = rbn.n), hs, hn) { return CSpan(s = 0, n = 0) }
+ufcs_head_targ := fn(ts : usize, tn : usize, tpos : usize, hs : usize, hn : usize, src : ptr(u8)) -> CSpan {
+  rbn := base_type_name(src, ts, tn)
+  if not lower_ctx::streq(src, rbn.s, rbn.n, hs, hn) { return CSpan(s = 0, n = 0) }
   ta := typearg_at(src, rbn.s, rbn.n, tpos)
   CSpan(s = ta.s, n = ta.n)
 }
@@ -16316,14 +16051,13 @@ ufcs_bind_stmts := fn(head : Option(ptr(mut Stmt)), ns : usize, nl : usize, tpos
           Stmt::Assign(ans, anl, v, _nx) => {
             if lower_ctx::streq(src, ans, anl, ns, nl) {
               lt := local_type_span(src, ans, anl)
-              if lt.n != 0 { ufcs_bind_note(ufcs_head_targ(decls, lt.s, lt.n, tpos, hs, hn, src), acc, src) }
+              if lt.n != 0 { ufcs_bind_note(ufcs_head_targ(lt.s, lt.n, tpos, hs, hn, src), acc, src) }
               else { ufcs_bind_note(generic_call_ret_targ(v, tpos, hs, hn, decls, src, a), acc, src) }
             }
             ufcs_bind_expr(v, ns, nl, tpos, hs, hn, acc, decls, src, a)
           }
-          Stmt::While(c, wb, _nx) => { if acc.deep { ufcs_bind_expr(c, ns, nl, tpos, hs, hn, acc, decls, src, a) } ; ufcs_bind_stmts(wb, ns, nl, tpos, hs, hn, acc, decls, src, a) }
-          Stmt::If(c, th, el, _nx) => {
-            if acc.deep { ufcs_bind_expr(c, ns, nl, tpos, hs, hn, acc, decls, src, a) }
+          Stmt::While(_c, wb, _nx) => { ufcs_bind_stmts(wb, ns, nl, tpos, hs, hn, acc, decls, src, a) }
+          Stmt::If(_c, th, el, _nx) => {
             ufcs_bind_stmts(th, ns, nl, tpos, hs, hn, acc, decls, src, a)
             ufcs_bind_stmts(el, ns, nl, tpos, hs, hn, acc, decls, src, a)
           }
@@ -16331,17 +16065,13 @@ ufcs_bind_stmts := fn(head : Option(ptr(mut Stmt)), ns : usize, nl : usize, tpos
             ufcs_bind_expr(sc, ns, nl, tpos, hs, hn, acc, decls, src, a)
             ufcs_bind_arms(mah, ns, nl, tpos, hs, hn, acc, decls, src, a)
           }
-          Stmt::For(fns, fnl, lo, hi, fb, _nx) => {
-            if lower_ctx::streq(src, fns, fnl, ns, nl) {
-              if acc.skip == 0 or ufcs_counts(hi) { acc.unread = true }
-              else { acc.seen += 1; if acc.seen == acc.skip { acc.each = Option(ptr(mut Stmt)).Some(sq) } }
-            }
-            if acc.deep { ufcs_bind_expr(lo, ns, nl, tpos, hs, hn, acc, decls, src, a); ufcs_bind_expr(hi, ns, nl, tpos, hs, hn, acc, decls, src, a) }
+          Stmt::For(fns, fnl, _lo, _hi, fb, _nx) => {
+            if lower_ctx::streq(src, fns, fnl, ns, nl) { acc.unread = true }
             ufcs_bind_stmts(fb, ns, nl, tpos, hs, hn, acc, decls, src, a)
           }
           Stmt::Loop(lb, _nx) => { ufcs_bind_stmts(lb, ns, nl, tpos, hs, hn, acc, decls, src, a) }
           Stmt::Unchecked(ub, _nx) => { ufcs_bind_stmts(ub, ns, nl, tpos, hs, hn, acc, decls, src, a) }
-          Stmt::AllocWith(ae, ab, _nx) => { if acc.deep { ufcs_bind_expr(ae, ns, nl, tpos, hs, hn, acc, decls, src, a) } ; ufcs_bind_stmts(ab, ns, nl, tpos, hs, hn, acc, decls, src, a) }
+          Stmt::AllocWith(_ae, ab, _nx) => { ufcs_bind_stmts(ab, ns, nl, tpos, hs, hn, acc, decls, src, a) }
           Stmt::CompIf(_cc, cth, cel, _nx) => {
             ufcs_bind_stmts(cth, ns, nl, tpos, hs, hn, acc, decls, src, a)
             ufcs_bind_stmts(cel, ns, nl, tpos, hs, hn, acc, decls, src, a)
@@ -16357,13 +16087,8 @@ ufcs_bind_stmts := fn(head : Option(ptr(mut Stmt)), ns : usize, nl : usize, tpos
           Stmt::CompMatch(_csc, cah, _nx) => { ufcs_bind_arms(cah, ns, nl, tpos, hs, hn, acc, decls, src, a) }
           Stmt::ExprStmt(ee, _nx) => { ufcs_bind_expr(ee, ns, nl, tpos, hs, hn, acc, decls, src, a) }
           Stmt::Return(re, _nx) => { ufcs_bind_expr(re, ns, nl, tpos, hs, hn, acc, decls, src, a) }
-          Stmt::FieldAssign(_bs, _bn, _fs, _fl, v, _nx) => { if acc.deep { ufcs_bind_expr(v, ns, nl, tpos, hs, hn, acc, decls, src, a) } }
-          Stmt::DerefAssign(p, v, _nx) => { if acc.deep { ufcs_bind_expr(p, ns, nl, tpos, hs, hn, acc, decls, src, a) ; ufcs_bind_expr(v, ns, nl, tpos, hs, hn, acc, decls, src, a) } }
-          Stmt::IndexAssign(b, i, v, _nx) => { if acc.deep { ufcs_bind_expr(b, ns, nl, tpos, hs, hn, acc, decls, src, a) ; ufcs_bind_expr(i, ns, nl, tpos, hs, hn, acc, decls, src, a) ; ufcs_bind_expr(v, ns, nl, tpos, hs, hn, acc, decls, src, a) } }
-          Stmt::IndexFieldAssign(b, i, _fs, _fl, v, _nx) => { if acc.deep { ufcs_bind_expr(b, ns, nl, tpos, hs, hn, acc, decls, src, a) ; ufcs_bind_expr(i, ns, nl, tpos, hs, hn, acc, decls, src, a) ; ufcs_bind_expr(v, ns, nl, tpos, hs, hn, acc, decls, src, a) } }
-          Stmt::FieldPathAssign(p, v, _nx) => { if acc.deep { ufcs_bind_expr(p, ns, nl, tpos, hs, hn, acc, decls, src, a) ; ufcs_bind_expr(v, ns, nl, tpos, hs, hn, acc, decls, src, a) } }
-          Stmt::Break(v, _d, _nx) => { if acc.deep { ufcs_bind_expr(v, ns, nl, tpos, hs, hn, acc, decls, src, a) } }
-          Stmt::Continue => {}
+          Stmt::FieldAssign | Stmt::DerefAssign | Stmt::IndexAssign | Stmt::IndexFieldAssign
+            | Stmt::FieldPathAssign | Stmt::Break | Stmt::Continue => {}
         }
         s = stmt_next(sq)
       }
@@ -16383,7 +16108,7 @@ ufcs_bind_arms := fn(ah : Option(ptr(mut Arm)), ns : usize, nl : usize, tpos : u
         loop {
           match bd {
             Some(bq) => {
-              if lower_ctx::streq(src, ast::bnd_ns(bq), ast::bnd_nl(bq), ns, nl) and acc.arms { acc.unread = true }
+              if lower_ctx::streq(src, ast::bnd_ns(bq), ast::bnd_nl(bq), ns, nl) { acc.unread = true }
               bd = ast::bnd_next(bq)
             }
             None => { break }
@@ -16413,48 +16138,10 @@ ufcs_bind_expr := fn(e : ptr(Expr), ns : usize, nl : usize, tpos : usize, hs : u
       ufcs_bind_expr(th, ns, nl, tpos, hs, hn, acc, decls, src, a)
       ufcs_bind_expr(el, ns, nl, tpos, hs, hn, acc, decls, src, a)
     }
-    Expr::Var(vs, vl) => {
-      t := lower_layout::name_tail(src, vs, vl)
-      if acc.deep and lower_ctx::streq(src, t.s, t.n, ns, nl) and (t.n != vl or ufcs_after_path(src, vs)) { acc.unread = true }
-    }
-    Expr::Bin(_op, l, r) => { if acc.deep { ufcs_bind_expr(l, ns, nl, tpos, hs, hn, acc, decls, src, a) ; ufcs_bind_expr(r, ns, nl, tpos, hs, hn, acc, decls, src, a) } }
-    Expr::Call(_cs, _cl, _na, ah) => { ufcs_bind_args(ah, ns, nl, tpos, hs, hn, acc, decls, src, a) }
-    Expr::StructLit(_ss, _sl, _sn, ah) => { ufcs_bind_args(ah, ns, nl, tpos, hs, hn, acc, decls, src, a) }
-    Expr::EnumLit(_e1, _e2, e3, e4, _e5, ah) => {
-      if acc.deep and lower_ctx::streq(src, e3, e4, ns, nl) and ufcs_after_path(src, e3) { acc.unread = true }
-      ufcs_bind_args(ah, ns, nl, tpos, hs, hn, acc, decls, src, a)
-    }
-    Expr::ArrayLit(_an, ah) => { ufcs_bind_args(ah, ns, nl, tpos, hs, hn, acc, decls, src, a) }
-    Expr::Field(b, _fs, _fl) => { if acc.deep { ufcs_bind_expr(b, ns, nl, tpos, hs, hn, acc, decls, src, a) } }
-    Expr::AddrOf(x) => { if acc.deep { ufcs_bind_expr(x, ns, nl, tpos, hs, hn, acc, decls, src, a) } }
-    Expr::Deref(x) => { if acc.deep { ufcs_bind_expr(x, ns, nl, tpos, hs, hn, acc, decls, src, a) } }
-    Expr::Try(x) => { if acc.deep { ufcs_bind_expr(x, ns, nl, tpos, hs, hn, acc, decls, src, a) } }
-    Expr::Unchecked(x) => { if acc.deep { ufcs_bind_expr(x, ns, nl, tpos, hs, hn, acc, decls, src, a) } }
-    Expr::Bitcast(x, _bs, _bn) => { if acc.deep { ufcs_bind_expr(x, ns, nl, tpos, hs, hn, acc, decls, src, a) } }
-    Expr::Index(b, i) => { if acc.deep { ufcs_bind_expr(b, ns, nl, tpos, hs, hn, acc, decls, src, a) ; ufcs_bind_expr(i, ns, nl, tpos, hs, hn, acc, decls, src, a) } }
-    Expr::CompField(b, f) => { if acc.deep { ufcs_bind_expr(b, ns, nl, tpos, hs, hn, acc, decls, src, a) ; ufcs_bind_expr(f, ns, nl, tpos, hs, hn, acc, decls, src, a) } }
-    Expr::Slice(b, lo, hi) => { if acc.deep { ufcs_bind_expr(b, ns, nl, tpos, hs, hn, acc, decls, src, a) ; ufcs_bind_expr(lo, ns, nl, tpos, hs, hn, acc, decls, src, a) ; ufcs_bind_expr(hi, ns, nl, tpos, hs, hn, acc, decls, src, a) } }
-    ## a lambda's parameters and locals have slots of their own
-    Expr::Num | Expr::BoolLit | Expr::StrLit | Expr::FloatLit | Expr::Lambda | Expr::FnRef => {}
-  }
-}
-## Is the name at `s` the last part of a written path (`q::o`)?
-ufcs_after_path := fn(src : ptr(u8), s : usize) -> bool {
-  not ast::span_is_synthetic(s) and s >= 2 and str_at((src + (s - 2)), 2) == "::"
-}
-## The same for each argument of the list `ah`; only in a deep walk.
-ufcs_bind_args := fn(ah : Option(ptr(mut Arg)), ns : usize, nl : usize, tpos : usize, hs : usize, hn : usize, in out acc : UfcsBindAcc, decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) {
-  if not acc.deep { return }
-  mut q : Option(ptr(mut Arg)) = ah
-  loop {
-    match q {
-      Some(aq) => {
-        ag := deref(arg_p(aq))
-        ufcs_bind_expr(ag.e, ns, nl, tpos, hs, hn, acc, decls, src, a)
-        q = ag.next
-      }
-      None => { break }
-    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::Call | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index
+      | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda
+      | Expr::FnRef | Expr::Bitcast => {}
   }
 }
 
@@ -16522,12 +16209,12 @@ ufcs_scope_stmts := fn(head : Option(ptr(mut Stmt)), ts : usize, tn : usize, cur
           }
           Stmt::Match(sc, mah, _nx) => {
             r = ufcs_scope_expr(sc, ts, tn, cur, src)
-            if not ufcs_found(r) { r = ufcs_scope_arms(mah, Option(ptr(Expr)).Some(sc), ts, tn, cur, src) }
+            if not ufcs_found(r) { r = ufcs_scope_arms(mah, ts, tn, cur, src) }
           }
           Stmt::For(fns, fnl, lo, hi, fb, _nx) => {
             r = ufcs_scope_expr(lo, ts, tn, cur, src)
             if not ufcs_found(r) { r = ufcs_scope_expr(hi, ts, tn, cur, src) }
-            if not ufcs_found(r) { r = ufcs_scope_stmts(fb, ts, tn, ufcs_scope_each(fns, fnl, sq, hi, ts, tn, cur, src), src) }
+            if not ufcs_found(r) { r = ufcs_scope_stmts(fb, ts, tn, ufcs_scope_hide(fns, fnl, ts, tn, cur, src), src) }
           }
           Stmt::Loop(lb, _nx) => { r = ufcs_scope_stmts(lb, ts, tn, cur, src) }
           Stmt::Unchecked(ub, _nx) => { r = ufcs_scope_stmts(ub, ts, tn, cur, src) }
@@ -16543,7 +16230,7 @@ ufcs_scope_stmts := fn(head : Option(ptr(mut Stmt)), ts : usize, tn : usize, cur
           }
           Stmt::CompMatch(csc, cah, _nx) => {
             r = ufcs_scope_expr(csc, ts, tn, cur, src)
-            if not ufcs_found(r) { r = ufcs_scope_arms(cah, Option(ptr(Expr)).None, ts, tn, cur, src) }
+            if not ufcs_found(r) { r = ufcs_scope_arms(cah, ts, tn, cur, src) }
           }
           Stmt::ExprStmt(ee, _nx) => { r = ufcs_scope_expr(ee, ts, tn, cur, src) }
           Stmt::Return(re, _nx) => { r = ufcs_scope_expr(re, ts, tn, cur, src) }
@@ -16605,34 +16292,15 @@ ufcs_scope_or := fn(r : Option(UfcsBind), blk : Option(ptr(mut Stmt)), ts : usiz
   ufcs_scope_stmts(blk, ts, tn, cur, src)
 }
 
-## #1230 — the binding inside a scope that binds `[bs, bs+bl)` with a type this does not read (a `comptime for`
-## variable, a numeric one): unread when it is the name looked for, else `cur`.
+## #1230 — the binding inside a scope that binds `[bs, bs+bl)` with a type this does not read (a `for`
+## or `comptime for` variable): unread when it is the name looked for, else `cur`.
 ufcs_scope_hide := fn(bs : usize, bl : usize, ts : usize, tn : usize, cur : UfcsBind, src : ptr(u8)) -> UfcsBind {
   if lower_ctx::streq(src, bs, bl, ts, tn) { return UfcsBind.Unread }
   cur
 }
 
-## Does a `for` with the upper bound `hi` count from one bound to the other?
-ufcs_counts := fn(hi : ptr(Expr)) -> bool {
-  ## null-ok: a `for` over an iterable carries a null `hi` node (`Stmt::For`, ast.al)
-  unchecked bitcast(usize, hi) != 0
-}
-## #1402 — the same for a `for` variable: over an iterable (no upper bound `hi`) it is an element of what the
-## statement `fs` walks.
-ufcs_scope_each := fn(bs : usize, bl : usize, fs : ptr(mut Stmt), hi : ptr(Expr), ts : usize, tn : usize, cur : UfcsBind, src : ptr(u8)) -> UfcsBind {
-  if not lower_ctx::streq(src, bs, bl, ts, tn) { return cur }
-  ## It hides a local of the name, which this back end keeps in the variable's slot (Declarations §6.1): unread.
-  match cur {
-    UfcsBind::Outer => {}
-    UfcsBind::Typed | UfcsBind::Init | UfcsBind::Payload | UfcsBind::Each | UfcsBind::Unread => { return UfcsBind.Unread }
-  }
-  if ufcs_counts(hi) { return UfcsBind.Unread }
-  UfcsBind.Each(fs)
-}
-
-## #1230 — the occurrence's binding inside a match arm list: an arm whose payload binds the name hides it,
-## and gives it a component of what the matched value `sc` holds (#1402; none for a comptime match).
-ufcs_scope_arms := fn(ah : Option(ptr(mut Arm)), sc : Option(ptr(Expr)), ts : usize, tn : usize, cur : UfcsBind, src : ptr(u8)) -> Option(UfcsBind) {
+## #1230 — the occurrence's binding inside a match arm list: an arm whose payload binds the name hides it.
+ufcs_scope_arms := fn(ah : Option(ptr(mut Arm)), ts : usize, tn : usize, cur : UfcsBind, src : ptr(u8)) -> Option(UfcsBind) {
   mut m : Option(ptr(mut Arm)) = ah
   loop {
     match m {
@@ -16643,10 +16311,7 @@ ufcs_scope_arms := fn(ah : Option(ptr(mut Arm)), sc : Option(ptr(Expr)), ts : us
         loop {
           match bd {
             Some(bq) => {
-              if lower_ctx::streq(src, ast::bnd_ns(bq), ast::bnd_nl(bq), ts, tn) {
-                acur = UfcsBind.Unread
-                match sc { Some(se) => { acur = UfcsBind.Payload(se, mq) }; None => {} }
-              }
+              acur = ufcs_scope_hide(ast::bnd_ns(bq), ast::bnd_nl(bq), ts, tn, acur, src)
               bd = ast::bnd_next(bq)
             }
             None => { break }
@@ -16706,7 +16371,7 @@ ufcs_scope_expr := fn(e : ptr(Expr), ts : usize, tn : usize, cur : UfcsBind, src
     Expr::Match(sc, mh) => {
       r := ufcs_scope_expr(sc, ts, tn, cur, src)
       if ufcs_found(r) { return r }
-      ufcs_scope_arms(mh, Option(ptr(Expr)).Some(sc), ts, tn, cur, src)
+      ufcs_scope_arms(mh, ts, tn, cur, src)
     }
     Expr::Call(_cs, _cl, _na, ah) => { ufcs_scope_args(ah, ts, tn, cur, src) }
     Expr::StructLit(_ss, _sl, _sn, sh) => { ufcs_scope_args(sh, ts, tn, cur, src) }
@@ -21871,25 +21536,14 @@ infer_implicit_targ := fn(gi : i64, args_head : Option(ptr(mut Arg)), cx : ptr(L
                       ## 8-byte default, a silent wrong stride below 64 bits. Types §4.5 infers `T` from
                       ## the receiver's type; where that type is not read here, refuse at the call (the
                       ## explicit `push(u32, v, x)` stays expressible).
-                      ufcs_refuse_receiver(cx.src, vn.s)
+                      lower_show_src_line(cx.src, vn.s)
+                      panic("selfhost: the type argument of this method call cannot be inferred from its receiver (bound by a `for` or a match arm, or copied from an expression whose type is not read); write the type argument explicitly")
                     }
                   }
                 }
                 None => {}
               }
               return CSpan(s = vn.s, n = vn.n)
-            }
-            ## #1402 — a FIELD receiver (`h.items.push(x)`): its declared type gives `T`, as the pre-pass reads
-            ## it. The label had no type argument, and the link failed on `push__`.
-            if lower_layout::ex_is_field(rae) {
-              ftp := ufcs_param_tpos(cx.src, pm.ts, pm.tl, tpn_s, tpn_l)
-              match ftp {
-                Some(tp) => {
-                  ft : UfcsTarg = ufcs_recv_targ(rae, tp, EMIT_BODY, EMIT_TAIL, EMIT_PARAMS, pm.ts, pm.tl, cx.decls, cx.src, deref(cx.mar))
-                  match ft { UfcsTarg::Read(us, un) => { return inst_tparam_cx(us, un, cx) } ; UfcsTarg::OtherHead | UfcsTarg::Unread => {} }
-                }
-                None => {}
-              }
             }
             ## CALL-RECEIVER UFCS (`find(1).unwrap()`): the receiver is a struct/enum-returning CALL, not a
             ## Var — so it has NO name to tag by. Handle ONLY the exact new shape: a DIRECT enum-returning call
@@ -25018,7 +24672,6 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
           if ip_vn.n != 0 and lower_ctx::streq(cx.src, ip_vn.s, ip_vn.n, cx.cf_pay_s, cx.cf_pay_l) {
             impl_pay = true
             ta = CSpan(s = cx.cf_pay_ty_s, n = cx.cf_pay_ty_l)
-            if ufcs_payload_no_inst(usize(gi), ip_a0, ta, cx.decls, cx.src, a) { ufcs_refuse_receiver(cx.src, ip_vn.s) }
           }
         }
         ## GENERAL implicit type-arg (`hash(key)`, T omitted, non-derive): the call passes only value
