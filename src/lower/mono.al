@@ -213,9 +213,9 @@ collect_variadic_print := fn(args_head : Option(ptr(mut Arg)), block_head : Opti
             if lt.n != 0 { ty = CSpan(s = lt.s, n = lt.n) }
           }
         }
-        if ty.n != 0 { add_inst(insts, src, usize(poi), ty.s, ty.n, 0, 0, 0, 0) }
+        if ty.n != 0 { add_inst(insts, src, usize(poi), ty.s, ty.n, 0, 0, 0, 0, COLLECT_IN_LOOP) }
         seen := variadic_hole_place_span(argx, COLLECT_FN_BODY, COLLECT_FN_TAIL, penv, decls, src, a, 0)
-        if seen.n != 0 { add_inst(insts, src, usize(poi), seen.s, seen.n, 0, 0, 0, 0) }
+        if seen.n != 0 { add_inst(insts, src, usize(poi), seen.s, seen.n, 0, 0, 0, 0, COLLECT_IN_LOOP) }
         ai += 1
         i += 2
         step = true
@@ -463,6 +463,7 @@ pub collect_insts_expr := fn(e : ptr(Expr), in out insts : IVec, decls : ptr(rt:
       ## derives). `==`/`!=` → `eq`; the four ordering ops → `lt`. Both operands must resolve to the
       ## SAME multi-word aggregate type (mirrors the emit gate); `src/` has none → registers nothing.
       if op == 20 or op == 24 or op == 25 or op == 26 or op == 27 or op == 28 {
+        if collect_compares(l, decls, src, a, penv) or collect_compares(r, decls, src, a, penv) { COLLECT_COMPARES = true }
         mut lty := collect_agg_operand_type(l, decls, src, a, penv)
         mut rty := collect_agg_operand_type(r, decls, src, a, penv)
         ## Issue #469 — one operand is a CONSTRUCTOR literal (so its type is known exactly) and the
@@ -493,7 +494,13 @@ pub collect_insts_expr := fn(e : ptr(Expr), in out insts : IVec, decls : ptr(rt:
         ## precedence skip on the same line.
         if lty.n != 0 and rty.n != 0 and collect_ty_is_slice(src, lty.s, lty.n) == false and operator_decl_idx(decls, src, i64(op), lty.s, lty.n, a) < 0 {
           gi := derive_cmp_decl(decls, src, not (op == 20 or op == 28))
-          if gi >= 0 { add_inst(insts, src, usize(gi), lty.s, lty.n, 0, 0, 0, 0) }
+          if not (struct_lit_info(l).is_s or enum_lit_info(l).is_e) {
+            match COLLECT_TP {
+              Some(tp) => { ct := lower::cmp_targ(tp, lty.s, lty.n, decls, src, insts.arena) ; if ct.n != 0 { lty = full_app_span(src, ct.s, ct.n) } }
+              None => {}
+            }
+          }
+          if gi >= 0 { add_inst(insts, src, usize(gi), lty.s, lty.n, 0, 0, 0, 0, COLLECT_IN_LOOP) }
         }
       }
     }
@@ -618,7 +625,7 @@ pub collect_insts_expr := fn(e : ptr(Expr), in out insts : IVec, decls : ptr(rt:
         inferred := gdc.arity != 0 and nargs + ntpc == gdc.arity
         unknown := ta.n == 0 or (inferred and ntpc == 1 and not it_known)
         dead := inferred and ta.n == 0
-        if not dead and not (unknown and (COLLECT_LOOPS or tmpl_payload_name(src, ta.s, ta.n))) { add_inst(insts, src, usize(gi), ta.s, ta.n, ta2.s, ta2.n, ta3.s, ta3.n) }
+        if not dead and not (unknown and (COLLECT_LOOPS or tmpl_payload_name(src, ta.s, ta.n))) { add_inst(insts, src, usize(gi), ta.s, ta.n, ta2.s, ta2.n, ta3.s, ta3.n, COLLECT_IN_LOOP and gdc.name_start != COLLECT_DECL) }
       }
       mut g : Option(ptr(mut Arg)) = args_head
       loop {
@@ -700,6 +707,27 @@ pub collect_insts_expr := fn(e : ptr(Expr), in out insts : IVec, decls : ptr(rt:
     ## #655 this whole module was skipped by `check`, so the non-exhaustiveness was invisible.
     Expr::BoolLit | Expr::FloatLit | Expr::CompField | Expr::Lambda | Expr::FnRef => {}
   }
+}
+
+## Is the comparison operand `e` a value of the walked instance's type parameter whose argument is an array, a tuple
+## or a brand over a type that is passed by address? Its comparison reads the address, not the value: the derived
+## `eq` handles these types in arms of their own, a plain `a == b` over `T` does not.
+collect_compares := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, penv : Option(ptr(mut Param))) -> bool {
+  t := collect_var_decl_type(e, decls, src, a, penv)
+  if t.n == 0 { return false }
+  r := collect_resolve(src, t.s, t.n)
+  if r.n == 0 or r.s == t.s { return false }
+  by_address(decls, src, r.s, r.n, 0)
+}
+pub by_address := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, depth : usize) -> bool {
+  u := lower_layout::targ_unalias(decls, src, s, n)
+  h := str_at((src + u.s), 1)
+  if h == "(" or h == "[" { return true }
+  hd := base_type_name(src, u.s, u.n)
+  if depth > 0 and str_at((src + hd.s), hd.n) == "str" { return true }
+  if depth > 8 { return false }
+  b := lower_layout::brand_underlying(decls, src, hd.s, hd.n)
+  b.n != 0 and by_address(decls, src, b.s, b.n, depth + 1)
 }
 
 ## The comptime variant arms `T.(v)(p)` (a `comptime for` template, or an arm under one) the walk is
@@ -907,13 +935,23 @@ pub collect_insts_stmts := fn(head : Option(ptr(mut Stmt)), in out insts : IVec,
           ## A comptime loop's body is collected in its own walk (`COLLECT_LOOPS`), once per member with
           ## the loop variable bound: `f.type` has no type before that, and an instance of it would be bogus.
           Stmt::CompFor(cvs, cvl, civ, cb, nx) => {
-            if COLLECT_LOOPS { collect_comp_for(cvs, cvl, civ == 1, cb, insts, decls, src, a, penv) } else { COLLECT_SAW_LOOP = true }
+            if COLLECT_LOOPS {
+              outer := COLLECT_IN_LOOP
+              COLLECT_IN_LOOP = true
+              collect_comp_for(cvs, cvl, civ == 1, cb, insts, decls, src, a, penv)
+              COLLECT_IN_LOOP = outer
+            } else { COLLECT_SAW_LOOP = true }
             s = nx
           }
           ## The counter of a range loop has no value here, so its body is walked once, and a call whose type
           ## argument hangs on the counter records nothing (`COLLECT_LOOPS` in the `Call` arm above).
           Stmt::CompForRange(crvs, crvl, crlo, crhi, crb, nx) => {
-            if COLLECT_LOOPS { collect_insts_stmts(crb, insts, decls, src, a, penv) } else { COLLECT_SAW_LOOP = true }
+            if COLLECT_LOOPS {
+              outer := COLLECT_IN_LOOP
+              COLLECT_IN_LOOP = true
+              collect_insts_stmts(crb, insts, decls, src, a, penv)
+              COLLECT_IN_LOOP = outer
+            } else { COLLECT_SAW_LOOP = true }
             s = nx
           }
           Stmt::CompMatch(cmsc, cmah, nx) => {

@@ -12,5 +12,8 @@
   of a parameter, a local or a payload and an alias of a tuple or an array are resolved; a scrutinee that is
   not comptime-known is refused with a located diagnostic instead of taking the `_` arm.
 - **`==` on a generic struct compares its fields** (`Box(u64)(v = 5, n = 6) == b`), where it crashed on x86_64
-  when the struct's type parameter is named `T`. A tuple or array argument is refused there, and so is a field
-  declared with a type built from that parameter (`v : Option(T)`), which did not link.
+  when the struct's type parameter is named `T`, also in a generic function that writes the struct with its own
+  parameter (`a : Two(T, u64)`). A field declared with a type built from that parameter (`v : Option(T)`) is
+  refused; it did not link. A tuple, an array or a `brand(str)` as the struct's argument is as before.
+- **A comptime loop that passes an array, a tuple or a `brand(str)` member to a generic function comparing two
+  values of its type is refused** with a located diagnostic (#2372): the two would be compared by address.

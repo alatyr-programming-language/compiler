@@ -104,7 +104,7 @@ ecallee_is := ast::ecallee_is
 ## serialized `CLAYOUT` lanes S3(a)-S3(d) touched. The types (`AggFld`, `FPParts`, `FieldAgg`,
 ## `IFPlace`, `StdFieldPath`, `StdIdxOne`, `StdIdxPath`) stay HERE — the parent constructs and reads
 ## them too, and the child builds them through the §3/TYPE-ANCESTOR chain.
-(agg_field_of, agg_base_struct_span, reject_tuple_targ_compare, emit_ptr_root_addr, agg_arr_fill_count, slot_elem_stride_bytes, field_place_parts, standard_field_path, std_idx_path, std_idx_leaf_is_agg, std_idx_byte_field_eek, std_idx_one, resolve_idx_field_place, emit_addr_of, field_read_agg, emit_elem_copy_in, emit_index_addr, index_base_blame_off) := place
+(agg_field_of, agg_base_struct_span, emit_ptr_root_addr, agg_arr_fill_count, slot_elem_stride_bytes, field_place_parts, standard_field_path, std_idx_path, std_idx_leaf_is_agg, std_idx_byte_field_eek, std_idx_one, resolve_idx_field_place, emit_addr_of, field_read_agg, emit_elem_copy_in, emit_index_addr, index_base_blame_off) := place
 (emit_rodata_decl) := rodata
 (scan_str_arg_expr, scan_str_arg_stmts, scan_agg_width_expr, scan_agg_width_stmts, scan_agg_arg_expr, scan_agg_arg_stmts, agg_unbound_sret_block) := scratch
 
@@ -122,7 +122,7 @@ ecallee_is := ast::ecallee_is
 ## Shared foundation extracted to `lower_ctx` (§6 decomposition): the SlotEntry vector type + the generic
 ## arena node-pointer helper. Imported by name so the ~hundreds of `node_ptr(...)` call sites are unchanged.
 (SVec, node_ptr, LCtx, CSpan, var_name_span, asm_str_span, asm_digit, num_lit_value, arg_expr_at) := lower_ctx
-(CtMember, ct_mem_p, ct_members_top, ct_members_set, ct_member_of_var, ct_member_name, ct_member_type, ct_type_text) := lower_ctx
+(CtMember, ct_mem_p, ct_members_top, ct_members_set, ct_member_of_var, ct_member_read, ct_member_name, ct_member_type, ct_type_text) := lower_ctx
 (CtBindSort, CtBound, ct_bound_top, ct_bound_set) := lower_ctx
 (CtCase, CtFact, CtKind, CtPick) := ct_reflect
 (x86_gpreg, is_raw_instr_call, emit_raw_instr, emit_code_label_name, fn_is_naked) := lower_asm
@@ -4564,7 +4564,7 @@ agg_field_arg_parts := fn(e : ptr(Expr), cx : ptr(LCtx)) -> AggFld {
       match mp {
         Some(q) => {
           m := deref(ct_mem_p(q))
-          if m.named { res = agg_field_of(base, m.ns, m.nl, cx) }
+          if m.named and not member_by_address(q, cx) { res = agg_field_of(base, m.ns, m.nl, cx) }
         }
         None => {}
       }
@@ -4577,6 +4577,16 @@ agg_field_arg_parts := fn(e : ptr(Expr), cx : ptr(LCtx)) -> AggFld {
   res
 }
 
+## Is the struct member `mp` declared with the struct's own type parameter, for which the struct type spells a type
+## built with a tuple, an array or a brand over one of these or over `str`? No reader carries such a member
+## (`ct_reflect::ct_carried`): its projection is neither passed by address nor read as a word, and is refused.
+member_by_address := fn(mp : ptr(CtMember), cx : ptr(LCtx)) -> bool {
+  m := deref(mp)
+  if not m.named { return false }
+  hd := base_type_name(cx.src, m.cs, m.cl)
+  own := lower::place::own_param_targ(cx.decls, cx.src, hd, CSpan(s = m.ts, n = m.tl), deref(cx.mar))
+  own.n != 0 and ct_reflect::ct_holds_address(own.s, own.n, cx.decls, cx.src)
+}
 ## Is a comptime field projection safe in VALUE position? The bounded projection slice emits scalar
 ## reads only. Aggregate projections remain valid as CALL ARGUMENTS because `emit_arg` handles them by
 ## address above; reaching `emit_gas` here for an aggregate would load only word zero and silently
@@ -4587,9 +4597,12 @@ comp_field_scalar_value := fn(mp : ptr(CtMember), cx : ptr(LCtx)) -> bool {
   mut ts := m.ts
   mut tn := m.tl
   if m.named {
-    ft := field_type_span(cx.decls, cx.src, m.cs, m.cl, m.ns, m.nl, deref(cx.mar))
+    ## `field_type_span` looks the declaration up by its bare name and reads the arguments after it.
+    hd := base_type_name(cx.src, m.cs, m.cl)
+    ft := field_type_span(cx.decls, cx.src, hd.s, hd.n, m.ns, m.nl, deref(cx.mar))
     ts = ft.s
     tn = ft.n
+    if member_by_address(mp, cx) { return false }
   }
   if tn == 0 { return false }
   if str_at((cx.src + ts), 1) == "[" or str_at((cx.src + ts), 1) == "(" { return false }
@@ -11717,7 +11730,7 @@ subst_slice_ret_span := fn(v : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a
 ## and every span `typearg_at` already returns whole). A group that does not close within `APP_SPAN_CAP`
 ## bytes is refused, never cut short: a copy without its `)` sends the readers of the copy past its end.
 APP_SPAN_CAP : usize = 1048576
-full_app_span := fn(src : ptr(u8), s : usize, n : usize) -> CSpan {
+pub full_app_span := fn(src : ptr(u8), s : usize, n : usize) -> CSpan {
   if n == 0 { return CSpan(s = s, n = n) }
   if str_at(((src + s) + n), 1) != "(" { return CSpan(s = s, n = n) }
   mut i := n + 1
@@ -11865,6 +11878,8 @@ member_misread := fn(mp : ptr(CtMember), cx : ptr(LCtx)) -> bool {
   }
   mh := base_type_name(cx.src, m.ts, m.tl)
   if str_at((cx.src + mh.s), mh.n) == "ptr" { return false }
+  ## the bare parameter is left where its argument cannot be carried (`ct_reflect::ct_carried`)
+  if lower_layout::param_pos(cx.decls, usize(di), cx.src, m.ts, m.tl, deref(cx.mar)) >= 0 { return false }
   mut wide := false
   mut in_enum := false
   mut i : usize = 0
@@ -11948,7 +11963,7 @@ reject_targ_growth := fn(sb : ptr(strbuf::StrBuf), src : ptr(u8), at : usize) {
   panic("selfhost: this type argument nests more than 32 types: a generic function that calls itself at a type built from its own parameter has no finite set of instances (Comptime 3.4); give the recursion a type that does not grow")
 }
 ## The bytes of the next word of a type's text: a path (`a::b::T`, identifier bytes and `::`), else one byte.
-type_text_word := fn(src : ptr(u8), s : usize, n : usize) -> usize {
+pub type_text_word := fn(src : ptr(u8), s : usize, n : usize) -> usize {
   mut i : usize = 0
   while i < n and (lower_layout::ll_ident_byte(src, s + i) or (i + 1 < n and str_at((src + s + i), 2) == "::") or (i > 0 and str_at((src + s + i - 1), 2) == "::")) { i = i + 1 }
   if i == 0 { return 1 }
@@ -23275,7 +23290,6 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
           if use_lt and (agg_cmp_operand_is_enum(l, cx) or agg_cmp_operand_is_enum(r, cx)) {
             panic("selfhost: ordering (< > <= >=) over a payload-carrying ENUM is not yet supported (base::derive::lt enum arm needs statement-form comptime-for-over-variants emit); compare with == / != or order the payload explicitly")
           }
-          reject_tuple_targ_compare(l, cx)
           di := derive_cmp_decl(cx.decls, cx.src, use_lt)
           if di >= 0 {
             dd := deref(lower_ctx::decl_get(cx.decls, usize(di)))
@@ -23285,7 +23299,7 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
             a1 := if swap { l } else { r }
             arg1 := mk_arg(deref(cx.mar), Arg(e = a1, next = Option.None))
             arg0 := mk_arg(deref(cx.mar), Arg(e = a0, next = Option.Some(arg1)))
-            cidx := mk_expr(deref(cx.mar), Expr.Call(dd.name_start, dd.name_len, 2, Option.Some(arg0)))
+            cidx := cmp_call(dd, a0, arg0, cx)
             cptr := node_ptr(Expr, deref(cx.mar), cidx)
             emit_gas(cptr, sb, cx, a, nl)
             ## `!=` / `<=` / `>=` are the boolean NEGATION of `eq` / `lt(b,a)` / `lt(a,b)`.
@@ -26421,6 +26435,10 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
         }
         None => {
           bs := var_name_span(base)
+          match ct_member_read(idx, cx.src, "name") {
+            Some(_) => { codegen_reject(cx.src, bs.s, cx.mod_s, cx.mod_l, "a projection by the member's name, `base.(f.name)`, is not supported yet; write `base.(f)`, which reads the same field (Comptime §5.4)", Option(usize).None, deref(cx.mar)) }
+            None => {}
+          }
           codegen_reject(cx.src, bs.s, cx.mod_s, cx.mod_l, "`base.(f)` needs `f` bound by an enclosing `comptime for` (Comptime §5.4)", Option(usize).None, deref(cx.mar))
         }
       }
@@ -30376,6 +30394,12 @@ mut COLLECT_TP : Option(ptr(GuardTP)) = Option.None
 mut COLLECT_LOOPS : bool = false
 ## Set by the first walk when it passes a comptime loop, so that only such a body is walked twice.
 mut COLLECT_SAW_LOOP : bool = false
+## The walk is in a comptime loop's body. An instance only such calls ask for is marked (`Inst.by_loop`).
+mut COLLECT_IN_LOOP : bool = false
+## The declaration being walked, by its name's offset: a call of a function to itself in its own loop is no mark.
+mut COLLECT_DECL : usize = 0
+## Set by the walk at a comparison `collect_compares` finds.
+mut COLLECT_COMPARES : bool = false
 
 ## The EMIT-side counterparts of `COLLECT_BODY`: the body-stmt head + params head of the fn currently
 ## being EMITTED (`emit_fn`). They let the emit side resolve a UFCS receiver's DECLARED type from the
@@ -33810,6 +33834,12 @@ ivec_push := fn(in out v : IVec, x : Inst) {
   v.len = v.len + 1
 }
 
+## Replace the `i`-th instance: its two marks change after it is recorded.
+ivec_put := fn(in out v : IVec, i : usize, x : Inst) {
+  p : ptr(mut Inst) = unchecked bitcast(ptr(mut Inst), v.base + i * ivec_stride())
+  deref(p) = x
+}
+
 ## Two type-arg spans denote the SAME instantiation? The type's identity, not its text (#1808, #1810):
 ## `lower_layout::targ_same`, which `emit_type_arg_tag` agrees with, so one instance is one label.
 inst_targ_eq := fn(src : ptr(u8), a_s : usize, a_n : usize, b_s : usize, b_n : usize) -> bool {
@@ -33819,18 +33849,26 @@ inst_targ_eq := fn(src : ptr(u8), a_s : usize, a_n : usize, b_s : usize, b_n : u
 ## Record a (generic-fn, typetag) instantiation if not already present (dedup by `gi` + the
 ## typetag's content, so two `id(u64,…)` calls yield ONE instance, but `id(u64,…)` and
 ## `id(i64,…)` yield two).
-add_inst := fn(in out insts : IVec, src : ptr(u8), gi : usize, ts : usize, tl : usize, ts2 : usize, tl2 : usize, ts3 : usize, tl3 : usize) {
+## `by_loop` is `Inst.by_loop`; one call from outside a loop clears it.
+add_inst := fn(in out insts : IVec, src : ptr(u8), gi : usize, ts : usize, tl : usize, ts2 : usize, tl2 : usize, ts3 : usize, tl3 : usize, by_loop : bool) {
   cnt := ivec_len(ptr(insts))
   mut found := false
   for i in 0..cnt {
     e := ivec_at(ptr(insts), i)
-    if e.gi == gi and inst_targ_eq(src, e.ts, e.tl, ts, tl) and inst_targ_eq(src, e.ts2, e.tl2, ts2, tl2) and inst_targ_eq(src, e.ts3, e.tl3, ts3, tl3) { found = true }
+    if e.gi == gi and inst_targ_eq(src, e.ts, e.tl, ts, tl) and inst_targ_eq(src, e.ts2, e.tl2, ts2, tl2) and inst_targ_eq(src, e.ts3, e.tl3, ts3, tl3) {
+      found = true
+      if e.by_loop and not by_loop {
+        mut c := e
+        c.by_loop = false
+        ivec_put(insts, i, c)
+      }
+    }
   }
   if not found {
     b1 := inst_body_span(src, ts, tl)
     b2 := inst_body_span(src, ts2, tl2)
     b3 := inst_body_span(src, ts3, tl3)
-    ivec_push(insts, Inst(gi = gi, ts = b1.s, tl = b1.n, ts2 = b2.s, tl2 = b2.n, ts3 = b3.s, tl3 = b3.n))
+    ivec_push(insts, Inst(gi = gi, ts = b1.s, tl = b1.n, ts2 = b2.s, tl2 = b2.n, ts3 = b3.s, tl3 = b3.n, by_loop = by_loop, compares = false))
   }
 }
 
@@ -36141,13 +36179,13 @@ collect_program_into := fn(in out insts : IVec, decls : ptr(rt::Vec), src : ptr(
       mut gtp := GuardTP(gp_s = tp.ns, gp_l = tp.nl, its = ie.ts, itl = ie.tl,
                          gp2_s = tp2ns, gp2_l = tp2nl, its2 = ie.ts2, itl2 = ie.tl2,
                          gp3_s = tp3ns, gp3_l = tp3nl, its3 = ie.ts3, itl3 = ie.tl3)
-      has_loop := collect_instance_body(gd, ptr(gtp), false, insts, decls, src, mar, a)
+      has_loop := collect_instance_body(gd, ptr(gtp), false, ie.by_loop, insts, decls, src, mar, a)
       ## The walk of the loops below collects a call at each struct field's or tuple component's own type.
       ## A range loop's counter has no value there, so the implicit call on an element `a[i]` of an ARRAY
       ## `ie.ts` (`base::derive::eq`) is instantiated here, once: all elements share the type.
       if str_at((src + ie.ts), 1) == "[" and stmts_have_compfor(gd.body_stmts, a) {
         aes := array_elem_span(src, ie.ts, ie.tl)
-        if aes.n != 0 { add_inst(insts, src, ie.gi, aes.s, aes.n, 0, 0, 0, 0) }
+        if aes.n != 0 { add_inst(insts, src, ie.gi, aes.s, aes.n, 0, 0, 0, 0, ie.by_loop) }
       }
       ## enum-VARIANT self-recursive derive: `match { comptime for var in variants { … <gi>(p) } }`
       ## unrolls, per variant, to a recursive `<gi>(payload)` whose IMPLICIT type-arg is that variant's
@@ -36166,7 +36204,7 @@ collect_program_into := fn(in out insts : IVec, decls : ptr(rt::Vec), src : ptr(
                 ## yields its `(…)` TUPLE span, so `display(p)`'s tuple instance (`display__Tuple_…`) is
                 ## collected — matching the arm's `cf_pay_ty` routing.
                 pty := variant_payload_span(decls, src, bne.s, bne.n, fvcm.ns, fvcm.nl, a)
-                if pty.n != 0 { add_inst(insts, src, ie.gi, pty.s, pty.n, 0, 0, 0, 0) }
+                if pty.n != 0 { add_inst(insts, src, ie.gi, pty.s, pty.n, 0, 0, 0, 0, ie.by_loop) }
                 fvc = fvcm.next
               }
               None => { break }
@@ -36174,7 +36212,28 @@ collect_program_into := fn(in out insts : IVec, decls : ptr(rt::Vec), src : ptr(
           }
         }
       }
-      if has_loop { _again := collect_instance_body(gd, ptr(gtp), true, insts, decls, src, mar, a) }
+      ## This walk goes into the arm a `comptime match` picks and no other, so what it says of a comparison holds.
+      COLLECT_COMPARES = false
+      if has_loop or ie.by_loop { _again := collect_instance_body(gd, ptr(gtp), true, ie.by_loop, insts, decls, src, mar, a) }
+      if ie.by_loop and COLLECT_COMPARES {
+        mut c := ivec_at(ptr(insts), done - 1)
+        c.compares = true
+        ivec_put(insts, done - 1, c)
+      }
+    }
+  }
+  reject_loop_compares(ptr(insts), decls, src)
+}
+## Refuse an instance that a comptime loop alone reaches and that compares two values of an array, a tuple or a
+## `brand(str)` through its type parameter: the comparison would be of the two addresses. The declaration is shown.
+reject_loop_compares := fn(insts : ptr(IVec), decls : ptr(rt::Vec), src : ptr(u8)) {
+  n := ivec_len(insts)
+  for i in 0..n {
+    e := ivec_at(insts, i)
+    if e.by_loop and e.compares {
+      d := deref(lower_ctx::decl_get(decls, e.gi))
+      if lower_layout::spelled_in_file(src, d.name_start) { lower_show_src_line(src, d.name_start) }
+      panic("selfhost: a comptime loop passes a member that is an array, a tuple or a `brand(str)` to this generic function, which compares two values of that type whole; this is not supported yet: compare the parts of the member one by one")
     }
   }
 }
@@ -36183,6 +36242,7 @@ collect_program_into := fn(in out insts : IVec, decls : ptr(rt::Vec), src : ptr(
 ## when the walk passed a comptime loop without going into it.
 collect_decl_body := fn(d : Decl, in out insts : IVec, decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> bool {
   COLLECT_SAW_LOOP = false
+  COLLECT_DECL = d.name_start
   COLLECT_BODY = d.body_stmts
   COLLECT_FN_BODY = d.body_stmts
   COLLECT_FN_TAIL = Option(ptr(Expr)).Some(d.value)
@@ -36203,9 +36263,43 @@ collect_decl_body := fn(d : Decl, in out insts : IVec, decls : ptr(rt::Vec), src
 guard_targ_span := fn(tp : ptr(GuardTP), src : ptr(u8), s : usize, n : usize, mar : ptr(mut rt::Arena)) -> CSpan {
   subst_targ_span(src, s, n, mar, tp.gp_s, tp.gp_l, tp.its, tp.itl, tp.gp2_s, tp.gp2_l, tp.its2, tp.itl2, tp.gp3_s, tp.gp3_l, tp.its3, tp.itl3)
 }
+## The instance of `base::derive::eq`/`lt` a bare comparison of two `[s, s+n)` values calls is named by that text. In an
+## instance of a generic function (`tp`) a struct type written with its parameter (`a : Two(T, u64)`) would name it by
+## `T`, which `eq` reads as its own parameter: the whole struct. Then the head of the type is returned, and the
+## comparison passes the application as its type argument, spelled over the instance's arguments as in
+## `eq(Two(T, u64), a, b)`. An empty span keeps the text: it names no parameter of this function, or its argument is
+## one `ct_reflect::ct_carried` leaves alone.
+pub cmp_targ := fn(tp : ptr(GuardTP), s : usize, n : usize, decls : ptr(rt::Vec), src : ptr(u8), mar : ptr(mut rt::Arena)) -> CSpan {
+  none := CSpan(s = 0, n = 0)
+  if n == 0 or tp.gp_l == 0 or ast::span_is_synthetic(s) { return none }
+  hd := base_type_name(src, s, n)
+  if struct_decl_of(decls, src, hd.s, hd.n) < 0 or not ct_reflect::ct_same_decl(hd.s, tp.gp_s, decls) { return none }
+  full := full_app_span(src, hd.s, hd.n)
+  sp := guard_targ_span(tp, src, full.s, full.n, mar)
+  if sp.n == 0 or sp.s == full.s or not ct_reflect::ct_carried(sp.s, sp.n, 0, decls, src) { return none }
+  CSpan(s = hd.s, n = hd.n)
+}
+## The call `eq(a0, a1)` a bare comparison is lowered to, `eq(<type of a0>, a0, a1)` where `cmp_targ` asks for it.
+cmp_call := fn(dd : Decl, a0 : ptr(Expr), arg0 : ptr(mut Arg), cx : ptr(LCtx)) -> usize {
+  if not (struct_lit_info(a0).is_s or enum_lit_info(a0).is_e) {
+    t := expr_type_span(a0, cx)
+    tp := cx_guard_tp(cx)
+    ct := cmp_targ(ptr(tp), t.s, t.n, cx.decls, cx.src, cx.mar)
+    if ct.n != 0 {
+      ti := mk_expr(deref(cx.mar), Expr.Var(ct.s, ct.n))
+      targ := mk_arg(deref(cx.mar), Arg(e = node_ptr(Expr, deref(cx.mar), ti), next = Option.Some(arg0)))
+      return mk_expr(deref(cx.mar), Expr.Call(dd.name_start, dd.name_len, 3, Option.Some(targ)))
+    }
+  }
+  mk_expr(deref(cx.mar), Expr.Call(dd.name_start, dd.name_len, 2, Option.Some(arg0)))
+}
+## The type parameters of the instance being emitted, with their arguments.
+cx_guard_tp := fn(cx : ptr(LCtx)) -> GuardTP {
+  GuardTP(gp_s = cx.gp_s, gp_l = cx.gp_l, its = cx.it_s, itl = cx.it_l, gp2_s = cx.gp2_s, gp2_l = cx.gp2_l, its2 = cx.it2_s, itl2 = cx.it2_l, gp3_s = cx.gp3_s, gp3_l = cx.gp3_l, its3 = cx.it3_s, itl3 = cx.it3_l)
+}
 ## The generic calls of one instance's body, each type argument that names a parameter of the enclosing
 ## generic replaced with that instance's own (`T` with `gtp.its`, the second and third likewise).
-collect_instance_body := fn(gd : Decl, gtp : ptr(GuardTP), loops : bool, in out insts : IVec, decls : ptr(rt::Vec), src : ptr(u8), mar : ptr(mut rt::Arena), a : rt::Arena) -> bool {
+collect_instance_body := fn(gd : Decl, gtp : ptr(GuardTP), loops : bool, by_loop : bool, in out insts : IVec, decls : ptr(rt::Vec), src : ptr(u8), mar : ptr(mut rt::Arena), a : rt::Arena) -> bool {
   mut tmp := IVec(base = 0, len = 0, cap = 0, arena = mar)
   ivec_new(tmp, mar, 8)
   COLLECT_TP = Option(ptr(GuardTP)).Some(gtp)
@@ -36219,7 +36313,7 @@ collect_instance_body := fn(gd : Decl, gtp : ptr(GuardTP), loops : bool, in out 
     n1 := guard_targ_span(gtp, src, te.ts, te.tl, mar)
     n2 := guard_targ_span(gtp, src, te.ts2, te.tl2, mar)
     n3 := guard_targ_span(gtp, src, te.ts3, te.tl3, mar)
-    add_inst(insts, src, te.gi, n1.s, n1.n, n2.s, n2.n, n3.s, n3.n)
+    add_inst(insts, src, te.gi, n1.s, n1.n, n2.s, n2.n, n3.s, n3.n, by_loop or te.by_loop)
   }
   saw
 }

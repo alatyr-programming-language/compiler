@@ -55,7 +55,8 @@ pub ct_has_members := fn(ts : usize, tl : usize, decls : ptr(rt::Vec), src : ptr
 
 ## Member `m.k` of the declaration at `di`: a struct's field or an enum's variant, both listed in
 ## `fields_head`. A member declared with a bare type parameter of a generic type has the instance's own
-## argument as its type (`v : T` in `Box(u64)` is a `u64`), so no reader sees the unbound name.
+## argument as its type (`v : T` in `Box(u64)` is a `u64`), so no reader sees the unbound name. An argument the
+## readers cannot carry (`ct_carried`) leaves the declared type.
 ct_member_decl := fn(in out m : CtMember, di : i64, decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> bool {
   if di < 0 { return false }
   d := deref(decl_get(decls, usize(di)))
@@ -76,7 +77,7 @@ ct_member_decl := fn(in out m : CtMember, di : i64, decls : ptr(rt::Vec), src : 
             if pos >= 0 {
               hd := base_type_name(src, m.cs, m.cl)
               ta := typearg_at(src, hd.s, hd.n, usize(pos))
-              if ta.n != 0 {
+              if ta.n != 0 and ct_carried(m.cs, m.cl, m.vs, decls, src) {
                 m.ts = ta.s
                 m.tl = ta.n
               }
@@ -91,6 +92,48 @@ ct_member_decl := fn(in out m : CtMember, di : i64, decls : ptr(rt::Vec), src : 
     }
   }
   false
+}
+
+## Can the arguments that the struct type `[s0, s0+n0)` spells stand for the declared types of its members, read in the
+## function around `at`? Not when one is a tuple, an array or a brand over one or over `str`: those are laid out or
+## passed by address, and the readers of a member's type take them for a word. Not when one names a type parameter of
+## another function either: `k := fn(T : type, a : G(T))` with an implicit `eq(a, a)` instantiates `base::derive::eq`
+## at the text `G(T)`, whose `T` would mean the whole struct in the body of `eq`. Every member of such a struct keeps
+## its declared type.
+pub ct_carried := fn(s0 : usize, n0 : usize, at : usize, decls : ptr(rt::Vec), src : ptr(u8)) -> bool {
+  hd := base_type_name(src, s0, n0)
+  full := lower::full_app_span(src, hd.s, hd.n)
+  s := full.s
+  n := full.n
+  if ct_holds_address(s, n, decls, src) { return false }
+  if ast::span_is_synthetic(s) { return true }
+  mut i : usize = 0
+  while i < n {
+    w := lower::type_text_word(src, s + i, n - i)
+    if lower_layout::targ_is_tparam(decls, src, s + i, w) and not ct_same_decl(s + i, at, decls) { return false }
+    i += w
+  }
+  true
+}
+## Is a tuple, an array or a brand over one of these or over `str` written anywhere in the type text `[s, s+n)`?
+pub ct_holds_address := fn(s : usize, n : usize, decls : ptr(rt::Vec), src : ptr(u8)) -> bool {
+  mut i : usize = 0
+  while i < n {
+    c := str_at((src + s + i), 1)
+    if c == "[" { return true }
+    if c == "(" and (i == 0 or not lower_layout::ll_ident_byte(src, s + i - 1)) { return true }
+    w := lower::type_text_word(src, s + i, n - i)
+    if lower_layout::ll_ident_byte(src, s + i) and lower::mono::by_address(decls, src, s + i, w, 0) { return true }
+    i += w
+  }
+  false
+}
+## Do the source offsets `x` and `y` lie in one declaration?
+pub ct_same_decl := fn(x : usize, y : usize, decls : ptr(rt::Vec)) -> bool {
+  match lower_layout::decl_around(decls, x) {
+    Some(p) => { match lower_layout::decl_around(decls, y) { Some(q) => { return p == q }; None => { return false } } }
+    None => { return false }
+  }
 }
 
 ## The byte offset of the struct field `mp` is at. The layout oracle (`layout_kind`) picks the tier, the

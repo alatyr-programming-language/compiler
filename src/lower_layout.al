@@ -9830,7 +9830,10 @@ pub const_denoted_value := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8)
 ## (`ts`/`tl` the FIRST type-param's concrete-type lexeme span; `ts2`/`tl2` the SECOND's; `ts3`/`tl3`
 ## the THIRD's, 0/0 when the fn has fewer type-params). The mangled label is
 ## `<mod>__<fn>__<tag1>[__<tag2>][__<tag3>]`.
-pub Inst := struct { gi : usize, ts : usize, tl : usize, ts2 : usize, tl2 : usize, ts3 : usize, tl3 : usize }
+## `by_loop` marks an instance that only calls in a comptime loop's body reach (`COLLECT_IN_LOOP`), or calls in the
+## body of such an instance; `compares`, that its body compares two values its type argument passes by address
+## (`collect_compares`).
+pub Inst := struct { gi : usize, ts : usize, tl : usize, ts2 : usize, tl2 : usize, ts3 : usize, tl3 : usize, by_loop : bool, compares : bool }
 ## `IVec` — an `Inst` vector backed by a bump arena (the lean replacement for `alloc::IVec` fixpoint),
 ## mirroring `SVec`. The mono pre-pass collects a bounded set of generic instances here; growth doubles
 ## `cap` with a word-granular copy.

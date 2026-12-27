@@ -9528,24 +9528,94 @@ main := fn() -> u64 {
   42
 }
 AL
-  cat > "$d/reject_generic_struct_compare_tuple.al" <<'AL'
-Box := fn(T : type) -> type { struct { v : T, n : u64 } }
+  cat > "$d/comptime_generic_struct_compare_captured.al" <<'AL'
+## Stdlib §2.6 — `Two(T, u64)` written in a function whose parameter is `T`, like that of `base::derive::eq`: the `T`
+## is this function's. Read as the one of `eq` it was the whole struct, and `eq` called itself without end.
+Two := fn(A : type, B : type) -> type { struct { a : A, b : B } }
+One := fn(U : type) -> type { struct { v : U, n : u64 } }
+eqs := fn(T : type, x : Two(T, u64), y : Two(T, u64)) -> bool { x == y }
+nes := fn(T : type, x : Two(T, u64), y : Two(T, u64)) -> bool { x != y }
+second := fn(T : type, x : Two(u64, T), y : Two(u64, T)) -> bool { x == y }
+ones := fn(T : type, x : One(T), y : One(T)) -> bool { x == y }
+both := fn(T : type, x : Two(T, T), y : Two(T, T)) -> bool { x == y }
+built := fn(T : type, a : T, b : T) -> bool {
+  x := Two(T, u64)(a = a, b = 1)
+  y := Two(T, u64)(a = b, b = 1)
+  x == y
+}
 main := fn() -> u64 {
-  a := Box((u64, u64))(v = (1, 2), n = 6)
-  if a == a { return 2 }
-  1
+  if eqs(u64, Two(u64, u64)(a = 5, b = 1), Two(u64, u64)(a = 6, b = 1)) { return 1 }
+  if not nes(u64, Two(u64, u64)(a = 5, b = 1), Two(u64, u64)(a = 5, b = 2)) { return 2 }
+  if ones(u64, One(u64)(v = 5, n = 1), One(u64)(v = 6, n = 1)) { return 3 }
+  if both(u64, Two(u64, u64)(a = 5, b = 1), Two(u64, u64)(a = 6, b = 1)) { return 4 }
+  if built(u8, 5, 6) { return 5 }
+  if not eqs(u64, Two(u64, u64)(a = 5, b = 1), Two(u64, u64)(a = 5, b = 1)) { return 6 }
+  if not eqs(str, Two(str, u64)(a = "ab", b = 1), Two(str, u64)(a = "ab", b = 1)) { return 7 }
+  if not second(i32, Two(u64, i32)(a = 5, b = 3), Two(u64, i32)(a = 5, b = 3)) { return 8 }
+  if second(i32, Two(u64, i32)(a = 5, b = 1), Two(u64, i32)(a = 5, b = 2)) { return 9 }
+  if not built(u8, 5, 5) { return 10 }
+  42
 }
 AL
-  cat > "$d/reject_generic_struct_compare_tuple_param.al" <<'AL'
-## The struct spells the enclosing generic's parameter, and only the call says that it is a tuple.
-Box := fn(T : type) -> type { struct { v : T, n : u64 } }
-same := fn(U : type, a : Box(U), b : Box(U)) -> bool { a == b }
+  cat > "$d/comptime_generic_struct_payload_compare.al" <<'AL'
+## Stdlib §2.6 — `==` on an `Option` or a `Result` over a one-field generic struct, against a variant with the struct
+## and against one without it.
+Box := fn(T : type) -> type { struct { v : T } }
+none := fn(o : Option(Box(u64))) -> bool { o == Option(Box(u64)).None }
+some := fn(o : Option(Box(u64))) -> bool { o != Option(Box(u64)).None }
+err := fn(r : Result(Box(u8), u64)) -> bool { r == Result(Box(u8), u64).Err(3) }
+same := fn(o : Option(Box(u64)), p : Option(Box(u64))) -> bool { o == p }
 main := fn() -> u64 {
-  a : Box((u64, u64)) = Box((u64, u64))(v = (1, 2), n = 6)
-  b : Box((u64, u64)) = Box((u64, u64))(v = (1, 3), n = 6)
-  if same((u64, u64), a, b) { return 2 }
-  1
+  five := Option(Box(u64)).Some(Box(u64)(v = 5))
+  if not none(Option(Box(u64)).None) or none(five) { return 1 }
+  if some(Option(Box(u64)).None) or not some(five) { return 2 }
+  if not err(Result(Box(u8), u64).Err(3)) or err(Result(Box(u8), u64).Err(4)) or err(Result(Box(u8), u64).Ok(Box(u8)(v = 3))) { return 3 }
+  if not same(five, Option(Box(u64)).Some(Box(u64)(v = 5))) or same(five, Option(Box(u64)).Some(Box(u64)(v = 6))) { return 4 }
+  42
 }
+AL
+  ## A comptime loop hands a member to a generic that compares it as a whole. A scalar, a `str` and a pointer are
+  ## compared; an array, a tuple and a `brand(str)` are passed by address, and the two addresses never agree.
+  cat > "$d/comptime_loop_member_compare.al" <<'AL'
+S := struct { a : u64, s : str, p : ptr(u64) }
+same := fn(T : type, a : T, b : T) -> bool { a == b }
+all := fn(T : type, a : T, b : T) -> bool {
+  comptime for f in typeinfo(T).fields { if not same(f.type, a.(f), b.(f)) or not same(a.(f), b.(f)) { return false } }
+  true
+}
+main := fn() -> u64 {
+  m : u64 = 1
+  x : S = S(a = 1, s = "ab", p = ptr(m))
+  if not all(S, x, S(a = 1, s = "ab", p = ptr(m))) { return 1 }
+  if all(S, x, S(a = 1, s = "ac", p = ptr(m))) { return 2 }
+  42
+}
+AL
+  for n in 'array:[u64; 2]:[1, 2]' 'tuple:(u64, u64):(1, 2)' 'brand:Name:Name("ab")'; do
+    cat > "$d/reject_comptime_loop_member_compare_${n%%:*}.al" <<AL
+Name := brand(str)
+S := struct { x : $(echo "$n" | cut -d: -f2), n : u64 }
+same := fn(T : type, a : T, b : T) -> bool { a == b }
+all := fn(T : type, a : T, b : T) -> bool {
+  comptime for f in typeinfo(T).fields { if not same(f.type, a.(f), b.(f)) { return false } }
+  true
+}
+main := fn() -> u64 {
+  a : S = S(x = $(echo "$n" | cut -d: -f3), n = 1)
+  b : S = S(x = $(echo "$n" | cut -d: -f3), n = 1)
+  if all(S, a, b) { return 1 }
+  2
+}
+AL
+  done
+  cat > "$d/reject_comptime_projection_by_name.al" <<'AL'
+S := struct { a : u64, b : u64 }
+k := fn(T : type, s : T) -> u64 {
+  mut r : u64 = 0
+  comptime for f in typeinfo(T).fields { r = r * 10 + s.(f.name) }
+  r
+}
+main := fn() -> u64 { k(S, S(a = 1, b = 2)) }
 AL
   cat > "$d/twin_bare_payload_generic.al" <<'AL'
 ## Comptime §3.3 — the payload of a bare `Option.Some(3)` given to a generic: the twins read its type off the
@@ -9620,15 +9690,20 @@ AL
   run comptime_loop_implicit_generic 42
   run comptime_uncalled_instance 42
   for n in comptime_bare_enum_compare_ptr comptime_generic_payload_compare comptime_generic_payload_param comptime_enum_payload_eq \
-           comptime_generic_struct_fields comptime_generic_struct_compare; do
+           comptime_generic_struct_fields comptime_generic_struct_compare comptime_generic_struct_compare_captured \
+           comptime_generic_struct_payload_compare comptime_loop_member_compare; do
     run "$n" 42
   done
   for n in reject_generic_struct_compare_own_opt reject_generic_struct_compare_own_tuple; do
     build_reject_has "$n" "declared with a type built from the struct's own type parameter"
   done
+  for n in array tuple brand; do
+    build_reject_has "reject_comptime_loop_member_compare_$n" 'to this generic function, which compares two values of that type whole'
+    legacy_reject_has "reject_comptime_loop_member_compare_$n" 'to this generic function, which compares two values of that type whole'
+  done
+  build_reject_has reject_comptime_projection_by_name "a projection by the member's name"
+  build_reject_has reject_comptime_projection_by_name 'at line 4 in reject_comptime_projection_by_name'
   build_reject reject_option_ptr_param_compare
-  build_reject_has reject_generic_struct_compare_tuple 'whose type argument is a tuple or an array cannot be passed on yet'
-  build_reject_has reject_generic_struct_compare_tuple_param 'whose type argument is a tuple or an array cannot be passed on yet'
   ## x86_64 does not link the call (#2365).
   run_a64 twin_bare_payload_generic 42
   run_rv64 twin_bare_payload_generic 42
