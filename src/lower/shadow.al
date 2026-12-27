@@ -50,9 +50,14 @@ pub hides_live_local := fn(decls : ptr(rt::Vec), src : ptr(u8), body : Option(pt
     if hidden_read(w0, dd, end, UfcsBind.Outer, by, false) { return true }
   }
   mut coll := Option(ptr(Expr)).None
+  ## an index is a word, and spells no type that the inner name is taken for
+  mut index := false
   match hidden_kind(w0, body, Hidden.Other) {
     ## the index is the counter of its loop too: the next turn reads it
-    Hidden::Counter(sq) => { if turns_again(w0, sq, out, end) { return true } }
+    Hidden::Counter(sq) => {
+      index = true
+      if not in_param_place(w0, decls, dd, by, own_params) and turns_again(w0, sq, out, end) { return true }
+    }
     ## a payload keeps a place of its own, and a read of the inner name takes it for the payload
     Hidden::Payload => { return inner_read(w0, dd, end, out, by, true, false) }
     Hidden::Item(sq) => {
@@ -67,7 +72,7 @@ pub hides_live_local := fn(decls : ptr(rt::Vec), src : ptr(u8), body : Option(pt
   }
   ## so does a parameter that a `for` variable hides, but for an item of a struct type (`place_mixes`)
   if same_bind(out, UfcsBind.Outer) and param_apart(w0, decls, dd, by, own_params) { return inner_read(w0, dd, end, out, by, false, false) }
-  if place_mixes(HideWalk(src = src, body = body, tail = dd.value, d = ns, p = ns, n = nl), decls, dd, out, by, own_params, coll) { return true }
+  if not index and place_mixes(w0, decls, dd, out, by, own_params, coll) { return true }
   if own_params and same_bind(out, UfcsBind.Outer) { return false }
   hidden_read(w0, dd, end, out, by, not own_params and same_bind(out, UfcsBind.Outer) and is_item(by))
 }
@@ -259,6 +264,13 @@ turns_again := fn(w : HideWalk, sq : ptr(mut Stmt), out : UfcsBind, end : usize)
 no_bound := fn(hi : ptr(Expr)) -> bool {
   ## null-ok: an iterable `For` has no upper bound and carries a null Expr link (ast.al)
   unchecked bitcast(usize, hi) == 0
+}
+## Is the inner local, of one word, in the place of the parameter of its name, apart from the counter of a `for`?
+in_param_place := fn(w : HideWalk, decls : ptr(rt::Vec), d : Decl, by : Inner, own_params : bool) -> bool {
+  if own_params or not is_local(by) or params_type(w.src, d.params_head, w.d, w.n).n == 0 { return false }
+  k := HideTypes(w = w, decls = decls, params = d.params_head, ms = d.mod_start, ml = d.mod_len)
+  h : Held = held_of_inner(k, by, inner_type(k, by))
+  is_one_word(h) or is_float(h)
 }
 ## Does the back end keep the parameter that the `for` variable `by` hides in a place of its own?
 param_apart := fn(w : HideWalk, decls : ptr(rt::Vec), d : Decl, by : Inner, own_params : bool) -> bool {
@@ -608,8 +620,8 @@ place_mixes := fn(at : HideWalk, decls : ptr(rt::Vec), d : Decl, out : UfcsBind,
     }
   }
   match coll { Some(c) => { if not own_params and outgrows_item(k, c, by, it, i) { return true } }; None => {} }
-  ## a name with an aggregate's type is passed to a call by its address
-  if not own_params and not is_many_words(i) and ot.n != 0 and (is_many_words(o) or is_unread(o)) {
+  ## a local with an aggregate's type is passed to a call by its address
+  if not own_params and not param and not is_many_words(i) and ot.n != 0 and (is_many_words(o) or is_unread(o)) {
     if inner_read(at, d, fn_text_end(decls, d), out, by, false, true) { return true }
   }
   if param and is_item(by) { return false }
