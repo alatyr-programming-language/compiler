@@ -352,6 +352,7 @@
 # Merged with main `7dd723e4`, GitHub gate run 52006179421 measures corpus 1428 (main 1438); held at that number.
 src=38
 lib=247
+## corpus-legacy-ok: #2584 — measured 1433. Seven functions of its new fixtures stay legacy: `main` of issue2584_named_arg_overload (an overload set), two of the package issue2584_elided_callee_module and four of issue2584_closure_callee_module (function values, closures). No function of an older test moved, by the row lists of `e6b51a8d` and this change. The count returns when the IR builds these forms (#1992).
 corpus=1428
 pilots=56
 refused=318
