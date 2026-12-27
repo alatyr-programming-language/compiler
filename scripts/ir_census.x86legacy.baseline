@@ -357,8 +357,10 @@
 # omen with this change's own compiler (`scripts/ir_census.sh --targets --part targets --jobs 3`, fd 96), merged
 # with main `7dd723e4`: corpus 1438 -> 1370; src, lib, pilots and refused do not move.
 # Merged with main `e6b51a8d`: corpus 1365 (main 1428); src, lib, pilots and refused as on main.
+# With #2575 merged as well, corpus 1376: its lambda fixtures hold eleven functions the IR builder does not
+# take yet (GitHub gate runs: main 1423, main with #2575 1434).
 src=38
 lib=247
-corpus=1365
+corpus=1376
 pilots=56
 refused=318
