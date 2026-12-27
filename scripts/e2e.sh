@@ -14598,6 +14598,18 @@ check_accept issue1914_named_alloc
 ## the twins trap on its `alloc::with` statement (#2154) and wasm on `sys_mmap` (#1186): deviation rows
 run issue1914_named_alloc 42
 ## the three refusals (test/reject_issue1914_named_*.al) state name and line in `## expect: reject`
+## #2584 / Functions §5.4: named arguments run in the order written, on every target. The twins trap on the string
+## argument of the second (#1184) and do not assemble an overload set (#1206): deviation rows. The packages of the
+## same name (test/package/issue2584_*) and the refusals state their results in `## expect:`
+check_accept issue2584_named_arg_order
+run issue2584_named_arg_order 42
+run_a64 issue2584_named_arg_order 42
+run_rv64 issue2584_named_arg_order 42
+run_wat issue2584_named_arg_order 42
+check_accept issue2584_named_arg_text
+run issue2584_named_arg_text 42
+check_accept issue2584_named_arg_overload
+run issue2584_named_arg_overload 42
 ## #1913 — FN-16 decides elision from both readings: dk(), g(35), h() and step 2 elide; x86 only,
 ## the twins trap `alloc::with` (#2154) and wasm traps sys_mmap (#1186), rows in known-deviations.tsv;
 ## the ambiguous dk(ptr(mut other)) refusal is judged by its `## expect: reject`

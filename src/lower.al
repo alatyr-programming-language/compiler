@@ -2400,7 +2400,7 @@ gref_decl_visible := fn(src : ptr(u8), d : Decl) -> bool {
 ## The same question asked from an EXPLICIT naming module — the predicate every non-global
 ## declaration kind shares (Modules §3). `decl_is_pub` is the ONE `pub` reader (it handles both
 ## `pub mut NAME` and a first-line `pub`, which is why this no longer needs a local copy).
-decl_visible_from := fn(src : ptr(u8), d : Decl, cs : usize, cl : usize) -> bool {
+pub decl_visible_from := fn(src : ptr(u8), d : Decl, cs : usize, cl : usize) -> bool {
   if mod_anc_rank_from(src, d.mod_start, d.mod_len, cs, cl) >= 0 { return true }
   decl_is_pub(src, d.name_start)
 }
@@ -16101,6 +16101,16 @@ ufcs_scope_decl := fn(ans : usize, anl : usize, v : ptr(Expr), ts : usize, tn : 
   lt := local_type_span(src, ans, anl)
   if lt.n != 0 { return UfcsBind.Typed(lt.s, lt.n) }
   UfcsBind.Init(v)
+}
+
+## Is the name `[ts, ts+tn)`, which stands as an `Expr.Var` in the function whose statements are `head` and whose
+## result is `tail`, bound to a local there?
+pub name_is_local := fn(head : Option(ptr(mut Stmt)), tail : ptr(Expr), ts : usize, tn : usize, src : ptr(u8)) -> bool {
+  r : Option(UfcsBind) = ufcs_scope_body(head, Option(ptr(Expr)).Some(tail), ts, tn, src)
+  match r {
+    Some(b) => { match b { UfcsBind::Outer => { false }; UfcsBind::Typed(_s, _n) => { true }; UfcsBind::Init(_e) => { true }; UfcsBind::Unread => { true } } }
+    None => { false }
+  }
 }
 
 ## #1230 — the binding the occurrence `[ts, ts+tn)` sees in a fn body: its statement list `head`, then
