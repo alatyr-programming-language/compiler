@@ -367,8 +367,9 @@
 # corpus 1438 -> 1175 (two of them are the functions `ir_byte_view_field` holds there by an atomic operation), pilots 56 -> 41, refused 318 -> 314; src and lib do not move.
 # With main e6b51a8d merged and the delta review's findings repaired, measured on forest the same way:
 # lib 247 -> 235, corpus 1428 -> 1146, pilots 56 -> 39, refused 318 -> 314; src stays at 38.
+# With main 562d7931 merged, measured the same way: corpus 1376 -> 1107; the other counts as above.
 src=38
 lib=235
-corpus=1146
+corpus=1107
 pilots=39
 refused=314
