@@ -352,6 +352,6 @@
 # Merged with main `7dd723e4`, GitHub gate run 52006179421 measures corpus 1428 (main 1438); held at that number.
 src=33
 lib=247
-corpus=1426
+corpus=1421
 pilots=56
 refused=318
