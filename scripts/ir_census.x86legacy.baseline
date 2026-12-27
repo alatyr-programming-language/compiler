@@ -358,7 +358,7 @@
 # corpus 1438 -> 1175 (two of them are the functions `ir_byte_view_field` holds there by an atomic operation), pilots 56 -> 41, refused 318 -> 314; src and lib do not move.
 # The two together (epic #1992): each count is at most the smaller of its two sides.
 src=38
-lib=247
-corpus=1175
-pilots=41
+lib=235
+corpus=1153
+pilots=39
 refused=314

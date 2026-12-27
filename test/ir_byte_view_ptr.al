@@ -1,6 +1,6 @@
 ## Epic #1992 — the pointer word of a view of bytes that is a struct field, read, stored and handed on: `str_at` of
 ## it is the string of its bytes (Appendix Stdlib, `str_at`), and its elements lie one byte apart (Types §6.4).
-## expect: run 42
+## expect(x86_64): run 42
 R := struct { v : Slice(u8), n : u64 }
 I := struct { v : Slice(i8), n : u64 }
 wl := fn(s : str) -> u64 { u64(s.len) }

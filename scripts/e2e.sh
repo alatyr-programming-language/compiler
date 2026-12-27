@@ -8928,7 +8928,7 @@ main := fn() -> i64 {
 }
 AL
   cat > "$d/ir_array_result_fn_value.al" <<'AL'
-mk := fn(b : u8) -> [u8; 3] { [b, 1, b] }
+mk := fn(b : u8) -> [u8; 3] { r : [u8; 3] = [b, 1, b]; r }
 main := fn() -> u64 {
   g : fn(u8) -> [u8; 3] = mk
   v : [u8; 3] = g(20)
@@ -8937,7 +8937,7 @@ main := fn() -> u64 {
 AL
   cat > "$d/ir_array_result_fn_field.al" <<'AL'
 Ops := struct { f : fn(u8) -> [u8; 3], n : u64 }
-mk := fn(b : u8) -> [u8; 3] { [b, 1, b] }
+mk := fn(b : u8) -> [u8; 3] { r : [u8; 3] = [b, 1, b]; r }
 main := fn() -> u64 {
   o := Ops(f = mk, n = 1)
   g := o.f
@@ -8946,7 +8946,7 @@ main := fn() -> u64 {
 }
 AL
   cat > "$d/ir_array_result_fn_returned.al" <<'AL'
-mk := fn(b : u8) -> [u8; 3] { [b, 1, b] }
+mk := fn(b : u8) -> [u8; 3] { r : [u8; 3] = [b, 1, b]; r }
 pick := fn() -> fn(u8) -> [u8; 3] { mk }
 main := fn() -> u64 {
   g := pick()
@@ -9074,6 +9074,103 @@ main := fn() -> u64 {
   v[0] + v[1] + v[2] + 19
 }
 AL
+  ## One byte is no word: an expanded literal leaves none, and an argument is read through an address.
+  cat > "$d/ir_array_result_inline_byte.al" <<'AL'
+mut HELD : u64 = 0
+@inline mk := fn(b : u8) -> [u8; 1] { [b] }
+main := fn() -> u64 {
+  z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst)
+  v : [u8; 1] = mk(42)
+  u64(v[0]) + z
+}
+AL
+  cat > "$d/ir_array_result_passed.al" <<'AL'
+mut HELD : u64 = 0
+mk := fn(b : u8) -> [u8; 1] { r : [u8; 1] = [b]; r }
+sm := fn(v : [u8; 1]) -> u64 { u64(v[0]) }
+main := fn() -> u64 {
+  z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst)
+  g : fn(u8) -> [u8; 1] = mk
+  sm(g(42)) + z
+}
+AL
+  ## An array nobody reads, through a function value, a generic instance and a `defer`: the call happens and writes nothing
+  ## of the caller's. An array of one word is right where it is bound to a local or stored in a field.
+  cat > "$d/ir_array_result_unread.al" <<'AL'
+E3 := enum { A, B, C }
+P1 := struct { a : u64 }
+Box := struct { n : u64, r : [P1; 1], q : [P1; 1] }
+Ops := struct { f : fn(ptr(mut u64), u64) -> [u64; 9] }
+mut HELD : u64 = 0
+mut CNT : u64 = 0
+nine := fn(p : ptr(mut u64), k : u64) -> [u64; 9] { CNT += k; r : [u64; 9] = [k, 7, 7, 7, 7, 7, 7, 7, 7]; r }
+three := fn(p : ptr(mut u64), k : u64) -> [u64; 3] { CNT += k; r : [u64; 3] = [k, 7, 7]; r }
+gen := fn(T : type, p : ptr(mut u64), k : T) -> [T; 9] { CNT += 1; r : [T; 9] = [k; 9]; r }
+en := fn(k : u64) -> [E3; 1] { r : [E3; 1] = [if k == 2 { E3.B } else { E3.A }]; r }
+st := fn(k : u64) -> [P1; 1] { r : [P1; 1] = [P1(a = k)]; r }
+gst := fn(T : type, k : T) -> [P1; 1] { r : [P1; 1] = [P1(a = 4)]; r }
+leg := fn(p : ptr(mut u64)) {
+  z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst)
+  g : fn(ptr(mut u64), u64) -> [u64; 9] = nine
+  h : fn(ptr(mut u64), u64) -> [u64; 3] = three
+  o := Ops(f = nine)
+  defer g(p, 1)
+  defer { h(p, 1) }
+  g(p, 1)
+  h(p, 1)
+  gen(u64, p, 1)
+  q := o.f
+  for i in 0..2 { q(p, 1) }
+}
+main := fn() -> u64 {
+  z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst)
+  mut a : [u64; 12] = [5; 12]
+  leg(ptr(mut a[0]))
+  for i in 0..12 { if a[i] != 5 { return 1 } }
+  if CNT != 7 { return CNT }
+  e : fn(u64) -> [E3; 1] = en
+  v : [E3; 1] = e(2)
+  if v[0] != E3.B { return 2 }
+  s : fn(u64) -> [P1; 1] = st
+  b := Box(n = 35, r = s(3), q = gst(u64, 1))
+  b.n + b.r[0].a + b.q[0].a
+}
+AL
+  ## A body that ends in a literal of one element, in each place a value can end a body, with every `defer` still run.
+  cat > "$d/ir_array_of_one_literal.al" <<'AL'
+C := enum { Z, A, B, Y }
+P := struct { a : u64 }
+mut HELD : u64 = 0
+mut CNT : u64 = 0
+inc := fn(k : u64) { CNT += k }
+ce := fn(c : C) -> u64 { match c { C.Z => { 7 }; C.A => { 1 }; C.B => { 2 }; C.Y => { 9 } } }
+mq := fn(b : u64) -> P { P(a = b + 3) }
+lit := fn(b : u64) -> [P; 1] { [mq(b)] }
+iff := fn(b : u64) -> [C; 1] { if b == 5 { [C.B] } else { [C.Y] } }
+mat := fn(b : u64) -> [P; 1] { match b { 5 => { [P(a = 4)] }; _ => { [P(a = 3)] } } }
+ret := fn(b : u64) -> [C; 1] {
+  defer inc(1)
+  if b > 3 { defer inc(2); return match b { 5 => { [C.B] }; _ => { [C.A] } } }
+  [C.Y]
+}
+main := fn() -> u64 {
+  z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst)
+  f : fn(u64) -> [P; 1] = lit
+  g : fn(u64) -> [C; 1] = iff
+  h : fn(u64) -> [P; 1] = mat
+  r : fn(u64) -> [C; 1] = ret
+  v : [P; 1] = f(5)
+  w : [C; 1] = g(5)
+  x : [P; 1] = h(5)
+  y : [C; 1] = r(5)
+  if v[0].a != 8 { return 1 }
+  if ce(w[0]) != 2 { return 2 }
+  if x[0].a != 4 { return 3 }
+  if ce(y[0]) != 2 { return 4 }
+  if CNT != 3 { return 5 }
+  42
+}
+AL
   ## Nobody reads the result of a discarded `@inline` call, however wide it is (Codegen §3.5: the body is expanded).
   cat > "$d/ir_array_inline_discard.al" <<'AL'
 P := struct { a : u64, b : u64 }
@@ -9096,6 +9193,8 @@ AL
   check_ir_left ir_run_discard leg tail
   run_x86 ir_array_result_one_word 42
   run_x86 ir_array_result_one_word_len 42
+  run_x86 ir_array_result_unread 42
+  run_x86 ir_array_of_one_literal 42
   run_x86 ir_array_inline_discard 42
   check_ir_took ir_tuple_result divmod fwd mix three pick nine sum2 via main
   run_x86 ir_run_mixed 42
@@ -9108,7 +9207,7 @@ AL
   build_reject_has ir_array_result_legacy_callee "unsupported fixed-array return shape"
   build_reject_has ir_array_result_legacy_forward "unsupported fixed-array return shape"
   local r
-  for r in fn_value fn_field fn_returned generic inline one_word_hidden; do
+  for r in fn_value fn_field fn_returned generic inline inline_byte passed one_word_hidden; do
     build_reject_has ir_array_result_$r "no array result convention"
   done
   run_x86 ir_nested_tuple 42
@@ -9239,7 +9338,30 @@ main := fn() -> u64 {
 }
 AL
   local E2E_TEST="$d"
+  ## The legacy emitter's reader of a view of enum values: `deref(q.ptr)` bound, annotated, as an argument, from a parameter.
+  cat > "$d/ir_view_words_enum.al" <<'AL'
+mut HELD : u64 = 0
+C := enum { X, Y, Z }
+E := enum { A(u64), B(u64), N }
+cv := fn(w : C) -> u64 { match w { C::X => { 1 }; C::Y => { 8 }; C::Z => { 3 } } }
+ev := fn(w : E) -> u64 { match w { E::A(v) => { v }; E::B(v) => { v + 5 }; E::N => { 99 } } }
+same_c := fn(s : Slice(C)) -> Slice(C) { s }
+same_e := fn(s : Slice(E)) -> Slice(E) { s }
+first := fn(s : Slice(C)) -> u64 { z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst); y := deref(s.ptr); cv(y) }
+main := fn() -> u64 {
+  z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst)
+  mut a : [C; 3] = [C.X, C.Y, C.Z]
+  mut b : [E; 3] = [E.N, E.B(1), E.A(4)]
+  q := same_c(a[1..3])
+  y := deref(q.ptr)
+  t : C = deref(q.ptr)
+  r := same_e(b[1..3])
+  w := deref(r.ptr)
+  cv(y) + cv(t) + cv(deref(q.ptr)) + first(a[1..3]) + ev(w) + 4
+}
+AL
   run_x86 ir_view_words 42
+  run_x86 ir_view_words_enum 42
   ## A view is one pair whether the builder holds it as a view or as the library's struct (Types §7): each may go where the
   ## other is due, as a tuple's component, a store into an `in out` view, an argument and a field.
   cat > "$d/ir_view_struct_both.al" <<'AL'
