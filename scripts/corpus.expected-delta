@@ -3,9 +3,11 @@
 # from the committed one by EXACTLY these rows, and scripts/land.sh then commits that fresh manifest as
 # the oracle. Inert once the committed manifest is no longer base_sha256. Regenerate, never hand-edit.
 #   EXIT-CHANGED       1 pair(s)  [ aarch64 1 ]
+#   DETAIL-CHANGED     1 pair(s)  [ x86_64 1 ]
 format=alatyr-corpus-delta-v1
 base_sha256=aed93cacdc700622b054bdec107a5da726b25d15b2a382e747ce1fb0b3cab312
-result_sha256=7a7c9bab5e0e9a5859560fd07fe201fded30b7ca8a0d3ff5c612f28cc1952137
-pairs=1
+result_sha256=6f56d36098799291cc087b72989f34b912d62b0b806507e552a7d94167c13c02
+pairs=2
 columns=class<TAB>backend<TAB>path<TAB>before<TAB>after
 EXIT-CHANGED	aarch64	test/fmt_compfor_typeinfo_arg.al	run/133/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855/eaf0528b31c430624b5c4620c9c17389b9f5e75572ddcd4411c932db63e52e76	run/42/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+DETAIL-CHANGED	x86_64	test/reject_comptime_typeinfo_aggregate_projection.al	compile/1/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855/6adba1d41492be080a484cbcd58bd3ee684e535e02e09afad18c34efa8fb9e3d	compile/1/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855/af41434b4dbd3ac7c47fdcd776d0d7d22442ac75affd2bf033bbd0a429af9ee6
