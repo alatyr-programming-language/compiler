@@ -4206,6 +4206,34 @@ run := fn(n : u64) -> u64 {
 }
 main := fn() -> u64 { run(1) + run(4) + 1 }
 EOF
+  held_program issue2297_larger_than_the_item 42 x86_64 wasm <<'EOF'
+S := struct { a : u64, b : u64 }
+main := fn() -> u64 {
+  f : f64 = 2.0
+  xs : [u64; 3] = [3, 7, 2]
+  mut x : u64 = 0
+  for k in xs {
+    x += k
+    if f == 2.0 { k : S = S(a = 4, b = 1)
+     x += 10 }
+  }
+  x
+}
+EOF
+  held_program issue2297_larger_than_the_item_twins 133 aarch64 riscv64 <<'EOF'
+S := struct { a : u64, b : u64 }
+main := fn() -> u64 {
+  f : f64 = 2.0
+  xs : [u64; 3] = [3, 7, 2]
+  mut x : u64 = 0
+  for k in xs {
+    x += k
+    if f == 2.0 { k : S = S(a = 4, b = 1)
+     x += 10 }
+  }
+  x
+}
+EOF
   held_program issue2297_range_index 42 x86_64 <<'EOF'
 main := fn() -> u64 {
   f : f64 = 2.0
