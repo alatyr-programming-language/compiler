@@ -134,6 +134,28 @@ under `## Unreleased`. The entries already there stay until the next release.
 
 ## Unreleased
 
+## 0.8.30 — 2026-12-26
+
+- A message or an assembly comment that names a standard-library file spells its path without `..`
+  (`<root>/lib/base/process.al`), so the same compiler gives the same assembly from any directory of its
+  installation (#1992).
+- On x86_64 the shared IR builds functions of type `Never`, the calls of them and a program's own `_start`
+  (#1992, Control Flow §3, Stdlib §4.2). A branch that ends in `exit(…)` may stand beside one that gives a
+  struct, a `str` or an array; such an `if` was refused for a local.
+- On x86_64 a program's own `_start` calls functions with the stack aligned to 16 bytes, as ABI §3.2 asks. It was
+  misaligned by 8. This holds for a `_start` the shared IR builds; one it cannot build yet is as it was.
+- The compiler reads a token's kind without copying the token, and compares a word only with the keywords of
+  its length, so a small program compiles in about a fifth less time (#2070).
+- Types are recorded only for the standard-library declarations a program can reach by name, each module is
+  lexed once, and the first parsing pass no longer reads the library's function bodies. Together with the two
+  changes above, a small program compiles in about half the time (#2070).
+- On x86_64 `hash(s)` with a `str` and no type argument compiles beside the derived operations; it was refused
+  as "omits its comptime type argument" (#2516, Functions §2.4). The `HashMap` operations are built by the
+  shared IR.
+- **`for x in a` no longer crashes the compiler** beside an `@owning` value, after its discharge, in a
+  `defer`, or under `@limits(no_unchecked)`: four scans of a function's statements read the upper bound
+  that such a loop does not have (Control Flow §6, #2551).
+
 ## 0.8.29 — 2026-12-26
 
 - **`%` and `%=` with an `f32` or `f64` operand are refused, at the operator (#778).** Concurrency §7.8
