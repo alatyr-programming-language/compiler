@@ -504,6 +504,7 @@ place_mixes := fn(at : HideWalk, decls : ptr(rt::Vec), d : Decl, out : UfcsBind,
       if iw.n >= ow.n and ow.float { return true }
     }
   }
+  match coll { Some(c) => { if not own_params and outgrows_item(k, c, by, it, i) { return true } }; None => {} }
   if param and is_item(by) { return false }
   if is_float(o) { return is_index(by) or is_narrow(i) or is_unread(i) }
   if not (is_unread(o) and is_narrow(i)) { return false }
@@ -516,6 +517,17 @@ place_mixes := fn(at : HideWalk, decls : ptr(rt::Vec), d : Decl, out : UfcsBind,
     None => { true }
   }
 }
+## Is the value of the inner name, of the type `it`, larger than an item of the hidden `for` over `c`? The place has
+## the size of the item, so the value writes over what lies next to it. An item that is not read counts as a word.
+outgrows_item := fn(k : HideTypes, c : ptr(Expr), by : Inner, it : CSpan, i : Held) -> bool {
+  ## an array that is an item itself is held by its address
+  if is_item(by) and is_array(k, it) { return false }
+  mut iw := place_words(k, it, 0)
+  if iw == 0 and is_many_words(i) { iw = 99 }
+  mut ow := place_words(k, elem_type(k, expr_type(k, c, 0)), 0)
+  if ow == 0 { ow = 1 }
+  iw > ow
+}
 is_float := fn(h : Held) -> bool {
   match h { Held::FloatWord => { true }; Held::Narrow | Held::BoolByte | Held::Word | Held::Agg | Held::Unread => { false } }
 }
@@ -524,6 +536,9 @@ is_narrow := fn(h : Held) -> bool {
 }
 is_unread := fn(h : Held) -> bool {
   match h { Held::Unread => { true }; Held::FloatWord | Held::Narrow | Held::BoolByte | Held::Word | Held::Agg => { false } }
+}
+is_many_words := fn(h : Held) -> bool {
+  match h { Held::Agg => { true }; Held::FloatWord | Held::Narrow | Held::BoolByte | Held::Word | Held::Unread => { false } }
 }
 is_one_word := fn(h : Held) -> bool {
   match h { Held::Narrow | Held::BoolByte | Held::Word => { true }; Held::FloatWord | Held::Agg | Held::Unread => { false } }
@@ -568,6 +583,36 @@ words_of := fn(k : HideTypes, t : CSpan, depth : usize) -> WordCount {
     }
   }
   r
+}
+## The words of a value of the type `t` as the twins lay it out, each payload of an enum counted as one; 0 when
+## the type is not read.
+place_words := fn(k : HideTypes, t : CSpan, depth : usize) -> usize {
+  if t.n == 0 or depth > 8 { return 0 }
+  if is_array(k, t) {
+    n := lower_layout::parse_arr_len(k.w.src, t.s, t.n)
+    e := place_words(k, elem_type(k, t), depth + 1)
+    if n == 0 or e == 0 { return 99 }
+    return n * e
+  }
+  if is_enum(k, t) {
+    b := base_type_name(k.w.src, t.s, t.n)
+    d := deref(lower_ctx::decl_get(k.decls, usize(enum_decl_of(k.decls, k.w.src, b.s, b.n))))
+    mut most : usize = 0
+    mut f := d.fields_head
+    loop {
+      match f {
+        Some(fq) => {
+          fd := deref(ast::fld_p(fq))
+          if fd.arity > most { most = fd.arity }
+          f = fd.next
+        }
+        None => { break }
+      }
+    }
+    return 1 + most
+  }
+  w := words_of(k, t, depth)
+  w.n
 }
 is_struct := fn(k : HideTypes, t : CSpan) -> bool {
   if t.n == 0 { return false }
