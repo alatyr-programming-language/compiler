@@ -4,8 +4,8 @@
   written order; every other named call compiles as before. Refused with the callee's line: a call that leaves a
   parameter to a default which would run before a written argument, unless their order cannot be seen (which runs
   first is open in the specification, spec #290); one with effects out of order to a variadic callee, to a callee
-  with a type parameter of its own name, or where two overloads take the same names; and named arguments in a call of a local function
-  value that hides a function of its name.
+  with a type parameter of its own name, or where two overloads take the same names; and named arguments in a call
+  of a local function value that hides a function of its name.
 - **A named call, a call that omits its allocator and a call that is passed a capturing closure mean the function
   their name is bound to in the calling module (#2584).** Each took the last function of that name in the program,
   so another module's defaults, parameter order or body could get into the call without a diagnostic.
