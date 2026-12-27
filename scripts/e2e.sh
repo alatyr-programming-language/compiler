@@ -9506,6 +9506,26 @@ main := fn() -> u64 {
   n
 }
 EOF
+  ## the same with a walk of the vector (#1925)
+  held_program issue1846_loop_value_for 10 x86_64 <<'EOF'
+vec := alloc::vec
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  mut n : u64 = 0
+  alloc::with(ar) {
+    n = loop {
+      mut v : vec::Vec(u32) = vec::with_capacity(u32, 4)
+      vec::push(u32, ptr(mut v), 3).expect("p")
+      vec::push(u32, ptr(mut v), 7).expect("p")
+      mut q : u64 = 0
+      for x in v { q += u64(x) }
+      break q
+    }
+  }
+  n
+}
+EOF
 }
 ## #1402 (Comptime §3.3, Types §4.5): the receiver's type is read from a field, a `match` payload, a parameter and an alias.
 issue1402_ufcs_receiver_type_held_test() {
