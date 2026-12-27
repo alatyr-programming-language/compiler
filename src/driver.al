@@ -2969,8 +2969,9 @@ mut D_ITERFOR_N := 0
 ## and then delegates here.
 d_type_base_span := fn(src : ptr(u8), s : usize, n : usize) -> DSpan {
   if n == 0 { return DSpan(s = 0, n = 0) }
-  ## `[m::S; N]` is an array, not the `S` its element's path ends at
-  if str_at((src + s), 1) == "[" { return DSpan(s = 0, n = 0) }
+  ## `[m::S; N]` is an array, not the `S` its element's path ends at: its `[` stands for its name, which no
+  ## declaration has (`d_array_elem_base` reads the element there)
+  if str_at((src + s), 1) == "[" { return DSpan(s = s, n = 1) }
   mut e := s
   while e < s + n and str_at((src + e), 1) != "(" { e += 1 }
   mut ts := s
@@ -3312,6 +3313,19 @@ d_field_type_base := fn(tb0 : DSpan, fs : usize, fl : usize, decls : rt::Vec, sr
   DSpan(s = 0, n = 0)
 }
 
+## #1925 — the base type of an element of the array whose base type is `tb`; `{0, 0}` when it is no array.
+d_array_elem_base := fn(decls : rt::Vec, src : ptr(u8), tb : DSpan) -> DSpan {
+  none := DSpan(s = 0, n = 0)
+  if tb.n != 1 or str_at((src + tb.s), 1) != "[" { return none }
+  lim := ast::src_extent()
+  es := lower_layout::arr_field_elem_span(src, tb.s, lim - tb.s)
+  if es.n == 0 { return none }
+  mut k := es.s + es.n
+  while k < lim and str_at((src + k), 1) == " " { k += 1 }
+  if k >= lim or str_at((src + k), 1) != ";" { return none }
+  d_type_unalias(decls, src, d_type_base_span(src, es.s, es.n))
+}
+
 ## `mq` with the names of match arm `am`, over a value whose base type is `tb`, in scope.
 d_scope_with_arm := fn(mq : DModQ, am : Arm, tb : DSpan, decls : rt::Vec, src : ptr(u8), na : ptr(mut rt::Arena)) -> DModQ {
   mut cnt : usize = 0
@@ -3392,12 +3406,55 @@ d_expr_type_base := fn(e : ptr(Expr), decls : rt::Vec, src : ptr(u8), body : Opt
     Expr::EnumLit(es, el, _vs, _vl, _np, _ph) => { r = d_type_base_span(src, es, el) }
     Expr::Call(cs, cl, cnn, cah) => { r = d_call_ret_base(cs, cl, cnn, cah, decls, src, body, ph, na, depth, mq) }
     Expr::Unchecked(inner) => { r = d_expr_type_base(inner, decls, src, body, ph, na, depth, mq) }
+    Expr::Index(ib, _ix) => { r = d_elem_base(ib, decls, src, body, ph, na, depth, mq) }
     Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match
-      | Expr::AddrOf | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::AddrOf | Expr::StrLit | Expr::ArrayLit | Expr::Try
       | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Bitcast
       | Expr::Loop => {}
   }
   d_type_unalias(decls, src, r)
+}
+
+## #1925 — the base type of an element of the array, or of the view of an array, that `e` is: its type's text says
+## it, or else the first element of the literal that made it. `{0, 0}` for any other expression.
+d_elem_base := fn(e : ptr(Expr), decls : rt::Vec, src : ptr(u8), body : Option(ptr(mut Stmt)), ph : Option(ptr(mut Param)), na : ptr(mut rt::Arena), depth : usize, mq : DModQ) -> DSpan {
+  match deref(e) {
+    Expr::Slice(b, _lo, _hi) => { return d_elem_base(b, decls, src, body, ph, na, depth, mq) }
+    Expr::Unchecked(x) => { return d_elem_base(x, decls, src, body, ph, na, depth, mq) }
+    Expr::ArrayLit(_nel, eh) => { return match eh { Some(q) => { d_expr_type_base(deref(arg_p(q)).e, decls, src, body, ph, na, depth, mq) }; None => { DSpan(s = 0, n = 0) } } }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
+  }
+  tb := d_expr_type_base(e, decls, src, body, ph, na, depth, mq)
+  if tb.n != 0 { return d_array_elem_base(decls, src, tb) }
+  in_ : DInit = d_init_of(e, src, mq)
+  match in_ {
+    DInit::Made(ie, sc) => { d_elem_base(ie, decls, src, body, ph, na, depth, DModQ(me = mq.me, s = mq.s, n = mq.n, sc = sc, ar = mq.ar)) }
+    DInit::NoInit => { DSpan(s = 0, n = 0) }
+  }
+}
+
+## #1925 — the initializer of the local without an annotation that `e` names, with the names in scope there.
+DInit := enum { Made(ptr(Expr), Option(ptr(mut DScope))), NoInit }
+d_init_of := fn(e : ptr(Expr), src : ptr(u8), mq : DModQ) -> DInit {
+  vn := lower_ctx::var_name_span(e)
+  if vn.n == 0 { return DInit.NoInit }
+  mut c := mq.sc
+  loop {
+    match c {
+      Some(cq) => {
+        en := deref(cq)
+        if streq(src, en.ns, en.nl, vn.s, vn.n) {
+          if ast::local_type_span(src, en.ns, en.nl).n != 0 { return DInit.NoInit }
+          match en.init { Some(ie) => { return DInit.Made(ie, en.next) }; None => { return DInit.NoInit } }
+        }
+        c = en.next
+      }
+      None => { break }
+    }
+  }
+  DInit.NoInit
 }
 
 ## #1925 — the base type of the place whose address `e` is: `ptr(v)`, or a local without an annotation that was
@@ -3531,9 +3588,29 @@ d_type_text_ours := fn(decls : rt::Vec, at : usize, me : usize) -> bool {
   not gen or own == me
 }
 
+## `d_made_targ` for an element of the array, or of the view of an array, that `e` is: the first element of the
+## literal that made it. An annotated array spells its element's arguments, so nothing is looked for there.
+## mono does not see through the element, so the answer is always `thru`.
+d_made_elem_targ := fn(e : ptr(Expr), k : usize, ta : DSpan, decls : rt::Vec, src : ptr(u8), mq : DModQ) -> DMadeTarg {
+  none := DMadeTarg(s = 0, n = 0, thru = true)
+  match deref(e) {
+    Expr::Slice(b, _lo, _hi) => { return d_made_elem_targ(b, k, ta, decls, src, mq) }
+    Expr::Unchecked(x) => { return d_made_elem_targ(x, k, ta, decls, src, mq) }
+    Expr::ArrayLit(_nel, eh) => { return match eh { Some(q) => { d_made_targ(deref(arg_p(q)).e, k, ta, true, decls, src, mq) }; None => { none } } }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
+  }
+  in_ : DInit = d_init_of(e, src, mq)
+  match in_ {
+    DInit::Made(ie, sc) => { d_made_elem_targ(ie, k, ta, decls, src, DModQ(me = mq.me, s = mq.s, n = mq.n, sc = sc, ar = mq.ar)) }
+    DInit::NoInit => { none }
+  }
+}
+
 ## #1925 — the type argument `ta`, the `k`th, spelled by the result type of the generic call that made the value `e`, as that
 ## call gives it (`vec::new(u64, ar)` with `-> Vec(T)`: `u64`), found through copies, `ptr(v)` and `deref(p)`.
-## `thru` says a pointer was passed on the way, where a method call's inference does not follow. `{0, 0}` for a
+## `thru` says a pointer or an array element was passed on the way, where a method call's inference does not follow. `{0, 0}` for a
 ## value made in any other way, and for an argument that is no name.
 DMadeTarg := struct { s : usize, n : usize, thru : bool }
 d_made_targ := fn(e : ptr(Expr), k : usize, ta : DSpan, thru : bool, decls : rt::Vec, src : ptr(u8), mq : DModQ) -> DMadeTarg {
@@ -3542,6 +3619,7 @@ d_made_targ := fn(e : ptr(Expr), k : usize, ta : DSpan, thru : bool, decls : rt:
     Expr::AddrOf(x) => { return d_made_targ(x, k, ta, true, decls, src, mq) }
     Expr::Deref(x) => { return d_made_targ(x, k, ta, true, decls, src, mq) }
     Expr::Unchecked(x) => { return d_made_targ(x, k, ta, thru, decls, src, mq) }
+    Expr::Index(b, _ix) => { return d_made_elem_targ(b, k, ta, decls, src, mq) }
     Expr::Call(_cs, _cl, nargs, ah) => {
       mut i : usize = 0
       while i < rt::vec_len(decls) {
@@ -3576,7 +3654,7 @@ d_made_targ := fn(e : ptr(Expr), k : usize, ta : DSpan, thru : bool, decls : rt:
       return none
     }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::StructLit
-      | Expr::Field | Expr::EnumLit | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::Field | Expr::EnumLit | Expr::StrLit | Expr::ArrayLit | Expr::Try
       | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Lambda | Expr::FnRef
       | Expr::Bitcast | Expr::Loop => {}
   }
@@ -3996,7 +4074,10 @@ d_idxop_stmts := fn(head : Option(ptr(mut Stmt)), body : Option(ptr(mut Stmt)), 
           Stmt::While(c, wb, nx) => { d_idxop_expr(c, body, ph, mq, decls, src, na); d_idxop_stmts(wb, body, ph, mq, decls, src, na) }
           Stmt::For(fns, fnl, lo, hi, fb, nx) => {
             d_idxop_expr(lo, body, ph, mq, decls, src, na); d_idxop_expr(hi, body, ph, mq, decls, src, na)
-            d_idxop_stmts(fb, body, ph, d_scope_with(mq, fns, fnl, Option.None, 0, 0), decls, src, na)
+            ## null-ok: the iterable form carries a null `hi` (ast.al)
+            mut fe : Option(ptr(Expr)) = Option.None
+            if unchecked bitcast(usize, hi) == 0 and d_elem_base(lo, decls, src, body, ph, na, 0, mq).n != 0 { fe = Option.Some(parser::newnode(na, Expr.Index(lo, lo))) }
+            d_idxop_stmts(fb, body, ph, d_scope_with(mq, fns, fnl, fe, 0, 0), decls, src, na)
             ## null-ok: the iterable form carries a null `hi` (ast.al)
             if unchecked bitcast(usize, hi) == 0 { d_iterfor_try(sq, fns, fnl, lo, fb, nx, body, ph, mq, decls, src, na) }
           }

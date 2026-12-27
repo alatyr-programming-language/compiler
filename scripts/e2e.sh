@@ -9954,6 +9954,126 @@ main := fn() -> i32 {
   i32(t)
 }
 EOF
+  d="$T/issue1925_array_over_struct_name"
+  rm -rf "$d"; mkdir -p "$d" || { echo "FAIL issue1925_array_over_struct_name: scratch"; fail=1; return; }
+  cat > "$d/p.al" <<'EOF'
+vec := alloc::vec
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  mut z := vec::new(u8, ptr(mut ar))
+  vec::push(u8, ptr(mut z), 3).expect("p")
+  mut n : u64 = 0
+  vs : [vec::Vec(u8); 2] = [z, z]
+  for v in vs { for x in v { n += u64(x) } }
+  v : [u64; 2] = [3, 4]
+  for x in v { n += x }
+  n
+}
+EOF
+  ( cd "$d" && "$CC" -o p p.al ) > "$d/log" 2>&1; got=$?
+  if [ "$got" != 0 ] && [ ! -e "$d/p" ] && grep -qF 'already bound in this function to a struct or an enum' "$d/log" && grep -qF 'v : [u64; 2] = [3, 4]' "$d/log"; then echo "ok   issue1925_array_over_struct_name: refused at its line"
+  else echo "FAIL issue1925_array_over_struct_name: rc=$got, or not refused at the declaration"; fail=1; fi
+  held_program issue1925_unannotated_array_for 20 x86_64 <<'EOF'
+vec := alloc::vec
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  mut z := vec::new(u8, ptr(mut ar))
+  vec::push(u8, ptr(mut z), 3).expect("p")
+  vec::push(u8, ptr(mut z), 7).expect("p")
+  mut n : u64 = 0
+  vs := [z, z]
+  for v in vs { for x in v { n += u64(x) } }
+  n
+}
+EOF
+  held_program issue1925_unannotated_array_element 10 x86_64 <<'EOF'
+vec := alloc::vec
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  mut z := vec::new(u8, ptr(mut ar))
+  vec::push(u8, ptr(mut z), 3).expect("p")
+  vec::push(u8, ptr(mut z), 7).expect("p")
+  mut n : u64 = 0
+  vs := [z, z]
+  v := vs[1]
+  for x in v { n += u64(x) }
+  n
+}
+EOF
+  held_program issue1925_array_slice_for 20 x86_64 <<'EOF'
+vec := alloc::vec
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  mut z := vec::new(u8, ptr(mut ar))
+  vec::push(u8, ptr(mut z), 3).expect("p")
+  vec::push(u8, ptr(mut z), 7).expect("p")
+  mut n : u64 = 0
+  vs : [vec::Vec(u8); 2] = [z, z]
+  s := vs[0..2]
+  for v in s { for x in v { n += u64(x) } }
+  n
+}
+EOF
+  held_program issue1925_array_element_index 10 x86_64 <<'EOF'
+vec := alloc::vec
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  mut z := vec::new(u8, ptr(mut ar))
+  vec::push(u8, ptr(mut z), 3).expect("p")
+  vec::push(u8, ptr(mut z), 7).expect("p")
+  mut n : u64 = 0
+  vs : [vec::Vec(u8); 2] = [z, z]
+  v := vs[1]
+  for x in v { n += u64(x) }
+  n
+}
+EOF
+  held_program issue1925_option_array_payload 10 x86_64 <<'EOF'
+vec := alloc::vec
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  mut z := vec::new(u8, ptr(mut ar))
+  vec::push(u8, ptr(mut z), 3).expect("p")
+  vec::push(u8, ptr(mut z), 7).expect("p")
+  mut n : u64 = 0
+  o : Option(vec::Vec(u8)) = Option.Some(z)
+  os : [Option(vec::Vec(u8)); 1] = [o]
+  for q in os { match q { Option::Some(v) => { for x in v { n += u64(x) } } ; Option::None => {} } }
+  n
+}
+EOF
+  held_program issue1925_generic_result_narrow_field 57 x86_64 <<'EOF'
+N := struct { a : u8, b : u32, c : u16 }
+id := fn(T : type, x : T) -> T { x }
+main := fn() -> u64 {
+  n : u64 = u64(id(N, N(a = 3, b = 50, c = 4)).b) + u64(id(N, N(a = 3, b = 50, c = 4)).c) + u64(id(N, N(a = 3, b = 50, c = 4)).a)
+  n
+}
+EOF
+  held_program issue1925_narrow_struct_elements 42 x86_64 <<'EOF'
+vec := alloc::vec
+N := struct { a : u8, b : u8 }
+mk := fn(ar : ptr(mut alloc::arena::Region)) -> vec::Vec(N) {
+  mut v := vec::new(N, ar)
+  vec::push(N, ptr(mut v), N(a = 1, b = 2)).expect("p")
+  vec::push(N, ptr(mut v), N(a = 3, b = 4)).expect("p")
+  v
+}
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  mut t : u64 = 0
+  v := mk(ptr(mut ar))
+  for x in v { t = t * 10 + u64(x.a) + u64(x.b) }
+  t + u64(v[1].b) + u64(vec::at(N, ptr(v), 0).a)
+}
+EOF
   held_program issue1925_alias_element 42 x86_64 <<'EOF'
 ## elements named by an alias of a narrow type, from every place a `Vec` is walked in
 vec := alloc::vec

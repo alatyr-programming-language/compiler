@@ -3738,6 +3738,15 @@ for_index_slot := fn(slots : ptr(SVec), fns : usize) -> Option(u64) {
   Option.None
 }
 
+## #1289 — refuses a `for`, whose variable is named at `at`, over byte-layout elements of the struct
+## `[ts, ts+tl)` when the byte image copier does not take that struct.
+for_elem_image_only := fn(ts : usize, tl : usize, at : usize, cx : ptr(LCtx), a : rt::Arena) {
+  ## kind-literal-ok: #1936 — `std_copy_kind` answers an integer kind until it becomes an enum
+  if std_copy_kind(cx.decls, cx.src, ts, tl, a) == 1 { return }
+  lower_show_src_line(cx.src, at)
+  panic("selfhost: `for` over a byte-layout element array whose element is outside the byte image copier's domain (#1289) — index it instead. [fail-loud guard: a word copy would read the neighbouring element]")
+}
+
 ## #1289 — copy the aggregate element at %rax into an iterable `for`'s loop var at `vslot`: `img`
 ## bytes of a byte-tier element's image (Types §6.1), byte `k` at `-((vslot+1)*8 - k)(%rbp)` as
 ## `emit_elem_copy_in` lays it, or else `stride` words, word `k` at `k*8(%rax)` into slot `vslot - k`.
@@ -7804,7 +7813,16 @@ bind_array_slot := fn(in out slots : SVec, src : ptr(u8), s : usize, n : usize, 
   ## `require_reservation`) — the wide store would land on the neighbouring locals' slots.
   require_reservation(ptr(slots), src, s, n, nel * el.stride + 1)
   existing := slot_of(ptr(slots), src, s, n)
-  if existing >= 0 { return }
+  if existing >= 0 {
+    ## the array half of `require_agg_type`: the slot keeps the struct or enum it was made for, and `xs[i]`
+    ## or `for x in xs` would read this array as one
+    ex := deref(svec_at(SlotEntry, ptr(slots), usize(existing)))
+    if (ex.ek == 2 or ex.ek == 3) and assign_is_decl(src, s, n) {
+      lower_show_src_line(src, s)
+      panic("selfhost: this local NAME is already bound in this function to a struct or an enum, and this declaration makes it an array (the source line above): this back end keeps one slot for a name in a function — rename one of the two")
+    }
+    return
+  }
   ## For a SCALAR (eek 0) / FLOAT (eek 9) element array, `sns`/`snl` are NOT a type span
   ## (el.ess/el.esl are 0 for those); reuse `snl` to record the element COUNT `nel` so
   ## `for x in <array>` knows the static length (the array has no runtime length). Aggregate /
@@ -16022,10 +16040,14 @@ ufcs_place_type := fn(e : ptr(Expr), body : Option(ptr(mut Stmt)), tail : Option
       match ufcs_ref_pointee(src, pt.s, pt.n) { Some(x) => { return x }; None => { return none } }
     }
     Expr::StructLit(ls, ln, nf, fh) => { return CSpan(s = ls, n = ln) }
+    ## `o := E.A(z)`: the enum its head spells, which carries the type arguments when they are written
+    Expr::EnumLit(es, el, _vs, _vl, _np, _ph) => { return CSpan(s = es, n = el) }
+    ## `v := vs[0]`: an element of the array
+    Expr::Index(b, _ix) => { return ufcs_elem_type(b, body, tail, params, decls, src, a, depth) }
     Expr::Unchecked(inner) => { return ufcs_place_type(inner, body, tail, params, decls, src, a, depth + 1) }
     Expr::Call => { return ufcs_call_ret_type(e, decls, src, a) }
-    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::EnumLit | Expr::AddrOf
-      | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::AddrOf
+      | Expr::StrLit | Expr::ArrayLit | Expr::Try | Expr::FloatLit | Expr::Slice
       | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
   }
   vn := var_name_span(e)
@@ -19516,6 +19538,45 @@ call_ret_struct_span := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a
       | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
   }
   res
+}
+
+## Moves field `[fs, fs+fl)` of the struct `csp`, which a call has just returned in the registers, to %rax; `fi`
+## is the field's word in the word constructor's image. #1228 — the return registers carry the struct's image word by word, and the callee picks that
+## image with ONE test (the struct-literal return arm): a BYTE-tier, byte-writable struct is built
+## at its §6.1 byte offsets (`emit_struct_assign` → `emit_standard_assign`), so in
+## `{ is_slice : bool, eek : u8, stride : usize }` `eek` is byte 1 of word 0 and `stride` is word
+## 1, not words 1 and 2 as `field_word_offset` counts. Any other struct is the word constructor's
+## image, one word per field, where `field_word_offset` is right; a WORD-tier struct with narrow
+## fields (`{ flag : bool, lo : i8, … }`) is one of those, so the test is the callee's own and
+## not `layout_field_offset_bytes`, which also answers byte offsets for a WORD-tier struct that
+## is only NESTED byte-precisely.
+emit_ret_field_word := fn(csp : CSpan, fi : i64, fs : usize, fl : usize, in out sb : strbuf::StrBuf, cx : ptr(LCtx)) {
+  csk := layout_kind(cx.decls, cx.src, csp.s, csp.n, deref(cx.mar))
+  mut fbo : i64 = 0 - 1
+  if layout_kind_is_byte(csk) and std_struct_is_byte_writable(cx.decls, cx.src, csp.s, csp.n, deref(cx.mar)) {
+    fbo = layout_field_offset_bytes(cx.decls, cx.src, csp.s, csp.n, fs, fl, deref(cx.mar))
+  }
+  mut fword := fi
+  mut fbyte : i64 = 0
+  if fbo >= 0 { fword = fbo / 8 ; fbyte = fbo - fword * 8 }
+  ## the returned struct's word k is in emit_retreg(k); move the selected word's reg → %rax
+  if fword > 0 {
+    push_str(sb, "  movq ")
+    emit_retreg(sb, usize(fword))
+    push_str(sb, ", %rax\n")
+  }
+  if fbo >= 0 {
+    ## a sub-word field: shift its bytes down and restore the narrow scalar from them
+    cft := field_type_span(cx.decls, cx.src, csp.s, csp.n, fs, fl, deref(cx.mar))
+    if cft.n != 0 and bitcast_target_is_narrow_scalar(cx.src, cft.s, cft.n) {
+      if fbyte > 0 {
+        push_str(sb, "  shrq $")
+        push_int(sb, fbyte * 8)
+        push_str(sb, ", %rax\n")
+      }
+      emit_bitcast_narrow_reg(sb, str_at((cx.src + cft.s), cft.n))
+    }
+  }
 }
 
 ## The struct-TYPE span + cumulative word offset of an expression that is a scalar-leaf FIELD
@@ -26137,41 +26198,7 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
         csp := call_ret_struct_span(base, cx.decls, cx.src, deref(cx.mar))
         fi := field_word_offset(cx.decls, cx.src, csp.s, csp.n, fs, fl, deref(cx.mar))
         emit_struct_value(base, sb, cx, a, nl)
-        ## #1228 — the return registers carry the struct's image word by word, and the callee picks that
-        ## image with ONE test (the struct-literal return arm): a BYTE-tier, byte-writable struct is built
-        ## at its §6.1 byte offsets (`emit_struct_assign` → `emit_standard_assign`), so in
-        ## `{ is_slice : bool, eek : u8, stride : usize }` `eek` is byte 1 of word 0 and `stride` is word
-        ## 1, not words 1 and 2 as `field_word_offset` counts. Any other struct is the word constructor's
-        ## image, one word per field, where `field_word_offset` is right; a WORD-tier struct with narrow
-        ## fields (`{ flag : bool, lo : i8, … }`) is one of those, so the test is the callee's own and
-        ## not `layout_field_offset_bytes`, which also answers byte offsets for a WORD-tier struct that
-        ## is only NESTED byte-precisely.
-        csk := layout_kind(cx.decls, cx.src, csp.s, csp.n, deref(cx.mar))
-        mut fbo : i64 = 0 - 1
-        if layout_kind_is_byte(csk) and std_struct_is_byte_writable(cx.decls, cx.src, csp.s, csp.n, deref(cx.mar)) {
-          fbo = layout_field_offset_bytes(cx.decls, cx.src, csp.s, csp.n, fs, fl, deref(cx.mar))
-        }
-        mut fword := fi
-        mut fbyte : i64 = 0
-        if fbo >= 0 { fword = fbo / 8 ; fbyte = fbo - fword * 8 }
-        ## the returned struct's word k is in emit_retreg(k); move the selected word's reg → %rax
-        if fword > 0 {
-          push_str(sb, "  movq ")
-          emit_retreg(sb, usize(fword))
-          push_str(sb, ", %rax\n")
-        }
-        if fbo >= 0 {
-          ## a sub-word field: shift its bytes down and restore the narrow scalar from them
-          cft := field_type_span(cx.decls, cx.src, csp.s, csp.n, fs, fl, deref(cx.mar))
-          if cft.n != 0 and bitcast_target_is_narrow_scalar(cx.src, cft.s, cft.n) {
-            if fbyte > 0 {
-              push_str(sb, "  shrq $")
-              push_int(sb, fbyte * 8)
-              push_str(sb, ", %rax\n")
-            }
-            emit_bitcast_narrow_reg(sb, str_at((cx.src + cft.s), cft.n))
-          }
-        }
+        emit_ret_field_word(csp, fi, fs, fl, sb, cx)
         push_str(sb, "  pushq %rax\n")
       } else if call_chain_place(base, cx.decls, cx.src, deref(cx.mar)).found {
         ## `<call>.f1…leaf` — a SCALAR-leaf field PROJECTION off a struct-returning call's result, either
@@ -26195,7 +26222,9 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
         clwoff := ccp.woff + i64(clwleaf)
         if clwoff > 6 { panic("selfhost: field read off a struct-returning call selects a word past the register-return window (>7-word struct); bind the call result to a local first") }
         emit_struct_value(ccp.root, sb, cx, a, nl)
-        if clwoff > 0 {
+        ## a field of the call's own struct: as the concrete call above reads it (`id(N, x).b`, `v[0].b`)
+        if unchecked bitcast(usize, ccp.root) == unchecked bitcast(usize, base) { emit_ret_field_word(CSpan(s = ccp.tys, n = ccp.tyn), clwoff, fs, fl, sb, cx) }
+        else if clwoff > 0 {
           push_str(sb, "  movq ")
           emit_retreg(sb, usize(clwoff))
           push_str(sb, ", %rax\n")
@@ -32124,6 +32153,12 @@ emit_stmts := fn(head : Option(ptr(mut Stmt)), in out sb : strbuf::StrBuf, cx : 
               ## (`islot`) and the temp after that, so `islot`/`bslot` stay as they are.
               fca := for_call_agg_elem(flo, cx.decls, cx.src, a, cx.gp_s, cx.gp_l, cx.it_s, cx.it_l, cx.gp2_s, cx.gp2_l, cx.it2_s, cx.it2_l)
               if fca.is_slice { is_agg_slice = true; agg_stride = fca.stride }
+              ## #1289 — a byte-layout struct element lies `layout_elem_stride_bytes` apart in a call's view too
+              if fca.eek == 2 and std_array_elem_byte_tier(cx.decls, cx.src, fca.ess, fca.esl, a) {
+                for_elem_image_only(fca.ess, fca.esl, fns, cx, a)
+                agg_elem_sb = i64(layout_elem_stride_bytes(cx.decls, cx.src, fca.ess, fca.esl, a))
+                agg_img_bytes = i64(std_copy_image_bytes(cx.decls, cx.src, fca.ess, fca.esl, a))
+              }
             } else if unchecked bitcast(usize, gfor_mgv) != 0 and array_lit_info(gfor_mgv).is_a {
               is_glob_arr = true
               glob_nel = array_lit_info(gfor_mgv).nel
@@ -32258,11 +32293,7 @@ emit_stmts := fn(head : Option(ptr(mut Stmt)), in out sb : strbuf::StrBuf, cx : 
               ## The same stride and image copy `xs[i]` and `e := xs[i]` use (`slot_elem_stride_bytes`,
               ## `emit_elem_copy_in`); a parameter's element keeps its word path.
               if (is_agg_arr or is_agg_slice) and not bent.is_param and bent.eek == 2 and bent.snl != 0 and std_array_elem_byte_tier(cx.decls, cx.src, bent.sns, bent.snl, a) {
-                ## kind-literal-ok: #1936 — `std_copy_kind` answers an integer kind until it becomes an enum
-                if std_copy_kind(cx.decls, cx.src, bent.sns, bent.snl, a) != 1 {
-                  lower_show_src_line(cx.src, fns)
-                  panic("selfhost: `for` over a byte-layout element array whose element is outside the byte image copier's domain (#1289) — index it instead. [fail-loud guard: a word copy would read the neighbouring element]")
-                }
+                for_elem_image_only(bent.sns, bent.snl, fns, cx, a)
                 agg_elem_sb = slot_elem_stride_bytes(bent, cx.decls, cx.src, a)
                 agg_img_bytes = i64(std_copy_image_bytes(cx.decls, cx.src, bent.sns, bent.snl, a))
               }
