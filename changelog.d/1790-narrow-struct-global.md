@@ -28,7 +28,8 @@
   A field `xs : [u8; N]` of such a struct is read and stored through a pointer at its own bytes, in a global and in a
   local; it was reached at the word offset, over another field or past the object. An enum stored two or more
   structs down (`G.w.s = Some(9)`) keeps its payload in a global. A store evaluates its place before its value
-  (Memory §1.6), a scalar's too (`g[f()].s = h()`). A whole array stored to a field through a pointer or an `in out`
+  (Memory §1.6), a scalar's too (`g[f()].s = h()`), and checks the index of the element it stores after the value
+  (Types §6.4). A whole array stored to a field through a pointer or an `in out`
   parameter (`p.xs = [1, 2]`) is refused with its line; it wrote one zero word, for a short array over what follows
   it. An element of a view of such structs (`f(v[1])`, `f(b.v[i])`) is bound as an `out` / `in out`
   argument; `f(deref(p)[1])` is refused with its line. A view `G[lo..hi]` of a global array of structs or enums

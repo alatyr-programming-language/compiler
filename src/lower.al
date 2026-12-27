@@ -6092,10 +6092,60 @@ emit_place_hop := fn(p0 : AddrPlace, fs : usize, fl : usize, in out sb : strbuf:
   if h.off != 0 { push_str(sb, "  addq $"); push_int(sb, h.off); push_str(sb, ", %rax\n") }
   AddrPlace(ok = true, byte = h.byte, ts = ft.s, tl = ft.n)
 }
-## %rax = %rax + index * `stride`, the index on the stack, checked against `len` (0: unknown).
-emit_place_scale := fn(len : usize, stride : usize, in out sb : strbuf::StrBuf, cx : ptr(LCtx)) {
+## A store finds its place, then its value, then checks the index of the element it stores, and no other step (Types
+## §6.4). The place waits in a frame block and not on the machine stack, which a value that leaves the statement
+## (`continue`, `return`, `?`) would never pop: the address at slot `at`, the note of a failed check below it
+## when one waits (`late`). `pidx`/`pslot` are the outer store's, for a store inside an index.
+HeldPlace := struct { at : i64, late : bool, pidx : usize, pslot : i64 }
+## The identity of an index expression, for `LCtx.late_idx`.
+## unchecked-ok: the node's address, compared and never read through.
+index_key := fn(idx : ptr(Expr)) -> usize { unchecked bitcast(usize, idx) }
+## `idx` is the index of the stored element, `None` when the place ends in another step.
+emit_store_place_begin := fn(idx : Option(ptr(Expr)), in out sb : strbuf::StrBuf, cx : ptr(LCtx)) -> HeldPlace {
+  ## Never the first block of the pool: that is `agg_tmp`, where a statement inside the value may build its own.
+  if cx.agg_next >= 0 and cx.agg_next <= cx.agg_tmp { cx.agg_next = cx.agg_tmp + 1 }
+  at := agg_alloc_words(cx, 2)
+  key := match idx { Some(e) => { index_key(e) }; None => { 0 } }
+  late := cx.vchk and key != 0
+  h := HeldPlace(at = at, late = late, pidx = cx.late_idx, pslot = cx.late_slot)
+  if late {
+    cx.late_idx = key
+    cx.late_slot = at - 1
+    push_str(sb, "  movq $0, -")
+    push_int(sb, at * 8)
+    push_str(sb, "(%rbp)\n")
+  }
+  h
+}
+## Keep the address in %rax as the place of the store.
+emit_store_place_keep := fn(h : HeldPlace, in out sb : strbuf::StrBuf, cx : ptr(LCtx)) {
+  cx.late_idx = h.pidx
+  cx.late_slot = h.pslot
+  push_str(sb, "  movq %rax, -")
+  push_int(sb, (h.at + 1) * 8)
+  push_str(sb, "(%rbp)\n")
+}
+## The value is there: the check that waited, then the kept address into %rax. Touches no other register.
+emit_store_place_end := fn(h : HeldPlace, in out sb : strbuf::StrBuf) {
+  if h.late { push_str(sb, "  cmpq $0, -"); push_int(sb, h.at * 8); push_str(sb, "(%rbp)\n  je 1f\n  ud2\n1:\n") }
+  push_str(sb, "  movq -")
+  push_int(sb, (h.at + 1) * 8)
+  push_str(sb, "(%rbp), %rax\n")
+}
+## The end of the bounds check of index `idx`, after its `cmpq`: a trap, or a note for the store that waits.
+emit_index_trap := fn(idx : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx)) {
+  if cx.late_idx != 0 and cx.late_idx == index_key(idx) {
+    push_str(sb, "  jb 1f\n  movq $1, -")
+    push_int(sb, (cx.late_slot + 1) * 8)
+    push_str(sb, "(%rbp)\n1:\n")
+    return
+  }
+  push_str(sb, "  jb 1f\n  ud2\n1:\n")
+}
+## %rax = %rax + index * `stride`, the index `idx` on the stack, checked against `len` (0: unknown).
+emit_place_scale := fn(idx : ptr(Expr), len : usize, stride : usize, in out sb : strbuf::StrBuf, cx : ptr(LCtx)) {
   push_str(sb, "  popq %rcx\n")
-  if cx.vchk and len != 0 { push_str(sb, "  cmpq $"); push_int(sb, i64(len)); push_str(sb, ", %rcx\n  jb 1f\n  ud2\n1:\n") }
+  if cx.vchk and len != 0 { push_str(sb, "  cmpq $"); push_int(sb, i64(len)); push_str(sb, ", %rcx\n"); emit_index_trap(idx, sb, cx) }
   push_str(sb, "  imulq $")
   push_int(sb, i64(stride))
   push_str(sb, ", %rcx\n  addq %rcx, %rax\n")
@@ -6119,7 +6169,7 @@ emit_place_global_elem := fn(s : usize, n : usize, idx : ptr(Expr), in out sb : 
   push_str(sb, "  leaq ")
   emit_global_label(sb, cx.decls, cx.src, s, n)
   push_str(sb, "(%rip), %rax\n")
-  emit_place_scale(ali.nel, stride, sb, cx)
+  emit_place_scale(idx, ali.nel, stride, sb, cx)
   AddrPlace(ok = true, byte = false, ts = ts, tl = tl)
 }
 ## The bytes from one element of type `[es, es+en)` to the next in a view, the §6.4 stride: a byte-layout struct's
@@ -6135,9 +6185,9 @@ emit_view_elem := fn(es : usize, en : usize, idx : ptr(Expr), in out sb : strbuf
   push_str(sb, "  pushq (%rax)\n  pushq 8(%rax)\n")
   emit_gas(idx, sb, cx, a, nl)
   push_str(sb, "  popq %rcx\n  popq %rdx\n  popq %rax\n")
-  if cx.vchk { push_str(sb, "  cmpq %rdx, %rcx\n  jb 1f\n  ud2\n1:\n") }
+  if cx.vchk { push_str(sb, "  cmpq %rdx, %rcx\n"); emit_index_trap(idx, sb, cx) }
   push_str(sb, "  pushq %rcx\n")
-  emit_place_scale(0, stride, sb, cx)
+  emit_place_scale(idx, 0, stride, sb, cx)
   AddrPlace(ok = true, byte = false, ts = es, tl = en)
 }
 ## The address of element `idx` of the array or view whose place is in %rax. `far`: the place is what a pointer
@@ -6171,7 +6221,7 @@ emit_place_elem := fn(p0 : AddrPlace, far : bool, idx : ptr(Expr), in out sb : s
   push_str(sb, "  pushq %rax\n")
   emit_gas(idx, sb, cx, a, nl)
   push_str(sb, "  popq %rcx\n  popq %rax\n  pushq %rcx\n")
-  emit_place_scale(len, stride, sb, cx)
+  emit_place_scale(idx, len, stride, sb, cx)
   AddrPlace(ok = true, byte = p.byte, ts = es.s, tl = es.n)
 }
 ## The address of the place `e` into %rax, hop by hop, whatever it starts at: a variable, a global, an element,
@@ -9484,7 +9534,13 @@ slice_ann_elem_span := fn(src : ptr(u8), s : usize, n : usize) -> CSpan {
     ee = ee + 1
   }
   if ee >= end { return CSpan(s = 0, n = 0) }
-  if lower_ctx::slice_scan_has(src, ee, es, "mut ") { es = es + 4 }
+  ## A scalar whose local array keeps one word an element where `Slice(u32)` steps by its own bytes keeps the
+  ## `mut `, and with it the step of the array (#1559).
+  if lower_ctx::slice_scan_has(src, ee, es, "mut ") {
+    mt := str_at((src + es + 4), ee - es - 4)
+    word := mt == "u16" or mt == "i16" or mt == "bits16" or mt == "u32" or mt == "i32" or mt == "bits32" or mt == "f32" or mt == "char" or mt == "bool"
+    if not word { es = es + 4 }
+  }
   if ee == es { return CSpan(s = 0, n = 0) }
   CSpan(s = es, n = ee - es)
 }
@@ -11045,9 +11101,11 @@ emit_agg_place_store := fn(place : ptr(Expr), v0 : ptr(Expr), in out sb : strbuf
   if nw != 0 { match how { AggSrc::Unknown => { return false }; AggSrc::Place | AggSrc::Literal | AggSrc::StructCall | AggSrc::EnumCall | AggSrc::Branch => {} } }
   if t.byte { need_whole_image(t.ts, t.tl, cx, a) }
   save := cx.agg_next
+  ix := field_base_index(place)
+  h := emit_store_place_begin(if ix.is_ix { Option(ptr(Expr)).Some(ix.idx) } else { Option(ptr(Expr)).None }, sb, cx)
   p := emit_place_addr(place, sb, cx, a, nl)
   if not p.ok { refuse_agg_store(place, cx) }
-  push_str(sb, "  pushq %rax\n")
+  emit_store_place_keep(h, sb, cx)
   if nw == 0 {
     ## An empty struct has no bytes; the value still runs for its effects.
     emit_gas(v, sb, cx, a, nl)
@@ -11056,7 +11114,7 @@ emit_agg_place_store := fn(place : ptr(Expr), v0 : ptr(Expr), in out sb : strbuf
     if not emit_agg_value_addr(v, how, nw, sb, cx, a, nl) { refuse_agg_store(place, cx) }
     push_str(sb, "  movq %rax, %rbx\n")
   }
-  push_str(sb, "  popq %rax\n")
+  emit_store_place_end(h, sb)
   nb := if is_s { whole_value_bytes(t.ts, t.tl, nw, cx, a) } else { nw * 8 }
   emit_bytes_to_place(sb, 0, nb)
   cx.agg_next = save
@@ -11111,7 +11169,7 @@ store_order_shows := fn(place : ptr(Expr), v : ptr(Expr), cx : ptr(LCtx)) -> boo
 ## `<place> = v` for a plain scalar when the order of the two sides can be told apart: the place first, then the
 ## value (Memory §1.6). False, with nothing emitted, when it cannot, or when the place has no address here.
 emit_scalar_place_store := fn(place : ptr(Expr), v : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) -> bool {
-  if not store_order_shows(place, v, cx) { return false }
+  if cx.agg_next < 0 or not store_order_shows(place, v, cx) { return false }
   t := field_path_type(place, cx, a)
   if not t.ok or t.tl == 0 { return false }
   ## The names `std_direct_scalar_byte_width` gives no width.
@@ -11126,15 +11184,16 @@ emit_scalar_place_store := fn(place : ptr(Expr), v : ptr(Expr), in out sb : strb
   }
   mark := sb.len
   save := cx.agg_next
+  h := emit_store_place_begin(if ix.is_ix { Option(ptr(Expr)).Some(ix.idx) } else { Option(ptr(Expr)).None }, sb, cx)
   p := emit_place_addr(place, sb, cx, a, nl)
+  emit_store_place_keep(h, sb, cx)
   if not p.ok or p.tl == 0 or p.byte != t.byte {
     sb.len = mark
     cx.agg_next = save
     return false
   }
-  push_str(sb, "  pushq %rax\n")
   emit_store_value(v, CSpan(s = t.ts, n = t.tl), sb, cx, a, nl)
-  push_str(sb, "  popq %rbx\n  popq %rax\n  pushq %rbx\n")
+  emit_store_place_end(h, sb)
   emit_place_store(sb, cx.src, p.ts, p.tl, p.byte, 0)
   cx.agg_next = save
   true
@@ -11164,6 +11223,14 @@ deref_store_type := fn(p : ptr(Expr), v : ptr(Expr), cx : ptr(LCtx)) -> CSpan {
   }
   CSpan(s = 0, n = 0)
 }
+## The pointer `p` of a store through it, kept as the place of the store.
+emit_deref_place_keep := fn(p : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) -> HeldPlace {
+  h := emit_store_place_begin(Option(ptr(Expr)).None, sb, cx)
+  emit_gas(p, sb, cx, a, nl)
+  push_str(sb, "  popq %rax\n")
+  emit_store_place_keep(h, sb, cx)
+  h
+}
 ## `deref(p) = v` where `v` names a struct or enum by a place: the pointer first, then the value (Memory §1.6), and
 ## exactly the bytes of the type `ty` move. False, with
 ## nothing emitted, for a value the word store of the caller delivers; a longer one that is no place is refused.
@@ -11186,7 +11253,7 @@ emit_deref_place_copy := fn(p : ptr(Expr), v : ptr(Expr), ty : CSpan, in out sb 
   save := cx.agg_next
   if addressed {
     mark := sb.len
-    emit_gas(p, sb, cx, a, nl)
+    h := emit_deref_place_keep(p, sb, cx, a, nl)
     if not emit_agg_value_addr(v, how, nw, sb, cx, a, nl) {
       if nw >= 2 { refuse_agg_store(v, cx) }
       ## One word at a place with no address: the word store of the caller, from a clean buffer.
@@ -11194,7 +11261,8 @@ emit_deref_place_copy := fn(p : ptr(Expr), v : ptr(Expr), ty : CSpan, in out sb 
       cx.agg_next = save
       return false
     }
-    push_str(sb, "  movq %rax, %rbx\n  popq %rax\n")
+    push_str(sb, "  movq %rax, %rbx\n")
+    emit_store_place_end(h, sb)
     nb := if is_s { whole_value_bytes(ty.s, ty.n, nw, cx, a) } else { nw * 8 }
     emit_bytes_to_place(sb, 0, nb)
     cx.agg_next = save
@@ -29227,7 +29295,8 @@ emit_slice_index_addr := fn(base : ptr(Expr), idx : ptr(Expr), in out sb : strbu
   if cx.vchk and slr.is_ref == false {
     push_str(sb, "  cmpq -")
     push_int(sb, i64(slr.off * 8))
-    push_str(sb, "(%rbp), %r8\n  jb 1f\n  ud2\n1:\n")
+    push_str(sb, "(%rbp), %r8\n")
+    emit_index_trap(idx, sb, cx)
   }
   push_str(sb, "  popq %rax\n")
   if slr.is_byte {
@@ -29328,7 +29397,7 @@ emit_pair_field_index_addr := fn(base : ptr(Expr), idx : ptr(Expr), in out sb : 
     push_str(sb, "(%rbp), %rcx\n")
   }
   push_str(sb, "  popq %rax\n")
-  if cx.vchk { push_str(sb, "  cmpq %rcx, %rax\n  jb 1f\n  ud2\n1:\n") }
+  if cx.vchk { push_str(sb, "  cmpq %rcx, %rax\n"); emit_index_trap(idx, sb, cx) }
   push_str(sb, "  imulq $")
   push_int(sb, pair_field_elem_stride(base, cx, a))
   push_str(sb, ", %rax\n  addq %rax, %rbx\n  movq %rbx, %rax\n")
@@ -34235,7 +34304,7 @@ emit_fn_ir := fn(d : Decl, di : usize, in out sb : strbuf::StrBuf, p : ptr(PCtx)
       ir_inl_tmp = i64(ib) + i64(inl_reserve) - 1
     }
   }
-  mut cxv := LCtx(src = p.src, slots = ptr(slots), decls = p.decls, mar = p.mar, epi = 0, ret_enum = false, ret_struct = false, ret_tuple = false, ret_str = false, ret_float = false, ret_ss = 0, ret_sl = 0, tslot = ir_tslot, str_tmp = ir_str_tmp, agg_tmp = ir_agg_tmp, inl_tmp = ir_inl_tmp, mod_s = d.mod_start, mod_l = d.mod_len, brk = -1, cont = -1, gp_s = 0, gp_l = 0, it_s = 0, it_l = 0, gp2_s = 0, gp2_l = 0, it2_s = 0, it2_l = 0, gp3_s = 0, gp3_l = 0, it3_s = 0, it3_l = 0, cf_var_s = 0, cf_var_l = 0, cf_fld_s = 0, cf_fld_l = 0, cf_ty_s = 0, cf_ty_l = 0, cf_pay_s = 0, cf_pay_l = 0, cf_pay_ty_s = 0, cf_pay_ty_l = 0, cf_curvar_s = 0, cf_curvar_l = 0, cf_vloop_s = 0, cf_vloop_l = 0, pack_args = Option.None, agg_next = ir_agg_next, agg_peak = ir_agg_next, agg_w = ir_agg_w, tcomps = ptr(tup_layout), tail = false, call_cidx = -1, mdepth = 0, swidth = ir_swidth, ret_sret = false, sret_slot = 0, sret_call = -1, vchk = true, vinst = p.vinst, defer_active = false, defer_n = 0, defer_sp = 0, defer_inner = [0; 128], defer_blk = [0; 128], defer_blk_head = [Option.None; 128], defer_map = [0; 128], defer_map_len = [0; 128], defer_frame = [0; 64], loop_sp = 0, loop_tab = rt::WTab(0), loop_cap = rt::Words(0), ir_stop = Option.None, ind_fn_fmask = 0, fn_id = di, ctslots = ptr(ir_cts))
+  mut cxv := LCtx(src = p.src, slots = ptr(slots), decls = p.decls, mar = p.mar, epi = 0, ret_enum = false, ret_struct = false, ret_tuple = false, ret_str = false, ret_float = false, ret_ss = 0, ret_sl = 0, tslot = ir_tslot, str_tmp = ir_str_tmp, agg_tmp = ir_agg_tmp, late_idx = 0, late_slot = 0, inl_tmp = ir_inl_tmp, mod_s = d.mod_start, mod_l = d.mod_len, brk = -1, cont = -1, gp_s = 0, gp_l = 0, it_s = 0, it_l = 0, gp2_s = 0, gp2_l = 0, it2_s = 0, it2_l = 0, gp3_s = 0, gp3_l = 0, it3_s = 0, it3_l = 0, cf_var_s = 0, cf_var_l = 0, cf_fld_s = 0, cf_fld_l = 0, cf_ty_s = 0, cf_ty_l = 0, cf_pay_s = 0, cf_pay_l = 0, cf_pay_ty_s = 0, cf_pay_ty_l = 0, cf_curvar_s = 0, cf_curvar_l = 0, cf_vloop_s = 0, cf_vloop_l = 0, pack_args = Option.None, agg_next = ir_agg_next, agg_peak = ir_agg_next, agg_w = ir_agg_w, tcomps = ptr(tup_layout), tail = false, call_cidx = -1, mdepth = 0, swidth = ir_swidth, ret_sret = false, sret_slot = 0, sret_call = -1, vchk = true, vinst = p.vinst, defer_active = false, defer_n = 0, defer_sp = 0, defer_inner = [0; 128], defer_blk = [0; 128], defer_blk_head = [Option.None; 128], defer_map = [0; 128], defer_map_len = [0; 128], defer_frame = [0; 64], loop_sp = 0, loop_tab = rt::WTab(0), loop_cap = rt::Words(0), ir_stop = Option.None, ind_fn_fmask = 0, fn_id = di, ctslots = ptr(ir_cts))
   cx : ptr(mut LCtx) = ptr(cxv)
   IRV_N = 0
   IRV_NEXT = 0
@@ -35287,7 +35356,7 @@ emit_fn_pool := fn(d : Decl, di : usize, in out sb : strbuf::StrBuf, p : ptr(PCt
   ## push/drain ops are skipped and the emitted tree gas stays byte-identical (the TOOL-1 fixpoint is
   ## neutral). `defer_sp` starts at 0: the fn body has NO frame, only nested blocks push.
   d_has_defer := stmts_have_defer(d.body_stmts, p.src, deref(p.mar))
-  mut cx := LCtx(src = p.src, slots = ptr(slots), decls = p.decls, mar = p.mar, epi = lepi, ret_enum = renum, ret_struct = rstruct, ret_tuple = rtuple, ret_str = rstr, ret_float = rfloat, ret_ss = ers, ret_sl = erl, tslot = i64(lt), str_tmp = str_tmp_top, agg_tmp = agg_tmp_top, inl_tmp = inl_tmp_base, mod_s = d.mod_start, mod_l = d.mod_len, brk = -1, cont = -1, gp_s = gps, gp_l = gpl, it_s = its, it_l = itl, gp2_s = gps2, gp2_l = gpl2, it2_s = its2, it2_l = itl2, gp3_s = gps3, gp3_l = gpl3, it3_s = its3, it3_l = itl3, cf_var_s = 0, cf_var_l = 0, cf_fld_s = 0, cf_fld_l = 0, cf_ty_s = 0, cf_ty_l = 0, cf_pay_s = 0, cf_pay_l = 0, cf_pay_ty_s = 0, cf_pay_ty_l = 0, cf_curvar_s = 0, cf_curvar_l = 0, cf_vloop_s = 0, cf_vloop_l = 0, pack_args = Option.None, agg_next = agg_tmp_base, agg_peak = agg_tmp_base, agg_w = i64(aggw), tcomps = ptr(tup_layout), tail = tailmode, call_cidx = -1, mdepth = 0, swidth = scr_w, ret_sret = d_is_sret, sret_slot = sret_slot, sret_call = -1, vchk = true, vinst = p.vinst, defer_active = d_has_defer, defer_n = 0, defer_sp = 0, defer_inner = [0; 128], defer_blk = [0; 128], defer_blk_head = [Option.None; 128], defer_map = [0; 128], defer_map_len = [0; 128], defer_frame = [0; 64], loop_sp = 0, loop_tab = rt::WTab(0), loop_cap = rt::Words(0), ir_stop = Option.None, ind_fn_fmask = 0, fn_id = di, ctslots = ptr(ct_slots))
+  mut cx := LCtx(src = p.src, slots = ptr(slots), decls = p.decls, mar = p.mar, epi = lepi, ret_enum = renum, ret_struct = rstruct, ret_tuple = rtuple, ret_str = rstr, ret_float = rfloat, ret_ss = ers, ret_sl = erl, tslot = i64(lt), str_tmp = str_tmp_top, agg_tmp = agg_tmp_top, late_idx = 0, late_slot = 0, inl_tmp = inl_tmp_base, mod_s = d.mod_start, mod_l = d.mod_len, brk = -1, cont = -1, gp_s = gps, gp_l = gpl, it_s = its, it_l = itl, gp2_s = gps2, gp2_l = gpl2, it2_s = its2, it2_l = itl2, gp3_s = gps3, gp3_l = gpl3, it3_s = its3, it3_l = itl3, cf_var_s = 0, cf_var_l = 0, cf_fld_s = 0, cf_fld_l = 0, cf_ty_s = 0, cf_ty_l = 0, cf_pay_s = 0, cf_pay_l = 0, cf_pay_ty_s = 0, cf_pay_ty_l = 0, cf_curvar_s = 0, cf_curvar_l = 0, cf_vloop_s = 0, cf_vloop_l = 0, pack_args = Option.None, agg_next = agg_tmp_base, agg_peak = agg_tmp_base, agg_w = i64(aggw), tcomps = ptr(tup_layout), tail = tailmode, call_cidx = -1, mdepth = 0, swidth = scr_w, ret_sret = d_is_sret, sret_slot = sret_slot, sret_call = -1, vchk = true, vinst = p.vinst, defer_active = d_has_defer, defer_n = 0, defer_sp = 0, defer_inner = [0; 128], defer_blk = [0; 128], defer_blk_head = [Option.None; 128], defer_map = [0; 128], defer_map_len = [0; 128], defer_frame = [0; 64], loop_sp = 0, loop_tab = rt::WTab(0), loop_cap = rt::Words(0), ir_stop = Option.None, ind_fn_fmask = 0, fn_id = di, ctslots = ptr(ct_slots))
   emit_stmts(d.body_stmts, sb, ptr(cx), nl)
   ## Trailing return: an enum- or 2-word-struct-returning fn materializes the value into
   ## %rax/%rdx (no stack push); a scalar fn lowers the value onto the stack and pops it into %rax.
@@ -37414,7 +37483,7 @@ pub x86_ir_select_on := fn() -> bool { X86_IR_SELECT }
 bare_lctx := fn(d : Decl, src : ptr(u8), decls : ptr(rt::Vec), mar : ptr(mut rt::Arena), slots : ptr(SVec), comps : ptr(SVec)) -> ptr(mut LCtx) {
   ## unchecked-ok: a fresh arena block of `size(LCtx)` bytes is exactly one `LCtx` record.
   cx : ptr(mut LCtx) = unchecked bitcast(ptr(mut LCtx), rt::bump(deref(mar), size(LCtx)))
-  v := LCtx(src = src, slots = slots, decls = decls, mar = mar, epi = 0, ret_enum = false, ret_struct = false, ret_tuple = false, ret_str = false, ret_float = false, ret_ss = 0, ret_sl = 0, tslot = -1, str_tmp = -1, agg_tmp = -1, inl_tmp = -1, mod_s = d.mod_start, mod_l = d.mod_len, brk = -1, cont = -1, gp_s = 0, gp_l = 0, it_s = 0, it_l = 0, gp2_s = 0, gp2_l = 0, it2_s = 0, it2_l = 0, gp3_s = 0, gp3_l = 0, it3_s = 0, it3_l = 0, cf_var_s = 0, cf_var_l = 0, cf_fld_s = 0, cf_fld_l = 0, cf_ty_s = 0, cf_ty_l = 0, cf_pay_s = 0, cf_pay_l = 0, cf_pay_ty_s = 0, cf_pay_ty_l = 0, cf_curvar_s = 0, cf_curvar_l = 0, cf_vloop_s = 0, cf_vloop_l = 0, pack_args = Option.None, agg_next = -1, agg_peak = -1, agg_w = 0, tcomps = comps, tail = false, call_cidx = -1, mdepth = 0, swidth = 0, ret_sret = false, sret_slot = 0, sret_call = -1, vchk = true, vinst = false, defer_active = false, defer_n = 0, defer_sp = 0, defer_inner = [0; 128], defer_blk = [0; 128], defer_blk_head = [Option.None; 128], defer_map = [0; 128], defer_map_len = [0; 128], defer_frame = [0; 64], loop_sp = 0, loop_tab = rt::WTab(0), loop_cap = rt::Words(0), ir_stop = Option.None, ind_fn_fmask = 0)
+  v := LCtx(src = src, slots = slots, decls = decls, mar = mar, epi = 0, ret_enum = false, ret_struct = false, ret_tuple = false, ret_str = false, ret_float = false, ret_ss = 0, ret_sl = 0, tslot = -1, str_tmp = -1, agg_tmp = -1, late_idx = 0, late_slot = 0, inl_tmp = -1, mod_s = d.mod_start, mod_l = d.mod_len, brk = -1, cont = -1, gp_s = 0, gp_l = 0, it_s = 0, it_l = 0, gp2_s = 0, gp2_l = 0, it2_s = 0, it2_l = 0, gp3_s = 0, gp3_l = 0, it3_s = 0, it3_l = 0, cf_var_s = 0, cf_var_l = 0, cf_fld_s = 0, cf_fld_l = 0, cf_ty_s = 0, cf_ty_l = 0, cf_pay_s = 0, cf_pay_l = 0, cf_pay_ty_s = 0, cf_pay_ty_l = 0, cf_curvar_s = 0, cf_curvar_l = 0, cf_vloop_s = 0, cf_vloop_l = 0, pack_args = Option.None, agg_next = -1, agg_peak = -1, agg_w = 0, tcomps = comps, tail = false, call_cidx = -1, mdepth = 0, swidth = 0, ret_sret = false, sret_slot = 0, sret_call = -1, vchk = true, vinst = false, defer_active = false, defer_n = 0, defer_sp = 0, defer_inner = [0; 128], defer_blk = [0; 128], defer_blk_head = [Option.None; 128], defer_map = [0; 128], defer_map_len = [0; 128], defer_frame = [0; 64], loop_sp = 0, loop_tab = rt::WTab(0), loop_cap = rt::Words(0), ir_stop = Option.None, ind_fn_fmask = 0)
   deref(cx) = v
   deref(cx).ctslots = comps
   cx

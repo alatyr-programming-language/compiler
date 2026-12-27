@@ -9012,6 +9012,221 @@ main := fn() -> i32 {
   42
 }
 EOF
+  ## Types §6.4: base, index, value, then the bounds check of the stored element, so a value that leaves for an
+  ## index past the end leaves; it trapped (132) while the check stood before the value.
+  cat > "$d/place_check_after_value.al" <<'EOF'
+R := struct { k : i64, xs : [u8; 4] }
+mut G : [u8; 4] = [0, 0, 0, 0]
+mut H := R(k = 1, xs = [0, 0, 0, 0])
+nxt := fn(i : usize) -> Option(u8) { if i < 4 { Option(u8).Some(7) } else { Option(u8).None } }
+stop := fn(i : usize) -> u8 { exit(42)
+  7 }
+glob := fn() -> usize {
+  mut n : usize = 0
+  while n < 100 {
+    G[n] = match nxt(n) { Some(x) => { x }; None => { return n } }
+    n += 1
+  }
+  n
+}
+gfield := fn() -> usize {
+  mut n : usize = 0
+  while n < 100 {
+    H.xs[n] = match nxt(n) { Some(x) => { x }; None => { break } }
+    n += 1
+  }
+  n
+}
+pfield := fn(p : ptr(mut R)) -> usize {
+  mut n : usize = 0
+  while n < 100 {
+    p.xs[n] = if n >= 4 { return n } else { 8 }
+    n += 1
+  }
+  n
+}
+view := fn(v : Slice(u8)) -> usize {
+  mut n : usize = 0
+  while n < 100 {
+    v[n] = match nxt(n) { Some(x) => { x }; None => { return n } }
+    n += 1
+  }
+  n
+}
+loc := fn() -> usize {
+  mut a : [i64; 4] = [0, 0, 0, 0]
+  mut n : usize = 0
+  while n < 100 {
+    a[n] = if n >= 4 { return n } else { 9 }
+    n += 1
+  }
+  n
+}
+ask := fn(i : usize) -> Option(u8) {
+  G[i] = nxt(i)?
+  Option(u8).Some(1)
+}
+main := fn() -> i32 {
+  if glob() != 4 or G[3] != 7 { return 1 }
+  if gfield() != 4 or H.xs[3] != 7 or H.k != 1 { return 2 }
+  if pfield(ptr(mut H)) != 4 or H.xs[3] != 8 { return 3 }
+  mut l : [u8; 4] = [0, 0, 0, 0]
+  if view(l[0..4]) != 4 or l[3] != 7 { return 4 }
+  if loc() != 4 { return 5 }
+  match ask(9) { Some(x) => { return 6 }; None => { } }
+  G[9] = stop(9)
+  7
+}
+EOF
+  ## The check of the stored element still comes, and the index of an inner place is checked before the value.
+  cat > "$d/place_check_traps.al" <<'EOF'
+mut G : [u8; 4] = [0, 0, 0, 0]
+val := fn(i : usize) -> u8 { 7 }
+main := fn() -> i32 {
+  mut i : usize = 4
+  G[i] = val(i)
+  42
+}
+EOF
+  cat > "$d/place_inner_check_first.al" <<'EOF'
+R := struct { k : i64, v : i64 }
+mut G := [R(k = 1, v = 1), R(k = 2, v = 2)]
+stop := fn(i : usize) -> i64 { exit(42)
+  7 }
+main := fn() -> i32 {
+  mut i : usize = 2
+  G[i].v = stop(i)
+  42
+}
+EOF
+  ## A value that leaves its store leaves nothing on the machine stack: 1.2 million skipped stores a form are
+  ## more than an 8 MB stack holds (139).
+  cat > "$d/place_exit_stack.al" <<'EOF'
+R := struct { k : i64, xs : [u8; 4] }
+W := struct { a : i64, b : i64 }
+mut G : [u8; 4] = [0, 0, 0, 0]
+mut H := R(k = 1, xs = [0, 0, 0, 0])
+mut A := [W(a = 1, b = 1), W(a = 1, b = 1)]
+nxt := fn(i : usize) -> Option(u8) { if i == 0 { Option(u8).Some(7) } else { Option(u8).None } }
+glob := fn() {
+  mut i : usize = 1200000
+  while i > 0 {
+    i -= 1
+    G[i % 4] = match nxt(i) { Some(x) => { x }; None => { continue } }
+  }
+}
+gfield := fn() {
+  mut i : usize = 1200000
+  while i > 0 {
+    i -= 1
+    H.xs[i % 4] = match nxt(i) { Some(x) => { x }; None => { continue } }
+  }
+}
+efield := fn() {
+  mut i : usize = 1200000
+  while i > 0 {
+    i -= 1
+    A[i % 2].b = if i != 0 { continue } else { 7 }
+  }
+}
+pfield := fn(p : ptr(mut R)) {
+  mut i : usize = 1200000
+  while i > 0 {
+    i -= 1
+    p.xs[i % 4] = if i != 0 { continue } else { 8 }
+  }
+}
+view := fn(v : Slice(u8)) {
+  mut i : usize = 1200000
+  while i > 0 {
+    i -= 1
+    v[i % 4] = match nxt(i) { Some(x) => { x + 2 }; None => { continue } }
+  }
+}
+whole := fn(p : ptr(mut i64)) {
+  mut i : usize = 1200000
+  while i > 0 {
+    i -= 1
+    deref(p) = if i != 0 { continue } else { 10 }
+  }
+}
+loc := fn() -> i64 {
+  mut a : [i64; 4] = [0, 0, 0, 0]
+  mut i : usize = 1200000
+  while i > 0 {
+    i -= 1
+    a[i % 4] = if i != 0 { continue } else { 9 }
+  }
+  a[0] + a[1]
+}
+main := fn() -> i32 {
+  mut one : i64 = 1
+  glob()
+  if G[0] != 7 or G[1] != 0 { return 1 }
+  gfield()
+  if H.xs[0] != 7 or H.xs[1] != 0 { return 2 }
+  efield()
+  if A[0].b != 7 or A[1].b != 1 { return 3 }
+  pfield(ptr(mut H))
+  if H.xs[0] != 8 or H.xs[1] != 0 or H.k != 1 { return 4 }
+  mut l : [u8; 4] = [0, 0, 0, 0]
+  view(l[0..4])
+  if l[0] != 9 or l[1] != 0 { return 7 }
+  whole(ptr(mut one))
+  if one != 10 { return 5 }
+  if loc() != 9 { return 6 }
+  42
+}
+EOF
+  ## The kept place survives a value that builds aggregates and stores of its own.
+  cat > "$d/place_nested_store.al" <<'EOF'
+W := struct { a : i64, b : i64 }
+O := struct { k : i64, w : W, z : i64 }
+mut G := [W(a = 1, b = 2), W(a = 3, b = 4)]
+mut S : [i64; 3] = [1, 2, 3]
+ix := fn() -> usize { 1 }
+mk := fn(a : i64) -> W { W(a = a, b = a + 1) }
+fld := fn(p : ptr(mut O), q : ptr(mut O)) { p.w = W(a = q.k + 76, b = 81) }
+lit := fn(p : ptr(mut O)) { deref(p).w = W(a = 50, b = 51) }
+main := fn() -> i32 {
+  mut x := O(k = 1, w = W(a = 1, b = 2), z = 3)
+  mut y := O(k = 4, w = W(a = 5, b = 6), z = 7)
+  fld(ptr(mut x), ptr(mut y))
+  if x.w.a != 80 or x.w.b != 81 or x.k != 1 or x.z != 3 { return 1 }
+  if y.w.a != 5 or y.w.b != 6 or y.k != 4 or y.z != 7 { return 2 }
+  lit(ptr(mut y))
+  if y.w.a != 50 or y.w.b != 51 or y.z != 7 { return 3 }
+  S[ix()] = if x.k == 1 { G[ix()] = W(a = 30, b = 31); G[0] = mk(9); G[0].b } else { 0 }
+  if S[1] != 10 or S[0] != 1 or S[2] != 3 { return 4 }
+  if G[0].a != 9 or G[1].a != 30 or G[1].b != 31 { return 5 }
+  S[ix() + 1] = if x.k == 1 { S[ix()] = if x.z == 3 { S[0] = 6; 5 } else { 0 }; S[0] + S[1] } else { 0 }
+  if S[0] != 6 or S[1] != 5 or S[2] != 11 { return 6 }
+  42
+}
+EOF
+  ## A view parameter written `Slice(mut T)` steps as the local array behind it (#1559 keeps one word an element).
+  cat > "$d/place_mut_view.al" <<'EOF'
+swap := fn(v : Slice(mut u32), i : usize, j : usize) { t := v[i]; v[i] = v[j]; v[j] = t }
+fill := fn(v : Slice(mut i32), x : i32) {
+  mut i : usize = 0
+  while i < v.len { v[i] = x; i += 1 }
+}
+third := fn(v : Slice(mut u16)) -> u16 { v[2] }
+last := fn(v : Slice(mut char)) -> char { v[v.len - 1] }
+main := fn() -> i32 {
+  mut a : [u32; 4] = [1, 2, 3, 4]
+  swap(a[0..4], 0, 3)
+  if a[0] != 4 or a[3] != 1 or a[1] != 2 or a[2] != 3 { return 1 }
+  mut b : [i32; 4] = [1, 2, 3, 4]
+  fill(b[1..3], 9)
+  if b[0] != 1 or b[1] != 9 or b[2] != 9 or b[3] != 4 { return 2 }
+  mut c : [u16; 4] = [1, 2, 3, 4]
+  if third(c[0..4]) != 3 { return 3 }
+  mut e : [char; 3] = ['a', 'b', 'c']
+  if last(e[0..3]) != 'c' { return 4 }
+  42
+}
+EOF
   local E2E_TEST="$d"
   run_x86 place_narrow_array_field 42
   run_x86 place_deep_payload 42
@@ -9023,6 +9238,21 @@ EOF
   build_reject_has place_whole_array_refused "a whole array field (declared on the source line above) has no store here"
   build_reject_has place_global_view_refused "this view of a module-global array (the source line above)"
   build_reject_has place_pointee_element_refused "this \`out\`/\`in out\` argument (the source line above"
+  local n want got
+  while read -r n want; do
+    run_x86 "$n" "$want"
+    "$CC" x86-legacy -o "$d/$n.leg" "$d/$n.al" >/dev/null 2>&1 || { echo "FAIL $n(x86-legacy): compile/link"; fail=1; continue; }
+    _e2e_exec "$d/$n.leg" >/dev/null 2>&1; got=$?
+    if _e2e_runtime_failure "$n(x86-legacy)" "$got"; then continue; fi
+    if [ "$got" = "$want" ]; then echo "ok   $n(x86-legacy): $got"; else echo "FAIL $n(x86-legacy): got $got want $want"; fail=1; fi
+  done <<'EOF'
+place_check_after_value 42
+place_check_traps 132
+place_inner_check_first 132
+place_exit_stack 42
+place_nested_store 42
+place_mut_view 42
+EOF
 }
 ## #1992: a narrow struct in a module global, in the forms the legacy emitter keeps or answers wrongly (it
 ## hands an `in out` parameter a copy of a global).

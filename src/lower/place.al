@@ -957,7 +957,8 @@ pub emit_index_addr := fn(base : ptr(Expr), idx : ptr(Expr), in out sb : strbuf:
         if cx.vchk {
           push_str(sb, "  cmpq $")
           push_int(sb, tbc.len)
-          push_str(sb, ", %rax\n  jb 1f\n  ud2\n1:\n")
+          push_str(sb, ", %rax\n")
+          emit_index_trap(idx, sb, cx)
         }
         push_str(sb, "  addq %rax, %rbx\n  movq %rbx, %rax\n")
         return
@@ -1022,7 +1023,8 @@ pub emit_index_addr := fn(base : ptr(Expr), idx : ptr(Expr), in out sb : strbuf:
     if cx.vchk {
       push_str(sb, "  cmpq $")
       push_int(sb, pbf.len)
-      push_str(sb, ", %rax\n  jb 1f\n  ud2\n1:\n")
+      push_str(sb, ", %rax\n")
+      emit_index_trap(idx, sb, cx)
     }
     push_str(sb, "  addq %rax, %rbx\n  movq %rbx, %rax\n")
     return
@@ -1055,7 +1057,8 @@ pub emit_index_addr := fn(base : ptr(Expr), idx : ptr(Expr), in out sb : strbuf:
     if cx.vchk {
       push_str(sb, "  cmpq $")
       push_int(sb, sbf.len)
-      push_str(sb, ", %rax\n  jb 1f\n  ud2\n1:\n")
+      push_str(sb, ", %rax\n")
+      emit_index_trap(idx, sb, cx)
     }
     push_str(sb, "  addq %rax, %rbx\n  movq %rbx, %rax\n")
     return
@@ -1081,7 +1084,8 @@ pub emit_index_addr := fn(base : ptr(Expr), idx : ptr(Expr), in out sb : strbuf:
     if cx.vchk and s3dblen > 0 {
       push_str(sb, "  cmpq $")
       push_int(sb, s3dblen)
-      push_str(sb, ", %rax\n  jb 1f\n  ud2\n1:\n")
+      push_str(sb, ", %rax\n")
+      emit_index_trap(idx, sb, cx)
     }
     push_str(sb, "  addq %rax, %rbx\n  movq %rbx, %rax\n")
     return
@@ -1119,7 +1123,8 @@ pub emit_index_addr := fn(base : ptr(Expr), idx : ptr(Expr), in out sb : strbuf:
     if cx.vchk and fib.flen > 0 {
       push_str(sb, "  cmpq $")
       push_int(sb, fib.flen)
-      push_str(sb, ", %rax\n  jb 1f\n  ud2\n1:\n")
+      push_str(sb, ", %rax\n")
+      emit_index_trap(idx, sb, cx)
     }
     ## ARRAY-FIELD element STRIDE (words): a `[T; N]` field's elements are `field_words(T)` words each —
     ## 1 for a scalar/word element (byte-identical to the old hardcoded stride 1), `struct_words(T)` for a
@@ -1206,7 +1211,7 @@ pub emit_index_addr := fn(base : ptr(Expr), idx : ptr(Expr), in out sb : strbuf:
     ## CHECKED BOUNDS (I11 / Types §5, §358) against the VIEW's runtime length, the same `jb`/`ud2`
     ## shape every other index uses: `jb` is unsigned, so a negative i64 index also traps. Dropped in
     ## an `unchecked` scope (CG-7), like the bound spelling's own check.
-    if cx.vchk { push_str(sb, "  cmpq %rdx, %rax\n  jb 1f\n  ud2\n1:\n") }
+    if cx.vchk { push_str(sb, "  cmpq %rdx, %rax\n"); emit_index_trap(idx, sb, cx) }
     push_str(sb, "  imulq $")
     push_int(sb, i64(sasl) * 8)
     push_str(sb, ", %rax\n  addq %rax, %rbx\n  movq %rbx, %rax\n")
@@ -1277,16 +1282,19 @@ pub emit_index_addr := fn(base : ptr(Expr), idx : ptr(Expr), in out sb : strbuf:
         if ent.snl == 1 {
           push_str(sb, "  cmpq -")
           push_int(sb, i64(ent.off * 8))
-          push_str(sb, "(%rbp), %rax\n  jb 1f\n  ud2\n1:\n")
+          push_str(sb, "(%rbp), %rax\n")
+          emit_index_trap(idx, sb, cx)
         } else {
           push_str(sb, "  cmpq $")
           push_int(sb, i64(ent.sns))
-          push_str(sb, ", %rax\n  jb 1f\n  ud2\n1:\n")
+          push_str(sb, ", %rax\n")
+          emit_index_trap(idx, sb, cx)
         }
       } else {
         push_str(sb, "  cmpq $")
         push_int(sb, i64(ent.snl))
-        push_str(sb, ", %rax\n  jb 1f\n  ud2\n1:\n")
+        push_str(sb, ", %rax\n")
+        emit_index_trap(idx, sb, cx)
       }
     }
     if ent.is_ref { push_str(sb, "  movq -"); push_int(sb, i64((ent.off + 1) * 8)) } else {
@@ -1342,7 +1350,8 @@ pub emit_index_addr := fn(base : ptr(Expr), idx : ptr(Expr), in out sb : strbuf:
   if cx.vchk and ent.ek == 5 and ent.is_ref == false and (ent.eek == 0 or ent.eek == 9) {
     push_str(sb, "  cmpq $")
     push_int(sb, i64(ent.snl))
-    push_str(sb, ", %rax\n  jb 1f\n  ud2\n1:\n")
+    push_str(sb, ", %rax\n")
+    emit_index_trap(idx, sb, cx)
   }
   ## CHECKED BOUNDS for a LITERAL-bound AGGREGATE-element frame array (`[P; N]`/`[E; N]`/`[str; N]`, eek
   ## 2/3/4): `ent.snl` holds the element TYPE span, not the count, so the element COUNT is recovered from
@@ -1360,7 +1369,8 @@ pub emit_index_addr := fn(base : ptr(Expr), idx : ptr(Expr), in out sb : strbuf:
     if aggn > 0 {
       push_str(sb, "  cmpq $")
       push_int(sb, i64(aggn))
-      push_str(sb, ", %rax\n  jb 1f\n  ud2\n1:\n")
+      push_str(sb, ", %rax\n")
+      emit_index_trap(idx, sb, cx)
     }
   }
   ## CHECKED BOUNDS for a typed ARRAY-SLICE local (`ek == 5`, `is_ref`, `snl == 1`): its length is the
@@ -1375,7 +1385,8 @@ pub emit_index_addr := fn(base : ptr(Expr), idx : ptr(Expr), in out sb : strbuf:
   if cx.vchk and ent.ek == 5 and ent.is_ref and ent.snl == 1 and ent.eek == 0 and ent.sns == 0 {
     push_str(sb, "  cmpq -")
     push_int(sb, i64(ent.off * 8))
-    push_str(sb, "(%rbp), %rax\n  jb 1f\n  ud2\n1:\n")
+    push_str(sb, "(%rbp), %rax\n")
+    emit_index_trap(idx, sb, cx)
   }
   ## CHECKED BOUNDS for a view LOCAL of any other element kind (#1274): a struct, enum, `str`, pointer
   ## or float element (`eek` 2/3/4/7/9), inferred `xs := t[0..2]` or annotated `xs : Slice(P) = …`.
@@ -1386,7 +1397,8 @@ pub emit_index_addr := fn(base : ptr(Expr), idx : ptr(Expr), in out sb : strbuf:
   if cx.vchk and ent.ek == 5 and ent.is_ref and ent.is_param == false and ent.eek != 0 {
     push_str(sb, "  cmpq -")
     push_int(sb, i64(ent.off * 8))
-    push_str(sb, "(%rbp), %rax\n  jb 1f\n  ud2\n1:\n")
+    push_str(sb, "(%rbp), %rax\n")
+    emit_index_trap(idx, sb, cx)
   }
   ## CHECKED BOUNDS for a SLICE PARAM (`sns == 1`): the runtime len is word 1 of the {ptr,len} block the
   ## slot points to — load the block address, compare the index (in %rax) against `8(block)`. `%rcx` is a
@@ -1394,7 +1406,8 @@ pub emit_index_addr := fn(base : ptr(Expr), idx : ptr(Expr), in out sb : strbuf:
   if cx.vchk and ent.ek == 5 and ent.is_ref and ent.snl == 1 and ent.eek == 0 and ent.sns == 1 {
     push_str(sb, "  movq -")
     push_int(sb, i64((ent.off + 1) * 8))
-    push_str(sb, "(%rbp), %rcx\n  cmpq 8(%rcx), %rax\n  jb 1f\n  ud2\n1:\n")
+    push_str(sb, "(%rbp), %rcx\n  cmpq 8(%rcx), %rax\n")
+    emit_index_trap(idx, sb, cx)
   }
   ## CHECKED BOUNDS for a STRUCT/ENUM-element SLICE PARAM. Its slot keeps the element type span for
   ## `s[i].field`, so it cannot use the scalar slice-param `sns == 1` marker; param-ness is
@@ -1403,7 +1416,8 @@ pub emit_index_addr := fn(base : ptr(Expr), idx : ptr(Expr), in out sb : strbuf:
   if cx.vchk and ent.ek == 5 and ent.is_ref and ent.is_param and (ent.eek == 2 or ent.eek == 3) and ent_slice_param_elem.n != 0 {
     push_str(sb, "  movq -")
     push_int(sb, i64((ent.off + 1) * 8))
-    push_str(sb, "(%rbp), %rcx\n  cmpq 8(%rcx), %rax\n  jb 1f\n  ud2\n1:\n")
+    push_str(sb, "(%rbp), %rcx\n  cmpq 8(%rcx), %rax\n")
+    emit_index_trap(idx, sb, cx)
   }
   ## CHECKED BOUNDS for a BY-REF SCALAR FIXED-ARRAY PARAM (`a : [T; N]`, ek 5, is_ref, scalar element
   ## eek 0, `snl == 0`): its static length N is in `sns` (bind_param) — trap an out-of-range index like a
@@ -1413,7 +1427,8 @@ pub emit_index_addr := fn(base : ptr(Expr), idx : ptr(Expr), in out sb : strbuf:
   if cx.vchk and ent.ek == 5 and ent.is_ref and ent.eek == 0 and ent.snl == 0 and ent.sns > 0 {
     push_str(sb, "  cmpq $")
     push_int(sb, i64(ent.sns))
-    push_str(sb, ", %rax\n  jb 1f\n  ud2\n1:\n")
+    push_str(sb, ", %rax\n")
+    emit_index_trap(idx, sb, cx)
   }
   ## CHECKED BOUNDS for a concrete fixed-array PARAMETER of ANY element kind (`a : [T; N]`: ek 5,
   ## is_ref, is_param — #1287's review). Its slot is the caller's element-0 pointer and it owns no
@@ -1431,7 +1446,8 @@ pub emit_index_addr := fn(base : ptr(Expr), idx : ptr(Expr), in out sb : strbuf:
     if pn > 0 {
       push_str(sb, "  cmpq $")
       push_int(sb, i64(pn))
-      push_str(sb, ", %rax\n  jb 1f\n  ud2\n1:\n")
+      push_str(sb, ", %rax\n")
+      emit_index_trap(idx, sb, cx)
     }
   }
   ## CLAYOUT S3(d) — THE element stride, in BYTES, from the one shared query. Identical to the

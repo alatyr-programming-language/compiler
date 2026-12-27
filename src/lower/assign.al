@@ -1358,9 +1358,12 @@ pub emit_st_deref_assign := fn(dptr : ptr(Expr), val : ptr(Expr), in out sb : st
   ## #1992: the type stored, for the byte count of every arm below that moves whole words.
   dsty := deref_store_type(dptr, val, cx)
   if dvps.n != 0 and is_view_type(cx.src, dvps.s, dvps.n) {
-    emit_gas(dptr, sb, cx, a, nl)
+    vsave := cx.agg_next
+    vh := emit_deref_place_keep(dptr, sb, cx, a, nl)
     emit_str_pair(val, sb, cx, a, nl)
-    push_str(sb, "  popq %rcx\n  popq %rbx\n  popq %rax\n  movq %rbx, (%rax)\n  movq %rcx, 8(%rax)\n")
+    emit_store_place_end(vh, sb)
+    cx.agg_next = vsave
+    push_str(sb, "  popq %rcx\n  popq %rbx\n  movq %rbx, (%rax)\n  movq %rcx, 8(%rax)\n")
   } else if emit_standard_scalar_deref_assign(dptr, val, sb, cx, a, nl) {
     ## The standard byte-layout pointer-target writer above owns direct scalar struct literals. It
     ## returns false for unsupported aggregate fields, preserving the established word paths below.
@@ -1414,9 +1417,9 @@ pub emit_st_deref_assign := fn(dptr : ptr(Expr), val : ptr(Expr), in out sb : st
     lnw := agg_lit_store_words(val, CSpan(s = dvps.s, n = dvps.n), cx, a)
     if lnw == 0 { panic("selfhost: storing an aggregate literal through a pointer whose pointee width does not resolve — bind the value to a typed local first") }
     lsave := cx.agg_next
-    emit_gas(dptr, sb, cx, a, nl)
+    lh := emit_deref_place_keep(dptr, sb, cx, a, nl)
     lbase := emit_agg_lit_temp(val, lnw, sb, cx, a, nl)
-    push_str(sb, "  popq %rax\n")
+    emit_store_place_end(lh, sb)
     emit_frame_block_rbx(sb, lbase)
     emit_bytes_to_place(sb, 0, whole_value_bytes(dsty.s, dsty.n, lnw, cx, a))
     cx.agg_next = lsave
@@ -1476,9 +1479,12 @@ pub emit_st_deref_assign := fn(dptr : ptr(Expr), val : ptr(Expr), in out sb : st
     ## a `ptr(mut usize)` (ek 0 → 0 words) stays on the scalar path → fixpoint-neutral.
     dw2 := ptr_var_agg_words(dptr, cx)
     srcp := deref_inner_expr(val)
-    emit_gas(dptr, sb, cx, a, nl)
+    psave := cx.agg_next
+    ph := emit_deref_place_keep(dptr, sb, cx, a, nl)
     emit_gas(srcp, sb, cx, a, nl)
-    push_str(sb, "  popq %rbx\n  popq %rax\n")
+    push_str(sb, "  popq %rbx\n")
+    emit_store_place_end(ph, sb)
+    cx.agg_next = psave
     emit_bytes_to_place(sb, 0, whole_value_bytes(dsty.s, dsty.n, dw2, cx, a))
   } else if ptr_var_agg_words(dptr, cx) > 1 and expr_is_branch(val) {
     ## `deref(p) = if/match …` into a MULTI-WORD pointee — the scalar store path below moves only
@@ -1496,8 +1502,8 @@ pub emit_st_deref_assign := fn(dptr : ptr(Expr), val : ptr(Expr), in out sb : st
     ## the ascending offsets every by-reference aggregate read uses. The same two steps the multi-word
     ## FIELD-through-a-pointer store in `emit_st_field_path_assign` uses, and the pointee dual of the
     ## `vw > 1` struct-local arm above. The pointer is evaluated first, then the call (Memory §1.6).
-    emit_gas(dptr, sb, cx, a, nl)
     dsave := cx.agg_next
+    dh := emit_deref_place_keep(dptr, sb, cx, a, nl)
     dabase := agg_alloc_words(cx, dcaws)
     if struct_ret_call(val, cx.decls, cx.src, a) {
       emit_struct_value(val, sb, cx, a, nl)
@@ -1511,7 +1517,7 @@ pub emit_st_deref_assign := fn(dptr : ptr(Expr), val : ptr(Expr), in out sb : st
       push_int(sb, (dabase - i64(k) + 1) * 8)
       push_str(sb, "(%rbp)\n")
     }
-    push_str(sb, "  popq %rax\n")
+    emit_store_place_end(dh, sb)
     emit_frame_block_rbx(sb, dabase)
     emit_bytes_to_place(sb, 0, whole_value_bytes(dsty.s, dsty.n, dcaws, cx, a))
     cx.agg_next = dsave
@@ -1519,7 +1525,8 @@ pub emit_st_deref_assign := fn(dptr : ptr(Expr), val : ptr(Expr), in out sb : st
     ## #1992: the arm above copied a struct or enum named by a place, or refused a longer value it cannot reach.
   } else {
     ## The pointer first, then the value (Memory §1.6).
-    emit_gas(dptr, sb, cx, a, nl)
+    ssave := cx.agg_next
+    sh := emit_deref_place_keep(dptr, sb, cx, a, nl)
     short := dsty.n != 0 and struct_decl_of(cx.decls, cx.src, base_type_name(cx.src, dsty.s, dsty.n).s, base_type_name(cx.src, dsty.s, dsty.n).n) >= 0 and struct_words(cx.decls, cx.src, dsty.s, dsty.n, a) <= 1
     branch := short and struct_words(cx.decls, cx.src, dsty.s, dsty.n, a) == 1 and emit_branch_struct_word(val, sb, cx, a, nl)
     if not branch { emit_gas(val, sb, cx, a, nl) }
@@ -1528,12 +1535,15 @@ pub emit_st_deref_assign := fn(dptr : ptr(Expr), val : ptr(Expr), in out sb : st
     ## are clobbered).
     ## #1992: a struct of one word or none stores its own bytes.
     if short {
-      push_str(sb, "  popq %rax\n  popq %rbx\n")
+      emit_store_place_end(sh, sb)
+      push_str(sb, "  movq %rax, %rbx\n  popq %rax\n")
       emit_word_part_store(sb, 0, whole_value_bytes(dsty.s, dsty.n, struct_words(cx.decls, cx.src, dsty.s, dsty.n, a), cx, a))
     } else {
-      push_str(sb, "  popq %rbx\n  popq %rax\n")
+      emit_store_place_end(sh, sb)
+      push_str(sb, "  popq %rbx\n")
       emit_deref_store(sb, deref_store_bytes(dptr, cx))
     }
+    cx.agg_next = ssave
   }
 }
 ## An `f32` in a byte-layout image is its own four bytes (Types §6.1), and this emitter carries every float as
@@ -1721,8 +1731,14 @@ pub emit_st_field_path_assign := fn(pl : ptr(Expr), v : ptr(Expr), in out sb : s
         mut wfw : usize = 0
         if wis_str { wfw = 2 } else if wis_enum { wfw = 1 + enum_inst_words(cx.decls, cx.src, wfty.s, wfty.n, deref(cx.mar)) } else { wfw = struct_words(cx.decls, cx.src, wfty.s, wfty.n, deref(cx.mar)) }
         mut wdel := false
-        ## The pointer waits on the stack while the value is built (Memory §1.6).
-        if wdsb.n == 0 { emit_gas(deref_inner_expr(fp.base), sb, cx, a, nl) }
+        ## The pointer waits in the frame while the value is built (Memory §1.6).
+        wsave := cx.agg_next
+        wh := emit_store_place_begin(Option(ptr(Expr)).None, sb, cx)
+        if wdsb.n == 0 {
+          emit_gas(deref_inner_expr(fp.base), sb, cx, a, nl)
+          push_str(sb, "  popq %rax\n")
+          emit_store_place_keep(wh, sb, cx)
+        }
         if struct_lit_info(v).is_s { emit_struct_assign(v, cx.agg_tmp, sb, cx, a, nl); wdel = true }
         else if enum_lit_info(v).is_e { emit_enum_assign(v, cx.agg_tmp, sb, cx, a, nl); wdel = true }
         else if str_lit_info(v).is_s { emit_str_assign(v, cx.agg_tmp, sb); wdel = true }
@@ -1787,8 +1803,10 @@ pub emit_st_field_path_assign := fn(pl : ptr(Expr), v : ptr(Expr), in out sb : s
           wpent := deref(svec_at(SlotEntry, cx.slots, entry_of(cx.slots, cx.src, wpv.s, wpv.n)))
           push_str(sb, "  movq -"); push_int(sb, i64((wpent.off + 1) * 8)); push_str(sb, "(%rbp), %r13\n")
         } else {
-          push_str(sb, "  popq %r13\n")
+          emit_store_place_end(wh, sb)
+          push_str(sb, "  movq %rax, %r13\n")
         }
+        cx.agg_next = wsave
         ## #1992: the field's own bytes, at its place in the pointee.
         if wfh.byte and struct_decl_of(cx.decls, cx.src, wfty.s, wfty.n) >= 0 { need_whole_image(wfty.s, wfty.n, cx, a) }
         emit_frame_block_rbx(sb, cx.agg_tmp)
@@ -1973,11 +1991,15 @@ pub emit_st_index_field_assign := fn(fia : ptr(Expr), fii : ptr(Expr), ifs : usi
 ## The address of the scalar element `base[idx]` into %rax and the value `v` into %rbx, the element first (Memory
 ## §1.6) whenever a program can tell.
 emit_elem_and_value := fn(base : ptr(Expr), idx : ptr(Expr), v : ptr(Expr), dt : CSpan, in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) {
-  if store_order_shows(elem_store_place(base, idx, cx), v, cx) {
+  if cx.agg_next >= 0 and store_order_shows(elem_store_place(base, idx, cx), v, cx) {
+    save := cx.agg_next
+    h := emit_store_place_begin(Option(ptr(Expr)).Some(idx), sb, cx)
     emit_index_addr(base, idx, sb, cx, a, nl)
-    push_str(sb, "  pushq %rax\n")
+    emit_store_place_keep(h, sb, cx)
     emit_store_value(v, dt, sb, cx, a, nl)
-    push_str(sb, "  popq %rbx\n  popq %rax\n")
+    emit_store_place_end(h, sb)
+    push_str(sb, "  popq %rbx\n")
+    cx.agg_next = save
     return
   }
   emit_store_value(v, dt, sb, cx, a, nl)
@@ -1987,17 +2009,19 @@ emit_elem_and_value := fn(base : ptr(Expr), idx : ptr(Expr), v : ptr(Expr), dt :
 ## The same for element `idx` of the `len` scalars of `w` bytes that start at byte `off` of the module global
 ## `[gs, gs+gn)`; `len == 0` is a length nothing states, and no check.
 emit_global_elem_and_value := fn(gs : usize, gn : usize, off : i64, len : i64, w : usize, idx : ptr(Expr), v : ptr(Expr), dt : CSpan, in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) {
-  emit_gas(idx, sb, cx, a, nl)
-  push_str(sb, "  popq %rcx\n")
+  save := cx.agg_next
+  ## The index waits in the frame, and is checked after the value.
+  h := emit_deref_place_keep(idx, sb, cx, a, nl)
+  emit_store_value(v, dt, sb, cx, a, nl)
+  emit_store_place_end(h, sb)
+  cx.agg_next = save
+  push_str(sb, "  popq %rbx\n  movq %rax, %rcx\n")
   if cx.vchk and len > 0 { push_str(sb, "  cmpq $"); push_int(sb, len); push_str(sb, ", %rcx\n  jb 1f\n  ud2\n1:\n") }
   push_str(sb, "  leaq ")
   emit_global_label(sb, cx.decls, cx.src, gs, gn)
   if off != 0 { push_str(sb, "+"); push_int(sb, off) }
   push_str(sb, "(%rip), %rax\n")
   if w == 1 { push_str(sb, "  addq %rcx, %rax\n") } else { push_str(sb, "  leaq (%rax,%rcx,8), %rax\n") }
-  push_str(sb, "  pushq %rax\n")
-  emit_store_value(v, dt, sb, cx, a, nl)
-  push_str(sb, "  popq %rbx\n  popq %rax\n")
 }
 ## The `Stmt::IndexAssign` arm of `emit_stmts`, moved out verbatim (Step 4.1). An `arr[i] = v`
 ## element store. READS the module global `cx.vchk` and writes no global. The arm's
@@ -2562,10 +2586,14 @@ pub emit_st_index_assign := fn(ib : ptr(Expr), ii : ptr(Expr), iv : ptr(Expr), i
         lower_show_src_line(cx.src, var_name_span(ib).s)
         panic("selfhost: `t[i] = <view>` into a `[str; N]` / `[Slice(u8); N]` element is supported for a str literal, a range slice or a view local; bind any other value to a local first (`v := <rhs>; t[i] = v`)")
       }
+      vwsave := cx.agg_next
+      vwh := emit_store_place_begin(Option(ptr(Expr)).Some(ii), sb, cx)
       emit_index_addr(ib, ii, sb, cx, a, nl)                          ## element word-0 address → %rax
-      push_str(sb, "  pushq %rax\n")
-      emit_str_pair(iv, sb, cx, a, nl)                                ## stack: [address, ptr, len (top)]
-      push_str(sb, "  popq %rcx\n  popq %rbx\n  popq %rax\n  movq %rbx, (%rax)\n  movq %rcx, 8(%rax)\n")
+      emit_store_place_keep(vwh, sb, cx)
+      emit_str_pair(iv, sb, cx, a, nl)                                ## stack: [ptr, len (top)]
+      emit_store_place_end(vwh, sb)
+      cx.agg_next = vwsave
+      push_str(sb, "  popq %rcx\n  popq %rbx\n  movq %rbx, (%rax)\n  movq %rcx, 8(%rax)\n")
       iga_done = true
     }
   }
