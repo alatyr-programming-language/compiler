@@ -2682,7 +2682,7 @@ pub emit_st_assign := fn(ns : usize, nl2 : usize, v : ptr(Expr), in out sb : str
   csub := cx_subst(cx)
   if not is_module_mut_global(cx.decls, cx.src, ns, nl2) {
     bt := local_type_span(cx.src, ns, nl2)
-    note_bound_call(v, bt.s, bt.n)
+    note_bound_call(v, bt.s, bt.n, ast::assign_is_reassign(cx.src, ns, nl2))
   }
   if is_module_mut_global(cx.decls, cx.src, ns, nl2) {
     ## a write to a MUTABLE module GLOBAL. A multi-word AGGREGATE global (`G = S(…)` / `E.V(…)` /
