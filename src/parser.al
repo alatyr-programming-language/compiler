@@ -2237,12 +2237,22 @@ struct_rec_of_head := fn(pc : PC, s : usize, n : usize) -> i64 {
       match t {
         lower_layout::TypeName::Decl(i) => { return struct_rec_named_at(lower_layout::decl_name_start(td, i)) }
         lower_layout::TypeName::Path(ps, pn) => { return struct_rec_by_name(pc, ps, pn) }
-        lower_layout::TypeName::Free => {}
+        lower_layout::TypeName::Free => { if head_is_fn(td, pc, s, n) { return 0 - 1 } }
       }
     }
     None => {}
   }
   struct_rec_by_name(pc, s, n)
+}
+## Whether the module being parsed, or one that encloses it, declares a function `[s, s+n)`. Then `S(b = 1, a = 2)`
+## is a call with named arguments (Functions §5.2), and a struct `S` of another module does not order them.
+head_is_fn := fn(td : ptr(rt::Vec), pc : PC, s : usize, n : usize) -> bool {
+  for i in 0..rt::vec_len(deref(td)) {
+    d := deref(lower_ctx::decl_get(td, i))
+    if d.kind == lower_layout::DECL_KIND_FN and str_eq(str_at(pc.src + d.name_start, d.name_len), str_at(pc.src + s, n))
+       and lower_layout::type_mod_rank_from(pc.src, d.mod_start, d.mod_len, pc.mod_s, pc.mod_l) >= 0 { return true }
+  }
+  false
 }
 ## The record of the struct declared at the name offset `ns`, else -1 (an enum, a value).
 struct_rec_named_at := fn(ns : usize) -> i64 {

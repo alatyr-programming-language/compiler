@@ -1035,3 +1035,35 @@ pub LCtx := struct {
   ## acquiring a normal runtime slot by accident.
   ctslots : ptr(SVec),
 }
+
+## ---- THE INSTANCE BEING LOWERED: a receiver `p : U` has the type this instance gives `U` (Comptime §3.4) ----
+## Each type parameter of the generic whose instance is being collected or emitted, with its argument here. Both
+## passes read a receiver's type through `recv_full_in`, which asks `inst_type`, so they pick one function and
+## one instance of it. Empty outside an instance.
+mut INST1_NS : usize = 0
+mut INST1_NL : usize = 0
+mut INST1_TS : usize = 0
+mut INST1_TL : usize = 0
+mut INST2_NS : usize = 0
+mut INST2_NL : usize = 0
+mut INST2_TS : usize = 0
+mut INST2_TL : usize = 0
+mut INST3_NS : usize = 0
+mut INST3_NL : usize = 0
+mut INST3_TS : usize = 0
+mut INST3_TL : usize = 0
+pub inst_enter1 := fn(ns : usize, nl : usize, ts : usize, tl : usize) { INST1_NS = ns; INST1_NL = nl; INST1_TS = ts; INST1_TL = tl }
+pub inst_enter2 := fn(ns : usize, nl : usize, ts : usize, tl : usize) { INST2_NS = ns; INST2_NL = nl; INST2_TS = ts; INST2_TL = tl }
+pub inst_enter3 := fn(ns : usize, nl : usize, ts : usize, tl : usize) { INST3_NS = ns; INST3_NL = nl; INST3_TS = ts; INST3_TL = tl }
+pub inst_leave := fn() {
+  inst_enter1(0, 0, 0, 0)
+  inst_enter2(0, 0, 0, 0)
+  inst_enter3(0, 0, 0, 0)
+}
+## The type `[s, s+n)` in this instance: the argument of the type parameter it is, else as written.
+pub inst_type := fn(src : ptr(u8), s : usize, n : usize) -> CSpan {
+  if INST1_NL != 0 and INST1_TL != 0 and streq(src, s, n, INST1_NS, INST1_NL) { return CSpan(s = INST1_TS, n = INST1_TL) }
+  if INST2_NL != 0 and INST2_TL != 0 and streq(src, s, n, INST2_NS, INST2_NL) { return CSpan(s = INST2_TS, n = INST2_TL) }
+  if INST3_NL != 0 and INST3_TL != 0 and streq(src, s, n, INST3_NS, INST3_NL) { return CSpan(s = INST3_TS, n = INST3_TL) }
+  CSpan(s = s, n = n)
+}

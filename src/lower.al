@@ -78,6 +78,8 @@ ecallee_is := ast::ecallee_is
 ## went with it; `COLLECT_BODY`/`COLLECT_MOD_*`/`EMIT_BODY`/`EMIT_PARAMS` stay HERE and are read and
 ## WRITTEN from the child through the §3 ancestor chain.
 (block_decl_type, recv_full_pre, recv_full_emit, recv_full_in, collect_insts_expr, collect_insts_stmts) := mono
+## THE RECEIVER'S FUNCTION AMONG NAMESAKES (`src/lower/recv.al`, #2379) — a CHILD module under MOD-12.
+(fill_namesake_callee) := recv
 ## The SCALAR-LEAF IR FAST PATH (`src/lower/leaf_ir.al`) — a CHILD module under MOD-12. All 63 `IR*` globals
 ## stay HERE (`emit_fn_ir` resets nine of them per function) and the child reads/writes them through the
 ## §3 ancestor chain; `emit_fn_ir` itself stays HERE too, because it calls the `collect_slots` CHILD and
@@ -864,7 +866,7 @@ mut DCV_N : usize = 0
 ## `geo::child` calling bare `helper` emitted `call aother__helper`, 22 instead of 42). Answer -1
 ## there instead of guessing; `reject_callee_ambiguous` turns it into a located diagnostic at the one
 ## emit site that mangles a call, so the ambiguity cannot fail silently either way.
-callee_decl_idx := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, ms : usize, ml : usize) -> i64 {
+pub callee_decl_idx := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, ms : usize, ml : usize) -> i64 {
   idx := callee_decl_ranked(decls, src, cs, cl, ms, ml, true, ms, ml)
   if idx >= 0 { return idx }
   ## A named alias (`f := M::g`) has no function declaration under the spelling `f`, so the
@@ -999,8 +1001,39 @@ pub callee_shadowed := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : 
   d := deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), usize(ri))))
   at := callee_bind_rank(decls, src, cs, cl, ms, ml, ri, d)
   if at >= 0 { return callee_name_shadowed(decls, src, cs, cl, ms, ml, at) }
-  recv_import_callee(decls, src, cs, cl, ms, ml) >= 0 or lower_layout::name_means_decl_in(decls, src, ms, ml, cs, cl)
-    or outer_alias_hides(decls, src, cs, cl, ms, ml)
+  if recv_import_callee(decls, src, cs, cl, ms, ml) >= 0 or lower_layout::name_means_decl_in(decls, src, ms, ml, cs, cl)
+     or outer_alias_hides(decls, src, cs, cl, ms, ml) { return true }
+  match plain_alias_hiding(decls, src, cs, cl, ms, ml, ri) { Some(_i) => { true }; None => { false } }
+}
+## The alias without a path by which a module on the chain of `[ms, ms+ml)` gives the bare name `[cs, cl)` to a
+## function other than `ri` (`(h7) := h`, then `f := h7`). The function may be gone from `decls`, as for
+## `alias_names_another`.
+pub plain_alias_hiding := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, ms : usize, ml : usize, ri : i64) -> Option(usize) {
+  cnt := rt::vec_len(deref(decls))
+  th := name_hash(src, cs, cl)
+  mut j := dni_lo(cnt, th)
+  je := dni_hi(cnt, th)
+  while j < je {
+    i := dni_at(cnt, j)
+    j += 1
+    if not dnh_skip(cnt, i, th) {
+      d := deref(lower_ctx::decl_get(decls, i))
+      if not d.is_fn and d.kind == lower_layout::DECL_KIND_VALUE and d.arity == 0 and lower_ctx::streq(src, d.name_start, d.name_len, cs, cl)
+         and mod_anc_rank_from(src, d.mod_start, d.mod_len, ms, ml) >= 0 {
+        ## the right-hand side is in the `ret` span, or in the `alias` one, as `lower_layout::type_name_in` reads it
+        mut v := CSpan(s = d.ret_ts, n = d.ret_tl)
+        if v.n == 0 {
+          at := base_type_name(src, d.alias_ts, d.alias_tl)
+          v = CSpan(s = at.s, n = at.n)
+        }
+        if v.n != 0 and lower_layout::qm_path_shaped(src, v.s, v.n) and driver::d_colon_pos(src, v.s, v.n) < 0 and not lower_ctx::streq(src, v.s, v.n, cs, cl) {
+          t := callee_decl_idx(decls, src, v.s, v.n, d.mod_start, d.mod_len)
+          return if t >= 0 and t == ri { Option(usize).None } else { Option(usize).Some(i) }
+        }
+      }
+    }
+  }
+  Option(usize).None
 }
 ## Whether the bare callee `[cs, cs+cl)` means, in the module whose text spells it, a type, a brand, a value or
 ## another function, and not the function some module declares under that name (#2382). The aarch64, riscv64
@@ -11635,6 +11668,7 @@ subst_enum_ret_span := fn(v : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a 
       mut ci := 0 - 1
       mut ci_arity := 0 - 1
       mut ci_mod := 0 - 1
+      mut ci_om := 0 - 1
       th := name_hash(src, nm.s, nm.n)
       mut jc := dni_lo(cnt, th)
       jce := dni_hi(cnt, th)
@@ -11649,10 +11683,12 @@ subst_enum_ret_span := fn(v : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a 
             ci_arity = i64(i)
             if segcmp and mod_head_matches(src, d.mod_start, d.mod_len, pms, pml) { ci_mod = i64(i) }
           }
+          if segcmp and omitted_in_head(decls, src, cs, usize(cpq), pms, pml, i, nargs, a) { ci_om = i64(i) }
         }
         }
       }
       if ci_mod >= 0 { ci = ci_mod }
+      else if ci_om >= 0 { ci = ci_om }
       else if ci_arity >= 0 { ci = ci_arity }
       ## RECEIVER-KEYED redirect — align with `ret_call_target` so an IMPLICIT-UFCS multi-type-param
       ## method (`r.map(f)`, no arity match → last-declared, often the WRONG same-name overload) resolves
@@ -15910,9 +15946,9 @@ UfcsBind := enum { Outer, Typed(usize, usize), Init(ptr(Expr)), Unread }
 UfcsTarg := enum { Read(usize, usize), OtherHead, Unread }
 
 ## #1230 — `ufcs_head_targ` with a head mismatch told apart from a missing type argument.
-ufcs_type_targ := fn(ts : usize, tn : usize, tpos : usize, hs : usize, hn : usize, src : ptr(u8)) -> UfcsTarg {
-  rbn := base_type_name(src, ts, tn)
-  if not lower_ctx::streq(src, rbn.s, rbn.n, hs, hn) { return UfcsTarg.OtherHead }
+ufcs_type_targ := fn(t : CSpan, tpos : usize, hs : usize, hn : usize, decls : ptr(rt::Vec), src : ptr(u8)) -> UfcsTarg {
+  rbn := base_type_name(src, t.s, t.n)
+  if not self_is_recv(decls, src, CSpan(s = hs, n = hn), CSpan(s = rbn.s, n = rbn.n)) { return UfcsTarg.OtherHead }
   ta := typearg_at(src, rbn.s, rbn.n, tpos)
   if ta.n == 0 { return UfcsTarg.Unread }
   UfcsTarg.Read(ta.s, ta.n)
@@ -15930,14 +15966,14 @@ ufcs_recv_targ_at := fn(e : ptr(Expr), tpos : usize, body : Option(ptr(mut Stmt)
           UfcsBind::Outer => {
             prt0 := recv_full_in(e, Option(ptr(mut Stmt)).None, params, decls, src, a)
             if prt0.n == 0 { return UfcsTarg.Unread }
-            return ufcs_type_targ(prt0.s, prt0.n, tpos, hs, hn, src)
+            return ufcs_type_targ(CSpan(s = prt0.s, n = prt0.n), tpos, hs, hn, decls, src)
           }
-          UfcsBind::Typed(ts, tn) => { return ufcs_type_targ(ts, tn, tpos, hs, hn, src) }
+          UfcsBind::Typed(ts, tn) => { return ufcs_type_targ(lower_ctx::inst_type(src, ts, tn), tpos, hs, hn, decls, src) }
           UfcsBind::Init(v) => {
             gr := generic_call_ret_targ(v, tpos, hs, hn, decls, src, a)
             if gr.n != 0 { return UfcsTarg.Read(gr.s, gr.n) }
             cr := ufcs_call_ret_type(v, decls, src, a)
-            if cr.n != 0 { return ufcs_type_targ(cr.s, cr.n, tpos, hs, hn, src) }
+            if cr.n != 0 { return ufcs_type_targ(CSpan(s = cr.s, n = cr.n), tpos, hs, hn, decls, src) }
             mr : Option(UfcsTarg) = ufcs_method_ret_targ(v, tpos, body, tail, params, hs, hn, decls, src, a, depth)
             match mr { Some(m) => { return m }; None => {} }
             return ufcs_recv_targ_at(v, tpos, body, tail, params, hs, hn, decls, src, a, depth + 1)
@@ -16007,7 +16043,7 @@ ufcs_method_ret_targ := fn(v : ptr(Expr), tpos : usize, body : Option(ptr(mut St
 ## type parameter read from the receiver `re`.
 ufcs_method_recv_targ := fn(dts : usize, dtl : usize, dph : Option(ptr(mut Param)), rq : ptr(mut Param), re : ptr(Expr), tpos : usize, body : Option(ptr(mut Stmt)), tail : Option(ptr(Expr)), params : Option(ptr(mut Param)), hs : usize, hn : usize, decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, depth : usize) -> UfcsTarg {
   rp := deref(param_p(rq))
-  rt0 := ufcs_type_targ(dts, dtl, tpos, hs, hn, src)
+  rt0 := ufcs_type_targ(CSpan(s = dts, n = dtl), tpos, hs, hn, decls, src)
   match rt0 {
     UfcsTarg::Read(ra, rn) => {
       if not ufcs_is_tparam(dph, ra, rn, src) { return rt0 }
@@ -18283,6 +18319,7 @@ ret_call_target := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usiz
   mut res_arity := 0 - 1
   mut res_ntpc := 0 - 1
   mut res_mod := 0 - 1
+  mut res_om := 0 - 1
   th := name_hash(src, nm.s, nm.n)
   mut j := dni_lo(cnt, th)
   je := dni_hi(cnt, th)
@@ -18297,12 +18334,14 @@ ret_call_target := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usiz
         if ltac != 0 and d.is_generic and tparam_count(decls, i64(i), src, a) == ltac { res_ntpc = i64(i) }
         if segcmp and mod_head_matches(src, d.mod_start, d.mod_len, pms, pml) { res_mod = i64(i) }
       }
+      if segcmp and d.is_generic and omitted_in_head(decls, src, cs, usize(cpq), pms, pml, i, nargs, a) { res_om = i64(i) }
     }
     }
     j += 1
   }
   mut fin := 0 - 1
   if res_mod >= 0 { fin = res_mod }
+  else if res_om >= 0 { fin = res_om }
   else if res_ntpc >= 0 { fin = res_ntpc }
   else if res_arity >= 0 { fin = res_arity }
   else { fin = res }
@@ -19707,6 +19746,7 @@ pub generic_decl_of := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : 
   mut res_arity := 0 - 1
   mut res_ntpc := 0 - 1
   mut res_mod := 0 - 1
+  mut res_om := 0 - 1
   mut j := dni_lo(cnt, th)
   je := dni_hi(cnt, th)
   while j < je {
@@ -19723,13 +19763,28 @@ pub generic_decl_of := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : 
         if ltac != 0 and tparam_count(decls, i64(i), src, a) == ltac { res_ntpc = i64(i) }
         if segcmp and mod_head_matches(src, d.mod_start, d.mod_len, pms, pml) { res_mod = i64(i) }
       }
+      if segcmp and omitted_in_head(decls, src, cs, usize(cpq), pms, pml, i, nargs, a) { res_om = i64(i) }
     }
     }
   }
   if res_mod >= 0 { return res_mod }
+  if res_om >= 0 { return res_om }
   if res_ntpc >= 0 { return res_ntpc }
   if res_arity >= 0 { return res_arity }
   res
+}
+
+## Whether the generic `i` is the one the path of the call `[cs, …)` names, with every type argument left out
+## (`b::id(v)`, #2379): it takes `nargs` values, and its module is the one the head `[cs, cs+hl)` names where it
+## is written, or `[pms, pms+pml)` for a path the compiler made. No other module's function of that name may
+## answer such a call (Modules §4.1).
+omitted_in_head := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, hl : usize, pms : usize, pml : usize, i : usize, nargs : usize, a : rt::Arena) -> bool {
+  d := deref(lower_ctx::decl_get(decls, i))
+  if d.arity <= nargs or d.arity != nargs + tparam_count(decls, i64(i), src, a) { return false }
+  match lower_layout::head_module_at(decls, src, cs, hl) {
+    Some(m) => { mod_seg_eq(src, d.mod_start, d.mod_len, m.s, m.l) }
+    None => { mod_head_matches(src, d.mod_start, d.mod_len, pms, pml) }
+  }
 }
 
 ## The base type name of a decl's FIRST value (non-`type`) parameter — a UFCS/method call's `self`
@@ -19903,22 +19958,65 @@ infer_map_targ3 := fn(decls : ptr(rt::Vec), src : ptr(u8), args_head : Option(pt
 recv_redirect_generic := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : i64, nargs : usize, rbs : usize, rbl : usize, a : rt::Arena) -> i64 {
   if gi < 0 { return gi }
   if rbl == 0 { return gi }
-  csb := self_param_base(decls, src, gi, a)
-  if lower_ctx::streq(src, csb.s, csb.n, rbs, rbl) { return gi }
+  mut csb := self_param_base(decls, src, gi, a)
+  rb := recv_inst_base(src, rbs, rbl)
+  if rb.s != rbs { csb = base_behind_ptrs(src, csb) }
+  if self_is_recv(decls, src, csb, rb) { return gi }
   gd := deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), usize(gi))))
   cnt := rt::vec_len(deref(decls))
   mut best := gi
   for i in 0..cnt {
     d := deref(lower_ctx::decl_get(decls, i))
     if d.kind == 1 and d.is_generic and lower_ctx::streq(src, d.name_start, d.name_len, gd.name_start, gd.name_len) {
-      sb := self_param_base(decls, src, i64(i), a)
-      if sb.n != 0 and lower_ctx::streq(src, sb.s, sb.n, rbs, rbl) {
+      mut sb := self_param_base(decls, src, i64(i), a)
+      if rb.s != rbs { sb = base_behind_ptrs(src, sb) }
+      if sb.n != 0 and self_is_recv(decls, src, sb, rb) {
         ntpc := tparam_count(decls, i64(i), src, a)
         if d.arity == nargs or (d.arity >= ntpc and d.arity - ntpc == nargs) { best = i64(i) }
       }
     }
   }
   best
+}
+
+## The name of the receiver's type `[s, s+n)`: in an instance, where it is a type parameter `U` or a pointer to
+## one, that of the type `U` is there (Comptime §3.4). Else as it came.
+recv_inst_base := fn(src : ptr(u8), s : usize, n : usize) -> CSpan {
+  at := base_behind_ptrs(src, CSpan(s = s, n = n))
+  it := lower_ctx::inst_type(src, at.s, at.n)
+  if it.s == at.s { return CSpan(s = s, n = n) }
+  ih := base_type_name(src, it.s, it.n)
+  base_behind_ptrs(src, CSpan(s = ih.s, n = ih.n))
+}
+## The type name behind the pointers a type starts with, whose name `b` is: `Box` of `ptr(mut Box(u64))`.
+base_behind_ptrs := fn(src : ptr(u8), b : CSpan) -> CSpan {
+  mut r := b
+  loop {
+    if str_at((src + r.s), r.n) != "ptr" { return r }
+    p := typearg_at(src, r.s, r.n, 0)
+    if p.n == 0 { return r }
+    t := lower_layout::type_behind_ptrs(src, p.s, p.n)
+    mut h := base_type_name(src, t.s, t.n)
+    if h.n > 4 and str_at((src + h.s), 4) == "mut " { h = base_type_name(src, t.s + 4, t.n - 4) }
+    r = CSpan(s = h.s, n = h.n)
+  }
+  r
+}
+## Is the `self` type name `x` the receiver's type name `y`: one text, and not two declarations of it (#2379)?
+## A path in either (`b::Box`) is the bare name's type only when both are known to be one declaration.
+self_is_recv := fn(decls : ptr(rt::Vec), src : ptr(u8), x : CSpan, y : CSpan) -> bool {
+  if lower_ctx::streq(src, x.s, x.n, y.s, y.n) { return not lower_layout::type_heads_differ(decls, src, x.s, x.n, y.s, y.n) }
+  xt := type_name_tail(src, x.s, x.n)
+  yt := type_name_tail(src, y.s, y.n)
+  if xt.n == x.n and yt.n == y.n { return false }
+  lower_ctx::streq(src, xt.s, xt.n, yt.s, yt.n) and lower_layout::type_heads_same(decls, src, x.s, x.n, y.s, y.n)
+}
+## The name a type path ends with: `Box` of `b::Box`.
+type_name_tail := fn(src : ptr(u8), s : usize, n : usize) -> CSpan {
+  mut k := n
+  while k > 1 and str_at((src + s + k - 1), 1) != ":" { k -= 1 }
+  if k <= 1 { return CSpan(s = s, n = n) }
+  CSpan(s = s + k, n = n - k)
 }
 
 ## #2336 — `recv_redirect_generic` for the collect pass, for a receiver whose type `recv_full_pre` cannot name
@@ -30614,6 +30712,9 @@ mut FILL_FN_BODY : Option(ptr(mut Stmt)) = Option.None
 mut FILL_FN_TAIL : Option(ptr(Expr)) = Option.None
 mut FILL_FN_PARAMS : Option(ptr(mut Param)) = Option.None
 mut FILL_TARGS_ON : bool = false
+## Set by `collect_program` alone: the walk writes out the calls whose receiver decides among namesakes
+## (`fill_namesake_callee`, #2379) and fills nothing else.
+mut FILL_NAMESAKES_ON : bool = false
 
 
 
@@ -33293,6 +33394,7 @@ pub emit_fn := fn(d : Decl, di : usize, in out sb : strbuf::StrBuf, p : ptr(PCtx
       }
     }
   }
+  lower_ctx::inst_leave()
 }
 
 ## `emit_fn`'s body. `pool_floor` is the pool words an earlier emission of this same function measured
@@ -33479,6 +33581,9 @@ emit_fn_pool := fn(d : Decl, di : usize, in out sb : strbuf::StrBuf, p : ptr(PCt
   mut its3 := 0
   mut itl3 := 0
   if p.inst { its = p.its; itl = p.itl; its2 = p.its2; itl2 = p.itl2; its3 = p.its3; itl3 = p.itl3 }
+  lower_ctx::inst_enter1(gps, gpl, its, itl)
+  lower_ctx::inst_enter2(gps2, gpl2, its2, itl2)
+  lower_ctx::inst_enter3(gps3, gpl3, its3, itl3)
   mut pp := d.params_head
   mut pidx := 0
   loop {
@@ -35447,58 +35552,282 @@ emit_syscall_fn := fn(d : Decl, src : ptr(u8), in out sb : strbuf::StrBuf) {
   push_str(sb, "  syscall\n  ret\n")
 }
 
+## What a name that a default reads means in the function being lowered: what it means in the module that
+## declares the default, something else (or nothing), or an alias this does not follow.
+DefName := enum { Same, Hidden, Other, Unread }
 ## The module of the function being lowered, and the module that declares the default written into it.
 DefaultAt := struct { ms : usize, ml : usize, ds : usize, dl : usize }
-## Is the function that a default calls as `[cs, cs+cl)` the same one from the caller's module as from the
-## default's own? A local or a module-level value of that name would be called instead (Declarations §6.1).
-default_call_same := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, at : DefaultAt) -> bool {
-  if cl == 0 or driver::d_colon_pos(src, cs, cl) >= 0 { return false }
-  if driver::d_ovl_bind_count(cs, cl, src) != 0 or walk_module_value(decls, src, CSpan(s = cs, n = cl)) { return false }
-  own := callee_decl_idx(decls, src, cs, cl, at.ds, at.dl)
-  own >= 0 and own == callee_decl_idx(decls, src, cs, cl, at.ms, at.ml)
-}
-## Does the default `e` mean the same in every module: a literal, or operators, conversions to an integer
-## type and constructors over such values? A type name is resolved where it is spelled (#1829); a value or a
-## function name is resolved in the module of the function being lowered, so a call is as good only when its
-## name is the same function there (`default_call_same`).
-default_closed := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), at : DefaultAt) -> bool {
-  match deref(e) {
-    Expr::Num | Expr::BoolLit | Expr::StrLit | Expr::FloatLit => { true }
-    Expr::Bin(op, l, r) => { default_closed(l, decls, src, at) and default_closed(r, decls, src, at) }
-    Expr::Unchecked(inner) => { default_closed(inner, decls, src, at) }
-    Expr::Bitcast(inner, ts, tl) => { default_closed(inner, decls, src, at) }
-    Expr::Call(cs, cl, na, ah) => { (lower_layout::scalar_name_is_int_conv(str_at((src + cs), cl)) or default_call_same(decls, src, cs, cl, at)) and default_args_closed(ah, decls, src, at) }
-    Expr::StructLit(cs, cl, nf, fh) => { default_args_closed(fh, decls, src, at) }
-    Expr::EnumLit(es, el, vs, vl, np, ph) => { default_args_closed(ph, decls, src, at) }
-    Expr::ArrayLit(ne, eh) => { default_args_closed(eh, decls, src, at) }
-    Expr::Var | Expr::If | Expr::Match | Expr::Field | Expr::AddrOf | Expr::Deref | Expr::Index | Expr::Try
-      | Expr::Slice | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Loop => { false }
+default_name_means := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : usize, called : bool, at : DefaultAt) -> DefName {
+  here := lower_ctx::streq(src, at.ms, at.ml, at.ds, at.dl)
+  if driver::d_colon_pos(src, ns, nl) >= 0 { return if here { DefName.Same } else { DefName.Unread } }
+  own : Option(usize) = lower_layout::name_bound_in(decls, src, at.ds, at.dl, ns, nl)
+  mut fi : i64 = -1
+  match own {
+    Some(i) => {
+      ## a type's name is resolved where it is spelled (#1829)
+      if deref(lower_ctx::decl_get(decls, i)).kind != lower_layout::DECL_KIND_VALUE { return DefName.Same }
+    }
+    None => {
+      fi = callee_decl_idx(decls, src, ns, nl, at.ds, at.dl)
+      ## a builtin, or a name the default binds itself
+      if fi < 0 { return DefName.Same }
+      if not called and not bare_callee_own(decls, src, ns, nl, at.ds, at.dl, fi) { return DefName.Same }
+    }
   }
+  if driver::d_ovl_bind_count(ns, nl, src) != 0 { return DefName.Hidden }
+  if here { return DefName.Same }
+  there : Option(usize) = lower_layout::name_bound_in(decls, src, at.ms, at.ml, ns, nl)
+  match there {
+    Some(j) => {
+      match own { Some(i) => { if i == j { return DefName.Same } }; None => {} }
+      jd := deref(lower_ctx::decl_get(decls, j))
+      if jd.kind == lower_layout::DECL_KIND_VALUE and jd.ret_tl != 0 and jd.arity == 0 { return DefName.Unread }
+      return DefName.Other
+    }
+    None => {}
+  }
+  if fi >= 0 and fi == callee_decl_idx(decls, src, ns, nl, at.ms, at.ml) { return DefName.Same }
+  DefName.Other
 }
-default_args_closed := fn(head : Option(ptr(mut Arg)), decls : ptr(rt::Vec), src : ptr(u8), at : DefaultAt) -> bool {
+## A local of the function being lowered hides the module-level name `[ns, ns+nl)`. Does the default's bare
+## read still answer the module's value? The emitters read a `mut` aggregate through a scalar parameter or a
+## match binding of its name; no other shape is known to.
+default_hidden_reads := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : usize, at : DefaultAt) -> bool {
+  own : Option(usize) = lower_layout::name_bound_in(decls, src, at.ds, at.dl, ns, nl)
+  match own {
+    Some(i) => {
+      d := deref(lower_ctx::decl_get(decls, i))
+      if d.name_start < 4 or str_at((src + d.name_start - 4), 4) != "mut " { return false }
+    }
+    None => { return false }
+  }
+  t := driver::d_ovl_name_type(ns, nl, src)
+  t.n == 0 or lower_layout::type_is_scalar_or_str(decls, src, t.s, t.n)
+}
+## Where a default reads a module's struct, enum or array by its bare name: as the default itself or a call's
+## argument, as what a branch gives, as a part of a literal, or only to look into it.
+DefaultSpot := enum { Whole, Branch, Part, Look }
+spot_is_whole := fn(p : DefaultSpot) -> bool {
+  match p { DefaultSpot::Whole => { true }; DefaultSpot::Branch | DefaultSpot::Part | DefaultSpot::Look => { false } }
+}
+spot_is_part := fn(p : DefaultSpot) -> bool {
+  match p { DefaultSpot::Part => { true }; DefaultSpot::Whole | DefaultSpot::Branch | DefaultSpot::Look => { false } }
+}
+spot_looks := fn(p : DefaultSpot) -> bool {
+  match p { DefaultSpot::Look => { true }; DefaultSpot::Whole | DefaultSpot::Branch | DefaultSpot::Part => { false } }
+}
+## Does the default `e` read a module's aggregate in a spot where no emitter copies it whole? They copy only a
+## `mut` struct or array, and only as a `Whole`; an enum without payloads is right as a part of a literal too.
+default_loses_value := fn(e : ptr(Expr), spot : DefaultSpot, decls : ptr(rt::Vec), src : ptr(u8), at : DefaultAt) -> bool {
+  ev : Expr = deref(e)
+  match ev {
+    Expr::Var(s, n) => { return default_value_lost(s, n, spot, decls, src, at) }
+    Expr::Call(cs, cl, n, ah) => { return default_args_lose(ah, DefaultSpot.Whole, decls, src, at) }
+    Expr::StructLit(ls, ln, nf, fh) => { return default_args_lose(fh, DefaultSpot.Part, decls, src, at) }
+    Expr::EnumLit(es, en, vs, vn, n, ph) => { return default_args_lose(ph, DefaultSpot.Part, decls, src, at) }
+    Expr::ArrayLit(n, eh) => { return default_args_lose(eh, DefaultSpot.Part, decls, src, at) }
+    Expr::If(c, th, el) => {
+      if default_loses_value(c, DefaultSpot.Look, decls, src, at) { return true }
+      return default_loses_value(th, DefaultSpot.Branch, decls, src, at) or default_loses_value(el, DefaultSpot.Branch, decls, src, at)
+    }
+    Expr::Match(sc, arms) => {
+      if default_loses_value(sc, DefaultSpot.Look, decls, src, at) { return true }
+      mut ah : Option(ptr(mut Arm)) = arms
+      loop {
+        match ah {
+          Some(aq) => {
+            am := deref(ast::arm_p(aq))
+            ## a name the pattern binds is not the module's
+            mut binds := false
+            match am.binds_head { Some(b) => { binds = true }; None => {} }
+            if not binds and default_loses_value(am.body, DefaultSpot.Branch, decls, src, at) { return true }
+            ah = am.next
+          }
+          None => { break }
+        }
+      }
+      return false
+    }
+    Expr::Bin(op, l, r) => {
+      return default_loses_value(l, DefaultSpot.Look, decls, src, at) or default_loses_value(r, DefaultSpot.Look, decls, src, at)
+    }
+    Expr::Index(b, i) => {
+      return default_loses_value(b, DefaultSpot.Look, decls, src, at) or default_loses_value(i, DefaultSpot.Look, decls, src, at)
+    }
+    Expr::Field(b, fs, fl) => { return default_loses_value(b, DefaultSpot.Look, decls, src, at) }
+    Expr::Unchecked(x) => { return default_loses_value(x, spot, decls, src, at) }
+    Expr::Num | Expr::BoolLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::Try | Expr::FloatLit | Expr::Slice
+      | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
+  }
+  false
+}
+## Is the default a struct or enum field of a module's value (`v : S = W.s`)? No emitter copies it out whole.
+default_part_lost := fn(e : ptr(Expr), pm : Param, decls : ptr(rt::Vec), src : ptr(u8), at : DefaultAt) -> bool {
+  mut b : ptr(Expr) = e
+  mut depth : usize = 0
+  loop {
+    bv : Expr = deref(b)
+    match bv {
+      Expr::Field(x, fs, fl) => { b = x ; depth += 1 }
+      Expr::Var(ns, nl) => {
+        own : Option(usize) = lower_layout::name_bound_in(decls, src, at.ds, at.dl, ns, nl)
+        mut is_value := false
+        match own { Some(i) => { is_value = deref(lower_ctx::decl_get(decls, i)).kind == lower_layout::DECL_KIND_VALUE }; None => {} }
+        if depth == 0 or not is_value { return false }
+        break
+      }
+      Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::EnumLit
+        | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit
+        | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { return false }
+    }
+  }
+  t := lower_layout::base_type_name(src, pm.ts, pm.tl)
+  not lower_layout::type_is_scalar_or_str(decls, src, t.s, t.n)
+    and (lower_layout::struct_decl_of(decls, src, t.s, t.n) >= 0 or lower_layout::enum_decl_of(decls, src, t.s, t.n) >= 0)
+}
+default_args_lose := fn(head : Option(ptr(mut Arg)), spot : DefaultSpot, decls : ptr(rt::Vec), src : ptr(u8), at : DefaultAt) -> bool {
   mut g : Option(ptr(mut Arg)) = head
   loop {
     match g {
       Some(gq) => {
         ga := deref(arg_p(gq))
-        if not default_closed(ga.e, decls, src, at) { return false }
+        if default_loses_value(ga.e, spot, decls, src, at) { return true }
         g = ga.next
       }
       None => { break }
     }
   }
-  true
+  false
 }
-## Refuse the call `[cs, cs+cl)` into another module, which omits the parameter `pm` whose default reads a
-## name of that module: written into the calling function the name would mean another declaration.
-reject_default_scope := fn(src : ptr(u8), cs : usize, cl : usize, pm : Param) {
+default_value_lost := fn(ns : usize, nl : usize, spot : DefaultSpot, decls : ptr(rt::Vec), src : ptr(u8), at : DefaultAt) -> bool {
+  if spot_looks(spot) { return false }
+  own : Option(usize) = lower_layout::name_bound_in(decls, src, at.ds, at.dl, ns, nl)
+  mut i : usize = 0
+  match own { Some(v) => { i = v }; None => { return false } }
+  d := deref(lower_ctx::decl_get(decls, i))
+  if d.kind != lower_layout::DECL_KIND_VALUE or d.arity != 0 { return false }
+  mut t := lower_layout::value_type_written(src, d)
+  if t.n == 0 {
+    if d.ret_tl != 0 { return false }
+    h := lower_layout::literal_head(d.value)
+    t.s = h.s
+    t.n = h.n
+  }
+  if t.n == 0 { return false }
+  is_mut := d.name_start >= 4 and str_at((src + d.name_start - 4), 4) == "mut "
+  if str_at((src + t.s), 1) == "[" { return not (is_mut and spot_is_whole(spot)) }
+  mut b := lower_layout::base_type_name(src, t.s, t.n)
+  mut branded := false
+  mut hops : usize = 0
+  while hops < 8 {
+    u := lower_layout::brand_underlying(decls, src, b.s, b.n)
+    if u.n == 0 { break }
+    b = lower_layout::base_type_name(src, u.s, u.n)
+    branded = true
+    hops += 1
+  }
+  if lower_layout::struct_decl_of(decls, src, b.s, b.n) >= 0 { return branded or not (is_mut and spot_is_whole(spot)) }
+  ei := lower_layout::enum_decl_of(decls, src, b.s, b.n)
+  if ei < 0 { return false }
+  if not spot_is_part(spot) { return true }
+  mut f := deref(lower_ctx::decl_get(decls, usize(ei))).fields_head
+  loop {
+    match f {
+      Some(fq) => {
+        fd := deref(ast::fld_p(fq))
+        if fd.arity != 0 { return true }
+        f = fd.next
+      }
+      None => { break }
+    }
+  }
+  false
+}
+## The argument that the default `e` is for the call `[cs, cs+cl)` in module `[ms, ms+ml)`: the expression
+## itself where each name in it means the same as in the module that declares it, the call of the default's own
+## function (`driver::d_lift_defaults`) where one does not, and a refusal where it has no such function.
+default_for := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, ms : usize, ml : usize) -> ptr(Expr) {
+  r0 : Option(ast::DefaultRow) = ast::default_row(e)
+  match r0 {
+    None => { return e }   ## it reads no name
+    Some(row) => {
+      pm := deref(param_p(row.pm))
+      if row.reads { reject_default_scope(src, cs, cl, pm) }
+      at := DefaultAt(ms = ms, ml = ml, ds = row.ds, dl = row.dl)
+      if default_loses_value(e, DefaultSpot.Whole, decls, src, at) or default_part_lost(e, pm, decls, src, at) { reject_default_value(src, cs, cl, pm) }
+      t := lower_layout::default_text(src, pm.ts + pm.tl)
+      te := t.s + t.n
+      mut p := t.s
+      mut same := true
+      mut reads := true
+      loop {
+        w := lower_layout::default_next_name(src, p, te)
+        if w.n == 0 { break }
+        p = w.s + w.n
+        mut q := p
+        while q < te and str_at((src + q), 1) == " " { q += 1 }
+        m := default_name_means(decls, src, w.s, w.n, q < te and str_at((src + q), 1) == "(", at)
+        match m {
+          DefName::Same => {}
+          DefName::Hidden => {
+            same = false
+            if not default_hidden_reads(decls, src, w.s, w.n, at) { reads = false }
+          }
+          DefName::Other => {
+            same = false
+            reads = false
+          }
+          DefName::Unread => {
+            same = false
+            if driver::d_colon_pos(src, cs, cl) >= 0 { reads = false }
+          }
+        }
+      }
+      if same { return e }
+      match row.call {
+        Some(ce) => { return ce }
+        None => {}
+      }
+      if not reads { reject_default_scope(src, cs, cl, pm) }
+    }
+  }
+  e
+}
+## The defaults that the driver's rewrites wrote into the call `[cs, cs+cl)`, chosen as `fill_call` chooses.
+fill_written_defaults := fn(head : Option(ptr(mut Arg)), decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, ms : usize, ml : usize, mar : ptr(mut rt::Arena)) {
+  mut g : Option(ptr(mut Arg)) = head
+  loop {
+    match g {
+      Some(gq) => {
+        ga := deref(arg_p(gq))
+        w := default_for(ga.e, decls, src, cs, cl, ms, ml)
+        if w != ga.e { set_arg(deref(mar), gq, Arg(e = w, next = ga.next)) }
+        g = ga.next
+      }
+      None => { break }
+    }
+  }
+}
+## Say on which line the call `[cs, cs+cl)` omits the parameter `pm`, before a refusal of its default.
+show_omitted_default := fn(src : ptr(u8), cs : usize, cl : usize, pm : Param) {
   lower_show_src_line(src, cs)
   lower_layout::ll_show_str("selfhost: the call `")
   lower_layout::ll_show_span(src, cs, cl)
   lower_layout::ll_show_str("` on the source line above omits the parameter `")
   lower_layout::ll_show_span(src, pm.ns, pm.nl)
   lower_layout::ll_show_str("`.\n")
-  panic("selfhost: a default that reads a name of its own module is not supported in a call through a module path yet (Functions §5.1) - write the argument at the call")
+}
+## Refuse the call: the default is, or passes on, a struct, enum or array that a module declares
+## (`default_loses_value`).
+reject_default_value := fn(src : ptr(u8), cs : usize, cl : usize, pm : Param) {
+  show_omitted_default(src, cs, cl, pm)
+  panic("selfhost: this default takes the whole value of a module-level struct, enum or array, which is not built yet (Functions §5.1) - write the argument at the call, or build the value in the default itself")
+}
+## Refuse the call `[cs, cs+cl)`, which omits the parameter `pm` whose default reads a name that would mean
+## another declaration when it is written into the calling function.
+reject_default_scope := fn(src : ptr(u8), cs : usize, cl : usize, pm : Param) {
+  show_omitted_default(src, cs, cl, pm)
+  panic("selfhost: this default reads a name that means something else here, or a parameter of its own function, and cannot be evaluated in its own module yet (Functions §5.1) - write the argument at the call")
 }
 ## The declaration whose defaults complete the call `[cs, cs+cl)` with the arguments `ah`, written in module
 ## `[ms, ms+ml)`, or -1: the one the name denotes, bare or through a module path (#2399). In an overload set
@@ -35567,11 +35896,7 @@ fill_call := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), ms : usize, 
                 ## an omitted (index >= nargs) NON-pointer value param with a stored default (`pps != 0`).
                 if k >= nargs and str_at((src + pm.ts), pm.tl) != "ptr" and pm.pps != 0 {
                   defp := unchecked bitcast(ptr(Expr), pm.pps)
-                  if driver::d_colon_pos(src, cs, cl) >= 0 {
-                    at := DefaultAt(ms = ms, ml = ml, ds = cd.mod_start, dl = cd.mod_len)
-                    if not default_closed(defp, decls, src, at) { reject_default_scope(src, cs, cl, pm) }
-                  }
-                  h := mk_arg(deref(mar), Arg(e = defp, next = Option.None))
+                  h := mk_arg(deref(mar), Arg(e = default_for(defp, decls, src, cs, cl, ms, ml), next = Option.None))
                   match tail {
                     Some(tl0) => {
                       told := deref(arg_p(tl0))
@@ -35673,6 +35998,35 @@ fill_targ_plain := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize)
   ## the one declaration is the struct or enum the resolvers name (asked only once it is unique, so
   ## their located ambiguity refusal cannot fire here)
   struct_decl_of(decls, src, s, n) == i64(hi) or enum_decl_of(decls, src, s, n) == i64(hi)
+}
+## The path that names the function `d` from anywhere, made as text (`alloc::vec::at`), as a span off `src`.
+callee_path_text := fn(src : ptr(u8), d : Decl, mar : ptr(mut rt::Arena)) -> CSpan {
+  ## the callee qualified by its declaration's module (`alloc__vec` → `alloc::vec::at`). The buffer
+  ## never grows and `rt::sb_byte` refuses a byte once `len + 8 > cap`, so it is sized from the name
+  ## it will hold: each `__` becomes `::` (same length), plus the final `::`, plus the name, plus the
+  ## 8-byte write margin — a long module path (`collections__sparse_matrix_storage`) fits.
+  dms := d.mod_start
+  dml := d.mod_len
+  mut msb := rt::strbuf(deref(mar), dml + 2 + d.name_len + 8)
+  mut j : usize = 0
+  ## #1652 — keep this loop's `if`/`else` multi-line: the one-line `{ <call>; j += 2 } else { <call>;
+  ## j += 1 }` form inside a `while` drops both increments (seed and tree), and the loop never ends.
+  while j < dml {
+    if j + 1 < dml and str_at((src + dms + j), 1) == "_" and str_at((src + dms + j + 1), 1) == "_" {
+      push_str(msb, "::")
+      j += 2
+    } else {
+      push_str(msb, str_at((src + dms + j), 1))
+      j += 1
+    }
+  }
+  if dml != 0 { push_str(msb, "::") }
+  qn := push_str(msb, str_at((src + d.name_start), d.name_len))
+  ## unchecked-ok: the synthesized name's address read as an integer to rebase it on `src`
+  qabs := unchecked bitcast(usize, rt::strbuf_base(msb))
+  ## unchecked-ok: modular pointer difference; every consumer wraps it back with `src + s`
+  qs := unchecked (qabs - bitcast(usize, src))
+  CSpan(s = qs, n = qn)
 }
 ## #987 — Types §4.5: a call through an AUTO-REF receiver omits the callee's type arguments
 ## (`v.at(i)` ≡ `at(T, ptr(v), i)`, and `v[i]`, which the driver rewrites to `at(v, i)`), and they are
@@ -35776,31 +36130,9 @@ fill_inferred_targs := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), ms
     Some(tl1) => { tq := deref(arg_p(tl1)); set_arg(deref(mar), tl1, Arg(e = tq.e, next = cp.ah)) }
     None => { return }
   }
-  ## the callee qualified by its declaration's module (`alloc__vec` → `alloc::vec::at`). The buffer
-  ## never grows and `rt::sb_byte` refuses a byte once `len + 8 > cap`, so it is sized from the name
-  ## it will hold: each `__` becomes `::` (same length), plus the final `::`, plus the name, plus the
-  ## 8-byte write margin — a long module path (`collections__sparse_matrix_storage`) fits.
-  dms := d.mod_start
-  dml := d.mod_len
-  mut msb := rt::strbuf(deref(mar), dml + 2 + d.name_len + 8)
-  mut j : usize = 0
-  ## #1652 — keep this loop's `if`/`else` multi-line: the one-line `{ <call>; j += 2 } else { <call>;
-  ## j += 1 }` form inside a `while` drops both increments (seed and tree), and the loop never ends.
-  while j < dml {
-    if j + 1 < dml and str_at((src + dms + j), 1) == "_" and str_at((src + dms + j + 1), 1) == "_" {
-      push_str(msb, "::")
-      j += 2
-    } else {
-      push_str(msb, str_at((src + dms + j), 1))
-      j += 1
-    }
-  }
-  if dml != 0 { push_str(msb, "::") }
-  qn := push_str(msb, str_at((src + d.name_start), d.name_len))
-  ## unchecked-ok: the synthesized name's address read as an integer to rebase it on `src`
-  qabs := unchecked bitcast(usize, rt::strbuf_base(msb))
-  ## unchecked-ok: modular pointer difference; every consumer wraps it back with `src + s`
-  qs := unchecked (qabs - bitcast(usize, src))
+  q0 := callee_path_text(src, d, mar)
+  qs := q0.s
+  qn := q0.n
   nn := cp.na + ntpc
   if generic_decl_of(decls, src, qs, qn, ms, ml, nn, head, a) != di { return }
   if ret_call_target(decls, src, qs, qn, nn, head, a) != di { return }
@@ -35843,8 +36175,12 @@ fill_expr := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), ms : usize, 
         }
       }
       ## the omitted type arguments first, so the defaults below are counted against a complete list
-      if FILL_TARGS_ON { fill_inferred_targs(e, decls, src, ms, ml, mar) }
-      fill_call(e, decls, src, ms, ml, mar)
+      if FILL_NAMESAKES_ON { fill_namesake_callee(e, decls, src, ms, ml, mar) }
+      else {
+        fill_written_defaults(args_head, decls, src, cs, cl, ms, ml, mar)
+        if FILL_TARGS_ON { fill_inferred_targs(e, decls, src, ms, ml, mar) }
+        fill_call(e, decls, src, ms, ml, mar)
+      }
     }
     Expr::StructLit(cs, cl, nf, fhead) => {
       mut g : Option(ptr(mut Arg)) = fhead
@@ -36363,9 +36699,10 @@ pub mono_inst_index := fn(src : ptr(u8), at : usize, ts : usize, tl : usize, ts2
 ## Mono's instance list (docs/ir-slice-1.md §8.1, prerequisite e1 of option A, §7). The x86 GENERICS
 ## pre-pass, moved here unchanged out of `emit_program` so the driver can run it once after parsing and
 ## BEFORE `sema::check_program` (sema needs the list to check each generic body per instance, step e2).
-## It only READS the AST: a seed walk over non-generic bodies, the transitive worklist that substitutes the
-## enclosing instance's arguments, then the comptime-for / variant-template field instances. The list
-## and its order are the ones `emit_program` built itself before e1, so the GAS does not move.
+## It first writes out the calls a receiver decides among namesakes (`fill_namesake_callee`, #2379); the
+## collection itself only READS the AST: a seed walk over non-generic bodies, the transitive worklist that
+## substitutes the enclosing instance's arguments, then the comptime-for / variant-template field instances.
+## The list and its order are the ones `emit_program` built itself before e1, so the GAS does not move.
 ## `emit_program` reads it through `mono_insts`; the twins keep their private lists until slice 6.
 mut MONO_INSTS : Option(ptr(mut IVec)) = Option.None
 ## The declarations mono's instance identity resolves type names against (#1808): published here, once
@@ -36398,6 +36735,10 @@ mono_targ_unalias := fn(src : ptr(u8), s : usize, n : usize) -> CSpan {
 pub collect_program := fn(decls : ptr(rt::Vec), src : ptr(u8), mar : ptr(mut rt::Arena), a : rt::Arena) {
   MONO_DECLS = Option(ptr(rt::Vec)).Some(decls)
   build_decl_name_hash(decls, src, deref(mar))
+  ## before anything reads a callee: the instances below and the emitted call must be of one function
+  FILL_NAMESAKES_ON = true
+  fill_program(decls, src, mar)
+  FILL_NAMESAKES_ON = false
   cnt := rt::vec_len(deref(decls))
   hoff := node_alloc(deref(mar), size(IVec))
   hp := node_ptr(IVec, deref(mar), hoff)
@@ -36504,9 +36845,13 @@ collect_program_into := fn(in out insts : IVec, decls : ptr(rt::Vec), src : ptr(
       COLLECT_FN_TAIL = Option(ptr(Expr)).Some(gd.value)
       COLLECT_MOD_S = gd.mod_start
       COLLECT_MOD_L = gd.mod_len
+      lower_ctx::inst_enter1(tp.ns, tp.nl, ie.ts, ie.tl)
+      lower_ctx::inst_enter2(tp2ns, tp2nl, ie.ts2, ie.tl2)
+      lower_ctx::inst_enter3(tp3ns, tp3nl, ie.ts3, ie.tl3)
       collect_insts_stmts(gd.body_stmts, tmp, decls, src, a, gd.params_head)
       if gd.ret_tl == 0 { collect_variadic_print_call(gd.value, gd.body_stmts, tmp, decls, src, a, gd.params_head) }
       collect_insts_expr(gd.value, tmp, decls, src, a, gd.params_head)
+      lower_ctx::inst_leave()
       COLLECT_BODY = Option.None
       COLLECT_FN_BODY = Option.None
       COLLECT_FN_TAIL = Option.None

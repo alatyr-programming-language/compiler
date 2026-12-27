@@ -949,6 +949,54 @@ pub param_array_by_place := fn(pm : Param) -> bool { pm.pmode == 4 }
 pub param_has_default := fn(pm : Param, src : ptr(u8)) -> bool {
   pm.pmode == 0 and pm.pps != 0 and (src + pm.ts).str_at(pm.tl) != "ptr"
 }
+## #2422 — the defaults that read a name, as `driver::d_lift_defaults` finds them: the default's node, its
+## parameter's node, the module that declares it, the call of the function made of it (0 for none), and
+## whether it reads a parameter of its own signature. Keyed by the node's address, which is the arena's.
+pub DefaultRow := struct { e : usize, pm : ptr(mut Param), ds : usize, dl : usize, call : Option(ptr(Expr)), reads : bool }
+mut DEFAULT_BASE : rt::WTab = rt::WTab(0)
+mut DEFAULT_CAP : rt::Words = rt::Words(0)
+mut DEFAULT_N : usize = 0
+
+pub default_mark := fn(r : DefaultRow) {
+  mut b := DEFAULT_BASE
+  mut c := DEFAULT_CAP
+  rt::wtab_reserve(b, c, rt::wtab_words(DEFAULT_N, 6), rt::wtab_words(DEFAULT_N + 1, 6))
+  DEFAULT_BASE = b
+  DEFAULT_CAP = c
+  ## unchecked-ok: an arena-linked node kept as its address, which `default_row` turns back
+  cw := match r.call { Some(q) => { unchecked bitcast(usize, q) }; None => { 0 } }
+  rt::wtab_set(DEFAULT_BASE, rt::wtab_at(DEFAULT_N, 6, 0), r.e)
+  ## unchecked-ok: an arena-linked node kept as its address, which `default_row` turns back
+  rt::wtab_set(DEFAULT_BASE, rt::wtab_at(DEFAULT_N, 6, 1), unchecked bitcast(usize, r.pm))
+  rt::wtab_set(DEFAULT_BASE, rt::wtab_at(DEFAULT_N, 6, 2), r.ds)
+  rt::wtab_set(DEFAULT_BASE, rt::wtab_at(DEFAULT_N, 6, 3), r.dl)
+  rt::wtab_set(DEFAULT_BASE, rt::wtab_at(DEFAULT_N, 6, 4), cw)
+  rt::wtab_set(DEFAULT_BASE, rt::wtab_at(DEFAULT_N, 6, 5), if r.reads { 1 } else { 0 })
+  DEFAULT_N = DEFAULT_N + 1
+}
+pub default_row := fn(e : ptr(Expr)) -> Option(DefaultRow) {
+  ## unchecked-ok: the node's address is the table's key
+  key := unchecked bitcast(usize, e)
+  mut i : usize = 0
+  while i < DEFAULT_N {
+    if rt::wtab_get(DEFAULT_BASE, rt::wtab_at(i, 6, 0)) == key {
+      cw := rt::wtab_get(DEFAULT_BASE, rt::wtab_at(i, 6, 4))
+      mut call : Option(ptr(Expr)) = Option(ptr(Expr)).None
+      ## unchecked-ok: the address of the arena-linked node that `default_mark` kept
+      if cw != 0 { call = Option(ptr(Expr)).Some(unchecked bitcast(ptr(Expr), cw)) }
+      ## unchecked-ok: the address of the arena-linked node that `default_mark` kept
+      pm := unchecked bitcast(ptr(mut Param), rt::wtab_get(DEFAULT_BASE, rt::wtab_at(i, 6, 1)))
+      return Option(DefaultRow).Some(DefaultRow(e = key, pm = pm, ds = rt::wtab_get(DEFAULT_BASE, rt::wtab_at(i, 6, 2)), dl = rt::wtab_get(DEFAULT_BASE, rt::wtab_at(i, 6, 3)), call = call, reads = rt::wtab_get(DEFAULT_BASE, rt::wtab_at(i, 6, 5)) != 0))
+    }
+    i = i + 1
+  }
+  Option(DefaultRow).None
+}
+## #2422 — is the declaration named at `ns` such a function? Its result is a default, which a call passes to a
+## parameter, so it is judged as an argument is and not as a written result.
+pub fn_is_lifted_default := fn(src : ptr(u8), ns : usize, nl : usize) -> bool {
+  nl > 6 and span_is_synthetic(ns) and (src + ns).str_at(6) == "__dflt"
+}
 pub param_any := fn(h : Option(ptr(mut Param))) -> bool { match h { Some(_q) => { true }; None => { false } } }
 pub param_at := fn(h : Option(ptr(mut Param)), msg : str) -> ptr(mut Param) {
   match h { Some(q) => { q }; None => { panic(msg) } }

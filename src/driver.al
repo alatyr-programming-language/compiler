@@ -174,13 +174,15 @@ d_collect_enum_table := fn(decls : rt::Vec, src : ptr(u8), in out ev : rt::Vec) 
 }
 
 ## Issues #1751, #1839 — the PASS-1 declarations a type name can mean (`parser::set_type_decls`): the handles of
-## every struct, enum and value declaration. PASS 2 refills `decls`; the records themselves stay in `tar`.
+## every struct, enum and value declaration, and of the functions, which no type name means but a literal's
+## head can (`parser::head_is_fn`, #2422). PASS 2 refills `decls`; the records themselves stay in `tar`.
 collect_type_decls := fn(decls : rt::Vec, src : ptr(u8), in out tar : rt::Arena, in out tv : rt::Vec) {
   mut di : usize = 0
   while di < rt::vec_len(decls) {
     h := rt::vec_get(decls, di)
     d := deref(decl_at(Decl, h))
-    if d.kind == lower_layout::DECL_KIND_VALUE or d.kind == lower_layout::DECL_KIND_STRUCT or d.kind == lower_layout::DECL_KIND_ENUM {
+    if d.kind == lower_layout::DECL_KIND_VALUE or d.kind == lower_layout::DECL_KIND_STRUCT
+       or d.kind == lower_layout::DECL_KIND_ENUM or d.kind == lower_layout::DECL_KIND_FN {
       rt::vec_push(tv, h)
     }
     di += 1
@@ -1935,6 +1937,27 @@ d_value_fn_idx := fn(decls : rt::Vec, cs : usize, cl : usize, na : ptr(mut rt::A
   }
   r
 }
+## The function that `S(a = 1)` written at `[cs, cl)` calls with named arguments, as an index + 1; 0 when the
+## name means a type there (Declarations §6.1), and it is a literal, whatever functions other modules declare.
+## The module that writes the call decides: its own binding of the name before any other module's function.
+d_named_callee_idx := fn(decls : rt::Vec, cs : usize, cl : usize, na : ptr(mut rt::Arena), src : ptr(u8)) -> usize {
+  r := d_value_fn_idx(decls, cs, cl, na, src)
+  if r == 0 { return 0 }
+  mut dv := decls
+  match lower_layout::spelling_module_at(src, cs) {
+    Some(m) => {
+      if lower::bare_callee_own(ptr(dv), src, cs, cl, m.s, m.l, i64(r) - 1) { return r }
+      ri := lower::resolve_callee_idx(ptr(dv), src, cs, cl, m.s, m.l)
+      if lower::bare_callee_own(ptr(dv), src, cs, cl, m.s, m.l, ri) {
+        d := deref(decl_at(Decl, rt::vec_get(decls, usize(ri))))
+        if str_at((src + d.ret_ts), d.ret_tl) != "type" { return usize(ri) + 1 }
+      }
+      if lower::callee_is_no_fn(ptr(dv), src, cs, cl) { return 0 }
+    }
+    None => {}
+  }
+  r
+}
 ## The j-th (0-based) field-name span in a `(n0 = v0, n1 = v1, …)` list beginning at/after `pos` (the
 ## source right after the callee name). {0,0} if absent. Skips balanced parens inside a value.
 d_field_name_at := fn(src : ptr(u8), pos : usize, j : usize) -> CSpan {
@@ -2133,7 +2156,7 @@ d_rewrite_fwd_expr := fn(e : ptr(Expr), decls : rt::Vec, na : ptr(mut rt::Arena)
     Expr::StructLit(ss, sl, nf, fhead) => {
       mut g : Option(ptr(mut Arg)) = fhead
       loop { match g { Some(gq) => { ga := deref(arg_p(gq)); d_rewrite_fwd_expr(ga.e, decls, na, src); g = ga.next }; None => { break } } }
-      di := d_value_fn_idx(decls, ss, sl, na, src)
+      di := d_named_callee_idx(decls, ss, sl, na, src)
       ## #1914 — a named call `d_elide_alloc_expr` did not reach has no ambient to give an omitted allocator
       if di != 0 { d_rewrite_named_call(e, ss, sl, nf, fhead, di - 1, decls, na, src, 0) }
     }
@@ -2477,7 +2500,7 @@ d_elide_alloc_expr := fn(e : ptr(Expr), amb : usize, decls : rt::Vec, na : ptr(m
     ## rewritten HERE, where the ambient is known, so an allocator it omits takes it. Its arguments are
     ## call arguments, walked like a `Call`'s; a real struct literal's fields are still not (#1846).
     Expr::StructLit(ss, sl, nf, fhead) => {
-      di := d_value_fn_idx(decls, ss, sl, na, src)
+      di := d_named_callee_idx(decls, ss, sl, na, src)
       if di != 0 {
         mut g : Option(ptr(mut Arg)) = fhead
         loop { match g { Some(gq) => { ga := deref(arg_p(gq)); d_elide_alloc_expr(ga.e, amb, decls, na, src); g = ga.next }; None => { break } } }
@@ -3314,11 +3337,238 @@ d_desugar_index_ops := fn(decls : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8
   }
 }
 
+## ---- #2422 — A DEFAULT READS THE NAMES OF THE MODULE THAT DECLARES IT (Functions §5.1) ----
+## The filler (`lower::fill_call`) and the driver's own rewrites write an omitted parameter's default into
+## the CALLING function. Where its names mean the same there, that is all there is to do. Where the caller
+## binds one of them to something else, the default has to be evaluated in its own module: `width : u64 = W`
+## also becomes `__dflt<at>() -> u64 { W }`, declared beside the signature, and such a call passes
+## `__dflt<at>()`. No program can bind that name, and the expression is still evaluated once for each call that
+## omits the argument (§8). `lower::default_for` chooses call by call; here the defaults that read a name are
+## recorded, and a function is made only of one that some call may need it for and that a function can return.
+
+## Do the words of `[s, e)` name a parameter of the list `ph`?
+d_default_text_param := fn(src : ptr(u8), s : usize, e : usize, ph : Option(ptr(mut Param))) -> bool {
+  mut p := s
+  loop {
+    w := lower_layout::default_next_name(src, p, e)
+    if w.n == 0 { break }
+    if d_params_have(ph, w.s, w.n, src) { return true }
+    p = w.s + w.n
+  }
+  false
+}
+d_params_have := fn(ph : Option(ptr(mut Param)), s : usize, n : usize, src : ptr(u8)) -> bool {
+  mut p : Option(ptr(mut Param)) = ph
+  loop {
+    match p {
+      Some(pq) => { pm := deref(param_p(pq)); if streq(src, pm.ns, pm.nl, s, n) { return true }; p = pm.next }
+      None => { break }
+    }
+  }
+  false
+}
+## One past the type arguments that follow a type head ending at `e` (`Option(u64)` from its `(`), else `e`.
+d_default_type_end := fn(src : ptr(u8), e : usize) -> usize {
+  if str_at((src + e), 1) != "(" { return e }
+  mut p := e
+  mut depth : usize = 0
+  loop {
+    c := str_at((src + p), 1)
+    if c == "(" { depth = depth + 1 }
+    if c == ")" { depth = depth - 1 }
+    p = p + 1
+    if depth == 0 { break }
+  }
+  p
+}
+## Is the module-level value `d` one whose bare name a function returns or passes on: a scalar or a `str`? A
+## function that reads another module-level aggregate by value answers wrong for most types.
+d_default_value_plain := fn(d : Decl, decls : rt::Vec, src : ptr(u8)) -> bool {
+  t := lower_layout::value_type_written(src, d)
+  if t.n != 0 { return lower_layout::type_is_scalar_or_str(ptr(decls), src, t.s, t.n) }
+  if d.ret_tl != 0 or d.arity != 0 { return false }
+  match deref(d.value) {
+    Expr::Num | Expr::BoolLit | Expr::FloatLit | Expr::StrLit | Expr::Bin => { true }
+    Expr::Call(cs, cl, n, ah) => { lower_layout::type_is_scalar_or_str(ptr(decls), src, cs, cl) }
+    Expr::Var | Expr::If | Expr::Match | Expr::StructLit | Expr::Field | Expr::EnumLit | Expr::AddrOf
+      | Expr::Deref | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::Slice | Expr::CompField
+      | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { false }
+  }
+}
+## Can the default `[ts, ts+tn)`, the expression `e` of a parameter of type `[ys, ys+yn)`, be the result of a
+## function of the module `[ms, ms+ml)`? A name it reads there must be a scalar, a field's owner, a type or a
+## function with one declaration, and an aggregate result must be built by the default itself. A function's
+## name is a result as a scalar is.
+d_default_liftable := fn(e : ptr(Expr), ts : usize, tn : usize, ys : usize, yn : usize, ms : usize, ml : usize, decls : rt::Vec, src : ptr(u8)) -> bool {
+  if not lower_layout::type_is_scalar_or_str(ptr(decls), src, ys, yn) {
+    is_fn_type := str_at((src + ys), yn) == "fn"
+    ev : Expr = deref(e)
+    mut built := false
+    match ev {
+      Expr::StructLit | Expr::EnumLit | Expr::Call => { built = true }
+      Expr::Var => { built = is_fn_type }
+      Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Field | Expr::AddrOf
+        | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice
+        | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
+    }
+    if not built { return false }
+  }
+  te := ts + tn
+  mut p := ts
+  loop {
+    w := lower_layout::default_next_name(src, p, te)
+    if w.n == 0 { break }
+    p = w.s + w.n
+    if d_colon_pos(src, w.s, w.n) < 0 {
+      b : Option(usize) = lower_layout::name_bound_in(ptr(decls), src, ms, ml, w.s, w.n)
+      match b {
+        Some(i) => {
+          vd := deref(decl_at(Decl, rt::vec_get(decls, i)))
+          owner := p + 1 < te and str_at((src + p), 1) == "." and str_at((src + p), 2) != ".."
+          if vd.kind == lower_layout::DECL_KIND_VALUE and vd.arity == 0 and not owner and not d_default_value_plain(vd, decls, src) { return false }
+        }
+        None => {
+          fi := lower::callee_decl_idx(ptr(decls), src, w.s, w.n, ms, ml)
+          if fi >= 0 and lower::overload_set_count(ptr(decls), src, w.s, w.n, ms, ml) > 1 { return false }
+        }
+      }
+    }
+  }
+  true
+}
+## Does a name in the text `[p0, e)` of a default mean a value or a function of the program in the module
+## `[ms, ms+ml)`? A type's name is resolved where it is spelled (#1829).
+d_default_names := fn(p0 : usize, e : usize, ms : usize, ml : usize, decls : rt::Vec, src : ptr(u8)) -> bool {
+  mut p := p0
+  loop {
+    w := lower_layout::default_next_name(src, p, e)
+    if w.n == 0 { break }
+    if d_colon_pos(src, w.s, w.n) >= 0 { return true }
+    b : Option(usize) = lower_layout::name_bound_in(ptr(decls), src, ms, ml, w.s, w.n)
+    match b {
+      Some(i) => { if deref(decl_at(Decl, rt::vec_get(decls, i))).kind == lower_layout::DECL_KIND_VALUE { return true } }
+      None => { if lower::callee_decl_idx(ptr(decls), src, w.s, w.n, ms, ml) >= 0 { return true } }
+    }
+    p = w.s + w.n
+  }
+  false
+}
+## May some call of `d`, whose default reads the names of `[ts, ts+tn)`, stand where one of them means
+## something else? Another module's text spells the function's name, or a function of its own module binds one
+## of the names. More than the calls that need it is no harm: `lower::default_for` decides at the call.
+d_default_needed := fn(d : Decl, ts : usize, tn : usize, decls : rt::Vec, src : ptr(u8)) -> bool {
+  mut i : usize = 0
+  while i < rt::vec_len(decls) {
+    f := deref(decl_at(Decl, rt::vec_get(decls, i)))
+    if f.is_fn and streq(src, f.mod_start, f.mod_len, d.mod_start, d.mod_len) {
+      mut p := ts
+      loop {
+        w := lower_layout::default_next_name(src, p, ts + tn)
+        if w.n == 0 { break }
+        if d_bind_count_params(f.params_head, w.s, w.n, src) != 0 or d_bind_count_stmts(f.body_stmts, w.s, w.n, src) != 0
+           or d_bind_count_expr(f.value, w.s, w.n, src) != 0 { return true }
+        p = w.s + w.n
+      }
+    }
+    i = i + 1
+  }
+  end := ast::src_extent()
+  n := d.name_len
+  mut q : usize = 0
+  while q + n <= end {
+    if str_at((src + q), n) == str_at((src + d.name_start), n) and not lower_layout::ll_ident_byte(src, q + n)
+       and (q == 0 or not lower_layout::ll_ident_byte(src, q - 1)) {
+      m : Option(lower_layout::ModSpan) = lower_layout::spelling_module_at(src, q)
+      match m {
+        Some(ms) => { if not streq(src, ms.s, ms.l, d.mod_start, d.mod_len) { return true } }
+        None => {}
+      }
+    }
+    q = q + 1
+  }
+  false
+}
+## Record the defaults of `d` that read a name, and make a function of each one that needs it.
+d_lift_defaults_of := fn(d : Decl, in out decls : rt::Vec, na : ptr(mut rt::Arena), tar : ptr(mut rt::Arena), src : ptr(u8)) {
+  mut p : Option(ptr(mut Param)) = d.params_head
+  loop {
+    match p {
+      Some(pq) => {
+        pm := deref(param_p(pq))
+        if ast::param_has_default(pm, src) {
+          ## unchecked-ok: the parser keeps a default's arena-linked `Expr` in `pps` (`lower::fill_call` reads it the same way)
+          e : ptr(Expr) = unchecked bitcast(ptr(Expr), pm.pps)
+          ## a named call in the default (`x : u64 = S(b = 2, a = 4)`) is put in parameter order here: no body holds it
+          d_elide_alloc_expr(e, 0, decls, na, src)
+          t := lower_layout::default_text(src, pm.ts + pm.tl)
+          known : Option(ast::DefaultRow) = ast::default_row(e)
+          mut seen := false
+          match known { Some(row) => { seen = true }; None => {} }
+          reads := not seen and t.n != 0 and d_default_text_param(src, t.s, t.s + t.n, d.params_head)
+          if not seen and t.n != 0 and (reads or d_default_names(t.s, t.s + t.n, d.mod_start, d.mod_len, decls, src)) {
+            ty := lower_layout::type_path_whole(src, pm.ts, pm.tl)
+            mut call : Option(ptr(Expr)) = Option(ptr(Expr)).None
+            if not reads and not d_default_text_param(src, pm.ts, d_default_type_end(src, pm.ts + pm.tl), d.params_head)
+               and d_default_liftable(e, t.s, t.n, ty.s, ty.n, d.mod_start, d.mod_len, decls, src)
+               and d_default_needed(d, t.s, t.n, decls, src) {
+              mut nl : usize = 0
+              ## unchecked-ok: the source base as an integer; a synthesized name is an offset from it (`d_iterfor_name`)
+              ns := d_default_fn_name(na, unchecked bitcast(usize, src), pm.ns, lower_attrs::decl_is_pub(src, d.name_start), ptr(nl))
+              ast::synth_origin_mark(ns, pm.ns)
+              ev : Expr = deref(e)
+              value := parser::newnode(na, ev)
+              fd := Decl(name_start = ns, name_len = nl, value = value, is_fn = true, kind = 1, arity = 0, is_generic = false, params_head = Option.None, body_stmts = Option.None, fields_head = Option.None, ret_ts = ty.s, ret_tl = ty.n, mod_start = d.mod_start, mod_len = d.mod_len, when_cond = d.when_cond, alias_ts = 0, alias_tl = 0)
+              h := rt::bump(deref(tar), size(Decl))
+              ## unchecked-ok: a fresh record of `size(Decl)` bytes, as `d_lift_expr` makes one
+              deref(unchecked bitcast(ptr(mut Decl), h)) = fd
+              np := rt::vec_push(decls, h)
+              ce := Expr.Call(ns, nl, 0, Option.None)
+              cq := parser::newnode(na, ce)
+              call = Option(ptr(Expr)).Some(cq)
+            }
+            ## unchecked-ok: the node's address is the table's key
+            ast::default_mark(ast::DefaultRow(e = unchecked bitcast(usize, e), pm = pq, ds = d.mod_start, dl = d.mod_len, call = call, reads = reads))
+          }
+        }
+        p = pm.next
+      }
+      None => { break }
+    }
+  }
+}
+## The name `__dflt<at>` in the arena, `src`-relative as `parser::synth_hof_name` gives one. The text around
+## it reads as a declaration (`pub __dflt7 := fn`), because attribute readers look before and after a name;
+## the function is as visible as the one whose default it is.
+d_default_fn_name := fn(a : ptr(mut rt::Arena), src_int : usize, at : usize, is_pub : bool, lenout : ptr(mut usize)) -> usize {
+  mut sb := rt::strbuf(deref(a), 64)
+  pre := if is_pub { "\npub " } else { "\n    " }
+  rt::push_str(sb, pre)
+  rt::push_str(sb, "__dflt")
+  total := rt::push_int(sb, i64(at))
+  rt::push_str(sb, " := fn ")
+  ## unchecked-ok: a synthesized name is addressed relative to the source base (`d_iterfor_name`)
+  base_abs := unchecked bitcast(usize, rt::strbuf_base(sb))
+  deref(lenout) = total - pre.len
+  ## unchecked-ok: modular difference; every reader wraps it back with `src + s`
+  unchecked ((base_abs + pre.len) - src_int)
+}
+d_lift_defaults := fn(in out decls : rt::Vec, na : ptr(mut rt::Arena), tar : ptr(mut rt::Arena), src : ptr(u8)) {
+  n := rt::vec_len(decls)
+  mut i : usize = 0
+  while i < n {
+    d := deref(decl_at(Decl, rt::vec_get(decls, i)))
+    if d.is_fn { d_lift_defaults_of(d, decls, na, tar, src) }
+    i = i + 1
+  }
+}
+
 ## Entry point: scan every fn decl (incl. synthetic ones appended during the walk — the loop re-reads
 ## the count) for lambdas. Require-typed aliases are not functions, but their inline predicate is an
 ## Expr::Lambda stored in `Decl.value`, so lift that value too. Reads decls the WORKING driver way
 ## (`decl_at` bitcast over `vec_get`).
 d_lift_lambdas := fn(in out decls : rt::Vec, na : ptr(mut rt::Arena), tar : ptr(mut rt::Arena), src : ptr(u8)) {
+  ## #2422 — first, so that every later rewrite writes the lifted call
+  d_lift_defaults(decls, na, tar, src)
   mut i : usize = 0
   while i < rt::vec_len(decls) {
     d := deref(decl_at(Decl, rt::vec_get(decls, i)))
@@ -6677,6 +6927,14 @@ d_ovl_local_type := fn(head : Option(ptr(mut Stmt)), vs : usize, vl : usize, na 
 d_ovl_arg_type := fn(e : ptr(Expr), na : ptr(mut rt::Arena), src : ptr(u8)) -> CSpan {
   vs := d_var_span(e)
   if vs.n == 0 { return CSpan(s = 0, n = 0) }
+  d_ovl_bound_type(vs, na, src)
+}
+## The type that the function being walked writes for its parameter or local `[ns, ns+nl)`, or 0/0.
+pub d_ovl_name_type := fn(ns : usize, nl : usize, src : ptr(u8)) -> CSpan {
+  ## unchecked-ok: the arena `d_ovl_enter` published, as its other readers take it
+  d_ovl_bound_type(CSpan(s = ns, n = nl), unchecked bitcast(ptr(mut rt::Arena), D_QUAL_NA), src)
+}
+d_ovl_bound_type := fn(vs : CSpan, na : ptr(mut rt::Arena), src : ptr(u8)) -> CSpan {
   mut r := CSpan(s = 0, n = 0)
   mut p := D_QUAL_PH
   loop {
@@ -7204,6 +7462,7 @@ d_mark_callee := fn(cs : usize, cl : usize, ms : usize, ml : usize, decls : rt::
     if rt::rec_get(kb, ai - 1) == 0 { rt::rec_set(kb, ai - 1, 1) ; D_KEEP_CHANGED = 1 }
   }
   if ai == 0 and lower_layout::intrinsic_spelling(src, cs, cl) { d_mark_intrinsic_alias(cs, cl, decls, src) }
+  if ai == 0 { d_mark_plain_alias(cs, cl, ms, ml, decls, src) }
   cnt := rt::vec_len(decls)
   mut i : usize = 0
   while i < cnt {
@@ -7222,6 +7481,21 @@ d_mark_callee := fn(cs : usize, cl : usize, ms : usize, ml : usize, decls : rt::
       }
     }
     i += 1
+  }
+}
+
+## #2382: an enclosing module's alias of a projected name (`(h7) := h`, then `f := h7`) hides a function `f` of an
+## unrelated module. With the alias pruned the emitters took that function, a wrong value; with it kept they trap.
+d_mark_plain_alias := fn(cs : usize, cl : usize, ms : usize, ml : usize, decls : rt::Vec, src : ptr(u8)) {
+  ## unchecked-ok: `D_KEEP` holds the reachability block's arena address (see its declaration).
+  kb := unchecked bitcast(ptr(mut u8), D_KEEP)
+  mut dv := decls
+  ri := lower::callee_decl_idx(ptr(dv), src, cs, cl, ms, ml)
+  if ri < 0 or lower::bare_callee_own(ptr(dv), src, cs, cl, ms, ml, ri) { return }
+  al : Option(usize) = lower::plain_alias_hiding(ptr(dv), src, cs, cl, ms, ml, ri)
+  match al {
+    Some(i) => { if rt::rec_get(kb, i) == 0 { rt::rec_set(kb, i, 1) ; D_KEEP_CHANGED = 1 } }
+    None => {}
   }
 }
 
@@ -7258,7 +7532,7 @@ d_qual_expr := fn(e : ptr(Expr), ms : usize, ml : usize, decls : rt::Vec, na : p
     Expr::Field(b, ffs, ffl) => { d_qual_expr(b, ms, ml, decls, na, src) }
     Expr::Index(b, ix) => { d_qual_expr(b, ms, ml, decls, na, src); d_qual_expr(ix, ms, ml, decls, na, src) }
     Expr::If(c, th, el) => { d_qual_expr(c, ms, ml, decls, na, src); d_qual_expr(th, ms, ml, decls, na, src); d_qual_expr(el, ms, ml, decls, na, src) }
-    Expr::Var(vs, vl) => { d_qual_var(e, vs, vl, decls, src) }
+    Expr::Var(vs, vl) => { d_mark_own_value(vs, vl, ms, ml, decls, src); d_qual_var(e, vs, vl, decls, src) }
     Expr::Call(cs, cl, nargs, ah) => {
       mut g : Option(ptr(mut Arg)) = ah
       loop {
@@ -7287,9 +7561,60 @@ d_qual_expr := fn(e : ptr(Expr), ms : usize, ml : usize, decls : rt::Vec, na : p
         }
       }
     }
-    Expr::Num | Expr::BoolLit | Expr::Match | Expr::StructLit | Expr::EnumLit
-      | Expr::StrLit | Expr::ArrayLit | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Lambda
-      | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
+    Expr::StructLit(ss, sl, nf, fh) => { d_qual_args(fh, ms, ml, decls, na, src) }
+    Expr::EnumLit(es, el, evs, evl, np, ph) => { d_qual_args(ph, ms, ml, decls, na, src) }
+    Expr::ArrayLit(nel, eh) => { d_qual_args(eh, ms, ml, decls, na, src) }
+    Expr::Bitcast(inner, ts, tl) => { if not d_in_entry(ms, ml, src) { d_qual_expr(inner, ms, ml, decls, na, src) } }
+    Expr::Slice(b, lo, hi) => {
+      if not d_in_entry(ms, ml, src) {
+        d_qual_expr(b, ms, ml, decls, na, src)
+        ## null-ok: an absent `For` bound is a null Expr link (ast.al)
+        if unchecked bitcast(usize, lo) != 0 { d_qual_expr(lo, ms, ml, decls, na, src) }
+        ## null-ok: an iterable `For` has no upper bound and carries a null Expr link (ast.al)
+        if unchecked bitcast(usize, hi) != 0 { d_qual_expr(hi, ms, ml, decls, na, src) }
+      }
+    }
+    Expr::Match(sc, ah) => {
+      if not d_in_entry(ms, ml, src) {
+        d_qual_expr(sc, ms, ml, decls, na, src)
+        d_qual_arms(ah, ms, ml, decls, na, src)
+      }
+    }
+    Expr::Num | Expr::BoolLit | Expr::StrLit | Expr::FloatLit | Expr::CompField | Expr::Lambda
+      | Expr::FnRef | Expr::Loop => {}
+  }
+}
+## #2422. The parts of a literal and the arms of a `match` were not walked, so a value or a function only
+## they name was pruned. A function of another module reads them here: with the name pruned, the entry
+## module's own declaration of that name answered. The entry module's functions are left as they were.
+d_in_entry := fn(ms : usize, ml : usize, src : ptr(u8)) -> bool { d_mod_seg_eq(src, ms, ml, D_EMS, D_EML) }
+d_qual_args := fn(head : Option(ptr(mut Arg)), ms : usize, ml : usize, decls : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8)) {
+  if d_in_entry(ms, ml, src) { return }
+  mut g : Option(ptr(mut Arg)) = head
+  loop {
+    match g {
+      Some(gq) => {
+        ga := deref(arg_p(gq))
+        d_qual_expr(ga.e, ms, ml, decls, na, src)
+        g = ga.next
+      }
+      None => { break }
+    }
+  }
+}
+d_qual_arms := fn(head : Option(ptr(mut Arm)), ms : usize, ml : usize, decls : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8)) {
+  mut arm : Option(ptr(mut Arm)) = head
+  loop {
+    match arm {
+      Some(armq) => {
+        am := deref(arm_p(armq))
+        d_qual_stmts(am.body_stmts, ms, ml, decls, na, src)
+        ## null-ok: an arm with a statement body carries a null value expression (ast.al), as in `d_lift_arms`
+        if unchecked bitcast(usize, am.body) != 0 { d_qual_expr(am.body, ms, ml, decls, na, src) }
+        arm = am.next
+      }
+      None => { break }
+    }
   }
 }
 ## IR slice 2a (`docs/ir-slice-2.md`). A BARE call to a bodyless `@abi(syscall)` declaration of the
@@ -7378,21 +7703,46 @@ d_value_name_count := fn(vs : usize, vl : usize, decls : rt::Vec, src : ptr(u8))
 d_qual_var := fn(e : ptr(Expr), vs : usize, vl : usize, decls : rt::Vec, src : ptr(u8)) {
   di := d_find_value_decl(vs, vl, decls, src)
   if di == 0 { return }
-  ## The twins read a module value by its BARE name, so this is sound only when no other module value
-  ## carries that name: otherwise the bare read could bind the wrong one (measured:
-  ## `test/package/module_global_shadow`'s `G + geo::G` answered 2 where 42 is due). Such a path keeps
-  ## today's located trap.
-  if d_value_name_count(vs, vl, decls, src) != 1 { return }
   if D_KEEP != 0 {
     ## unchecked-ok: `D_KEEP` holds the reachability block's arena address (see its declaration).
     kb := unchecked bitcast(ptr(mut u8), D_KEEP)
     if rt::rec_get(kb, di - 1) == 0 { rt::rec_set(kb, di - 1, 1) ; D_KEEP_CHANGED = 1 }
   }
+  ## The twins read a module value by its BARE name, so this is sound only when no other module value
+  ## carries that name: otherwise the bare read could bind the wrong one (measured:
+  ## `test/package/module_global_shadow`'s `G + geo::G` answered 2 where 42 is due). Such a path is not
+  ## rewritten; its value is kept all the same, so that a namesake a bare read keeps (`d_mark_own_value`)
+  ## is a clash and traps.
+  if d_value_name_count(vs, vl, decls, src) != 1 { return }
   if D_QUAL_RW != 0 {
     td := deref(decl_at(Decl, rt::vec_get(decls, di - 1)))
     nv := Expr.Var(td.name_start, td.name_len)
     ## unchecked-ok: the walker rewrites the node in place, as `d_qual_expr`'s call arm does (#760's typed handle is pending).
     deref(unchecked bitcast(ptr(mut Expr), e)) = nv
+  }
+}
+## #2422. A bare name read or written in module `[ms, ms+ml)` keeps the module value it is bound to there:
+## the module's own (`W := 40`), or the one a listed projection or an enclosing module gives it. That value
+## was pruned, and the read then bound the entry module's own `W` (a wrong value) or nothing. Two kept
+## values of one name are a label collision, which `d_kept_name_clash` answers. A name the function itself
+## binds is left as it was.
+d_mark_own_value := fn(vs : usize, vl : usize, ms : usize, ml : usize, decls : rt::Vec, src : ptr(u8)) {
+  if D_KEEP == 0 or vl == 0 or D_QUAL_NA == 0 { return }
+  if d_in_entry(ms, ml, src) or d_qual_head_before(src, vs).n != 0 { return }
+  mut dv := decls
+  b : Option(usize) = lower_layout::name_bound_in(ptr(dv), src, ms, ml, vs, vl)
+  match b {
+    Some(i) => {
+      ## unchecked-ok: `D_KEEP` holds the reachability block's arena address (see its declaration).
+      kb := unchecked bitcast(ptr(mut u8), D_KEEP)
+      d := deref(decl_at(Decl, rt::vec_get(decls, i)))
+      if d.is_fn == false and d.kind == lower_layout::DECL_KIND_VALUE and rt::rec_get(kb, i) == 0 {
+        ## unchecked-ok: `D_QUAL_NA` holds the node arena's address (`d_qual_sweep` sets it).
+        na := unchecked bitcast(ptr(mut rt::Arena), D_QUAL_NA)
+        if not sema::sema_lambda_binds_name(D_QUAL_PH, D_QUAL_BODY, src, vs, vl, na) { rt::rec_set(kb, i, 1) ; D_KEEP_CHANGED = 1 }
+      }
+    }
+    None => {}
   }
 }
 d_qual_stmts := fn(head : Option(ptr(mut Stmt)), ms : usize, ml : usize, decls : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8)) {
@@ -7402,7 +7752,7 @@ d_qual_stmts := fn(head : Option(ptr(mut Stmt)), ms : usize, ml : usize, decls :
       Some(stq) => {
         x := deref(stmt_p(Stmt, stq))
         match x {
-          Stmt::Assign(ns, nl, v, nx) => { d_qual_expr(v, ms, ml, decls, na, src) }
+          Stmt::Assign(ns, nl, v, nx) => { d_mark_own_value(ns, nl, ms, ml, decls, src); d_qual_expr(v, ms, ml, decls, na, src) }
           Stmt::Return(rv, nx) => { if unchecked bitcast(usize, rv) != 0 { d_qual_expr(rv, ms, ml, decls, na, src) } }
           Stmt::ExprStmt(e, nx) => { d_qual_expr(e, ms, ml, decls, na, src) }
           Stmt::If(c, th, el, nx) => { d_qual_expr(c, ms, ml, decls, na, src); d_qual_stmts(th, ms, ml, decls, na, src); d_qual_stmts(el, ms, ml, decls, na, src) }
@@ -7413,10 +7763,10 @@ d_qual_stmts := fn(head : Option(ptr(mut Stmt)), ms : usize, ml : usize, decls :
           Stmt::AllocWith(ae, b, nx) => { d_qual_stmts(b, ms, ml, decls, na, src) }
           Stmt::DerefAssign(p, v, nx) => { d_qual_expr(p, ms, ml, decls, na, src); d_qual_expr(v, ms, ml, decls, na, src) }
           Stmt::IndexAssign(b, ix, v, nx) => { d_qual_expr(b, ms, ml, decls, na, src); d_qual_expr(ix, ms, ml, decls, na, src); d_qual_expr(v, ms, ml, decls, na, src) }
-          Stmt::FieldAssign(bns, bnl, ffs, ffl, fv, nx) => { d_qual_expr(fv, ms, ml, decls, na, src) }
+          Stmt::FieldAssign(bns, bnl, ffs, ffl, fv, nx) => { d_mark_own_value(bns, bnl, ms, ml, decls, src); d_qual_expr(fv, ms, ml, decls, na, src) }
           Stmt::FieldPathAssign(pl, fpv, nx) => { d_qual_expr(fpv, ms, ml, decls, na, src) }
           Stmt::IndexFieldAssign(b, ix, ffs, ffl, v, nx) => { d_qual_expr(v, ms, ml, decls, na, src) }
-          Stmt::Match(sc, ah, nx) => { d_qual_expr(sc, ms, ml, decls, na, src) }
+          Stmt::Match(sc, ah, nx) => { d_qual_expr(sc, ms, ml, decls, na, src); if not d_in_entry(ms, ml, src) { d_qual_arms(ah, ms, ml, decls, na, src) } }
           Stmt::Break | Stmt::Continue | Stmt::CompIf | Stmt::CompFor | Stmt::CompMatch
             | Stmt::CompForRange => {}
         }
@@ -7449,6 +7799,13 @@ d_qual_sweep := fn(decls : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8), keep
         D_QUAL_PH = Option.None
         D_QUAL_BODY = Option.None
         D_GENERIC_WALK = prev_generic_walk
+      }
+      ## A kept value of another module keeps the values its own initializer names.
+      ## null-ok: a value declared without an initializer carries a null value expression (ast.al)
+      if d.is_fn == false and d.kind == lower_layout::DECL_KIND_VALUE and unchecked bitcast(usize, d.value) != 0 and not d_in_entry(d.mod_start, d.mod_len, src) {
+        ## unchecked-ok: `D_QUAL_NA` holds the node arena's address as a word (see its declaration)
+        D_QUAL_NA = unchecked bitcast(usize, na)
+        d_qual_expr(d.value, d.mod_start, d.mod_len, decls, na, src)
       }
     }
     i += 1
@@ -7942,6 +8299,8 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
   ## used to leave every later declaration without records — measured on `src/`, a refusal at `cli`'s
   ## `app.version` (the manifest's module, absent from a raw list) cost every later module its records.
   ## The emitting backends keep the early return, so what they select from the IR does not move.
+  ## #2422 — a default's own function takes its records with the rest
+  d_lift_defaults(decls, ptr(na), ptr(tar), srcb)
   wa0 := sema::set_walk_all(backend == 3)
   checked := d_checked_decls(decls, na)
   sema::set_checked_decls(ptr(checked))
