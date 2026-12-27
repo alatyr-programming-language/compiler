@@ -4954,12 +4954,36 @@ callee_is_generic := fn(decls : ptr(rt::Vec), upto : usize, src : ptr(u8), s : u
   res
 }
 
+## Is parameter `pidx` of the fn `d` a comptime type parameter?
+sema_fn_param_is_type := fn(d : Decl, src : ptr(u8), pidx : usize) -> bool {
+  mut pp := d.params_head
+  mut k : usize = 0
+  loop {
+    match pp {
+      Some(ppq) => {
+        pm := deref(param_p(ppq))
+        if k == pidx { return str_at((src + pm.ts), pm.tl) == "type" }
+        k += 1
+        pp = pm.next
+      }
+      None => { break }
+    }
+  }
+  false
+}
 ## Is the `pidx`-th parameter of the generic fn named [s, s+n) a COMPTIME TYPE parameter (`T : type`)?
 ## The matching call argument is then a type NAME, not a value, so the checker must SKIP it. Type
 ## params are NOT always leading (`gf(in out s : P, T : type, k)` puts `T` at index 1), so the skip
 ## is POSITIONAL, not a leading-count — arg `i` is skipped iff param `i` has type text `type`.
+## A call that names exactly one fn is answered by that fn, as in `callee_is_generic` (#2562): the position
+## of `T` in `vec::free(u64, v)` was read from the allocator's `free(self, T, …)`, so `v` went unchecked.
 callee_param_is_type := fn(decls : ptr(rt::Vec), upto : usize, src : ptr(u8), s : usize, n : usize, pidx : usize, a : ptr(mut rt::Arena)) -> bool {
   mut r := false
+  one : Option(usize) = sema_call_fn_decl(decls, src, s, n)
+  match one {
+    Some(di) => { return sema_fn_param_is_type(deref(decl_get(decls, di)), src, pidx) }
+    None => {}
+  }
   cnt := rt::vec_len(deref(decls))
   th := sema_tail_hash(src, s, n)
   mut jc := sni_lo(cnt, th)
@@ -4971,19 +4995,7 @@ callee_param_is_type := fn(decls : ptr(rt::Vec), upto : usize, src : ptr(u8), s 
     if SDNH == 0 or i >= SDNH_N or rt::rec_get(unchecked bitcast(ptr(mut u8), SDNH), i) == th {
       d := deref(decl_get(decls, i))
       if d.kind == 1 and d.is_generic and name_matches(src, d.name_start, d.name_len, s, n) {
-        mut pp := d.params_head
-        mut k : usize = 0
-        loop {
-          match pp {
-            Some(ppq) => {
-              pm := deref(param_p(ppq))
-              if k == pidx and str_at((src + pm.ts), pm.tl) == "type" { r = true }
-              k += 1
-              pp = pm.next
-            }
-            None => { break }
-          }
-        }
+        if sema_fn_param_is_type(d, src, pidx) { r = true }
       }
     }
   }
@@ -4995,29 +5007,36 @@ callee_param_is_type := fn(decls : ptr(rt::Vec), upto : usize, src : ptr(u8), s 
 ## UFCS desugar `r.expect(m)` → `expect(r, m)` writes them)? Then no written argument sits at a
 ## `type` position, though `callee_param_is_type` counts from the first parameter.
 callee_type_args_implicit := fn(decls : ptr(rt::Vec), upto : usize, src : ptr(u8), s : usize, n : usize, nargs : usize) -> bool {
+  one : Option(usize) = sema_call_fn_decl(decls, src, s, n)
+  match one {
+    Some(di) => { return sema_fn_type_args_implicit(deref(decl_get(decls, di)), src, nargs) }
+    None => {}
+  }
   mut r := false
   cnt := rt::vec_len(deref(decls))
   mut i : usize = 0
   while i < cnt {
     d := deref(decl_get(decls, i))
-    if d.is_fn and d.is_generic and name_matches(src, d.name_start, d.name_len, s, n) {
-      mut ntype : usize = 0
-      mut pp := d.params_head
-      loop {
-        match pp {
-          Some(ppq) => {
-            pm := deref(param_p(ppq))
-            if str_at((src + pm.ts), pm.tl) == "type" { ntype += 1 }
-            pp = pm.next
-          }
-          None => { break }
-        }
-      }
-      if ntype != 0 and nargs + ntype == d.arity { r = true }
-    }
+    if d.is_fn and d.is_generic and name_matches(src, d.name_start, d.name_len, s, n) and sema_fn_type_args_implicit(d, src, nargs) { r = true }
     i += 1
   }
   r
+}
+## Does a call of the fn `d` with `nargs` written arguments leave all of its type parameters out?
+sema_fn_type_args_implicit := fn(d : Decl, src : ptr(u8), nargs : usize) -> bool {
+  mut ntype : usize = 0
+  mut pp := d.params_head
+  loop {
+    match pp {
+      Some(ppq) => {
+        pm := deref(param_p(ppq))
+        if str_at((src + pm.ts), pm.tl) == "type" { ntype += 1 }
+        pp = pm.next
+      }
+      None => { break }
+    }
+  }
+  ntype != 0 and nargs + ntype == d.arity
 }
 
 ## Find the struct/enum `Decl` whose name is [s, s+n) among the first `upto` bindings; returns
@@ -17870,6 +17889,7 @@ expr_num_lit_start := fn(e : ptr(Expr)) -> usize {
 ## the use-after-`forget` linearity check (spec §10): the discharge consumes an `@owning` handle,
 ## so a later mention of it is a use-after-consume error.
 expr_mentions_var := fn(e : ptr(Expr), src : ptr(u8), xs : usize, xl : usize, a : ptr(mut rt::Arena)) -> bool {
+  if not ir::expr_present(e) { return false }
   match deref(e) {
     Expr::Var(s, n) => { streq(src, s, n, xs, xl) }
     Expr::Bin(op, l, r) => { expr_mentions_var(l, src, xs, xl, a) or expr_mentions_var(r, src, xs, xl, a) }
@@ -21195,6 +21215,7 @@ local_is_owning := fn(locals : ptr(LVec), nloc : usize, src : ptr(u8), xs : usiz
 ## returns `true` ("might use it, assume so"), so leak-detection can only false-NEGATIVE, never falsely
 ## flag a live handle. (Contrast `expr_mentions_var`, an under-approximation for use-after-discharge.)
 expr_uses_var_cons := fn(e : ptr(Expr), src : ptr(u8), xs : usize, xl : usize, a : ptr(mut rt::Arena)) -> bool {
+  if not ir::expr_present(e) { return false }
   match deref(e) {
     Expr::Num(v, s, n) => { false }
     Expr::BoolLit(v) => { false }
@@ -23670,6 +23691,7 @@ arms_call_syscall := fn(ah : Option(ptr(mut Arm)), decls : ptr(rt::Vec), cnt : u
 ## `stmts_have_unchecked` below — an earlier revision of this comment claimed "`unchecked` is only ever
 ## an expression … there is no statement block form to handle", which was the whole bug.
 expr_has_unchecked := fn(e : ptr(Expr), a : ptr(mut rt::Arena)) -> bool {
+  if not ir::expr_present(e) { return false }
   match deref(e) {
     ## Every `Expr::Unchecked` is a written escape: the parser lowers unary `-x` to
     ## `Bin(17, Num(0, 0, 0), x)` with no `unchecked` wrapper (#1049, CC-9).

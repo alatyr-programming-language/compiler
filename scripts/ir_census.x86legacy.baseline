@@ -343,13 +343,23 @@
 # lib 376 -> 349, corpus 1618 -> 1469, pilots 76 -> 56, refused 319 -> 318; src does not move. Four of the corpus
 # programs the twins answer wrongly (#2440) are rows of scripts/e2e.sh, outside this count.
 #
+# #1992, functions that never return: the IR builder builds `exit`, the calls of it in every position, and the
+# x86_64 selector takes a program's own `_start`. Measured on omen with this change's own Stage3
+# (`scripts/ir_census.sh --targets --part targets --jobs 3`, fd 96), on main `75cd941c`: src 39 -> 38 (`_start`),
+# lib 248 -> 247 (`base::process::exit`), corpus 1438 -> 1427; pilots and refused do not move. The corpus count
+# holds four functions of the new fixtures that stay legacy: `sp` of test/ir_never_start.al, a naked function,
+# and the one function of each of three fixtures that calls `print`.
+# Merged with main `7dd723e4`, GitHub gate run 52006179421 measures corpus 1428 (main 1438); held at that number.
+#
 # #1992, for the types whose layout the IR builder now decides: struct, enum, view and array elements of arrays
 # and views, raw unions, tuples and fixed arrays as parameters and results, function values, slice variadics,
 # aggregates out of `bitcast`, literals without an annotation. Measured natively with this change's own compiler
-# (`scripts/ir_census.sh --gate --targets`), with main b27a3565 merged:
-# corpus 1438 -> 1174, pilots 56 -> 41, refused 318 -> 314; src and lib do not move.
-src=39
-lib=248
-corpus=1174
-pilots=41
+# (`scripts/ir_census.sh --gate --targets`), with main 7dd723e4 merged:
+# corpus 1438 -> 1175 (two of them are the functions `ir_byte_view_field` holds there by an atomic operation), pilots 56 -> 41, refused 318 -> 314; src and lib do not move.
+# With main e6b51a8d merged and the delta review's findings repaired, measured on forest the same way:
+# lib 247 -> 235, corpus 1428 -> 1146, pilots 56 -> 39, refused 318 -> 314; src stays at 38.
+src=38
+lib=235
+corpus=1146
+pilots=39
 refused=314

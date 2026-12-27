@@ -8,8 +8,9 @@
 ## An aggregate element is taken only when its image is the WORD-tier one every x86_64 reader shares
 ## (`ib_agg_child_why`, IR-39), because a view carries no layout of its own: the function that made it may be
 ## legacy. The twins' legacy emitters are not measured for these elements, so a function that steps such a run
-## (makes a view of a range, indexes one, iterates one, or calls for one) is marked `fn_agg_field` and they keep
-## it; one that only reads or passes on the pair is not.
+## (makes a view of a range, indexes one, iterates one) AND lets a view of one in or out is marked `fn_agg_field`
+## and they keep it. One that only reads or passes on the pair is not, nor one whose views all start and end in
+## it: the run is laid out and stepped by one emitter.
 ##
 ## Also here: the view FIELD of a struct (`s.name : str`, `s.items : Slice(T)`), its pair at the field's place
 ## (Types §6.1), whatever place the struct has.
@@ -71,14 +72,21 @@ pub ib_pair_inner := fn(bp : ptr(mut IbB), in out a : rt::Arena, es : usize, en 
   if ib_spells_str(ib_b_src(bp), es, en) { return Option(IbVEl).Some(ib_str_el()) }
   ib_view_ty_el(bp, a, es, en)
 }
-## Mark the function that steps a run of `el`, or has one from a call (above).
-pub ib_mark_view := fn(bp : ptr(mut IbB), el : IbVEl) {
+## Is a run of `el` one the twins' legacy emitters are not measured on (above)?
+vw_run_marked := fn(el : IbVEl) -> bool {
   match el.ek {
-    IbEK.EkScalar => {}
-    IbEK.EkAgg => { fn_set_agg_field(ib_b_f(bp)) }
-    IbEK.EkPair => { if el.di != 0 { fn_set_agg_field(ib_b_f(bp)) } }
+    IbEK.EkScalar => { false }
+    IbEK.EkAgg => { true }
+    IbEK.EkPair => { el.di != 0 }
   }
 }
+## The function steps a run of `el`, or makes a view of one.
+pub ib_mark_view := fn(bp : ptr(mut IbB), el : IbVEl) { if vw_run_marked(el) { fn_set_view_step(ib_b_f(bp)) } }
+## A view of `el` enters the function (a parameter, a field, a payload, an element, a written pair) or leaves it
+## (an argument, a stored pair, its address or its `.ptr`).
+pub ib_cross_view := fn(bp : ptr(mut IbB), el : IbVEl) { if vw_run_marked(el) { fn_set_view_cross(ib_b_f(bp)) } }
+## The function has a view of `el` from a call, or returns one.
+pub ib_call_view := fn(bp : ptr(mut IbB), el : IbVEl) { ib_mark_view(bp, el); ib_cross_view(bp, el) }
 
 ## The view field `[fs, fs+fl)` of struct `st`, when the struct reserves exactly the pair for it.
 pub ib_view_fld := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt, fs : usize, fl : usize) -> Option(IbVF) {
@@ -102,14 +110,16 @@ pub ib_view_fld := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt, fs : u
 }
 ## The element layout of the field TYPE `[ts, ts+tn)` when it is a view the layout gives two words. A run of
 ## elements narrower than a word is none: the struct may come from or go to a legacy function, which steps
-## such a run by the word (`ir::view_is_narrow`), and no signature rule sees inside a struct.
+## such a run by the word (`ir::view_is_narrow`), and no signature rule sees inside a struct. Bytes are one:
+## every x86_64 emitter steps a `Slice(u8)` by the byte, whichever of the two made the run (measured for `u8` and
+## `i8`: index, copy, re-slice and argument, in all four pairings; `u16`, `u32` and `bool` go wrong).
 pub ib_view_fty := fn(bp : ptr(mut IbB), in out a : rt::Arena, ts : usize, tn : usize) -> Option(IbVEl) {
   src := ib_b_src(bp)
   full : IbSpan = ib_type_span_full(src, ts, tn)
   if not ib_spells_str(src, full.s, full.n) and lower_layout::view_elem_span(src, full.s, full.n).n == 0 { return Option(IbVEl).None }
   if lower_layout::field_words(ib_b_decls(bp), src, full.s, full.n, 1, a) != 2 { return Option(IbVEl).None }
   eo : Option(IbVEl) = ib_view_ty_el(bp, a, full.s, full.n)
-  match eo { Some(el) => { if not el.utf8 and el.stride < 8 { return Option(IbVEl).None } }; None => {} }
+  match eo { Some(el) => { if not el.utf8 and el.stride < 8 and not kty_eq(el.ty, Kty.KI8) { return Option(IbVEl).None } }; None => {} }
   eo
 }
 ## Does a view field of type `[ts, ts+tn)` have the image a legacy x86_64 reader shares: the pair over a run
@@ -156,6 +166,108 @@ pub ib_view_fld_value := fn(bp : ptr(mut IbB), in out a : rt::Arena, b : ptr(Exp
   }
   Option(IbVObj).None
 }
+## The element layout of the view that a value of the struct type `[s, s+n)` is, when that is the library's
+## `Slice(T)` of a run every emitter steps alike (`ib_view_fty`). Asking emits nothing.
+pub ib_st_view_el := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : usize) -> Option(IbVEl) {
+  if n < 5 { return Option(IbVEl).None }
+  src := ib_b_src(bp)
+  if str_at((src + s), 5) != "Slice" { return Option(IbVEl).None }
+  full : IbSpan = ib_type_span_full(src, s, n)
+  if full.n < 7 or str_at((src + full.s), 6) != "Slice(" or not ib_slice_is_pair(bp, full.s, full.n) { return Option(IbVEl).None }
+  ib_view_fty(bp, a, full.s, full.n)
+}
+## The struct type of an expression whose value is held as the library's struct whatever its elements are: a name
+## bound to one, `deref(p)`, a field behind a pointer, a tuple's component, `x?`. Asking emits nothing.
+ib_st_view_type := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> Option(IbSt) {
+  match deref(e) {
+    Expr::Var(s, n) => {
+      if ib_names_global(bp, s, n) { return Option(IbSt).None }
+      bd : IbBind = ib_lookup(bp, s, n)
+      match bd {
+        BdAgg(fr, sd, ts, tn) => { return ib_agg_type_of(bp, a, e) }
+        BdRef(rv, rsd, rts, rtn) => { return ib_agg_type_of(bp, a, e) }
+        BdNone | BdVal | BdMem | BdMemRef | BdArr | BdArrI | BdArrRef | BdView | BdStr => {}
+      }
+    }
+    Expr::Deref(pe) => { return ib_deref_agg_type(bp, a, e, pe) }
+    Expr::Field(fb, fs, fl) => { if ib_place_derefs(fb) { return ib_deref_field_type(bp, a, fb, fs, fl) } }
+    Expr::Index(xb, xi) => {
+      to : Option(IbTupSel) = ib_tup_sel(bp, a, xb, xi)
+      match to { Some(sel) => { c : IbTupC = sel.c; if not c.sc { return ib_agg_named(bp, a, c.s, c.n) } }; None => {} }
+    }
+    Expr::Try(ti) => { return ib_agg_type_of(bp, a, e) }
+    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::EnumLit | Expr::AddrOf | Expr::StrLit | Expr::ArrayLit
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
+      | Expr::Loop => {}
+  }
+  Option(IbSt).None
+}
+ib_st_expr_el := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> Option(IbVEl) {
+  so : Option(IbSt) = ib_st_view_type(bp, a, e)
+  match so { Some(st) => { return ib_st_view_el(bp, a, st.s, st.n) }; None => {} }
+  Option(IbVEl).None
+}
+## Is `e` a view held as the library's struct?
+pub ib_is_st_view := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> bool {
+  eo : Option(IbVEl) = ib_st_expr_el(bp, a, e)
+  match eo { Some(el) => { true }; None => { false } }
+}
+## Such an expression as a view value: the struct built, whose two words are the pair.
+pub ib_st_view_value := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> Option(IbVObj) {
+  so : Option(IbSt) = ib_st_view_type(bp, a, e)
+  match so {
+    Some(st) => {
+      eo : Option(IbVEl) = ib_st_view_el(bp, a, st.s, st.n)
+      match eo {
+        Some(el) => {
+          oo : Option(IbObj) = ib_agg_own(bp, a, e, st)
+          match oo { Some(o) => { ib_cross_view(bp, el); return Option(IbVObj).Some(ib_vobj(o.fr, o.fresh, el)) }; None => {} }
+        }
+        None => {}
+      }
+    }
+    None => {}
+  }
+  Option(IbVObj).None
+}
+## The element layout of the `out` / `in out` view parameter `[s, s+n)` that is bound by reference as the library's
+## struct (`ib_view_param`). Asking emits nothing.
+ib_ref_view_el := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : usize) -> Option(IbVEl) {
+  if ib_names_global(bp, s, n) { return Option(IbVEl).None }
+  bd : IbBind = ib_lookup(bp, s, n)
+  match bd {
+    BdRef(rv, rsd, rts, rtn) => {
+      return ib_st_view_el(bp, a, rts, rtn)
+    }
+    BdNone | BdVal | BdAgg | BdMem | BdMemRef | BdArr | BdArrI | BdArrRef | BdView | BdStr => {}
+  }
+  Option(IbVEl).None
+}
+## The whole of such a parameter, read as a view value: the pair the caller's place holds now, copied out.
+pub ib_ref_view_value := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> Option(IbVObj) {
+  n := lower_layout::ex_var_nl(e)
+  if n == 0 { return Option(IbVObj).None }
+  s := lower_layout::ex_var_ns(e)
+  eo : Option(IbVEl) = ib_ref_view_el(bp, a, s, n)
+  match eo {
+    Some(el) => {
+      plo : Option(IbPlace) = ib_place_name(bp, a, s, n)
+      match plo {
+        Some(pl) => {
+          vf := ib_new_obj(bp, a, ib_view_st())
+          osrc := ib_place_addr(bp, a, pl)
+          ib_copy_into(bp, a, vf, osrc, 16)
+          ib_cross_view(bp, el)
+          return Option(IbVObj).Some(ib_vobj(vf, true, el))
+        }
+        None => {}
+      }
+    }
+    None => {}
+  }
+  Option(IbVObj).None
+}
 ## `pl` moved `off` bytes further.
 ib_place_at := fn(pl : IbPlace, off : usize) -> IbPlace { IbPlace(bk = pl.bk, bv = pl.bv, di = pl.di, s = pl.s, n = pl.n, off = pl.off + off) }
 ## `s.f = v` of a view field, the struct's place already resolved: the pair built (it may read `s`), then
@@ -165,7 +277,7 @@ pub ib_bs_view_fld_store := fn(bp : ptr(mut IbB), in out a : rt::Arena, pl : IbP
   match xo {
     Some(x) => {
       wo : Option(IbVObj) = ib_view_value(bp, a, fv, Option(IbVEl).Some(ib_vf_el(x)))
-      match wo { Some(w) => { ib_copy_to_place(bp, a, ib_place_at(pl, x.off), w.fr, 16) }; None => {} }
+      match wo { Some(w) => { ib_cross_view(bp, ib_vobj_el(w)); ib_copy_to_place(bp, a, ib_place_at(pl, x.off), w.fr, 16) }; None => {} }
       return true
     }
     None => {}
@@ -180,6 +292,7 @@ pub ib_view_expr_el := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)
     Expr::Var(s, n) => {
       wo : Option(IbView) = ib_view_place(bp, a, e)
       match wo { Some(w) => { return Option(IbVEl).Some(ib_view_el(w)) }; None => {} }
+      return ib_ref_view_el(bp, a, s, n)
     }
     Expr::Field(fb, fs, fl) => {
       xo : Option(IbVF) = ib_view_fld_of(bp, a, fb, fs, fl)
@@ -194,7 +307,7 @@ pub ib_view_expr_el := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)
       | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
       | Expr::Loop => {}
   }
-  Option(IbVEl).None
+  ib_st_expr_el(bp, a, e)
 }
 pub ib_view_el := fn(w : IbView) -> IbVEl { IbVEl(ty = w.ty, sg = w.sg, stride = w.stride, es = w.es, en = w.en, utf8 = w.utf8, ek = w.ek, di = w.di) }
 ## The view that `b[i]` is, when `b` is a view or an array of views. Asking emits nothing.

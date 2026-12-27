@@ -74,7 +74,7 @@ run_help_version() {
   # cheap pre-build stage instead of going red here with a diagnostic that never names a version.
   # The revision is a TARGET, not conformance (compiler#1000; spec 9438d00, Overview §6 and TOOL-21):
   # the line says so and names where the known deviations are published (#1126 S3).
-  printf 'alatyr 0.8.29, spec 1.15.0 (a target revision, not conformance; known deviations: https://github.com/alatyr-programming-language/compiler/blob/main/scripts/known-deviations.issues.tsv)\n' >"$want"
+  printf 'alatyr 0.8.30, spec 1.15.0 (a target revision, not conformance; known deviations: https://github.com/alatyr-programming-language/compiler/blob/main/scripts/known-deviations.issues.tsv)\n' >"$want"
   version_ok=1
   for arg in --version -V version; do
     (cd "$tmp" && "$CC" "$arg") >"$out" 2>"$err"
@@ -4109,6 +4109,8 @@ run_pkg_check_build_located issue1753_method_recv_reject 5 main "type mismatch"
 run_pkg_check_build_located issue1753_method_recv_reject_late 4 main "type mismatch"
 run_pkg_check_build_located issue1753_method_recv_reject_libgen 6 main "type mismatch"
 run_pkg_exit issue1753_method_recv_scoped issue1753-method-recv-scoped 42
+run_pkg_check_build_located issue2562_type_position_reject 4 main "unbound name"
+run_pkg_exit issue2562_type_position issue2562-type-position 42
 # #1755 review B1 / Modules §3, §5 — an unqualified call never names a same-named fn of an unrelated
 # module: `pick(mk())` is judged against the root's own `pick(u64)` and refused. #1755's first head
 # (e43bebee) counted `zed::pick` into an overload set, skipped the check and answered 206.

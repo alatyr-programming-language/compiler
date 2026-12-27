@@ -27,7 +27,7 @@ streq := lower_ctx::streq
 ## Array places below a name: fields of places, elements' fields (`src/ir/build/deep.al`).
 (ib_bs_agarr_copy_decl, ib_agarr_field_at, ib_agarr_field_ty, ib_agarr_pure_field, ib_arr_pure_field, ib_deep_agarr, ib_deep_agarr_ty, ib_deep_arr, ib_place_steps, ib_roots_global) := deep
 ## Views of structs, enums and views; view fields; array parameters of such elements (`src/ir/build/views.al`).
-(ib_view_ty_el, ib_vel_mem, ib_pair_inner, ib_mark_view, IbVF, ib_vf_el, ib_view_fld, ib_view_fty, ib_view_fld_crosses, ib_view_fld_of, ib_view_fld_value, ib_bs_view_fld_store, ib_view_expr_el, ib_view_el, ib_pair_elem, ib_pair_elem_value, ib_view_agg_place, ib_view_agg_type, ib_place_in_view, ib_agarr_param_of) := views
+(ib_view_ty_el, ib_vel_mem, ib_pair_inner, ib_mark_view, ib_cross_view, ib_call_view, IbVF, ib_vf_el, ib_view_fld, ib_view_fty, ib_view_fld_crosses, ib_view_fld_of, ib_view_fld_value, ib_ref_view_value, ib_st_view_el, ib_is_st_view, ib_st_view_value, ib_bs_view_fld_store, ib_view_expr_el, ib_view_el, ib_pair_elem, ib_pair_elem_value, ib_view_agg_place, ib_view_agg_type, ib_place_in_view, ib_agarr_param_of) := views
 ## Raw unions (`src/ir/build/unions.al`).
 (ib_union_named, ib_st_is_union, ib_union_lit_into, ib_union_store_ok) := unions
 ## Tuples and fixed arrays across a call, and unannotated literals (`src/ir/build/tuples.al`).
@@ -1261,22 +1261,29 @@ ib_bx_logic := fn(bp : ptr(mut IbB), in out a : rt::Arena, b : AstBin, l : ptr(E
   lk : AstLogic = ib_logic_of(b)
   ## `a and b`: b when a, else false. `a or b`: true when a, else b. `not a`: false when a, else true.
   if ib_logic_is_and(lk) {
-    rv := ib_bool_operand(bp, a, r)?
-    ib_mov(bp, a, res, rv)
+    if not ib_logic_right(bp, a, r, res) { return Option(VRegId).None }
   } else {
     t1 := ib_konst(bp, a, ib_bool_ks(), ib_logic_then(lk))
     ib_mov(bp, a, res, t1)
   }
   ib_plain(bp, a, Op.OpElse)
   if ib_logic_is_or(lk) {
-    rv2 := ib_bool_operand(bp, a, r)?
-    ib_mov(bp, a, res, rv2)
+    if not ib_logic_right(bp, a, r, res) { return Option(VRegId).None }
   } else {
     f1 := ib_konst(bp, a, ib_bool_ks(), ib_logic_else(lk))
     ib_mov(bp, a, res, f1)
   }
   ib_plain(bp, a, Op.OpEnd)
   Option(VRegId).Some(res)
+}
+## The right operand of `and` / `or`, moved into `res` in its own branch. One that diverges
+## (`c or panic(…)`) assigns nothing: the other branch still falls through, so the operator does too.
+## Answers false when the operand is refused.
+ib_logic_right := fn(bp : ptr(mut IbB), in out a : rt::Arena, r : ptr(Expr), res : VRegId) -> bool {
+  vo : Option(VRegId) = ib_bool_operand(bp, a, r)
+  match vo { Some(v) => { ib_mov(bp, a, res, v) }; None => { if not ib_branch_ok(bp, false) { return false } } }
+  ib_b_set_term(bp, false)
+  true
 }
 ## The three short-circuit operators.
 AstLogic := enum { LAnd, LOr, LNot }
@@ -1990,6 +1997,37 @@ ib_bx_panic := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), na : u
   ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallBuiltin)
   CallOut.CoRefused
 }
+## After the call `e` of a function that never returns: the block ends there (`never_end`).
+ib_never_end := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) {
+  never_end(ib_b_f(bp), a, ib_span_of(bp, e))
+  ib_b_set_term(bp, true)
+}
+## Is `e` a call that never returns: of `panic`, or of a function of type `Never`? Then it is built (or
+## refused) here, for a position whose value is no vreg, and there is no value to go on with.
+ib_diverging_call := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> bool {
+  match deref(e) {
+    Expr::Call(cs, cl, na, ah) => {
+      mut never := lower_layout::intrinsic_callee(ib_b_decls(bp), ib_b_src(bp), cs, cl) == "panic"
+      if not never {
+        ce : IbCallee = ib_callee(bp, a, cs, cl)
+        match ce {
+          CeFn(i) => { never = decl_never(ib_b_decls(bp), ib_b_src(bp), deref(ib_decl_ptr(ib_b_decls(bp), usize(i)))) }
+          CeGen(i) => { never = decl_never(ib_b_decls(bp), ib_b_src(bp), deref(ib_decl_ptr(ib_b_decls(bp), usize(i)))) }
+          CeNo(c) => {}
+        }
+      }
+      if never { co : CallOut = ib_call(bp, a, e, cs, cl, na, ah) }
+      return never
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
+      | Expr::Bitcast | Expr::Loop => {}
+  }
+  false
+}
+## May the build go on after a branch that answered `ok`: it left a value, or it diverged?
+ib_branch_ok := fn(bp : ptr(mut IbB), ok : bool) -> bool { ok or (ib_b_term(bp) and not ib_b_failed(bp)) }
 ## The abort of `panic`: `write(2, pa, len)`, then `exit(1)`. The length is `lno`, or the constant `sl` of a
 ## literal message.
 ib_panic_abort := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pa : VRegId, lno : Option(VRegId), sl : usize) -> CallOut {
@@ -2898,7 +2936,8 @@ ib_call_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), di : 
   mut res : Option(IbKS) = Option(IbKS).None
   ## Slice 3d: a one- or two-word struct result is received in a fresh frame object.
   mut agg : Option(IbSt) = Option(IbSt).None
-  if d.ret_tl != 0 {
+  never := decl_never(ib_b_decls(bp), src, d)
+  if d.ret_tl != 0 and not never {
     mut agg_ret := false
     mut rfc := false
     aro : IbAggRet = ib_agg_ret(ib_b_decls(bp), src, d.ret_ts, d.ret_tl, a, rfc)
@@ -2906,7 +2945,7 @@ ib_call_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), di : 
     match aro { ArWords(w) => { agg_ret = true }; ArNo(c) => {} }
     ## #1622: a view result is received in a fresh `{ptr, len}` object, whatever its elements.
     vro : Option(IbVEl) = ib_view_ty_el(bp, a, d.ret_ts, d.ret_tl)
-    match vro { Some(vr) => { agg_ret = true; ib_mark_view(bp, vr) }; None => {} }
+    match vro { Some(vr) => { agg_ret = true; ib_call_view(bp, vr) }; None => {} }
     if agg_ret {
       rnw : usize = ib_run_words(ib_b_decls(bp), src, d.ret_ts, d.ret_tl)
       if rnw != 0 {
@@ -2998,6 +3037,7 @@ ib_call_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), di : 
     None => {}
   }
   i0 := emit(f, a, it)
+  if never { ib_never_end(bp, a, e) }
   CallOut.CoVoid
 }
 ## IR-40 (#1786): a call to generic function `di`, built as a call to its INSTANCE. The builder does not
@@ -3064,7 +3104,8 @@ ib_call_generic := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs
   ## Slice 3 of #1994: a `-> T` result at a struct or enum argument is received in a fresh frame object,
   ## as a plain callee's aggregate result (`ib_call_decl`).
   mut agg : Option(IbSt) = Option(IbSt).None
-  if d.ret_tl != 0 {
+  never := decl_never(decls, src, d)
+  if d.ret_tl != 0 and not never {
     rko : Option(IbKS) = ib_gen_ks(bp, d, g, d.ret_ts, d.ret_tl)
     match rko {
       Some(kr) => {
@@ -3175,6 +3216,7 @@ ib_call_generic := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs
     None => {}
   }
   i0 := emit(f, a, it)
+  if never { ib_never_end(bp, a, e) }
   CallOut.CoVoid
 }
 ## The most `@inline` instances substituted one inside another. The marker on a recursive function is
@@ -3758,7 +3800,7 @@ ib_arg := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cd : Decl, 
             vel := ib_view_el(vp)
             wpo : Option(IbVEl) = ib_view_ty_el(bp, a, pm.ts, pm.tl)
             match wpo {
-              Some(wel) => { if ib_vel_same(vel, wel) and (ib_vel_agg(wel) or (ib_vel_pair(wel) and wel.di != 0)) { return Option(VRegId).Some(ib_addr_obj(bp, a, vp.fr)) } }
+              Some(wel) => { if ib_vel_same(vel, wel) and ib_vel_by_ref(ib_b_src(bp), wel) { ib_cross_view(bp, vel); return Option(VRegId).Some(ib_addr_obj(bp, a, vp.fr)) } }
               None => {}
             }
           }
@@ -3788,6 +3830,7 @@ ib_arg := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cd : Decl, 
         pvo : Option(IbVEl) = ib_view_ty_el(bp, a, pm.ts, pm.tl)
         match pvo {
           Some(pel) => {
+            ib_cross_view(bp, pel)
             wo : Option(IbVObj) = ib_view_owned(bp, a, ae, Option(IbVEl).Some(pel))
             match wo { Some(w) => { return Option(VRegId).Some(ib_addr_obj(bp, a, w.fr)) }; None => { return Option(VRegId).None } }
           }
@@ -5159,8 +5202,24 @@ ib_folded_global_read := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Exp
   Option(IbObj).Some(IbObj(fr = cfr, fresh = true))
 }
 
-## The aggregate value `e` of struct type `st`, in memory. Sema must have recorded `e` as an aggregate.
+## The aggregate value `e` of struct type `st`, in memory. A view where the library's struct `Slice(T)` is due (a
+## tuple's component, a store into an `out` / `in out` view) is its own pair, the struct's two words.
 ib_agg := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), st : IbSt) -> Option(IbObj) {
+  if ib_b_failed(bp) { return Option(IbObj).None }
+  elo : Option(IbVEl) = ib_st_view_el(bp, a, st.s, st.n)
+  match elo {
+    Some(el) => {
+      if ib_is_view_expr(bp, a, e) {
+        wo : Option(IbVObj) = ib_view_value(bp, a, e, Option(IbVEl).Some(el))
+        match wo { Some(w) => { ib_cross_view(bp, el); return Option(IbObj).Some(IbObj(fr = w.fr, fresh = w.fresh)) }; None => { return Option(IbObj).None } }
+      }
+    }
+    None => {}
+  }
+  ib_agg_own(bp, a, e, st)
+}
+## The aggregate value `e` as a struct or enum. Sema must have recorded `e` as an aggregate.
+ib_agg_own := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), st : IbSt) -> Option(IbObj) {
   if ib_b_failed(bp) { return Option(IbObj).None }
   ## #1856: `unchecked v` is `v` built in an `unchecked` region, as `ib_bx` builds a scalar one.
   ino : Option(ptr(Expr)) = ib_unch_inner(e)
@@ -5178,6 +5237,7 @@ ib_agg := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), st : IbSt) 
   }
   ifo : Option(IbIfE) = ib_if_parts(e)
   match ifo { Some(ip) => { return ib_agg_if(bp, a, ip, st) }; None => {} }
+  if ib_diverging_call(bp, a, e) { return Option(IbObj).None }
   t : VTy = sty_get_cur(e)
   if not ib_vty_is_agg(t) {
     mut w : NyWhy = ib_vty_why(t)
@@ -6546,11 +6606,14 @@ ib_view_comp_into := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), 
   eo : Option(IbVEl) = ib_view_type_elem(ib_b_decls(bp), ib_b_src(bp), a, vw.s, vw.n)
   ib_view_pair_into(bp, a, e, eo, fr, boff + vw.off)
 }
+## A view the function did not make of an array of its own (`ib_cross_view`).
+ib_cross_got := fn(bp : ptr(mut IbB), got : Option(IbVObj)) { match got { Some(w) => { ib_cross_view(bp, ib_vobj_el(w)) }; None => {} } }
 ## The view value `e`, of elements `eo`, stored as a `{ptr, len}` pair at byte `off` of object `fr`.
 ib_view_pair_into := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), eo : Option(IbVEl), fr : FrameId, off : usize) -> bool {
   wo : Option(IbVObj) = ib_view_value(bp, a, e, eo)
   match wo {
     Some(w) => {
+      ib_cross_view(bp, ib_vobj_el(w))
       dst := ib_frame_at(bp, a, fr, off)
       mut ci := inst0(Op.OpCopy)
       set_a(ci, dst)
@@ -7033,7 +7096,7 @@ ib_arm_binds := fn(bp : ptr(mut IbB), in out a : rt::Arena, arm : Arm, st : IbSt
                             vpay := ib_frame_at(bp, a, fr, x.off)
                             ib_copy_into(bp, a, vfr, vpay, 16)
                             veo : Option(IbVEl) = ib_view_type_elem(ib_b_decls(bp), ib_b_src(bp), a, x.s, x.n)
-                            match veo { Some(vel) => { ib_bind_view_el(bp, a, ast::bnd_ns(bq), ast::bnd_nl(bq), vfr, vel) }; None => { return false } }
+                            match veo { Some(vel) => { ib_cross_view(bp, vel); ib_bind_view_el(bp, a, ast::bnd_ns(bq), ast::bnd_nl(bq), vfr, vel) }; None => { return false } }
                           }
                           None => { return false }
                         }
@@ -7127,7 +7190,7 @@ ib_match_chain := fn(bp : ptr(mut IbB), in out a : rt::Arena, scr : ptr(Expr), a
   }
   mut j : usize = 0
   while j < opened { ib_plain(bp, a, Op.OpEnd); j = j + 1 }
-  if md == 2 or md == 4 { ib_b_set_term(bp, false) } else { ib_b_set_term(bp, all_term) }
+  ib_b_set_term(bp, all_term)
 }
 ## `match scr { … }`: the scrutinee once — an enum value in memory (its tag loaded), or an integer or
 ## `bool` value — then the arm chain.
@@ -7174,7 +7237,7 @@ ib_bx_match := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), scr : 
   k := ib_ty(bp, e)?
   res := ib_fresh(bp, a, k)
   ib_match(bp, a, scr, arms, 2, Option(VRegId).Some(res), k, Option(IbArrAt).None)
-  if ib_b_failed(bp) { return Option(VRegId).None }
+  if ib_b_failed(bp) or ib_b_term(bp) { return Option(VRegId).None }
   Option(VRegId).Some(res)
 }
 ## `e` (an enum literal) as the value of enum type `st`.
@@ -8110,7 +8173,7 @@ ib_bs_view_word_store := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut
       wide = false
       if wen != 0 {
         elo : Option(IbVEl) = ib_view_elem(bp, a, wes, wen)
-        match elo { Some(el) => { wide = ib_view_wide(el) }; None => {} }
+        match elo { Some(el) => { ib_cross_view(bp, el); wide = ib_view_agreed(el) }; None => {} }
       }
     }
     BdStr(sf) => { fr = sf }
@@ -9536,7 +9599,11 @@ ib_view_place := fn(bp : ptr(mut IbB), in out a : rt::Arena, b : ptr(Expr)) -> O
         BdRef(rv, rsd, rts, rtn) => {}
         BdNone => {}
         BdVal(v, vts, vtn) => {}
-        BdAgg(fr, sd, ts, tn) => {}
+        ## A local of the library's struct `Slice(T)` is the same pair.
+        BdAgg(fr, sd, ts, tn) => {
+          seo : Option(IbVEl) = ib_st_view_el(bp, a, ts, tn)
+          match seo { Some(el) => { return Option(IbView).Some(ib_view_at(fr, el)) }; None => {} }
+        }
         BdMem(mf, mns) => {}
         BdMemRef(mrv, mrn) => {}
       }
@@ -9568,6 +9635,19 @@ ib_ek_eq := fn(x : IbEK, y : IbEK) -> bool {
 ib_vel_pair := fn(x : IbVEl) -> bool { ib_ek_pair(x.ek) }
 ## Is the element a struct or an enum?
 ib_vel_agg := fn(x : IbVEl) -> bool { ib_ek_eq(x.ek, IbEK.EkAgg) }
+## Is an `out` / `in out` view of `el` passed as the library's struct: elements that are structs, enums, views, or
+## scalars no kernel type names (a brand, a function value)?
+ib_vel_by_ref := fn(src : ptr(u8), el : IbVEl) -> bool {
+  match el.ek {
+    IbEK.EkAgg => { true }
+    IbEK.EkPair => { el.di != 0 }
+    IbEK.EkScalar => {
+      if el.utf8 or el.en == 0 { return false }
+      ko : Option(IbKS) = ib_name_ks(src, el.es, el.en)
+      match ko { Some(k) => { false }; None => { true } }
+    }
+  }
+}
 ib_vobj_el := fn(w : IbVObj) -> IbVEl { IbVEl(ty = w.ty, sg = w.sg, stride = w.stride, es = w.es, en = w.en, utf8 = w.utf8, ek = w.ek, di = w.di) }
 ## Bind `[ns, ns+nl)` to the view in frame object `fr` of element layout `el`: a `str`, or a slice.
 ib_bind_view_el := fn(bp : ptr(mut IbB), in out a : rt::Arena, ns : usize, nl : usize, fr : FrameId, el : IbVEl) {
@@ -9626,8 +9706,8 @@ ib_is_view_expr := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) ->
   match deref(e) {
     Expr::Slice(sb, lo, hi) => { true }
     Expr::Var(s, n) => {
-      wo : Option(IbView) = ib_view_place(bp, a, e)
-      match wo { Some(w) => { true }; None => { false } }
+      vo : Option(IbVEl) = ib_view_expr_el(bp, a, e)
+      match vo { Some(v) => { true }; None => { false } }
     }
     Expr::Call(cs, cl, na, ah) => {
       if ib_is_str_at(bp, cs, cl) or ib_is_bytes(bp, cs, cl) { return true }
@@ -9644,19 +9724,20 @@ ib_is_view_expr := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) ->
     Expr::Unchecked(inner) => { ib_is_view_expr(bp, a, inner) }
     Expr::Field(fb, ffs, ffl) => {
       xo : Option(IbVF) = ib_view_fld_of(bp, a, fb, ffs, ffl)
-      match xo { Some(x) => { true }; None => { false } }
+      match xo { Some(x) => { true }; None => { ib_is_st_view(bp, a, e) } }
     }
     Expr::Index(xb, xi) => {
       peo : Option(IbVEl) = ib_pair_elem(bp, a, xb)
-      match peo { Some(pe) => { true }; None => { false } }
+      match peo { Some(pe) => { true }; None => { ib_is_st_view(bp, a, e) } }
     }
     Expr::Bitcast(inner, ts, tl) => {
       bo : Option(IbVEl) = ib_view_bytes_el(bp, a, ts, tl)
       match bo { Some(l) => { ib_is_view_expr(bp, a, inner) }; None => { false } }
     }
-    Expr::Deref(pe) => { ib_deref_is_str(bp, a, e, pe) }
+    Expr::Deref(pe) => { ib_deref_is_str(bp, a, e, pe) or ib_is_st_view(bp, a, e) }
+    Expr::Try(ti) => { ib_is_st_view(bp, a, e) }
     Expr::Num | Expr::BoolLit | Expr::Bin | Expr::Match
-      | Expr::EnumLit | Expr::AddrOf | Expr::ArrayLit | Expr::Try
+      | Expr::EnumLit | Expr::AddrOf | Expr::ArrayLit
       | Expr::FloatLit | Expr::CompField | Expr::Lambda | Expr::FnRef => { false }
     Expr::Loop(lb) => {
       lo : Option(IbVEl) = ib_loop_view_el(bp, a, e)
@@ -9680,11 +9761,17 @@ ib_view_lit_el := fn(bp : ptr(mut IbB), in out a : rt::Arena, ls : usize, ll : u
   full : IbSpan = ib_type_span_full(src, lsp.s, lsp.n)
   es := lower_layout::view_elem_span(src, full.s, full.n)
   if es.n == 0 or str_at((src + full.s), 6) != "Slice(" { return Option(IbVEl).None }
-  bn := lower_layout::base_type_name(src, full.s, full.n)
-  sdi := lower_layout::struct_decl_of(bv.decls, src, bn.s, bn.n)
-  if sdi < 0 { return Option(IbVEl).None }
-  d : Decl = deref(ib_decl_ptr(bv.decls, usize(sdi)))
-  if not d.is_generic { return Option(IbVEl).None }
+  if not ib_slice_is_pair(bp, full.s, full.n) { return Option(IbVEl).None }
+  ib_view_elem(bp, a, es.s, es.n)
+}
+## Does the `Slice` that `[s, s+n)` spells declare exactly `ptr : ptr(…)` then `len : usize`, as the library's does?
+ib_slice_is_pair := fn(bp : ptr(mut IbB), s : usize, n : usize) -> bool {
+  src := ib_b_src(bp)
+  bn := lower_layout::base_type_name(src, s, n)
+  sdi := lower_layout::struct_decl_of(ib_b_decls(bp), src, bn.s, bn.n)
+  if sdi < 0 { return false }
+  d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), usize(sdi)))
+  if not d.is_generic { return false }
   ## Exactly `ptr : ptr(…)` then `len : usize`.
   mut f := d.fields_head
   mut k : usize = 0
@@ -9694,17 +9781,16 @@ ib_view_lit_el := fn(bp : ptr(mut IbB), in out a : rt::Arena, ls : usize, ll : u
         fd := deref(ast::fld_p(fq))
         ## A field's type span is its head (`ptr`); `ib_ptr_type_span` restores the `( … )` group.
         pts : IbSpan = ib_ptr_type_span(src, fd.ts, fd.tl)
-        if k == 0 and not (fd.nl == 3 and str_at((src + fd.ns), 3) == "ptr" and pts.n > 4 and str_at((src + pts.s), 4) == "ptr(") { return Option(IbVEl).None }
-        if k == 1 and not (fd.nl == 3 and str_at((src + fd.ns), 3) == "len" and fd.tl == 5 and str_at((src + fd.ts), 5) == "usize") { return Option(IbVEl).None }
-        if k > 1 { return Option(IbVEl).None }
+        if k == 0 and not (fd.nl == 3 and str_at((src + fd.ns), 3) == "ptr" and pts.n > 4 and str_at((src + pts.s), 4) == "ptr(") { return false }
+        if k == 1 and not (fd.nl == 3 and str_at((src + fd.ns), 3) == "len" and fd.tl == 5 and str_at((src + fd.ts), 5) == "usize") { return false }
+        if k > 1 { return false }
         k = k + 1
         f = fd.next
       }
       None => { break }
     }
   }
-  if k != 2 { return Option(IbVEl).None }
-  ib_view_elem(bp, a, es.s, es.n)
+  k == 2
 }
 ## The view literal `e` (`ib_view_lit_el`) into a fresh `{ptr, len}` object: the pointer, then the
 ## length, each built at its field's kernel type and stored in source order of the declaration (the
@@ -9757,7 +9843,7 @@ ib_view_lit := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), ls : u
 ## bounds `0 <= lo <= hi <= N`: proved in range, so no sub-slice check is owed (Stdlib appendix §3.5:
 ## sub-slicing is bounds-checked). Any other bound, and a range of a view local, is checked (`ib_sub_view`).
 ib_view_value := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), want : Option(IbVEl)) -> Option(IbVObj) {
-  if ib_b_failed(bp) { return Option(IbVObj).None }
+  if ib_b_failed(bp) or ib_diverging_call(bp, a, e) { return Option(IbVObj).None }
   mut got : Option(IbVObj) = Option(IbVObj).None
   match deref(e) {
     Expr::Slice(sb, lo, hi) => {
@@ -9768,7 +9854,7 @@ ib_view_value := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), want
       wo : Option(IbView) = ib_view_place(bp, a, e)
       match wo {
         Some(w) => { got = Option(IbVObj).Some(IbVObj(fr = w.fr, fresh = false, ty = w.ty, sg = w.sg, stride = w.stride, es = w.es, en = w.en, utf8 = w.utf8, ek = w.ek, di = w.di)) }
-        None => {}
+        None => { got = ib_ref_view_value(bp, a, e) }
       }
     }
     Expr::Call(cs, cl, na, ah) => {
@@ -9789,9 +9875,9 @@ ib_view_value := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), want
       }
     }
     Expr::StrLit(ss, sl, lbl, ps, pn) => { got = ib_view_strlit(bp, a, ss, sl, lbl) }
-    Expr::StructLit(ls, ll, lnf, lfh) => { got = ib_view_lit(bp, a, e, ls, ll, lnf, lfh) }
+    Expr::StructLit(ls, ll, lnf, lfh) => { got = ib_view_lit(bp, a, e, ls, ll, lnf, lfh); ib_cross_got(bp, got) }
     ## #2001: the view field of a struct place, its pair copied out.
-    Expr::Field(fb, ffs, ffl) => { got = ib_view_fld_value(bp, a, fb, ffs, ffl) }
+    Expr::Field(fb, ffs, ffl) => { got = ib_view_fld_value(bp, a, fb, ffs, ffl); ib_cross_got(bp, got) }
     Expr::If(ic, it, ix) => { got = ib_view_if(bp, a, IbIfE(c = ic, t = it, x = ix), want) }
     ## IR-36: `unchecked <view>` (`unchecked str_at(p, n)`) — its operand's view, built inside the
     ## `unchecked` region, as `ib_bx` builds a scalar operand.
@@ -9804,7 +9890,7 @@ ib_view_value := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), want
       ib_b_set_unch(bp, ou)
       ib_plain(bp, a, Op.OpEnd)
     }
-    Expr::Index(xb, xi) => { got = ib_pair_elem_value(bp, a, e, xb, xi) }
+    Expr::Index(xb, xi) => { got = ib_pair_elem_value(bp, a, e, xb, xi); ib_cross_got(bp, got) }
     Expr::Bitcast(inner, ts, tl) => { got = ib_view_bitcast(bp, a, inner, ts, tl) }
     Expr::Deref(pe) => { if ib_deref_is_str(bp, a, e, pe) { got = ib_view_deref(bp, a, e, pe) } }
     Expr::Num | Expr::BoolLit | Expr::Bin | Expr::Match
@@ -9820,7 +9906,9 @@ ib_view_value := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), want
       }
     }
   }
-  if ib_b_failed(bp) { return Option(IbVObj).None }
+  if ib_b_failed(bp) or ib_b_term(bp) { return Option(IbVObj).None }
+  match got { Some(gw) => {}; None => { got = ib_st_view_value(bp, a, e) } }
+  if ib_b_failed(bp) or ib_b_term(bp) { return Option(IbVObj).None }
   match got {
     Some(gw) => {
       match want {
@@ -10281,6 +10369,8 @@ ib_view_range := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), rb :
   if lower_layout::ex_var_nl(sb) == 0 { return Option(IbVObj).None }
   vwo : Option(IbView) = ib_view_place(bp, a, sb)
   match vwo { Some(vwb) => { return ib_view_of_view(bp, a, e, vwb, lo, hi) }; None => {} }
+  rvo : Option(IbVObj) = ib_ref_view_value(bp, a, sb)
+  match rvo { Some(rv) => { return ib_view_of_view(bp, a, e, ib_view_at(rv.fr, ib_vobj_el(rv)), lo, hi) }; None => {} }
   gpo : Option(IbAgAt) = ib_agarr_place(bp, a, sb)
   match gpo { Some(gp) => { return ib_view_of_agarr(bp, a, e, gp, lo, hi) }; None => {} }
   mut apo : Option(IbArrAt) = ib_arr_place(bp, a, sb)
@@ -10442,7 +10532,8 @@ ib_bs_view_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt)
     want = ib_view_ty_el(bp, a, lts.s, lts.n)
     match want { Some(w0) => {}; None => { ib_refuse_assign(bp, h, Construct.SAssignViewElem); return true } }
   } else {
-    if not ib_is_view_expr(bp, a, v) { return false }
+    ## A value held as the library's struct is bound as one: that local is a view and a place both.
+    if not ib_is_view_expr(bp, a, v) or ib_is_st_view(bp, a, v) { return false }
   }
   wo : Option(IbVObj) = ib_view_owned(bp, a, v, want)
   match wo { Some(w) => { ib_bind_view_el(bp, a, ns, nl, w.fr, ib_vobj_el(w)) }; None => {} }
@@ -10493,8 +10584,9 @@ ib_bx_view_index := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), v
   Option(VRegId).Some(lv)
 }
 
-## Does every emitter step a run of `el` alike: a `str`'s bytes, or elements of whole words?
-ib_view_wide := fn(el : IbVEl) -> bool { el.utf8 or el.stride >= 8 }
+## Does every emitter step a run of `el` alike: bytes (`str`, `u8`, `i8`), or elements of whole words? Not `bool`,
+## `u16` and `u32` (`ib_view_fty`).
+ib_view_agreed := fn(el : IbVEl) -> bool { el.utf8 or el.stride >= 8 or kty_eq(el.ty, Kty.KI8) }
 ## `s.len`, `s.ptr` of a view local: a `load` of that word, at sema's type of the read.
 ib_bx_view_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), vw : IbView, fs : usize, fl : usize) -> Option(VRegId) {
   src := ib_b_src(bp)
@@ -10507,11 +10599,11 @@ ib_bx_view_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), v
     return Option(VRegId).Some(ib_ext_to(bp, a, lv, k))
   }
   ## `.ptr` is the pair's pointer word whatever the element is. Only the element's STRIDE can differ
-  ## between the emitters (#1734), and only for one narrower than a word (`ib_view_wide`). So the `.ptr` of
-  ## such a view stays refused, for code reached by that pointer may step the run by the other stride, but
-  ## for bytes, which every reader steps and extends alike (`ib_view_ptr_agreed`).
-  if fl == 3 and str_at((src + fs), 3) == "ptr" and (ib_view_wide(ib_view_el(vw)) or ib_view_ptr_agreed(vw)) {
+  ## between the emitters (#1734); the `.ptr` of a run they step differently (`ib_view_agreed`) stays refused:
+  ## code reached by that pointer may step it by the other stride.
+  if fl == 3 and str_at((src + fs), 3) == "ptr" and ib_view_agreed(ib_view_el(vw)) {
     if not kty_is_ptr(k.ty) { return ib_no(bp, e, NyWhy.NwDisagree) }
+    ib_cross_view(bp, ib_view_el(vw))
     return Option(VRegId).Some(ib_load_field(bp, a, vw.fr, ib_view_ptr_fld()))
   }
   ib_no(bp, e, NyWhy.NwOutside)
@@ -10616,6 +10708,7 @@ ib_arr_lit := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), ap : Ib
 ## `deref(p)` (#1819). An `if` or `match` (#1855) copies the taken arm's value into a fresh object, and
 ## `unchecked v` (#1856) is `v` built in an `unchecked` region.
 ib_arr_value := fn(bp : ptr(mut IbB), in out a : rt::Arena, v : ptr(Expr), r : IbArr) -> Option(IbArrAt) {
+  if ib_diverging_call(bp, a, v) { return Option(IbArrAt).None }
   match deref(v) {
     Expr::ArrayLit(nel, eh) => {
       fr := new_frame(ib_b_f(bp), a, ib_arr_bytes(r), r.stride)
@@ -10636,7 +10729,7 @@ ib_arr_value := fn(bp : ptr(mut IbB), in out a : rt::Arena, v : ptr(Expr), r : I
     Expr::Match(scr, arms) => {
       dst := ib_arr_at(new_frame(ib_b_f(bp), a, ib_arr_bytes(r), r.stride), ByteOff(0), r)
       ib_match(bp, a, scr, arms, 4, Option(VRegId).None, ib_bool_ks(), Option(IbArrAt).Some(dst))
-      if ib_b_failed(bp) { return Option(IbArrAt).None }
+      if ib_b_failed(bp) or ib_b_term(bp) { return Option(IbArrAt).None }
       return Option(IbArrAt).Some(dst)
     }
     Expr::Unchecked(inner) => {
@@ -10709,10 +10802,15 @@ ib_arr_if := fn(bp : ptr(mut IbB), in out a : rt::Arena, c : ptr(Expr), t : ptr(
   cv := ib_bool_operand(bp, a, c)?
   dst := ib_arr_at(new_frame(ib_b_f(bp), a, ib_arr_bytes(r), r.stride), ByteOff(0), r)
   ib_open_if(bp, a, cv)
-  if not ib_arr_into(bp, a, t, dst) { return Option(IbArrAt).None }
+  if not ib_branch_ok(bp, ib_arr_into(bp, a, t, dst)) { return Option(IbArrAt).None }
+  tt := ib_b_term(bp)
   ib_plain(bp, a, Op.OpElse)
-  if not ib_arr_into(bp, a, x, dst) { return Option(IbArrAt).None }
+  ib_b_set_term(bp, false)
+  if not ib_branch_ok(bp, ib_arr_into(bp, a, x, dst)) { return Option(IbArrAt).None }
+  et := ib_b_term(bp)
   ib_plain(bp, a, Op.OpEnd)
+  ib_b_set_term(bp, tt and et)
+  if tt and et { return Option(IbArrAt).None }
   Option(IbArrAt).Some(dst)
 }
 ## Store the array value `v` at the place `dst`, of its layout: a literal element by element, any other
@@ -11201,7 +11299,7 @@ ib_agarr_into := fn(bp : ptr(mut IbB), in out a : rt::Arena, v : ptr(Expr), r : 
 ib_agarr_elem_value := fn(bp : ptr(mut IbB), in out a : rt::Arena, v : ptr(Expr), r : IbAgArr) -> Option(FrameId) {
   if ib_ek_pair(r.ek) {
     wo : Option(IbVObj) = ib_view_value(bp, a, v, ib_pair_inner(bp, a, r.s, r.sn))
-    match wo { Some(w) => { return Option(FrameId).Some(w.fr) }; None => { return Option(FrameId).None } }
+    match wo { Some(w) => { ib_cross_view(bp, ib_vobj_el(w)); return Option(FrameId).Some(w.fr) }; None => { return Option(FrameId).None } }
   }
   oo : Option(IbObj) = ib_agg(bp, a, v, ib_agarr_el(r))
   match oo { Some(o) => { return Option(FrameId).Some(o.fr) }; None => {} }
@@ -11610,8 +11708,8 @@ ib_bx_addr_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pl :
             None => {}
           }
         }
-        ## A slice local is the same pair, so its address is a `ptr(Slice(T))`; not one of narrow elements,
-        ## whose run the reader behind the pointer may step by the other stride (`ib_view_wide`). The twins
+        ## A slice local is the same pair, so its address is a `ptr(Slice(T))`; not one whose
+        ## run the reader behind the pointer may step by another stride (`ib_view_agreed`). The twins
         ## decline the function as for a `str`, but for a view of structs, enums or views, which their legacy
         ## emitters take as the library's struct.
         BdView(wf, wes, wen) => {
@@ -11619,7 +11717,8 @@ ib_bx_addr_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pl :
             weo : Option(IbVEl) = ib_view_elem(bp, a, wes, wen)
             match weo {
               Some(we) => {
-                if ib_view_wide(we) {
+                if ib_view_agreed(we) {
+                  ib_cross_view(bp, we)
                   if not ib_vel_agg(we) and we.di == 0 { fn_set_deref_whole(ib_b_f(bp)) }
                   return ib_addr_frame(bp, a, e, wf)
                 }
@@ -11864,12 +11963,6 @@ ib_stride_agreed := fn(stride : usize) -> bool { stride == 1 or stride == 8 }
 ## The same for an array element or field whose address leaves, and for one read through a pointer: not of
 ## `bool` (`ib_arr_read_agreed`).
 ib_elem_agreed := fn(stride : usize, ty : Kty) -> bool { ib_stride_agreed(stride) and not kty_is_bool(ty) }
-## The same for the address a view starts at: of scalar elements every reader steps and extends alike, so not of
-## signed bytes either (`ib_elem_addr_agreed`).
-ib_view_ptr_agreed := fn(vw : IbView) -> bool {
-  if not ib_ek_eq(vw.ek, IbEK.EkScalar) or not ib_elem_agreed(vw.stride, vw.ty) { return false }
-  vw.stride == 8 or sgn_eq(vw.sg, Sgn.SgU)
-}
 ## May the address of ONE element leave: as `ib_elem_agreed`, and not a signed byte's, which a legacy
 ## `deref(p)` does not extend by its sign.
 ib_elem_addr_agreed := fn(ap : IbArrAt) -> bool {
@@ -12410,18 +12503,14 @@ ib_ret_expr := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) {
   match vo { Some(v) => { ib_ret_value(bp, a, v, e) }; None => {} }
 }
 ## #2315: an aggregate or view result that is the value of a `match` or an `if`, or a branch of one that
-## diverges (`panic(…)`). Such a value has no vreg to meet in, so each branch returns its own (Control
+## diverges (`panic(…)`, or a function of type `Never`). Such a value has no vreg to meet in, so each branch returns its own (Control
 ## Flow §3: the value is the taken branch's), as the same `match` written as the last statement does.
 ## Answers false, with nothing built, for any other expression.
 ib_ret_branches := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> bool {
   match deref(e) {
     Expr::Match(scr, arms) => { ib_match(bp, a, scr, arms, 3, Option(VRegId).None, ib_bool_ks(), Option(IbArrAt).None); return true }
     Expr::If(c, t, x) => { ib_ret_if(bp, a, c, t, x); return true }
-    Expr::Call(cs, cl, na, ah) => {
-      if lower_layout::intrinsic_callee(ib_b_decls(bp), ib_b_src(bp), cs, cl) != "panic" { return false }
-      co : CallOut = ib_bx_panic(bp, a, e, na, ah)
-      return true
-    }
+    Expr::Call => { return ib_diverging_call(bp, a, e) }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::StructLit | Expr::Field | Expr::EnumLit
       | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit
       | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
@@ -13947,8 +14036,8 @@ ib_if_parts := fn(e : ptr(Expr)) -> Option(IbIfE) {
   }
 }
 ## #2289: an `if` expression whose value is a struct or an enum of type `st` (Control Flow §4): one
-## zeroed object, filled by the branch taken (`ib_agg_into`). A branch that does not answer such a value,
-## a diverging one included, is refused where it stands.
+## zeroed object, filled by the branch taken (`ib_agg_into`). A branch that diverges fills nothing, and one
+## that answers no such value is refused where it stands.
 ## The operand of `unchecked v`.
 ib_unch_inner := fn(e : ptr(Expr)) -> Option(ptr(Expr)) {
   match deref(e) {
@@ -13966,10 +14055,15 @@ ib_agg_if := fn(bp : ptr(mut IbB), in out a : rt::Arena, p : IbIfE, st : IbSt) -
   match cv {
     Some(c) => {
       ib_open_if(bp, a, c)
-      if not ib_agg_into(bp, a, p.t, st, fr, 0) { return Option(IbObj).None }
+      if not ib_branch_ok(bp, ib_agg_into(bp, a, p.t, st, fr, 0)) { return Option(IbObj).None }
+      tt := ib_b_term(bp)
       ib_plain(bp, a, Op.OpElse)
-      if not ib_agg_into(bp, a, p.x, st, fr, 0) { return Option(IbObj).None }
+      ib_b_set_term(bp, false)
+      if not ib_branch_ok(bp, ib_agg_into(bp, a, p.x, st, fr, 0)) { return Option(IbObj).None }
+      et := ib_b_term(bp)
       ib_plain(bp, a, Op.OpEnd)
+      ib_b_set_term(bp, tt and et)
+      if tt and et { return Option(IbObj).None }
       return Option(IbObj).Some(IbObj(fr = fr, fresh = true))
     }
     None => {}
@@ -13977,7 +14071,7 @@ ib_agg_if := fn(bp : ptr(mut IbB), in out a : rt::Arena, p : IbIfE, st : IbSt) -
   Option(IbObj).None
 }
 ## #2289: an `if` expression whose value is a view (Types §7): one `{ptr, len}` object, filled by the
-## branch taken. Both branches must be views of one element layout.
+## branch taken. Both branches must be views of one element layout; one that diverges fills nothing.
 ib_view_if := fn(bp : ptr(mut IbB), in out a : rt::Arena, p : IbIfE, want : Option(IbVEl)) -> Option(IbVObj) {
   fr := ib_new_obj(bp, a, ib_view_st())
   ib_zero_obj(bp, a, fr, 16)
@@ -13985,24 +14079,21 @@ ib_view_if := fn(bp : ptr(mut IbB), in out a : rt::Arena, p : IbIfE, want : Opti
   match cv {
     Some(c) => {
       ib_open_if(bp, a, c)
+      mut el : Option(IbVEl) = want
       wt : Option(IbVObj) = ib_view_value(bp, a, p.t, want)
-      match wt {
-        Some(v1) => {
-          ib_copy_obj(bp, a, fr, v1.fr, 16)
-          ib_plain(bp, a, Op.OpElse)
-          el := ib_vobj_el(v1)
-          wx : Option(IbVObj) = ib_view_value(bp, a, p.x, Option(IbVEl).Some(el))
-          match wx {
-            Some(v2) => {
-              ib_copy_obj(bp, a, fr, v2.fr, 16)
-              ib_plain(bp, a, Op.OpEnd)
-              return Option(IbVObj).Some(ib_vobj(fr, true, el))
-            }
-            None => {}
-          }
-        }
-        None => {}
-      }
+      match wt { Some(v1) => { ib_copy_obj(bp, a, fr, v1.fr, 16); el = Option(IbVEl).Some(ib_vobj_el(v1)) }; None => {} }
+      if ib_b_failed(bp) { return Option(IbVObj).None }
+      tt := ib_b_term(bp)
+      ib_plain(bp, a, Op.OpElse)
+      ib_b_set_term(bp, false)
+      wx : Option(IbVObj) = ib_view_value(bp, a, p.x, el)
+      match wx { Some(v2) => { ib_copy_obj(bp, a, fr, v2.fr, 16); el = Option(IbVEl).Some(ib_vobj_el(v2)) }; None => {} }
+      if ib_b_failed(bp) { return Option(IbVObj).None }
+      et := ib_b_term(bp)
+      ib_plain(bp, a, Op.OpEnd)
+      ib_b_set_term(bp, tt and et)
+      if tt and et { return Option(IbVObj).None }
+      match el { Some(ve) => { return Option(IbVObj).Some(ib_vobj(fr, true, ve)) }; None => {} }
     }
     None => {}
   }
@@ -14047,7 +14138,11 @@ ib_bs_while := fn(bp : ptr(mut IbB), in out a : rt::Arena, c : ptr(Expr), body :
   i1 := e_open(f, a, Op.OpBlock, lx)
   i2 := e_open(f, a, Op.OpLoop, lt)
   co : Option(VRegId) = ib_bool_operand(bp, a, c)
-  match co { Some(cv) => { ib_bs_while_on(bp, a, cv, lx, lt, body) }; None => {} }
+  match co {
+    Some(cv) => { ib_bs_while_on(bp, a, cv, lx, lt, body) }
+    ## A condition that diverges ends the first turn, and nothing after the loop is reached.
+    None => { if ib_branch_ok(bp, false) { ib_plain(bp, a, Op.OpEnd); ib_plain(bp, a, Op.OpEnd) } }
+  }
 }
 ib_bs_while_on := fn(bp : ptr(mut IbB), in out a : rt::Arena, cv : VRegId, lx : LabelId, lt : LabelId, body : Option(ptr(mut Stmt))) {
   ib_open_if(bp, a, cv)
@@ -14230,7 +14325,7 @@ ib_bs_for_on := fn(bp : ptr(mut IbB), in out a : rt::Arena, ns : usize, nl : usi
         ib_bind_agg(bp, a, ns, nl, fe.fr, IbSt(di = fe.di, s = fe.s, n = fe.n, size = fe.size, align = fe.align))
       } else if ib_ek_pair(fe.ek) {
         ieo : Option(IbVEl) = ib_pair_inner(bp, a, fe.s, fe.n)
-        match ieo { Some(ie) => { ib_bind_view_el(bp, a, ns, nl, ib_pair_at(bp, a, q), ie) }; None => {} }
+        match ieo { Some(ie) => { ib_cross_view(bp, ie); ib_bind_view_el(bp, a, ns, nl, ib_pair_at(bp, a, q), ie) }; None => {} }
       } else {
         xv := ib_load_at(bp, a, oq, IbFld(off = ByteOff(0), ty = fe.ty, sg = fe.sg, be = false))
         ib_bind(bp, a, ns, nl, xv)
@@ -14316,7 +14411,8 @@ ib_bs_break_to := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt),
     }
     LrStr(sf) => { ib_bs_break_view(bp, a, sf, ib_str_el(), bv) }
   }
-  if ib_b_failed(bp) { return }
+  ## A value that diverges never reaches the loop's exit.
+  if ib_b_failed(bp) or ib_b_term(bp) { return }
   ib_loop_mark_broken(bp, a, ix)
   ib_br(bp, a, ib_loop_exit(bp, ix))
   ib_b_set_term(bp, true)
@@ -14368,11 +14464,13 @@ ib_build_one := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), di : usize, 
   ## measure of how much of the signature mass is still unexplained (it must stay 0).
   why.c = Construct.CSignature
   if d.is_generic { why.c = Construct.CGeneric; return BuildOut.Refused }
-  if d.is_fn and d.kind == lower_layout::DECL_KIND_SYSCALL { return ib_build_syscall(p, src, d, a, why) }
+  if d.is_fn and d.kind == lower_layout::DECL_KIND_SYSCALL { return ib_build_syscall(p, decls, src, d, a, why) }
   if not d.is_fn or lower::extern_symbol(src, d.name_start, d.name_len).n != 0 { why.c = Construct.CBodyless; return BuildOut.Refused }
   mut has_ret := false
   mut rk := IbKS(ty = Kty.KNone, sg = Sgn.SgNone)
-  if d.ret_tl != 0 {
+  ## A function that never returns has no result (`src/ir/build_never.al`).
+  owes := d.ret_tl != 0 and not decl_never(decls, src, d)
+  if owes {
     rko : Option(IbKS) = ib_type_ks(decls, src, d.ret_ts, d.ret_tl)
     match rko { Some(kk) => { rk = kk; has_ret = true }; None => {} }
   }
@@ -14383,7 +14481,7 @@ ib_build_one := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), di : usize, 
   mut rwords : usize = 0
   mut sig_fc := false
   mut view_ret := false
-  if d.ret_tl != 0 and not has_ret {
+  if owes and not has_ret {
     rr : IbAggRet = ib_agg_ret(decls, src, d.ret_ts, d.ret_tl, a, sig_fc)
     ## A view of structs, enums or views is its pair too; its element is asked for once the builder exists.
     match rr { ArWords(w) => { rwords = w }; ArNo(c) => { why.c = c; view_ret = ib_spells_view(src, d.ret_ts, d.ret_tl); if not view_ret { return BuildOut.Refused }; rwords = 2 } }
@@ -14399,7 +14497,7 @@ ib_build_one := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), di : usize, 
   bp := ptr(mut bb)
   if view_ret {
     vto : Option(IbVEl) = ib_view_ty_el(bp, a, d.ret_ts, d.ret_tl)
-    match vto { Some(vt) => { ib_mark_view(bp, vt) }; None => { return BuildOut.Refused } }
+    match vto { Some(vt) => { ib_call_view(bp, vt) }; None => { return BuildOut.Refused } }
   }
   ## The names `ptr(x)` takes, before any binding is made (an address-taken local lives in memory).
   ib_scan_stmts(bp, a, d.body_stmts)
@@ -14529,6 +14627,8 @@ ib_build_body := fn(bp : ptr(mut IbB), in out a : rt::Arena, p : IrProg, f : ptr
       if has_ret { ib_refuse(bp, Construct.SReturn, NyWhy.NwOutside, Option(u64).None) } else { on2 := o_none(); i3 := e_ret(f, a, on2) }
     }
   }
+  ## A body of type `Never` that the builder sees coming back: refused, never given an exit of its own.
+  if decl_never(ib_b_decls(bp), ib_b_src(bp), d) and fn_returns(f) { ib_refuse(bp, Construct.SReturn, NyWhy.NwOutside, Option(u64).None) }
   fb : IbB = deref(bp)
   if fb.failed { why.c = fb.fail_c; why.w = fb.fail_w; why.span = fb.fail_s; return BuildOut.Refused }
   fid := prog_add(p, a, f)
@@ -14600,7 +14700,7 @@ ib_build_inst := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), gi : usize,
   mut rwords : usize = 0
   mut rsp := IbSpan(s = 0, n = 0)
   mut sig_fc := false
-  if d.ret_tl != 0 {
+  if d.ret_tl != 0 and not decl_never(decls, src, d) {
     rso : Option(IbInstTy) = ib_inst_ty(decls, src, g, d.ret_ts, d.ret_tl)
     match rso {
       Some(rt0) => { rk = rt0.k; has_ret = true }
@@ -15226,19 +15326,20 @@ ib_byte_param := fn(bp : ptr(mut IbB), in out a : rt::Arena, pm : Param, st : Ib
 }
 ## #1622: bind the view parameter `pm` (element layout `el`): it arrives as the address of the caller's
 ## `{ptr, len}` pair, which is copied into a view object of its own and bound as a view local, whose
-## address `ptr(s)` is (`ib_bx_addr_of`). An `in out` view of structs, enums or views is held by reference
+## address `ptr(s)` is (`ib_bx_addr_of`). An `out` / `in out` view of `ib_vel_by_ref` elements is held by reference
 ## like any struct (`lib/base/slice.al` declares the pair). Answers the construct that refuses it, if one
 ## does.
 ib_view_param := fn(bp : ptr(mut IbB), in out a : rt::Arena, pm : Param, el : IbVEl) -> Option(Construct) {
   if pm.pmode != 0 {
-    if ib_vel_agg(el) or (ib_vel_pair(el) and el.di != 0) { return ib_agg_param(bp, a, pm) }
+    if ib_vel_by_ref(ib_b_src(bp), el) { return ib_agg_param(bp, a, pm) }
     return Option(Construct).Some(Construct.CSigParamMode)
   }
-  if ib_is_taken(bp, pm.ns, pm.nl) and (el.utf8 or not ib_view_wide(el)) { return Option(Construct).Some(Construct.CSigParamTaken) }
+  if ib_is_taken(bp, pm.ns, pm.nl) and (el.utf8 or not ib_view_agreed(el)) { return Option(Construct).Some(Construct.CSigParamTaken) }
   vp := new_param(ib_b_f(bp), a, Kty.KPtr, Sgn.SgNone)
   vfr := ib_new_obj(bp, a, ib_view_st())
   ovp := o_vreg(vp)
   ib_copy_into(bp, a, vfr, ovp, 16)
+  ib_cross_view(bp, el)
   ib_bind_view_el(bp, a, pm.ns, pm.nl, vfr, el)
   Option(Construct).None
 }
@@ -15250,15 +15351,17 @@ ib_view_param := fn(bp : ptr(mut IbB), in out a : rt::Arena, pm : Param, el : Ib
 ##   fn name(%0 : num, %1 …) -> R { %r = syscall %0(%1, …); ret %r }
 ## so each selector spells the target's trap instruction and registers once (`docs/ir.md` §3.7), and
 ## a caller — IR-built or legacy — calls the trampoline's label like any function. Every parameter and
-## the result must be a one-word kernel scalar; a result the builder cannot build (`Never`) refuses.
-ib_build_syscall := fn(p : IrProg, src : ptr(u8), d : Decl, in out a : rt::Arena, in out why : BuildWhy) -> BuildOut {
+## the result must be a one-word kernel scalar. A call that does not return (`-> Never`, Stdlib §4.2) ends in
+## `trap never` instead of a `ret`.
+ib_build_syscall := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), d : Decl, in out a : rt::Arena, in out why : BuildWhy) -> BuildOut {
   ## Every refusal below is the syscall's SIGNATURE (a parameter or result that is not a one-word
   ## kernel scalar, a mode, or a non-integer call number) — named as its own class so the census does
   ## not fold it into the aggregate-signature mass.
   why.c = Construct.CSigSyscall
   mut has_ret := false
   mut rk := IbKS(ty = Kty.KNone, sg = Sgn.SgNone)
-  if d.ret_tl != 0 {
+  never := decl_never(decls, src, d)
+  if d.ret_tl != 0 and not never {
     rko : Option(IbKS) = ib_name_ks(src, d.ret_ts, d.ret_tl)
     match rko { Some(kk) => { rk = kk; has_ret = true }; None => { return BuildOut.Refused } }
     if kty_is_float(rk.ty) { return BuildOut.Refused }
@@ -15308,8 +15411,7 @@ ib_build_syscall := fn(p : IrProg, src : ptr(u8), d : Decl, in out a : rt::Arena
     k2 := e_ret(f, a, orv)
   } else {
     k3 := emit(f, a, it)
-    on := o_none()
-    k4 := e_ret(f, a, on)
+    if never { never_end(f, a, d.name_start) } else { on := o_none(); k4 := e_ret(f, a, on) }
   }
   fid := prog_add(p, a, f)
   BuildOut.Built(fid)

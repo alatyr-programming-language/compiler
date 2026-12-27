@@ -1695,6 +1695,101 @@ check_twin_package_env() {
   fi
 }
 
+# #2188 — `aarch64-ir` emits a whole package from the shared IR alone. The package has two modules that each
+# declare a private `helper`; the `aarch64` verb's bare-name prune drops both modules, so its `main` traps.
+# The second leg is the refusal: a function the mode cannot emit is one located line on stderr, nothing on
+# stdout and exit 1, never a trap in the output.
+check_a64_ir_program() {
+  local pkg="$E2E_TEST/package/issue2188_two_helpers/package.al" d="$T/a64_ir" rc got
+  mkdir -p "$d"
+  [ -f "$pkg" ] || { echo "MISS a64_ir_program: no $pkg"; fail=1; return; }
+  "$CC" aarch64-ir "$pkg" > "$d/p.s" 2> "$d/p.err"; rc=$?
+  if [ "$rc" != 0 ] || ! grep -qx 'steps__helper:' "$d/p.s" || ! grep -qx 'base__helper:' "$d/p.s"; then
+    echo "FAIL a64_ir_program: rc=$rc, due both modules' helper"; sed 's/^/     /' "$d/p.err" | head -4; fail=1
+  elif command -v aarch64-unknown-linux-gnu-as >/dev/null 2>&1 && command -v qemu-aarch64 >/dev/null 2>&1; then
+    if aarch64-unknown-linux-gnu-as "$d/p.s" -o "$d/p.o" 2>/dev/null && aarch64-unknown-linux-gnu-ld "$d/p.o" -o "$d/p.elf" 2>/dev/null; then
+      _e2e_exec qemu-aarch64 "$d/p.elf" >/dev/null 2>&1; got=$?
+      if [ "$got" = 42 ]; then echo "ok   a64_ir_program: 42"; else echo "FAIL a64_ir_program: got $got want 42"; fail=1; fi
+    else echo "FAIL a64_ir_program: as/ld"; fail=1; fi
+  else echo "skip a64_ir_program: aarch64 toolchain absent"; fi
+  printf 'half := fn(x : f64) -> f64 { return x / 2.0 }\nmain := fn() -> usize {\n  if half(4.0) > 1.0 { return 42 }\n  return 1\n}\n' > "$d/refuse.al"
+  "$CC" aarch64-ir "$d/refuse.al" > "$d/r.s" 2> "$d/r.err"; rc=$?
+  if [ "$rc" = 1 ] && [ ! -s "$d/r.s" ] && grep -q '^alatyr: aarch64-ir: .*main cannot be emitted: .* at .*refuse\.al:[0-9]*:[0-9]*$' "$d/r.err"; then
+    echo "ok   a64_ir_program(refusal): located, nothing on stdout"
+  else
+    echo "FAIL a64_ir_program(refusal): rc=$rc, stdout $(wc -c < "$d/r.s") bytes"; sed 's/^/     /' "$d/r.err" | head -4; fail=1
+  fi
+}
+
+# #2190, #2194 — `aarch64-ir` refuses the program <src> (a printf format) with <reason> at a source location,
+# on stderr, with nothing on stdout and exit 1.
+check_a64_ir_refusal() { # name, reason, src
+  local d="$T/a64_ir_ref_$1" rc
+  mkdir -p "$d"; printf "$3" > "$d/p.al"
+  "$CC" aarch64-ir "$d/p.al" > "$d/p.s" 2> "$d/p.err"; rc=$?
+  if [ "$rc" = 1 ] && [ ! -s "$d/p.s" ] && grep -q "cannot be emitted: $2 at .*p\.al:[0-9]*:[0-9]*\$" "$d/p.err"; then
+    echo "ok   a64_ir_refusal($1)"
+  else
+    echo "FAIL a64_ir_refusal($1): rc=$rc, stdout $(wc -c < "$d/p.s") bytes"; sed 's/^/     /' "$d/p.err" | head -4; fail=1
+  fi
+}
+
+# #2206 — the target of a package picks the object format of `aarch64-ir`. The Mach-O text of
+# test/package/issue2206_macho is its Linux text with the symbol prefix, the local labels, the page addresses
+# and the read-only section spelled for Apple's `as`, after a start wrapper of its own. This host cannot
+# link Mach-O, so the instructions are held by that comparison and by running the Linux program.
+check_a64_macho() {
+  local pkg="$E2E_TEST/package/issue2206_macho/package.al" d="$T/a64_macho" rc got
+  mkdir -p "$d"
+  [ -f "$pkg" ] || { echo "MISS a64_macho: no $pkg"; fail=1; return; }
+  "$CC" aarch64-ir "$pkg" --target linux > "$d/elf.s" 2> "$d/elf.err"; rc=$?
+  [ "$rc" = 0 ] && { "$CC" aarch64-ir "$pkg" --target mac > "$d/mac.s" 2> "$d/mac.err"; rc=$?; }
+  if [ "$rc" != 0 ]; then echo "FAIL a64_macho: rc=$rc"; sed 's/^/     /' "$d"/*.err | head -4; fail=1; return; fi
+  # From the first function on, past each start wrapper.
+  sed -n '/^\/\/ ir:/,$p' "$d/elf.s" > "$d/elf.body"
+  sed -n '/^\/\/ ir:/,$p' "$d/mac.s" | sed -E \
+    -e 's/_g\.//' -e 's/^_//' -e 's/^(  bl )_/\1/' -e 's/^(  adrp x11, )_?([A-Za-z0-9_]+)@PAGE$/\1\2/' \
+    -e 's/^(  add x11, x11, )_?([A-Za-z0-9_]+)@PAGEOFF$/\1:lo12:\2/' -e 's/^\.global _/.global /' \
+    -e 's/pushsection __TEXT,__const/pushsection .rodata/' -e 's/(^|[ :])Lir([0-9])/\1.Lir\2/g' > "$d/mac.body"
+  if ! cmp -s "$d/elf.body" "$d/mac.body"; then
+    echo "FAIL a64_macho: the bodies differ"; diff "$d/elf.body" "$d/mac.body" | head -6 | sed 's/^/     /'; fail=1; return
+  fi
+  if grep -qE 'svc|:lo12:|\.rodata|\.Lir' "$d/mac.s" || ! grep -qx '__start:' "$d/mac.s" || ! grep -qx '  bl _exit' "$d/mac.s" \
+    || ! grep -q '@PAGEOFF$' "$d/mac.s" || ! grep -q 'pushsection __TEXT,__const' "$d/mac.s"; then
+    echo "FAIL a64_macho: an ELF spelling, or no Mach-O start wrapper"; fail=1; return
+  fi
+  # The comparison above drops the prefix, so a symbol without one is looked for here.
+  if grep -qE '^  bl [^_]|, [^_L][^ ,]*@PAGE' "$d/mac.s"; then
+    echo "FAIL a64_macho: a symbol without its \`_\`"; fail=1; return
+  fi
+  # The start wrapper keeps the frame, calls the entry and passes its result to `exit`.
+  got=$(sed -n '1,/^\/\/ ir:/p' "$d/elf.s" | sed -n 's/^  bl //p' | head -1)
+  if [ "$(sed '/^  brk #0$/q' "$d/mac.s")" != "$(printf '.text\n.p2align 2\n.global __start\n__start:\n  stp x29, x30, [sp, #-16]!\n  mov x29, sp\n  bl _%s\n  bl _exit\n  brk #0' "$got")" ]; then
+    echo "FAIL a64_macho: the start wrapper"; sed '/^  brk #0$/q' "$d/mac.s" | sed 's/^/     /'; fail=1; return
+  fi
+  if grep -qx '_exit:' "$d/mac.s" || ! grep -qx '_g\.exit:' "$d/mac.s"; then
+    echo "FAIL a64_macho: the global \`exit\` takes the label of libSystem's function"; fail=1; return
+  fi
+  if command -v aarch64-unknown-linux-gnu-as >/dev/null 2>&1 && command -v qemu-aarch64 >/dev/null 2>&1; then
+    if ! aarch64-unknown-linux-gnu-as "$d/elf.s" -o "$d/p.o" 2>/dev/null || ! aarch64-unknown-linux-gnu-ld "$d/p.o" -o "$d/p.elf" 2>/dev/null; then
+      echo "FAIL a64_macho: as/ld"; fail=1; return
+    fi
+    _e2e_exec qemu-aarch64 "$d/p.elf" >/dev/null 2>&1; got=$?
+    [ "$got" = 42 ] || { echo "FAIL a64_macho: got $got want 42"; fail=1; return; }
+  fi
+  echo "ok   a64_macho: the Linux program in Mach-O spelling"
+  # ABI §5: no system call on macOS; and no start-up files.
+  for t in mac_syscall mac_libc; do
+    "$CC" aarch64-ir "$E2E_TEST/package/issue2206_macho_refused/package.al" --target $t > "$d/r.s" 2> "$d/r.err"; rc=$?
+    case $t in
+      mac_syscall) got='getpid cannot be emitted: macOS has no `@abi(syscall)`.* at .*main\.al:1:1$' ;;
+      *) got='the selected Machine has no linker/ABI implementation in this command' ;;
+    esac
+    if [ "$rc" = 1 ] && [ ! -s "$d/r.s" ] && grep -q "$got" "$d/r.err"; then echo "ok   a64_macho($t): refused"
+    else echo "FAIL a64_macho($t): rc=$rc"; sed 's/^/     /' "$d/r.err" | head -4; fail=1; fi
+  done
+}
+
 # `docs/ir.md` slice 0b — the twins fold a `comptime if build.<flag>` with x86's own function
 # (`lower::ctfold::closed_cond_fold`), so a flag the selected profile does not carry is refused alike on
 # every backend; before, the twins left the `comptime if` unfolded and trapped at run time.
@@ -1725,17 +1820,103 @@ check_reexport_wat() {
 # (aarch64-unknown-linux-gnu-{as,ld}), run under qemu-aarch64, check the exit code — the same verify
 # loop as the native x86_64 / wasmtime paths. Requires the cross toolchain + qemu-aarch64 (flake
 # devShell); if absent this SKIPS (an env gap is not a failure) but says so.
-run_a64() { # name, want
-  command -v aarch64-unknown-linux-gnu-as >/dev/null 2>&1 && command -v qemu-aarch64 >/dev/null 2>&1 || { echo "skip $1: aarch64 toolchain absent"; return; }
-  src="$E2E_TEST/$1.al"
-  [ -f "$src" ] || { echo "MISS $1: no $src"; fail=1; return; }
-  s="$T/e2e_$1.s"; o="$T/e2e_$1.o"; elf="$T/e2e_$1.elf"
-  "$CC" aarch64 "$src" > "$s" 2>/dev/null || { echo "FAIL $1(a64): emit"; fail=1; return; }
-  aarch64-unknown-linux-gnu-as "$s" -o "$o" 2>/dev/null || { echo "FAIL $1(a64): as"; fail=1; return; }
-  aarch64-unknown-linux-gnu-ld "$o" -o "$elf" 2>/dev/null || { echo "FAIL $1(a64): ld"; fail=1; return; }
+run_a64() { _e2e_a64 aarch64 a64 "$@"; } # name, want
+# The same through `aarch64-ir`: every function from the shared IR, none from the legacy emitter (#2188).
+run_a64_ir() { _e2e_a64 aarch64-ir a64-ir "$@"; } # name, want
+_e2e_a64() { # verb, label, name, want
+  local verb="$1" lb="$3($2)" n="$3" want="$4"
+  command -v aarch64-unknown-linux-gnu-as >/dev/null 2>&1 && command -v qemu-aarch64 >/dev/null 2>&1 || { echo "skip $n: aarch64 toolchain absent"; return; }
+  src="$E2E_TEST/$n.al"
+  [ -f "$src" ] || { echo "MISS $n: no $src"; fail=1; return; }
+  s="$T/e2e_${n//\//_}.s"; o="$T/e2e_${n//\//_}.o"; elf="$T/e2e_${n//\//_}.elf"
+  "$CC" "$verb" "$src" > "$s" 2>/dev/null || { echo "FAIL $lb: emit"; fail=1; return; }
+  aarch64-unknown-linux-gnu-as "$s" -o "$o" 2>/dev/null || { echo "FAIL $lb: as"; fail=1; return; }
+  aarch64-unknown-linux-gnu-ld "$o" -o "$elf" 2>/dev/null || { echo "FAIL $lb: ld"; fail=1; return; }
   _e2e_exec qemu-aarch64 "$elf" >/dev/null 2>&1; got=$?   # ulimit -c 0 is set in the prologue; a brk trap must not dump a core
-  if _e2e_runtime_failure "$1(a64)" "$got"; then return; fi
-  if [ "$got" = "$2" ]; then echo "ok   $1(a64): $got"; else echo "FAIL $1(a64): got $got want $2"; fail=1; fi
+  if _e2e_runtime_failure "$lb" "$got"; then return; fi
+  if [ "$got" = "$want" ]; then echo "ok   $lb: $got"; else echo "FAIL $lb: got $got want $want"; fail=1; fi
+}
+
+## #2194: a result of more than eight words assigned over the argument it was computed from, and one read
+## with no local for it. Held here and not in test/: the legacy x86_64 emitter refuses the first (#2031) and
+## misreads the second, and scripts/ir_diff.sh compares every program of test/ on both emitters.
+ir_a64_wide_over_held_test() {
+  local d="$T/ir_a64_wide_over_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_a64_wide_over: scratch"; fail=1; return; }
+  cat > "$d/ir_a64_wide_over.al" <<'EOF'
+S9 := struct { a : u64, b : u64, c : u64, d : u64, e : u64, f : u64, g : u64, h : u64, i : u64 }
+mk := fn(n : u64) -> S9 {
+  S9(a = n, b = n + 1, c = n + 2, d = n + 3, e = n + 4, f = n + 5, g = n + 6, h = n + 7, i = n + 8)
+}
+step := fn(s : S9) -> S9 {
+  t := mk(s.i)
+  S9(a = t.i, b = s.a, c = t.a, d = s.b, e = s.c, f = s.d, g = s.e, h = s.f, i = s.g)
+}
+## a field read off the result with no local for it
+part := fn() -> u64 { mk(20).h }
+main := fn() -> u64 {
+  if part() != 27 { return 2 }
+  mut s := mk(1)
+  s = step(s)
+  if s.a == 17 and s.b == 1 and s.c == 9 and s.i == 7 { return 42 }
+  1
+}
+EOF
+  local E2E_TEST="$d"
+  run_a64_ir ir_a64_wide_over 42
+}
+
+## #2190: generic instances with no legacy emitter beside them, in a package whose root and module `m` each
+## declare a generic `pick` that answers a different argument. Held here and not in test/: the aarch64,
+## riscv64 and wat verbs take the root's `pick` for `m`'s and answer 2 (#41), a wrong value the
+## cross-backend ratchet does not admit.
+ir_a64_instances_held_test() {
+  local d="$T/ir_a64_instances_held_test"
+  rm -rf "$d"
+  mkdir -p "$d/src" || { echo "FAIL ir_a64_instances: scratch"; fail=1; return; }
+  cat > "$d/package.al" <<'EOF'
+## #2190: `aarch64-ir` on a package of generic instances. `pick` is declared in the root and in `m`, and
+## the two answer different arguments; each is used at `u64` and at `u8`. Every function is built from the
+## shared IR, so the program also runs where no legacy emitter defines an instance.
+app := Package(
+  version = "0.1.0",
+  source_dir = "src",
+  target_dir = "target",
+  targets = [
+    Target(
+      arch = Arch.x86_64,
+      os = Os.linux,
+      env = Env.gnu,
+      container = Container.elf,
+      kind = Kind.executable,
+      output = "issue2190-instances",
+    ),
+  ],
+)
+EOF
+  cat > "$d/src/m.al" <<'EOF'
+## `m`'s own generic `pick` answers its second argument; the root's answers the first.
+pick := fn(T : type, a : T, b : T) -> T { b }
+pub wide := fn(a : u64, b : u64) -> u64 { pick(u64, a, b) }
+pub narrow := fn(a : u8, b : u8) -> u8 { pick(u8, a, b) }
+EOF
+  cat > "$d/src/main.al" <<'EOF'
+## `aarch64-ir` (#2190): generic instances with no legacy emitter beside them. `pick` is a generic of this
+## module and, with the arguments' order reversed, of `m`; each is used at `u64` and at `u8`, so the program
+## holds four instances whose labels differ only in the module or in the type.
+pick := fn(T : type, a : T, b : T) -> T { a }
+main := fn() -> u64 {
+  w := pick(u64, 1000, 7)
+  n := pick(u8, 200, 3)
+  if w != 1000 or n != 200 { return 1 }
+  if m::wide(1000, 7) != 7 { return 2 }
+  if m::narrow(200, 3) != 3 { return 3 }
+  42
+}
+EOF
+  local E2E_TEST="$d"
+  run_a64_ir package 42
 }
 
 # Issue #41 / Modules §6.1–§7.2 — a qualified AArch64 call must execute and its named, non-generic
@@ -8325,6 +8506,22 @@ check_ir_took() { # name, fn...
   echo "ok   $name(ir-took): $* selected from the shared IR on x86_64"
 }
 
+## Each case of a fixture whose `which` picks a call that never returns (epic #1992): case `k` of 1..n ends with status 100 + `k`, after
+## `main` printed its line. The committed fixture is case 0, a row of its own.
+never_cases_test() { # name, n
+  local name="$1" n="$2" d="$T/never_cases" k out got
+  mkdir -p "$d" || { echo "FAIL $name(never): scratch"; fail=1; return; }
+  for k in $(seq 1 "$n"); do
+    sed "s/^which := fn() -> u64 { 0 }$/which := fn() -> u64 { $k }/" "$E2E_TEST/$name.al" > "$d/$name.al"
+    grep -q "^which := fn() -> u64 { $k }$" "$d/$name.al" || { echo "FAIL $name(never): no \`which\` to rewrite"; fail=1; return; }
+    "$CC" -o "$d/$name.out" "$d/$name.al" > "$d/err" 2>&1 || { echo "FAIL $name(never): case $k build: $(head -c 200 "$d/err")"; fail=1; return; }
+    out="$(_e2e_exec "$d/$name.out" 2>/dev/null)"; got=$?
+    if _e2e_runtime_failure "$name(never $k)" "$got"; then return; fi
+    if [ "$got" != $((100 + k)) ] || [ "$out" != start ]; then echo "FAIL $name(never): case $k: exit $got want $((100 + k)), stdout [$out]"; fail=1; return; fi
+  done
+  echo "ok   $name(never): cases 1..$n end where the call stands, after the output"
+}
+
 ## The dual of `check_ir_took`: the named functions stay on the legacy emitter, so a row that says it crosses the two
 ## emitters does. A name that is not a label of the assembly fails too, for it would prove nothing.
 check_ir_left() { # name, fn...
@@ -8912,7 +9109,7 @@ main := fn() -> i64 {
 }
 AL
   cat > "$d/ir_array_result_fn_value.al" <<'AL'
-mk := fn(b : u8) -> [u8; 3] { [b, 1, b] }
+mk := fn(b : u8) -> [u8; 3] { r : [u8; 3] = [b, 1, b]; r }
 main := fn() -> u64 {
   g : fn(u8) -> [u8; 3] = mk
   v : [u8; 3] = g(20)
@@ -8921,7 +9118,7 @@ main := fn() -> u64 {
 AL
   cat > "$d/ir_array_result_fn_field.al" <<'AL'
 Ops := struct { f : fn(u8) -> [u8; 3], n : u64 }
-mk := fn(b : u8) -> [u8; 3] { [b, 1, b] }
+mk := fn(b : u8) -> [u8; 3] { r : [u8; 3] = [b, 1, b]; r }
 main := fn() -> u64 {
   o := Ops(f = mk, n = 1)
   g := o.f
@@ -8930,7 +9127,7 @@ main := fn() -> u64 {
 }
 AL
   cat > "$d/ir_array_result_fn_returned.al" <<'AL'
-mk := fn(b : u8) -> [u8; 3] { [b, 1, b] }
+mk := fn(b : u8) -> [u8; 3] { r : [u8; 3] = [b, 1, b]; r }
 pick := fn() -> fn(u8) -> [u8; 3] { mk }
 main := fn() -> u64 {
   g := pick()
@@ -8956,8 +9153,230 @@ call := fn(b : u8) -> u64 {
 }
 main := fn() -> u64 { call(20) }
 AL
+  ## A result nobody reads, wide enough to come through the hidden pointer: `leg` stays legacy by its atomic operation, and
+  ## must still pass one, or the callee writes through its first argument.
+  cat > "$d/ir_run_discard.al" <<'AL'
+E9 := enum { X(u64, u64, u64, u64, u64, u64, u64, u64, u64), Y }
+mut HELD : u64 = 0
+mut CNT : u64 = 0
+arr := fn(p : ptr(mut u64), k : u64) -> [u64; 9] { CNT = CNT + k; r : [u64; 9] = [k, 7, 7, 7, 7, 7, 7, 7, 7]; r }
+fwd := fn(p : ptr(mut u64), k : u64) -> [u64; 9] { arr(p, k) }
+six := fn(p : ptr(mut u64), k : u64, c : u64, d : u64, e : u64, f : u64) -> [u64; 20] {
+  CNT = CNT + k + c + d + e + f
+  r : [u64; 20] = [k, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7]
+  r
+}
+tup := fn(p : ptr(mut u64), k : u64) -> (u64, u64, u64, u64, u64, u64, u64, u64, u64) { CNT = CNT + k; (k, 7, 7, 7, 7, 7, 7, 7, 7) }
+enm := fn(p : ptr(mut u64), k : u64) -> E9 { CNT = CNT + k; E9.X(k, 7, 7, 7, 7, 7, 7, 7, 7) }
+tail := fn(p : ptr(mut u64)) { z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst); arr(p, 1) }
+leg := fn(p : ptr(mut u64)) {
+  z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst)
+  g : fn(ptr(mut u64), u64) -> (u64, u64, u64, u64, u64, u64, u64, u64, u64) = tup
+  arr(p, 1)
+  fwd(p, 1)
+  for i in 0 .. 3 { six(p, 1, 1, 1, 1, 1) }
+  if CNT > 0 { tup(p, 1) }
+  enm(p, 1)
+  g(p, 1)
+  tail(p)
+}
+main := fn() -> u64 {
+  mut a : [u64; 24] = [5; 24]
+  leg(ptr(mut a[0]))
+  for i in 0 .. 24 { if a[i] != 5 { return a[i] } }
+  if CNT != 21 { return CNT }
+  42
+}
+AL
+  ## An array of one scalar comes back in `%rax` whole, and so does the array of a discarded generic call.
+  cat > "$d/ir_array_result_one_word.al" <<'AL'
+mut HELD : u64 = 0
+mk := fn(b : u64) -> [u64; 1] { r : [u64; 1] = [b]; r }
+mkb := fn(b : u8) -> [u8; 1] { r : [u8; 1] = [b]; r }
+neg := fn(b : i32) -> [i32; 1] { r : [i32; 1] = [0 - b]; r }
+Ops := struct { f : fn(u64) -> [u64; 1], n : u64 }
+gid := fn(T : type, x : T) -> T { x }
+strs := fn(T : type, b : T) -> [str; 3] { r : [str; 3] = ["a", "b", "c"]; r }
+main := fn() -> u64 {
+  z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst)
+  g : fn(u64) -> [u64; 1] = mk
+  v : [u64; 1] = g(20)
+  w : [u64; 1] = g(9)
+  n : fn(i32) -> [i32; 1] = neg
+  m : [i32; 1] = n(3)
+  o := Ops(f = mk, n = 6)
+  b : [u8; 1] = [7]
+  c : [u8; 1] = gid([u8; 1], b)
+  h : fn(u8) -> [u8; 1] = mkb
+  d : [u8; 1] = h(3)
+  strs(u64, 1)
+  if m[0] != 0 - 3 { return 1 }
+  v[0] + w[0] + o.n + u64(c[0])
+}
+AL
+  ## The same with a length that is a constant, a literal in another base or a difference, and with an element named by an
+  ## alias or a function type. A local `N` hides the constant: `hid` is not called an array of one word.
+  cat > "$d/ir_array_result_one_word_len.al" <<'AL'
+mut HELD : u64 = 0
+N := 1
+M : usize = N
+Wd := u64
+mk := fn(b : u64) -> [u64; N] { r : [u64; N] = [b]; r }
+inc := fn(x : u64) -> u64 { x + 1 }
+fns := fn(b : u64) -> [fn(u64) -> u64; 1] { r : [fn(u64) -> u64; 1] = [inc]; r }
+al := fn(b : u64) -> [Wd; 1] { r : [Wd; 1] = [b]; r }
+main := fn() -> u64 {
+  z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst)
+  g : fn(u64) -> [u64; N] = mk
+  h : fn(u64) -> [u64; M] = mk
+  i : fn(u64) -> [u64; 0x1] = mk
+  j : fn(u64) -> [u64; 2 - 1] = mk
+  k : fn(u64) -> [Wd; 1] = al
+  f : fn(u64) -> [fn(u64) -> u64; 1] = fns
+  a : [u64; N] = g(1)
+  b : [u64; M] = h(2)
+  c : [u64; 0x1] = i(3)
+  d : [u64; 2 - 1] = j(4)
+  e : [Wd; 1] = k(5)
+  o : [fn(u64) -> u64; 1] = f(0)
+  p := o[0]
+  a[0] + b[0] + c[0] + d[0] + e[0] + p(26)
+}
+AL
+  cat > "$d/ir_array_result_one_word_hidden.al" <<'AL'
+mut HELD : u64 = 0
+N := 1
+mk := fn(b : u64) -> [u64; 3] { r : [u64; 3] = [b, 1, 2]; r }
+main := fn() -> u64 {
+  N : usize = 3
+  z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst)
+  g : fn(u64) -> [u64; N] = mk
+  v : [u64; N] = g(20)
+  v[0] + v[1] + v[2] + 19
+}
+AL
+  ## One byte is no word: an expanded literal leaves none, and an argument is read through an address.
+  cat > "$d/ir_array_result_inline_byte.al" <<'AL'
+mut HELD : u64 = 0
+@inline mk := fn(b : u8) -> [u8; 1] { [b] }
+main := fn() -> u64 {
+  z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst)
+  v : [u8; 1] = mk(42)
+  u64(v[0]) + z
+}
+AL
+  cat > "$d/ir_array_result_passed.al" <<'AL'
+mut HELD : u64 = 0
+mk := fn(b : u8) -> [u8; 1] { r : [u8; 1] = [b]; r }
+sm := fn(v : [u8; 1]) -> u64 { u64(v[0]) }
+main := fn() -> u64 {
+  z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst)
+  g : fn(u8) -> [u8; 1] = mk
+  sm(g(42)) + z
+}
+AL
+  ## An array nobody reads, through a function value, a generic instance and a `defer`: the call happens and writes nothing
+  ## of the caller's. An array of one word is right where it is bound to a local or stored in a field.
+  cat > "$d/ir_array_result_unread.al" <<'AL'
+E3 := enum { A, B, C }
+P1 := struct { a : u64 }
+Box := struct { n : u64, r : [P1; 1], q : [P1; 1] }
+Ops := struct { f : fn(ptr(mut u64), u64) -> [u64; 9] }
+mut HELD : u64 = 0
+mut CNT : u64 = 0
+nine := fn(p : ptr(mut u64), k : u64) -> [u64; 9] { CNT += k; r : [u64; 9] = [k, 7, 7, 7, 7, 7, 7, 7, 7]; r }
+three := fn(p : ptr(mut u64), k : u64) -> [u64; 3] { CNT += k; r : [u64; 3] = [k, 7, 7]; r }
+gen := fn(T : type, p : ptr(mut u64), k : T) -> [T; 9] { CNT += 1; r : [T; 9] = [k; 9]; r }
+en := fn(k : u64) -> [E3; 1] { r : [E3; 1] = [if k == 2 { E3.B } else { E3.A }]; r }
+st := fn(k : u64) -> [P1; 1] { r : [P1; 1] = [P1(a = k)]; r }
+gst := fn(T : type, k : T) -> [P1; 1] { r : [P1; 1] = [P1(a = 4)]; r }
+leg := fn(p : ptr(mut u64)) {
+  z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst)
+  g : fn(ptr(mut u64), u64) -> [u64; 9] = nine
+  h : fn(ptr(mut u64), u64) -> [u64; 3] = three
+  o := Ops(f = nine)
+  defer g(p, 1)
+  defer { h(p, 1) }
+  g(p, 1)
+  h(p, 1)
+  gen(u64, p, 1)
+  q := o.f
+  for i in 0..2 { q(p, 1) }
+}
+main := fn() -> u64 {
+  z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst)
+  mut a : [u64; 12] = [5; 12]
+  leg(ptr(mut a[0]))
+  for i in 0..12 { if a[i] != 5 { return 1 } }
+  if CNT != 7 { return CNT }
+  e : fn(u64) -> [E3; 1] = en
+  v : [E3; 1] = e(2)
+  if v[0] != E3.B { return 2 }
+  s : fn(u64) -> [P1; 1] = st
+  b := Box(n = 35, r = s(3), q = gst(u64, 1))
+  b.n + b.r[0].a + b.q[0].a
+}
+AL
+  ## A body that ends in a literal of one element, in each place a value can end a body, with every `defer` still run.
+  cat > "$d/ir_array_of_one_literal.al" <<'AL'
+C := enum { Z, A, B, Y }
+P := struct { a : u64 }
+mut HELD : u64 = 0
+mut CNT : u64 = 0
+inc := fn(k : u64) { CNT += k }
+ce := fn(c : C) -> u64 { match c { C.Z => { 7 }; C.A => { 1 }; C.B => { 2 }; C.Y => { 9 } } }
+mq := fn(b : u64) -> P { P(a = b + 3) }
+lit := fn(b : u64) -> [P; 1] { [mq(b)] }
+iff := fn(b : u64) -> [C; 1] { if b == 5 { [C.B] } else { [C.Y] } }
+mat := fn(b : u64) -> [P; 1] { match b { 5 => { [P(a = 4)] }; _ => { [P(a = 3)] } } }
+ret := fn(b : u64) -> [C; 1] {
+  defer inc(1)
+  if b > 3 { defer inc(2); return match b { 5 => { [C.B] }; _ => { [C.A] } } }
+  [C.Y]
+}
+main := fn() -> u64 {
+  z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst)
+  f : fn(u64) -> [P; 1] = lit
+  g : fn(u64) -> [C; 1] = iff
+  h : fn(u64) -> [P; 1] = mat
+  r : fn(u64) -> [C; 1] = ret
+  v : [P; 1] = f(5)
+  w : [C; 1] = g(5)
+  x : [P; 1] = h(5)
+  y : [C; 1] = r(5)
+  if v[0].a != 8 { return 1 }
+  if ce(w[0]) != 2 { return 2 }
+  if x[0].a != 4 { return 3 }
+  if ce(y[0]) != 2 { return 4 }
+  if CNT != 3 { return 5 }
+  42
+}
+AL
+  ## Nobody reads the result of a discarded `@inline` call, however wide it is (Codegen §3.5: the body is expanded).
+  cat > "$d/ir_array_inline_discard.al" <<'AL'
+P := struct { a : u64, b : u64 }
+mut HELD : u64 = 0
+@inline nine := fn(b : u64) -> [u64; 9] { [b, 1, 2, 3, 4, 5, 6, 7, 8] }
+@inline byt := fn(b : u8) -> [u8; 24] { [b, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23] }
+@inline two := fn(b : u64) -> [P; 2] { [P(a = b, b = 1), P(a = 2, b = b)] }
+main := fn() -> u64 {
+  k : u64 = 39
+  z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst)
+  mut n : u64 = 0
+  for i in 0..3 { nine(k); byt(7); two(k); n += 1 }
+  k + n
+}
+AL
   local E2E_TEST="$d"
   run_x86 ir_tuple_result 42
+  run_x86 ir_run_discard 42
+  check_ir_took ir_run_discard arr fwd six tup enm
+  check_ir_left ir_run_discard leg tail
+  run_x86 ir_array_result_one_word 42
+  run_x86 ir_array_result_one_word_len 42
+  run_x86 ir_array_result_unread 42
+  run_x86 ir_array_of_one_literal 42
+  run_x86 ir_array_inline_discard 42
   check_ir_took ir_tuple_result divmod fwd mix three pick nine sum2 via main
   run_x86 ir_run_mixed 42
   check_ir_took ir_run_mixed divmod bytes4 bytes9 nine
@@ -8969,7 +9388,7 @@ AL
   build_reject_has ir_array_result_legacy_callee "unsupported fixed-array return shape"
   build_reject_has ir_array_result_legacy_forward "unsupported fixed-array return shape"
   local r
-  for r in fn_value fn_field fn_returned generic inline; do
+  for r in fn_value fn_field fn_returned generic inline inline_byte passed one_word_hidden; do
     build_reject_has ir_array_result_$r "no array result convention"
   done
   run_x86 ir_nested_tuple 42
@@ -9056,8 +9475,130 @@ main := fn() -> u64 {
   return 42
 }
 AL
+  ## An `in out` view read whole beside a store to one of its words: the caller's place takes the store (Functions §2.1).
+  cat > "$d/ir_view_ref_whole.al" <<'AL'
+P := struct { a : u64, b : u64 }
+E := enum { A(u64), B(u64) }
+R := struct { v : Slice(P), k : u64 }
+hd := fn(s : Slice(P)) -> u64 { w := deref(s.ptr); w.a }
+size := fn(s : Slice(P)) -> u64 { u64(s.len) }
+size_e := fn(s : Slice(E)) -> u64 { u64(s.len) }
+cnt := fn(T : type, s : Slice(T)) -> u64 { u64(s.len) }
+nxt := fn(in out q : Slice(P)) -> u64 { r := hd(q); q.ptr = unchecked (q.ptr + 16); q.len = q.len - 1; r }
+one := fn(in out q : Slice(P)) -> u64 { q.len = 1; size(q) }
+one_e := fn(in out q : Slice(E)) -> u64 { q.len = 1; size_e(q) }
+gen := fn(in out q : Slice(P)) -> u64 { q.len = 1; cnt(P, q) }
+held := fn(in out q : Slice(P)) -> u64 { q.len = 1; r := R(v = q, k = 1); u64(r.v.len) }
+part := fn(in out q : Slice(P)) -> u64 { t := q[1..3]; q.len = 1; t[0].a * 10 + size(q) }
+each := fn(in out q : Slice(P)) -> u64 { mut n : u64 = 0; for x in q { n = n + x.a }; q.len = 1; n }
+back := fn(in out q : Slice(P)) -> Slice(P) { q.len = 1; q }
+ptrd := fn(in out q : Slice(P)) -> u64 { p := ptr(mut q); deref(p).len = 1; size(q) }
+main := fn() -> u64 {
+  mut a : [P; 3] = [P(a = 1, b = 2), P(a = 3, b = 4), P(a = 5, b = 6)]
+  mut e : [E; 2] = [E.A(1), E.B(2)]
+  mut z : Slice(P) = a[0..3]
+  if nxt(z) * 100 + nxt(z) * 10 + nxt(z) != 135 or z.len != 0 { return 1 }
+  z = a[0..3]
+  if one(z) != 1 or z.len != 1 { return 2 }
+  mut y : Slice(E) = e[0..2]
+  if one_e(y) != 1 or y.len != 1 { return 3 }
+  z = a[0..3]
+  if gen(z) != 1 or z.len != 1 { return 4 }
+  z = a[0..3]
+  if held(z) != 1 or z.len != 1 { return 5 }
+  z = a[0..3]
+  if part(z) != 31 or z.len != 1 { return 6 }
+  z = a[0..3]
+  if each(z) != 9 or z.len != 1 { return 7 }
+  z = a[0..3]
+  w := back(z)
+  if w.len != 1 or z.len != 1 { return 8 }
+  z = a[0..3]
+  if ptrd(z) != 1 or z.len != 1 { return 9 }
+  42
+}
+AL
   local E2E_TEST="$d"
+  ## The legacy emitter's reader of a view of enum values: `deref(q.ptr)` bound, annotated, as an argument, from a parameter.
+  cat > "$d/ir_view_words_enum.al" <<'AL'
+mut HELD : u64 = 0
+C := enum { X, Y, Z }
+E := enum { A(u64), B(u64), N }
+cv := fn(w : C) -> u64 { match w { C::X => { 1 }; C::Y => { 8 }; C::Z => { 3 } } }
+ev := fn(w : E) -> u64 { match w { E::A(v) => { v }; E::B(v) => { v + 5 }; E::N => { 99 } } }
+same_c := fn(s : Slice(C)) -> Slice(C) { s }
+same_e := fn(s : Slice(E)) -> Slice(E) { s }
+first := fn(s : Slice(C)) -> u64 { z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst); y := deref(s.ptr); cv(y) }
+main := fn() -> u64 {
+  z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst)
+  mut a : [C; 3] = [C.X, C.Y, C.Z]
+  mut b : [E; 3] = [E.N, E.B(1), E.A(4)]
+  q := same_c(a[1..3])
+  y := deref(q.ptr)
+  t : C = deref(q.ptr)
+  r := same_e(b[1..3])
+  w := deref(r.ptr)
+  cv(y) + cv(t) + cv(deref(q.ptr)) + first(a[1..3]) + ev(w) + 4
+}
+AL
   run_x86 ir_view_words 42
+  run_x86 ir_view_words_enum 42
+  ## A view is one pair whether the builder holds it as a view or as the library's struct (Types §7): each may go where the
+  ## other is due, as a tuple's component, a store into an `in out` view, an argument and a field.
+  cat > "$d/ir_view_struct_both.al" <<'AL'
+P := struct { a : u64, b : u64 }
+E := enum { A, B, C }
+Id := brand(u64)
+R := struct { v : Slice(P), k : u64 }
+Rw := struct { v : Slice(u64), k : u64 }
+sz := fn(s : Slice(P)) -> u64 { u64(s.len) }
+rz := fn(r : R) -> u64 { u64(r.v.len) + r.k + r.v[0].a }
+rw := fn(r : Rw) -> u64 { u64(r.v.len) + r.k }
+ids := fn(s : Slice(Id)) -> u64 { u64(s[1]) }
+swap := fn(in out q : Slice(P), in out r : Slice(P)) { t := q; q = r; r = t }
+trim := fn(in out q : Slice(E)) { mut w := q; w.len = 1; q = w }
+keep := fn(in out q : Slice(Option(u64))) -> u64 { w := q; q.len = 1; r := u64(q.len); q = w; r }
+tup := fn(q : Slice(Option(u64))) -> u64 { w : (Slice(Option(u64)), u64) = (q, 4); u64(w.0.len) + w.1 }
+tup_p := fn(q : Slice(P)) -> u64 { w : (Slice(P), u64) = (q, 4); sz(w.0) + w.1 }
+tup_i := fn(q : Slice(Id)) -> u64 { w : (Slice(Id), u64) = (q, 4); ids(w.0) + w.1 }
+neg := fn(p : ptr(Slice(P))) -> bool { q := deref(p); n := sz(q); x : i32 = 0 - i32(n); x < 0 }
+fld := fn(p : ptr(Slice(P))) -> u64 { q := deref(p); rz(R(v = q, k = 1)) + rz(R(v = deref(p), k = 0)) }
+fld_w := fn(p : ptr(Slice(u64))) -> bool { q := deref(p); n := rw(Rw(v = q, k = 1)); x : i32 = 0 - i32(n); x < 0 }
+idn := fn(in out q : Slice(Id)) -> bool { x : i32 = 0 - i32(u64(q.len)); x < 0 }
+put := fn(p : ptr(mut Slice(P)), r : Slice(P)) { deref(p) = r }
+main := fn() -> u64 {
+  mut a : [P; 3] = [P(a = 1, b = 2), P(a = 3, b = 4), P(a = 5, b = 6)]
+  mut z : Slice(P) = a[0..3]
+  mut y : Slice(P) = a[1..2]
+  swap(z, y)
+  if z.len * 10 + y.len != 13 or z[0].a != 3 or y[2].a != 5 { return 1 }
+  mut es : [E; 2] = [E.B, E.C]
+  mut e : Slice(E) = es[0..2]
+  trim(e)
+  if e.len != 1 { return 2 }
+  mut os : [Option(u64); 3] = [Option(u64).None, Option(u64).Some(1), Option(u64).None]
+  mut o : Slice(Option(u64)) = os[0..3]
+  if keep(o) != 1 or o.len != 3 { return 3 }
+  if tup(os[0..3]) != 7 { return 4 }
+  if tup_p(a[0..3]) != 7 { return 5 }
+  mut is : [Id; 3] = [Id(1), Id(2), Id(3)]
+  if tup_i(is[0..3]) != 6 { return 6 }
+  if not neg(ptr(y)) { return 7 }
+  if fld(ptr(y)) != 9 { return 8 }
+  mut ws : [u64; 2] = [7, 8]
+  mut w : Slice(u64) = ws[0..2]
+  if not fld_w(ptr(w)) { return 9 }
+  mut i : Slice(Id) = is[0..3]
+  if not idn(i) { return 10 }
+  put(ptr(mut z), a[1..3])
+  if z.len != 2 or z[0].a != 3 { return 11 }
+  42
+}
+AL
+  run_x86 ir_view_ref_whole 42
+  run_x86 ir_view_struct_both 42
+  check_ir_took ir_view_struct_both swap trim keep tup tup_p tup_i neg fld fld_w idn put
+  check_ir_took ir_view_ref_whole nxt one one_e gen held part each back ptrd
   check_ir_took ir_view_words first_p first_e first_o first_s first_f cut cut_s move
   run_x86 ir_view_words_place 42
   check_ir_took ir_view_words_place shrink size taken taken_l by_value by_ptr local restore wide
@@ -10069,6 +10610,57 @@ ir_inline_instance_no_call_held_test() {
   if "$CC" "$E2E_TEST/ir_inline_instance.al" 2>/dev/null | grep -Eq 'call[[:space:]].*(base_of|slot|plus|put)__'; then
     echo "FAIL ir_inline_instance: an @inline generic is called"; fail=$((fail + 1))
   fi
+}
+## #2551 — `for x in <value>` holds no upper bound (Control Flow §6). The scans of a function's statements for a
+## leaked handle (`leak`), for a use after its discharge (`after`), for a `?` in a `defer` (`deferred`) and for an
+## `unchecked` under a limit (`limited`) read the absent bound, and the compiler died. `deferred` and `main` are
+## legacy on x86_64, so the program is no corpus fixture.
+for_value_scans_held_test() {
+  local d="$T/for_value_scans_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL for_value_scans_held_test: scratch"; fail=1; return; }
+  cat > "$d/for_value_scans.al" <<'EOF'
+Owned := @owning struct { v : u64 }
+mk := fn() -> Owned { Owned(v = 5) }
+leak := fn(a : Slice(u64)) -> u64 {
+  h := mk()
+  mut t : u64 = 0
+  for x in a { t = t * 10 + x }
+  forget(h)
+  t
+}
+after := fn(a : Slice(u64)) -> u64 {
+  h := mk()
+  forget(h)
+  mut t : u64 = 0
+  for x in a { t = t * 10 + x }
+  t
+}
+deferred := fn(a : Slice(u64), p : ptr(mut u64)) {
+  defer { for x in a { deref(p) = deref(p) * 10 + x } }
+  deref(p) = 3
+}
+@limits(no_unchecked)
+limited := fn(a : Slice(u64)) -> u64 {
+  mut t : u64 = 0
+  for x in a { t = t * 10 + x }
+  t
+}
+main := fn() -> u64 {
+  a : [u64; 2] = [1, 2]
+  if leak(a[0..2]) != 12 { return 1 }
+  if after(a[0..2]) != 12 { return 2 }
+  mut d : u64 = 0
+  deferred(a[0..2], ptr(mut d))
+  if d != 312 { return 3 }
+  if limited(a[0..2]) != 12 { return 4 }
+  42
+}
+## expect: run 42
+EOF
+  local E2E_TEST="$d"
+  run for_value_scans 42
+  check_ir_took for_value_scans leak after limited
 }
 ## #2516 — `hash(a)`, `eq(a, b)` and `lt(a, b)` with the type argument left out (Functions §2.4, Stdlib appendix
 ## §2.6): the shared IR builds the caller and the `HashMap` instances that make these calls. `user_overload` and
@@ -16488,6 +17080,8 @@ check_accept accept_owning_discharged
 ## §10 — leak-detection in a CONTROL-FLOW fn: an @owning handle used nowhere on any path is a leak.
 check_reject reject_leak_owning_cf
 check_accept accept_owning_discharged_cf
+## #2551 — the scans of a function's statements meet `for x in <value>`, which has no upper bound.
+check_reject reject_leak_owning_for_value
 ## Control Flow §9.3 / Memory §5.8 — a `defer`ed close discharges an @owning handle's linear obligation → accepted.
 check_accept accept_defer_discharges_owning
 ## Memory §5 — dangling pointer: returning ptr(local/param) escapes a dead stack slot (reject); ptr(global) is fine.
@@ -17958,6 +18552,7 @@ comptime_for_nested_bound_held_test
 run ir_call_namesake_arity 42
 check_ir_took ir_call_namesake_arity main
 ir_call_namesake_arity_derived_held_test
+for_value_scans_held_test
 lib_overload_omitted_held_test
 ptr_type_argument_held_test
 run ir_verify_checked 42
@@ -18425,6 +19020,17 @@ run ir_for_array_local 42
 check_ir_took ir_for_array_local words narrow pairs tags par live main
 run ir_literal_i64_local 42
 check_ir_took ir_literal_i64_local arr tup wr main
+## Epic #1992: functions of type `Never`, the calls of them, and a program's own `_start`.
+run ir_never_exit 42
+check_ir_took ir_never_exit tail_if arm both turns payload same__u64 after nothing inside half argument right_and right_or condition main
+never_cases_test ir_never_exit 16
+run ir_never_aggregate 42
+check_ir_took ir_never_aggregate result local text text_local first_text array maybe main
+never_cases_test ir_never_aggregate 7
+run ir_never_condition 42
+check_ir_took ir_never_condition both either turns main
+run ir_never_start 42
+check_ir_took ir_never_start _start add
 ## IR slice 3d: an aggregate argument crosses a call as the ADDRESS of a caller-owned copy, the convention
 ## every legacy emitter already uses, so IR-built and legacy-emitted functions call each other in both
 ## directions (Q4, proved here). On the parent the register twins trapped (133) on this program; wasm
@@ -21944,10 +22550,27 @@ check_sema_ct_records
 check_sema_spell_records
 check_twin_package
 check_twin_package_env
+check_a64_ir_program
+check_a64_macho
 check_twin_build_flag
 ## aarch64 backend (scalar kernel): cross-validate against the same expected exits as
 ## the x86_64 / WASM backends — literals, params, locals+reassignment, arithmetic/comparison/bitwise,
 ## direct calls, value+statement `if`, `while`, `return`.
+run_a64_ir ir_a64_stack_args 42
+## generic instances: called and defined under one label, a `T` result at its own width
+run_a64_ir ir40_generic_two_targs_narrow 42
+ir_a64_instances_held_test
+run_a64_ir ir_a64_own_start 42
+## a short function with a float, after a longer one was selected
+check_a64_ir_refusal short_float 'the aarch64 selector does not select it' 'half := fn(x : f64) -> f64 { return x / 2.0 }\ng := fn() -> u64 { x := half(4.0)\n  7 }\nmain := fn() -> u64 {\n  mut s : u64 = g()\n  s = s * 2 + 1\n  s = s * 2 + 1\n  s\n}\n'
+check_a64_ir_refusal label 'another function of the program has the same label' 'pick := fn(T : type, v : T) -> T { v }\npick__u64 := fn(v : u64) -> u64 { v + 1 }\nmain := fn() -> u64 { pick(u64, 20) + pick__u64(21) }\n'
+## #2194 — a result of more than eight words is written through x8.
+run_a64_ir ir_a64_wide_result 42
+ir_a64_wide_over_held_test
+run_a64_ir wide_struct_return 42
+run_a64_ir sret_nested_call_arg 18
+run_a64_ir sret_trailing_return 42
+check_a64_ir_refusal wide_main 'the entry `main` returns more words than its wrapper receives' 'S9 := struct { a : u64, b : u64, c : u64, d : u64, e : u64, f : u64, g : u64, h : u64, i : u64 }\nmain := fn() -> S9 { S9(a = 1, b = 1, c = 1, d = 1, e = 1, f = 1, g = 1, h = 1, i = 1) }\n'
 run_a64 smoke 42
 run_a64 wasm_param 42
 run_a64 wasm_call 42
