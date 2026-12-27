@@ -361,7 +361,7 @@ sr_addr := fn(in out sb : rt::StrBuf, x : SrX, ip : ptr(mut ir::IrInst)) -> bool
       ## Slice 3c: see `aarch64::isel::sa_addr` — a global laid out as a run of one-word cells is
       ## addressable; `la t2, G` names its first cell and the access below adds `i * 8`.
       ## #1639: so is a struct global laid out one word per field (`global_word_struct_cells`).
-      has_cell := lower_layout::global_has_scalar_cell(g) or lower_layout::global_word_array_cells(g) > 0
+      has_cell := ir::gword::gword_has_cell(x.decls, x.src, g) or lower_layout::global_word_array_cells(g) > 0
         or lower_layout::global_word_struct_cells(g) > 0
       if not has_cell { return false }
       sr_put(sb, "  la t2, ")

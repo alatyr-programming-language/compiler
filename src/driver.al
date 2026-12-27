@@ -5222,6 +5222,8 @@ DIAG_GLOBAL_AGG_MARKER : usize = 6341068275337658368
 ## Keep its located diagnostic between the mutable-global and standard-byte-tuple classes so all public
 ## semantic entry points identify the same pre-emission boundary without changing older error ranges.
 DIAG_GLOBAL_INIT_CALL_MARKER : usize = 6485183463413514240
+## That class's kind for an initializer without a compile-time value (`sema::global_init_unknown_err`).
+GLOBAL_INIT_UNKNOWN_KIND : usize = 1
 ## Types §6.1 / Memory — the explicit standard-byte tuple global has a separate located diagnostic so
 ## check/build/emit surfaces can share the lower's existing ABI-boundary wording.
 DIAG_STANDARD_TUPLE_GLOBAL_MARKER : usize = 6629298651489350912
@@ -5627,6 +5629,7 @@ d_sema_reject := fn(code : usize, base : usize, ft : ptr(DFileTab), in out a : r
     span = raw / 4
   } else if global_init_call {
     raw = code - DIAG_GLOBAL_INIT_CALL_MARKER
+    kind = raw % 4
     span = raw / 4
   } else if enum_global_array {
     raw = code - DIAG_ENUM_GLOBAL_ARRAY_MARKER
@@ -5746,6 +5749,7 @@ d_sema_reject := fn(code : usize, base : usize, ft : ptr(DFileTab), in out a : r
     else if ctcond { wkcc := rt::fd_str(2, "comptime if condition must be comptime-known (runtime-dependent value)") }
     else if ctg { wkc := rt::fd_str(2, comptime_guard_name(kind)) }
     else if gagg { wkg := rt::fd_str(2, "whole-value assignment of a NON-LITERAL aggregate to a mutable STRUCT global is unsupported (would silently drop words) — assign fields individually, or copy through a local") }
+    else if global_init_call and usize(kind) == GLOBAL_INIT_UNKNOWN_KIND { wkgcu := rt::fd_str(2, "a module-level initializer must have a value at compile time, and this one has none the compiler can compute (Memory §2.2: nothing runs before the program starts) — give it a literal or a constant expression, or assign it in a function") }
     else if global_init_call { wkgc := rt::fd_str(2, "a CONST module-level global initialized by a runtime CALL returning an aggregate is unsupported — global initializers must be compile-time constants; build the value inside a function") }
     else if enum_global_array { wkea := rt::fd_str(2, "an ENUM-element ARRAY GLOBAL element in a VALUE position is not supported yet (bind it first or match it directly)") }
     else if packed_array { wkpa := rt::fd_str(2, "an initialized local array literal whose element is a @packed struct is not supported (byte-precise array stride is a deferred slice)") }
@@ -8906,6 +8910,7 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
     span = raw / 4
   } else if global_init_call {
     raw = r - DIAG_GLOBAL_INIT_CALL_MARKER
+    kind = raw % 4
     span = raw / 4
   } else if enum_global_array {
     raw = r - DIAG_ENUM_GLOBAL_ARRAY_MARKER
@@ -9029,6 +9034,7 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
     else if ctcond { dwkcc := rt::fd_str(2, "comptime if condition must be comptime-known (runtime-dependent value)") }
     else if ctg { dwkc := rt::fd_str(2, comptime_guard_name(kind)) }
     else if gagg { dwkga := rt::fd_str(2, "whole-value assignment of a NON-LITERAL aggregate to a mutable STRUCT global is unsupported (would silently drop words) — assign fields individually, or copy through a local") }
+    else if global_init_call and kind == GLOBAL_INIT_UNKNOWN_KIND { dwkgcu := rt::fd_str(2, "a module-level initializer must have a value at compile time, and this one has none the compiler can compute (Memory §2.2: nothing runs before the program starts) — give it a literal or a constant expression, or assign it in a function") }
     else if global_init_call { dwkgc := rt::fd_str(2, "a CONST module-level global initialized by a runtime CALL returning an aggregate is unsupported — global initializers must be compile-time constants; build the value inside a function") }
     else if enum_global_array { dwkea := rt::fd_str(2, "an ENUM-element ARRAY GLOBAL element in a VALUE position is not supported yet (bind it first or match it directly)") }
     else if packed_array { dwkpa := rt::fd_str(2, "an initialized local array literal whose element is a @packed struct is not supported (byte-precise array stride is a deferred slice)") }

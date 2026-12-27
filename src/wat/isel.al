@@ -369,7 +369,7 @@ sw_addr := fn(in out sb : rt::StrBuf, x : SwX, in out a : rt::Arena, ip : ptr(mu
   match gdo {
     Some(gq) => {
       g : Decl = deref(gq)
-      has_global := lower_layout::global_has_scalar_cell(g)
+      has_global := ir::gword::gword_has_cell(x.decls, x.src, g)
       if not has_global {
         gbo : Option(usize) = sw_word_array_base(x, ip)
         match gbo {

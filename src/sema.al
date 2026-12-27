@@ -187,6 +187,8 @@ global_agg_err := fn(s : usize) -> CheckErr { GLOBAL_AGG_DIAG_MARKER + diag_span
 ## byte unchanged while check/build/emit surfaces can name the same pre-emission rule.
 GLOBAL_INIT_CALL_DIAG_MARKER : usize = 6485183463413514240
 global_init_call_err := fn(s : usize) -> CheckErr { GLOBAL_INIT_CALL_DIAG_MARKER + diag_span(s) * 4 }
+## The same class, kind 1: an initializer with no compile-time value (#2579).
+global_init_unknown_err := fn(s : usize) -> CheckErr { GLOBAL_INIT_CALL_DIAG_MARKER + diag_span(s) * 4 + 1 }
 ## A distinct located diagnostic for the unsupported standard-byte tuple global ABI boundary. Keep it
 ## above the non-literal aggregate-global class and below comptime so every older CheckErr range stays
 ## byte-identical while check/build/emit surfaces can share the lower's established wording.
@@ -9399,6 +9401,23 @@ expr_call_result_ty := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src
     return Ty(kind = TyKind.TyInt, ns = cs.s, nl = cs.n)
   }
   callee_ret_ty(decls, upto, src, cs.s, cs.n)
+}
+
+## Does `[s, s+n)` name a function, an overloaded one included?
+pub sema_names_fn := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool { sema_call_fn_scan(decls, src, s, n).hits != 0 }
+## The value type of a direct call's result, when the call names exactly one function; unknown otherwise.
+pub sema_call_result_vty := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8)) -> ir::VTy {
+  cs := expr_call_callee_span(e)
+  if cs.n == 0 { return ir::vty_unknown() }
+  one : Option(usize) = sema_call_fn_decl(decls, src, cs.s, cs.n)
+  match one {
+    Some(i) => {
+      d := deref(decl_get(decls, i))
+      if d.ret_tl == 0 { return ir::vty_unknown() }
+      sema_vty_name(src, d.ret_ts, d.ret_tl, decls)
+    }
+    None => { ir::vty_unknown() }
+  }
 }
 
 ## Is a direct CALL's uniquely resolved exact-arity callee an aggregate return? This is the sema-side
@@ -26950,6 +26969,12 @@ check_program_decl := fn(dp : ptr(Decl), decls : ptr(rt::Vec), i : usize, cnt : 
     match cr {
       Result::Ok(c) => { if c != 0 { return 1 } }
       Result::Err(e) => { return e }
+    }
+    ## Memory §2.2 (#2579) — a value with storage whose initializer has no compile-time word would start at
+    ## zero without a word of it. Asked last: every other diagnostic of the declaration is the better one.
+    if dup == 0 and not d.is_fn and d.kind == lower_layout::DECL_KIND_VALUE {
+      mut ga := deref(a)
+      if ir::gword::gword_bad(ga, decls, src, d) { return global_init_unknown_err(d.name_start) }
     }
     return dup
   }

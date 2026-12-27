@@ -23,7 +23,6 @@ aarch64	test/accept_brand_module_array_legal.al	run/133	#1197
 aarch64	test/accept_brand_payload_components.al	run/133	#1197
 aarch64	test/accept_brand_unrefused_sinks.al	run/133	#1197
 aarch64	test/accept_call_arg_conform.al	run/133	#1184
-aarch64	test/accept_comptime_unchecked_wrap.al	run/133	#1189
 aarch64	test/accept_enum_match_deref_annotated_local.al	run/133	#577
 aarch64	test/accept_enum_match_param_deref.al	run/133	#577
 aarch64	test/accept_issue1663_expr_callee.al	run/133	#1189
@@ -222,7 +221,6 @@ aarch64	test/ir_byte_ptr_field.al	run/133	#1188
 aarch64	test/ir_byte_struct_cross.al	run/133	#1191
 aarch64	test/ir_bytes_view.al	run/133	#1861
 aarch64	test/ir_call_namesake_arity.al	run/133	#1193
-aarch64	test/ir_const_word.al	run/133	#1189
 aarch64	test/ir_deref_agg_call.al	run/133	#1727
 aarch64	test/ir_deref_agg_read.al	run/133	#1188
 aarch64	test/ir_deref_expr_place.al	run/133	#1188
@@ -330,7 +328,6 @@ aarch64	test/issue1684_out_u8_elem_last.al	run/139	#1692
 aarch64	test/issue1684_out_u8_elem_mid.al	run/139	#1692
 aarch64	test/issue169_native_byte_abi_unsupported.al	run/133	#1191
 aarch64	test/issue169_wasm_nested_return.al	run/133	#1191
-aarch64	test/issue1706_ptr_computed_constant.al	run/133	#1189
 aarch64	test/issue171_global_const_str.al	run/133	#1200
 aarch64	test/issue1746_shadow_callee_earlier.al	run/133	#1189
 aarch64	test/issue1746_shadow_callee_later.al	run/133	#1189
@@ -421,7 +418,6 @@ aarch64	test/issue803_array_lit_range_ok.al	run/133	#1191
 aarch64	test/issue804_default_int_array_ok.al	run/133	#1194
 aarch64	test/issue805_exhaustive_controls.al	run/133	#577
 aarch64	test/issue913_struct_lit_nested_field.al	run/133	#577
-aarch64	test/issue926_const_chain_ok.al	run/133	#1189
 aarch64	test/issue986_expect_call_receiver.al	run/133	#1200
 aarch64	test/issue987_user_generic_ufcs_not_completed.al	run/133	#1654
 aarch64	test/issue987_vec_index_ops.al	run/133	#1200
@@ -446,7 +442,6 @@ aarch64	test/match_binding_root_value.al	run/133	#1194
 aarch64	test/match_call_bind.al	run/133	#1200
 aarch64	test/match_comma_arms.al	run/133	#1190
 aarch64	test/match_slice_payload_for.al	run/133	#1191
-aarch64	test/module_global_init_expr.al	run/133	#1189
 aarch64	test/module_str_const.al	run/133	#1189
 aarch64	test/mutex_basic.al	run/133	#1189
 aarch64	test/mutex_st.al	run/133	#1200
@@ -712,7 +707,6 @@ riscv64	test/accept_brand_module_array_legal.al	run/133	#1197
 riscv64	test/accept_brand_payload_components.al	run/133	#1197
 riscv64	test/accept_brand_unrefused_sinks.al	run/133	#1197
 riscv64	test/accept_call_arg_conform.al	run/133	#1184
-riscv64	test/accept_comptime_unchecked_wrap.al	run/133	#1189
 riscv64	test/accept_enum_match_deref_annotated_local.al	run/133	#577
 riscv64	test/accept_enum_match_param_deref.al	run/133	#577
 riscv64	test/accept_issue1663_expr_callee.al	run/133	#1189
@@ -911,7 +905,6 @@ riscv64	test/ir_byte_ptr_field.al	run/133	#1188
 riscv64	test/ir_byte_struct_cross.al	run/133	#1191
 riscv64	test/ir_bytes_view.al	run/133	#1861
 riscv64	test/ir_call_namesake_arity.al	run/133	#1193
-riscv64	test/ir_const_word.al	run/133	#1189
 riscv64	test/ir_deref_agg_call.al	run/133	#1727
 riscv64	test/ir_deref_agg_read.al	run/133	#1188
 riscv64	test/ir_deref_expr_place.al	run/133	#1188
@@ -1021,7 +1014,6 @@ riscv64	test/issue1684_out_u8_elem_last.al	run/139	#1692
 riscv64	test/issue1684_out_u8_elem_mid.al	run/139	#1692
 riscv64	test/issue169_native_byte_abi_unsupported.al	run/133	#1191
 riscv64	test/issue169_wasm_nested_return.al	run/133	#1191
-riscv64	test/issue1706_ptr_computed_constant.al	run/133	#1189
 riscv64	test/issue171_global_const_str.al	run/133	#1200
 riscv64	test/issue1746_shadow_callee_earlier.al	run/133	#1189
 riscv64	test/issue1746_shadow_callee_later.al	run/133	#1189
@@ -1112,7 +1104,6 @@ riscv64	test/issue803_array_lit_range_ok.al	run/133	#1191
 riscv64	test/issue804_default_int_array_ok.al	run/133	#1194
 riscv64	test/issue805_exhaustive_controls.al	run/133	#577
 riscv64	test/issue913_struct_lit_nested_field.al	run/133	#577
-riscv64	test/issue926_const_chain_ok.al	run/133	#1189
 riscv64	test/issue986_expect_call_receiver.al	run/133	#1200
 riscv64	test/issue987_user_generic_ufcs_not_completed.al	run/133	#1654
 riscv64	test/issue987_vec_index_ops.al	run/133	#1200
@@ -1138,7 +1129,6 @@ riscv64	test/match_call_bind.al	run/133	#1200
 riscv64	test/match_comma_arms.al	run/133	#1190
 riscv64	test/match_slice_payload_for.al	run/133	#1191
 riscv64	test/match_struct_value.al	run/133	#1191
-riscv64	test/module_global_init_expr.al	run/133	#1189
 riscv64	test/module_str_const.al	run/133	#1189
 riscv64	test/mutex_basic.al	run/133	#1189
 riscv64	test/mutex_st.al	run/133	#1200
@@ -1402,7 +1392,6 @@ wasm	test/accept_brand_module_array_legal.al	run/134	#1197
 wasm	test/accept_brand_payload_components.al	run/134	#1197
 wasm	test/accept_brand_unrefused_sinks.al	run/134	#1197
 wasm	test/accept_call_arg_conform.al	run/134	#1184
-wasm	test/accept_comptime_unchecked_wrap.al	run/134	#1204
 wasm	test/accept_enum_match_deref_annotated_local.al	run/134	#1188
 wasm	test/accept_enum_match_param_deref.al	run/134	#1188
 wasm	test/accept_issue1663_expr_callee.al	run/134	#1189
@@ -1603,7 +1592,6 @@ wasm	test/ir_byte_ptr_field.al	run/134	#1188
 wasm	test/ir_byte_struct_cross.al	run/134	#1191
 wasm	test/ir_bytes_view.al	run/134	#1861
 wasm	test/ir_call_namesake_arity.al	run/134	#1193
-wasm	test/ir_const_word.al	run/134	#1204
 wasm	test/ir_deref_agg_read.al	run/134	#1188
 wasm	test/ir_deref_expr_place.al	run/134	#1188
 wasm	test/ir_deref_expr_store.al	run/134	#1188
@@ -1808,7 +1796,6 @@ wasm	test/issue803_array_lit_range_ok.al	run/134	#1191
 wasm	test/issue804_default_int_array_ok.al	run/134	#1194
 wasm	test/issue805_exhaustive_controls.al	run/134	#1190
 wasm	test/issue913_struct_lit_nested_field.al	run/134	#1190
-wasm	test/issue926_const_chain_ok.al	run/134	#1204
 wasm	test/issue986_expect_call_receiver.al	run/134	#1200
 wasm	test/issue987_user_generic_ufcs_not_completed.al	run/134	#1654
 wasm	test/issue987_vec_index_ops.al	run/134	#1186
@@ -1827,7 +1814,6 @@ wasm	test/match_comma_arms.al	run/134	#1190
 wasm	test/match_multibind_ptr.al	run/134	#1187
 wasm	test/match_slice_payload_for.al	run/134	#1190
 wasm	test/match_struct_value.al	run/134	#1187
-wasm	test/module_global_init_expr.al	run/134	#1204
 wasm	test/module_str_const.al	run/134	#1204
 wasm	test/mutex_basic.al	run/134	#1189
 wasm	test/mutex_st.al	run/134	#1200

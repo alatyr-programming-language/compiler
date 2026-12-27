@@ -2524,7 +2524,7 @@ rv_is_global := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : usize, 
   while i < cnt {
     d := deref(decl_get(decls, i))
     ## a scalar (Num/Bool) OR a float (FloatLit) module global — both live in `.data`, read/written via label.
-    if d.is_fn == false and d.kind == 0 and d.arity == 0 and streq(src, d.name_start, d.name_len, ns, nl) { if ex_value_is_scalar(d.value) { found = true } ; if expr_is_float_lit(d.value) { found = true } }
+    if d.is_fn == false and d.kind == 0 and d.arity == 0 and streq(src, d.name_start, d.name_len, ns, nl) { if ir::gword::gword_has_cell(decls, src, d) { found = true } ; if expr_is_float_lit(d.value) { found = true } }
     i += 1
   }
   found
@@ -2562,14 +2562,14 @@ emit_rv_global_cells := fn(e : ptr(Expr), in out sb : rt::StrBuf, decls : ptr(rt
     push_str(sb, "  .quad ") ; push_int(sb, variant_index(decls, src, expr_enum_lit_ns(e), expr_enum_lit_nl(e), expr_enum_variant_ns(e), expr_enum_variant_nl(e), a)) ; push_str(sb, "\n")
     mut np := 0
     mut eg : Option(ptr(mut Arg)) = ex_enum_lit_args(e)
-    loop { match eg { Some(egq) => { ega := deref(arg_p(egq)) ; push_str(sb, "  .quad ") ; push_int(sb, ex_value_init(ega.e, decls, src)) ; push_str(sb, "\n") ; np += 1 ; eg = ega.next }; None => { break } } }
+    loop { match eg { Some(egq) => { ega := deref(arg_p(egq)) ; push_str(sb, "  .quad ") ; push_int(sb, ir::gword::gword_twin_part(ega.e, decls, src, a)) ; push_str(sb, "\n") ; np += 1 ; eg = ega.next }; None => { break } } }
     emxw := i64(enum_inst_words(decls, src, expr_enum_lit_ns(e), expr_enum_lit_nl(e), a))
     mut padk := np
     while padk < emxw { push_str(sb, "  .quad 0\n") ; padk += 1 }
   } else if expr_is_float_lit(e) {
     push_str(sb, "  .double ") ; push_str(sb, str_at((src + expr_float_lit_ns(e)), expr_float_lit_nl(e))) ; push_str(sb, "\n")
   } else {
-    push_str(sb, "  .quad ") ; push_int(sb, ex_value_init(e, decls, src)) ; push_str(sb, "\n")
+    push_str(sb, "  .quad ") ; push_int(sb, ir::gword::gword_twin_part(e, decls, src, a)) ; push_str(sb, "\n")
   }
 }
 
@@ -8600,13 +8600,14 @@ pub emit_rv_program := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : pt
   mut gi : usize = 0
   while gi < cnt {
     d := deref(decl_at(Decl, rt::vec_get(deref(decls), gi)))
+    ir::gword::gword_enter(src, d)
     ## `name_len != 0` on all three arms: a `when`-guarded decl that folded FALSE for this target was
     ## neutered to a NAMELESS kind-0 no-op (`lower_layout::apply_when_guards`), and a nameless global cell would
     ## emit an EMPTY label (`.align 3` / `:` / `.quad …`) that `as` rejects. As-if-absent means no cell.
     ## #1740: a binding `mk := m::mk` (an alias or a brand, `ret_tl != 0`) is erased and emits no symbol
     ## (Modules §4.1, §9), as x86_64's data emitter skips it; its cell `mk` collided with the function.
-    if d.is_fn == false and d.kind == 0 and d.arity == 0 and d.ret_tl == 0 and d.name_len != 0 and ex_value_is_scalar(d.value) {
-      push_str(sb, ".align 3\n") ; lower_layout::push_decl_global_label(sb, decls, src, d) ; push_str(sb, ":\n  .quad ") ; push_int(sb, ex_value_init(d.value, decls, src)) ; push_str(sb, "\n")
+    if d.is_fn == false and d.kind == 0 and d.arity == 0 and d.ret_tl == 0 and d.name_len != 0 and ir::gword::gword_has_cell(decls, src, d) {
+      push_str(sb, ".align 3\n") ; lower_layout::push_decl_global_label(sb, decls, src, d) ; push_str(sb, ":\n  .quad ") ; push_int(sb, ir::gword::gword_twin_cell(d, decls, src, a)) ; push_str(sb, "\n")
     }
     ## a FLOAT-valued global — `.data` cell is a `.double`. Null-guard d.value before touching it.
     if d.is_fn == false and d.kind == 0 and d.arity == 0 and d.name_len != 0 {

@@ -549,7 +549,7 @@ wat_is_float_global := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : 
     ## collection mis-treating the reassigned name as an uninitialised local (the float_global miscompile).
     if d.is_fn == false and d.kind == 0 and d.arity == 0 and d.name_len != 0 {
       if streq(src, d.name_start, d.name_len, ns, nl) {
-        if not ex_value_is_scalar(d.value) and not lower_layout::is_type_alias(decls, src, d) { r = true }
+        if not ir::gword::gword_has_cell(decls, src, d) and not lower_layout::is_type_alias(decls, src, d) { r = true }
       }
     }
     i += 1
@@ -576,6 +576,11 @@ wat_float_global_init := fn(src : ptr(u8), name_s : usize, name_l : usize) -> CS
     if dec_digit_val(c) >= 0 or c == "." or c == "-" or c == "+" or c == "e" or c == "E" { q = q + 1 } else { scanning = false }
   }
   if q == p { return CSpan(s = 0, n = 0) }
+  ## The number is the whole initializer: `1.5 * 2.0` is not its first operand (#2579).
+  mut z := q
+  while str_at((src + z), 1) == " " or str_at((src + z), 1) == "\t" or str_at((src + z), 1) == "\r" { z = z + 1 }
+  nc := str_at((src + z), 1)
+  if nc != "\n" and nc != "#" and nc != ";" and bytes(nc)[0] != 0 { return CSpan(s = 0, n = 0) }
   CSpan(s = p, n = q - p)
 }
 ## True when the float global NAMED at a USE site (`ns`,`nl`) has a recoverable init — i.e. its
@@ -886,7 +891,7 @@ is_global := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : usize, a :
   mut found := false
   while i < cnt and (not found) {
     d := deref(decl_get(decls, i))
-    if d.is_fn == false and d.kind == 0 and d.arity == 0 and streq(src, d.name_start, d.name_len, ns, nl) and ex_value_is_scalar(d.value) { found = true }
+    if d.is_fn == false and d.kind == 0 and d.arity == 0 and streq(src, d.name_start, d.name_len, ns, nl) and ir::gword::gword_has_cell(decls, src, d) { found = true }
     i += 1
   }
   found
@@ -8321,10 +8326,10 @@ emit_wat_agg_cells := fn(e : ptr(Expr), in out sb : rt::StrBuf, decls : ptr(rt::
     maxp := enum_max_arity(decls, src, en.s, en.n, a)
     mut g : Option(ptr(mut Arg)) = ex_enum_lit_args(e)
     mut w : usize = 0
-    loop { match g { Some(gq) => { ga := deref(arg_p(gq)) ; emit_i64_le(sb, ex_value_init(ga.e, decls, src)) ; w += 1 ; g = ga.next }; None => { break } } }
+    loop { match g { Some(gq) => { ga := deref(arg_p(gq)) ; emit_i64_le(sb, ir::gword::gword_twin_part(ga.e, decls, src, a)) ; w += 1 ; g = ga.next }; None => { break } } }
     while w < maxp { emit_i64_le(sb, 0) ; w = w + 1 }
   } else {
-    emit_i64_le(sb, ex_value_init(e, decls, src))
+    emit_i64_le(sb, ir::gword::gword_twin_part(e, decls, src, a))
   }
 }
 emit_agg_global_data := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena) {
@@ -8332,6 +8337,7 @@ emit_agg_global_data := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : p
   for i in 0..cnt {
     d := deref(decl_get(decls, i))
     if d.is_fn == false and d.kind == 0 and d.arity == 0 and d.name_len != 0 and value_is_agg(d.value) {
+      ir::gword::gword_enter(src, d)
       base := agg_global_base(decls, src, d.name_start, d.name_len, a)
       push_str(sb, "  (data (i32.const ")
       push_int(sb, base)
@@ -8658,11 +8664,11 @@ pub emit_wat_program := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : p
     ## linear-memory offsets they compute stay in agreement.
     ## #1740: a binding `mk := m::mk` (an alias or a brand, `ret_tl != 0`) is erased and emits no symbol
     ## (Modules §4.1, §9), as x86_64's data emitter skips it; its cell `mk` collided with the function.
-    if d.is_fn == false and d.kind == 0 and d.arity == 0 and d.ret_tl == 0 and d.name_len != 0 and ex_value_is_scalar(d.value) {
+    if d.is_fn == false and d.kind == 0 and d.arity == 0 and d.ret_tl == 0 and d.name_len != 0 and ir::gword::gword_has_cell(decls, src, d) {
       push_str(sb, "  (global $")
       lower_layout::push_decl_global_label(sb, decls, src, d)
       push_str(sb, " (mut i64) (i64.const ")
-      push_int(sb, ex_value_init(d.value, decls, src))
+      push_int(sb, ir::gword::gword_twin_cell(d, decls, src, a))
       push_str(sb, "))\n")
     }
   }

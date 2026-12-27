@@ -29,7 +29,9 @@
 ## The bits of a floating-point literal (`src/ir/fdec.al`), for the builder and `.rodata`, and its self-test cases.
 (fd_bits, fd_int_bits, fd_num_bits, fd_self_test) := fdec
 ## A module value of a float type (`src/ir/fglobal.al`): its format, its constant's bits, its data cell.
-(FGlobal, fglobal_of, fglobal_is, fglobal_is_double, fglobal_bits, fglobal_cell) := fglobal
+(FGlobal, fglobal_of, fglobal_is, fglobal_is_double, fglobal_bits, fglobal_decl_bits, fglobal_cell) := fglobal
+## The word of any scalar module value's initializer (`src/ir/gword.al`).
+(gword_has_cell, gword_plain, gword_type) := gword
 ## Which types put an `f32` in memory (`src/ir/f32cell.al`); the selectors name that module themselves.
 (f32_cells_plan, f32_in_type) := f32cell
 ## Functions that never return (`src/ir/build_never.al`), for the builder.
