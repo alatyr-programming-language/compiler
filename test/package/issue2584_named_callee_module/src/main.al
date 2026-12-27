@@ -1,5 +1,4 @@
-diff := lib::diff
-tick := lib::tick
+(diff, tick) := lib
 Pt := struct { x : u64, y : u64 }
 add := fn(a : u64, b : u64 = 2) -> u64 { a + b }
 main := fn() -> u64 {
