@@ -282,12 +282,37 @@ abi_c_struct_narrowest := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n :
 ## Whether the struct `[s, s + n)` lies in memory as a C compiler lays it out: whole words at their own
 ## offsets, or the byte-exact tiers. A struct that mixes a narrow field with a word keeps one word per field
 ## in this compiler.
-abi_c_struct_is_c := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, a : rt::Arena) -> bool {
+pub abi_c_struct_is_c := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, a : rt::Arena) -> bool {
   w := abi_c_struct_narrowest(decls, src, s, n, a)
   if w == 0 { return false }
   if is_packed(decls, src, s, n) { return true }
   if w == 8 { return std_struct_is_word_granular(decls, src, s, n, a) }
   layout_kind_is_byte(layout_kind(decls, src, s, n, a)) and std_struct_is_byte_writable(decls, src, s, n, a)
+}
+## Whether the enum `[s, s + n)` is a tag word and at most one payload word, neither of them a float: two INTEGER
+## eightbytes, as `abi_c_param_words` counts them. A generic one may be folded into fewer words, and C would
+## put a float payload in an SSE register.
+pub abi_c_enum_is_int := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
+  di := enum_decl_of(decls, src, s, n)
+  if di < 0 { return false }
+  d : Decl = deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), usize(di))))
+  if d.is_generic { return false }
+  mut f := d.fields_head
+  loop {
+    match f {
+      Some(fq) => {
+        fd := deref(fld_p(fq))
+        if fd.arity > 1 { return false }
+        if fd.arity == 1 {
+          t := str_at((src + fd.ts), fd.tl)
+          if abi_c_known_width(src, fd.ts, fd.tl) == 0 or t == "f64" or t == "f32" { return false }
+        }
+        f = fd.next
+      }
+      None => { break }
+    }
+  }
+  true
 }
 ## Whether the `@abi(c)` function `d` has an `out` / `in out` struct laid out unlike C's. Its address crosses
 ## the boundary, so one side would write over the other's memory or read a field where none is.

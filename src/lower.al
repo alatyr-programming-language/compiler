@@ -98,7 +98,7 @@ ecallee_is := ast::ecallee_is
 ## BARE NAME. It is the C-ABI half of the audit's `abi` band; the rest stays here because `lower::fnval`
 ## already names `emit_call_args`/`nstack_args`/`align_pad`/the float classifiers, and a child-to-child
 ## call is a SIBLING reach Modules §3 gives no legal spelling.
-(callee_is_abi_c, callee_decl_is_abi_c, abi_c_param_words, abi_c_param_tyspan, abi_c_eightbyte_is_sse, abi_c_param_is_agg, abi_c_has_narrow_place, abi_c_has_alien_place, abi_c_refuse_alien_place, abi_c_ret_mem_call, abi_c_arg_disp, emit_abi_c_call_args, emit_abi_c_ret_agg, emit_abi_c_ret_agg_def) := abi_c
+(callee_is_abi_c, callee_decl_is_abi_c, abi_c_param_words, abi_c_param_tyspan, abi_c_eightbyte_is_sse, abi_c_param_is_agg, abi_c_has_narrow_place, abi_c_has_alien_place, abi_c_struct_is_c, abi_c_enum_is_int, abi_c_refuse_alien_place, abi_c_ret_mem_call, abi_c_arg_disp, emit_abi_c_call_args, emit_abi_c_ret_agg, emit_abi_c_ret_agg_def) := abi_c
 ## AGGREGATE PLACE RESOLUTION + ADDRESSING (`src/lower/place.al`) — a CHILD module under MOD-12,
 ## imported by BARE NAME so the ~120 call sites are unchanged and the boundary stays
 ## `@inline`-transparent. The seam was picked by CO-CHANGE: these are the functions the four
@@ -36301,7 +36301,7 @@ x86_plain_label := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool {
 ## #1992: whether the x86 IR selector may DEFINE `d` under the label `emit_fn` gives it (the mangled name,
 ## and `emit_overload_def_suffix` for a member of an overload set): an ordinary named non-generic
 ## function with a body, not `@abi(naked)` (no convention). An `@abi(c)` one takes the System V places of
-## its parameters and result (`sx_c_params`). A call asks `x86_call_label`.
+## its parameters and result (`sxc_params`). A call asks `x86_call_label`.
 x86_def_label := fn(src : ptr(u8), d : Decl) -> bool {
   if not d.is_fn or d.is_generic or d.kind != lower_layout::DECL_KIND_FN or d.name_len == 0 { return false }
   if extern_symbol(src, d.name_start, d.name_len).n != 0 { return false }

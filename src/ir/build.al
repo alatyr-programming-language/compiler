@@ -25,6 +25,7 @@ stmt_next := ast::stmt_next
 param_p := ast::param_p
 streq := lower_ctx::streq
 (ib_callee_of) := callee
+(xc_on, xc_sysv) := externc
 (lq_bytes) := layoutq
 (ta_omitted) := targs
 
@@ -3003,8 +3004,8 @@ ib_callc_ty_ok := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) 
   ko : Option(IbKS) = ib_type_ks(decls, src, s, n)
   match ko { Some(k) => { call_c_ty_ok(k.ty) }; None => { false } }
 }
-## Whether the call of the `@extern` declaration `d` is built. Only a program with no legacy function has a
-## selector for `call_c` today (`aarch64-ir`, #2208); another target turns it on here.
+## Whether the call of the `@extern` declaration `d` is built for a program with no legacy function
+## (`aarch64-ir`, #2208). x86_64's own rule is `xc_on`.
 ib_callc_on := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool {
   ap_all_ir() and ib_callc_sig_ok(decls, src, d)
 }
@@ -3013,7 +3014,7 @@ ib_callc_on := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool {
 ib_callc_rest_arg := fn(bp : ptr(mut IbB), in out a : rt::Arena, ae : ptr(Expr)) -> Option(VRegId) {
   mut k : IbKS = ib_ks_i64(Sgn.SgS)
   if not vty_is_lit(sty_get_cur(ae)) { k = ib_ty(bp, ae)? }
-  if not call_c_ty_ok(k.ty) { return ib_no(bp, ae, NyWhy.NwOutside) }
+  if not call_c_ty_ok(k.ty) and not (xc_sysv() and kty_is_float(k.ty)) { return ib_no(bp, ae, NyWhy.NwOutside) }
   ib_value_at(bp, a, ae, k)
 }
 ## The most value arguments the builder passes in one call.
@@ -3028,8 +3029,8 @@ ib_call_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), di : 
   ext := lower::extern_symbol(src, d.name_start, d.name_len).n != 0
   va := ext and lower_attrs::decl_is_variadic(d, src, a)
   if d.arity != na and not (va and na + 1 >= d.arity) { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallArity); return CallOut.CoRefused }
-  if na > IB_MAX_ARGS or va and na > call_c_max() { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallManyArgs); return CallOut.CoRefused }
-  if ext and not ib_callc_on(ib_b_decls(bp), src, d) {
+  if na > IB_MAX_ARGS or va and na > call_c_max() and not xc_sysv() { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallManyArgs); return CallOut.CoRefused }
+  if ext and not ib_callc_on(ib_b_decls(bp), src, d) and not xc_on(bp, a, d) {
     ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallExtern)
     return CallOut.CoRefused
   }
@@ -3038,7 +3039,7 @@ ib_call_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), di : 
   ## another module whose signature names a struct or enum that does not mean the same declaration from
   ## here, or that is ambiguous from here, is not called from the IR: the caller stays legacy, rather
   ## than resolve another module's `Error` or reject a valid program as ambiguous (#1731's review, B1).
-  ## A variadic's rest is no type to resolve, and `call_c` admits no struct or enum anywhere else.
+  ## A variadic's rest is no type to resolve; `ib_callc_sig_ok` and `xc_on` ask about the others.
   if not va and not ib_sig_resolves_here(bp, d) {
     ib_refuse_expr(bp, e, NyWhy.NwOutside)
     return CallOut.CoRefused

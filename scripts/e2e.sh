@@ -687,6 +687,97 @@ check_abi_c_place() { # name, Alatyr source, C source, want
   "$d/p.bin" >/dev/null 2>&1; got=$?
   if [ "$got" = "$4" ]; then echo "ok   $name: $got"; else echo "FAIL $name: got $got, want $4"; fail=1; fi
 }
+## Calls of `@extern @abi(c)` functions, and an `@abi(c)` definition C calls, by System V AMD64 (#1992): a struct
+## whose float comes before its word, one the registers no longer hold, a wide one with a float in it, a `bool`
+## with undefined bits above it, an odd count of stack words, and a variadic's rest past the registers, an `f32`
+## among it. Each function gives one bit of the answer, and the shared IR has to build every one. The program
+## links only with its C side, so it is no fixture: the corpus walk builds each of those alone.
+check_ir_extern_c() {
+  local d="$T/e2e_ir_extern_c"
+  mkdir -p "$d/ffi"
+  cat > "$d/ffi/ir_extern_c.al" <<'ALATYR'
+Mix := struct { d : f64, i : i64 }
+Two := struct { x : i64, y : i64 }
+Wide := struct { a : i64, b : f64, c : i64 }
+
+mk_mix := @extern @abi(c) fn(i : i64, d : f64) -> Mix
+take_mix := @extern @abi(c) fn(p : f64, m : Mix, q : i64) -> i64
+spill := @extern @abi(c) fn(a : i64, b : i64, c : i64, d : i64, e : i64, t : Two, f : i64) -> i64
+mk_wide := @extern @abi(c) fn(a : i64, b : f64, c : i64) -> Wide
+take_wide := @extern @abi(c) fn(p : i64, w : Wide, q : f64) -> i64
+dirty_bool := @extern @abi(c) fn(x : i64) -> bool
+aligned9 := @extern @abi(c) fn(a : i64, b : i64, c : i64, d : i64, e : i64, f : i64, g : i64, h : i64, i : i64) -> i64
+sum_rest := @extern @abi(c) fn(n : i64, args : ...) -> i64
+drive := @extern @abi(c) fn() -> i64
+
+@export("al_swap") al_swap := @abi(c) fn(m : Mix, x : f64, i : i64) -> Mix { Mix(d = f64(m.i) + x, i = i64(m.d) * i) }
+
+mixes := fn() -> u64 {
+  m := mk_mix(6, 1.0)
+  if take_mix(9.0, m, 5) != 9275 { return 0 }
+  1
+}
+spills := fn() -> u64 {
+  t := Two(x = 7, y = 8)
+  if spill(1, 1, 1, 1, 1, t, 3) != 5783 { return 0 }
+  2
+}
+wides := fn() -> u64 {
+  w := mk_wide(3, 4.0, 5)
+  if take_wide(2, w, 1.0) != 2346 { return 0 }
+  4
+}
+bools := fn() -> u64 {
+  if dirty_bool(0) == true { return 0 }
+  if dirty_bool(3) != true { return 0 }
+  8
+}
+aligns := fn() -> u64 { if aligned9(1, 2, 3, 4, 5, 6, 7, 8, 9) == 1 { return 16 }; 0 }
+rests := fn() -> u64 {
+  half : f32 = 0.5
+  r := unchecked sum_rest(5, 1, half, 2, 1.0, 3, 1.5, 4, 2.0, 5, 2.5)
+  if r != 114 { return 0 }
+  32
+}
+exports := fn() -> u64 { if drive() == 51 { return 64 }; 0 }
+
+main := fn() -> u64 { mixes() + spills() + wides() + bools() + aligns() + rests() + exports() }
+ALATYR
+  cat > "$d/ffi/ir_extern_c.c" <<'CSIDE'
+/* Placements that differ by one register or one word give a different digit. No libc. */
+#include <stdarg.h>
+typedef struct { double d; long i; } Mix;
+typedef struct { long a; double b; long c; } Wide;
+Mix mk_mix(long i, double d) { Mix m = { d + 1.0, i + 1 }; return m; }
+long take_mix(double p, Mix m, long q) { return (long)p * 1000 + (long)m.d * 100 + m.i * 10 + q; }
+/* Five words, a two-word struct that no longer fits and goes to the stack whole, and a word that still
+   takes the last register. */
+typedef struct { long x, y; } Two;
+long spill(long a, long b, long c, long d, long e, Two t, long f) { return (a + b + c + d + e) * 1000 + t.x * 100 + t.y * 10 + f; }
+Wide mk_wide(long a, double b, long c) { Wide w = { a, b, c }; return w; }
+long take_wide(long p, Wide w, double q) { return p * 1000 + w.a * 100 + (long)w.b * 10 + w.c + (long)q; }
+/* Only the low byte of the result is defined. */
+__asm__(".globl dirty_bool\ndirty_bool:\n  movq $-256, %rax\n  testq %rdi, %rdi\n  setne %al\n  ret\n");
+/* 1 when the stack is aligned at the call, whatever the count of stack words. */
+__asm__(".globl aligned9\naligned9:\n  leaq 8(%rsp), %rax\n  andq $15, %rax\n  sete %al\n  movzbl %al, %eax\n  ret\n");
+long sum_rest(long n, ...) {
+  va_list ap;
+  long s = 0, k;
+  va_start(ap, n);
+  for (k = 0; k < n; k++) { s = s * 2 + va_arg(ap, long); s += (long)(va_arg(ap, double) * 2.0); }
+  va_end(ap);
+  return s;
+}
+extern Mix al_swap(Mix m, double x, long i);
+long drive(void) {
+  Mix m = { 3.0, 4 };
+  Mix r = al_swap(m, 0.5, 2);
+  return (long)(r.d * 10.0) + r.i;
+}
+CSIDE
+  E2E_TEST="$d" run_ffi ir_extern_c 127
+  E2E_TEST="$d" check_ir_took ffi/ir_extern_c mixes spills wides bools aligns rests exports al_swap
+}
 
 # MOD-9 (Modules §7.5 / Manifest appendix §3.5) — manifest-driven foreign-library LINKING via a
 # package's `libs`/`linker_flags`. `run_link`: a package that opts a library into DYNAMIC linking
@@ -8645,10 +8736,9 @@ _ir_selected_names() { # asm-file prefix -> the selected functions whose label s
       if (s && index($0, p) == 1) { print substr($0, length(p) + 1, length($0) - length(p) - 1); s = 0 }; next }
     /^[[:space:]]/ { s = 0 }' "$1" | tr '\n' ' '
 }
-check_ir_took() { # name, fn...
-  local name="$1" src asm sel f
+check_ir_took() { # name (`ffi/x` for a program of `run_ffi`), fn...
+  local name="${1##*/}" src="$E2E_TEST/$1.al" asm sel f
   shift
-  src="$E2E_TEST/$name.al"
   [ -f "$src" ] || { echo "MISS $name: no $src"; fail=1; return; }
   asm="$T/e2e_${name}_took.s"
   "$CC" x86-ir "$src" > "$asm" 2>/dev/null || { echo "FAIL $name(ir-took): emit"; fail=1; return; }
@@ -16948,6 +17038,9 @@ run_ffi recv_struct_big_ret 42
 ## mixed`: a mix of long + double varargs (the two doubles ride %xmm0/%xmm1 -> %al MUST be 2) -> 42.
 run_ffi variadic_int 42
 run_ffi variadic_mixed 42
+# #1992: extern calls and an exported definition through the shared IR; one bit for each placement.
+check_ir_extern_c
+check_ir_took ir_float_abi_c half three count wide main
 ## MOD-9 (Modules §7.5 / Manifest appendix §3.5) — manifest-driven foreign-library LINKING. `dynm`:
 ## a `libs = [Lib(name="m", link=LinkMode.dynamic)]` package links libm dynamically (`cc -nostartfiles
 ## … -lm`), calls `sqrt(1764.0)` -> 42. `statstub`: the hermetic-static DEFAULT — a local `.a` archive

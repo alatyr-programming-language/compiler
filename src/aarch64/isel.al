@@ -705,7 +705,12 @@ sa_c_rest := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst), named
 ## integer is extended again by `sa_call_end`, a `bool` is its low byte.
 sa_call_c := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst)) -> bool {
   n := ir::i_n(ip)
-  if n > SA_REG_ARGS { return false }
+  if n > SA_REG_ARGS or ir::opndk_is_frame(ir::i_dk(ip)) { return false }
+  mut wj : usize = 0
+  while wj < n {
+    if not ir::call_c_ty_ok(ir::vreg_ty(x.f, ir::pool_get(x.f, ir::i_pool(ip) + wj))) { return false }
+    wj = wj + 1
+  }
   cdo : Option(ptr(Decl)) = sa_sym_decl(x, ip)
   match cdo {
     Some(dq) => {

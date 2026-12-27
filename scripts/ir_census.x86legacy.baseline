@@ -359,8 +359,13 @@
 # Merged with main `e6b51a8d`: corpus 1365 (main 1428); src, lib, pilots and refused as on main.
 # With #2575 merged as well, corpus 1376: its lambda fixtures hold eleven functions the IR builder does not
 # take yet (GitHub gate runs: main 1423, main with #2575 1434).
+#
+# #1992, extern/`@abi(c)` calls (part 1): measured with this change's own Stage1 on native x86_64 at
+# `88dbcca25`, `scripts/ir_census.sh --targets --part targets --jobs 8`: corpus 1376 -> 1339; src, lib,
+# pilots and refused do not move. The 29 corpus-manifest DETAIL-CHANGED rows are x86_64 linker hash
+# diagnostics, not run-result changes; scripts/corpus.expected-delta declares exactly those rows.
 src=38
 lib=247
-corpus=1376
+corpus=1339
 pilots=56
 refused=318
