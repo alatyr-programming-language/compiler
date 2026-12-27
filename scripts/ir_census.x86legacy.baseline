@@ -356,9 +356,9 @@
 # and behind a type or a re-export; and `size` and `align` of a type the builder does not lay out. Measured on
 # omen with this change's own compiler (`scripts/ir_census.sh --targets --part targets --jobs 3`, fd 96), merged
 # with main `7dd723e4`: corpus 1438 -> 1370; src, lib, pilots and refused do not move.
-# Merged with main `3dbf5b8b` and #2574 (five more functions): the drop is taken from main's 1428.
+# Merged with main `3dbf5b8b` and #2574: the GitHub gate of the merge measures corpus 1364 (main 1428).
 src=38
 lib=247
-corpus=1360
+corpus=1364
 pilots=56
 refused=318
