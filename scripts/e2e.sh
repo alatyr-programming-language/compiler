@@ -9247,8 +9247,9 @@ main := fn() -> u64 {
 EOF
 }
 ## #1402, #1591: valid programs this compiler cannot lower yet are refused at their line, never built wrong:
-## a method on a loop variable that hides a local (the two share a slot), and a range of a module array whose
-## elements the array keeps one to a word.
+## a method on a loop variable or a payload whose name the function also gives something else (the two share a
+## slot), a `for` over a type argument whose own `iter` does not give the view its value begins with, and one
+## over a container that keeps a view of narrow elements.
 issue1402_refused_at_the_line_held_test() {
   local d="$T/issue1402_refused_at_the_line" n needle got
   rm -rf "$d"; mkdir -p "$d" || { echo "FAIL issue1402_refused_at_the_line: scratch"; fail=1; return; }
@@ -9262,24 +9263,215 @@ main := fn() -> u64 {
   n + unwrap_or(u64, o, 1)
 }
 EOF
-  cat > "$d/narrow_module_array.al" <<'EOF'
-G : [u8; 4] = [1, 2, 3, 4]
+  cat > "$d/hides_module_value.al" <<'EOF'
+o : u64 = 2
+two := fn() -> (u64, u64) { (1, 2) }
 main := fn() -> u64 {
-  s := G[1..3]
-  u64(s.len)
+  t := two()
+  mut n : u64 = t.0 - 1
+  xs : [Option(u64); 2] = [Option(u64).Some(3), Option(u64).Some(9)]
+  for o in xs { n += o.unwrap_or(5) }
+  n += o
+  n
+}
+EOF
+  cat > "$d/hidden_in_the_loop.al" <<'EOF'
+two := fn() -> (u64, u64) { (1, 2) }
+main := fn() -> u64 {
+  t := two()
+  mut n : u64 = t.0 - 1
+  xs : [Option(u64); 2] = [Option(u64).Some(3), Option(u64).Some(9)]
+  for o in xs { if n < 9 { o : u64 = 1 ; n += o } ; n += o.unwrap_or(5) }
+  n
+}
+EOF
+  cat > "$d/bound_after_the_loop.al" <<'EOF'
+two := fn() -> (u64, u64) { (1, 2) }
+main := fn() -> u64 {
+  t := two()
+  mut n : u64 = t.0 - 1
+  xs : [Option(u64); 2] = [Option(u64).Some(3), Option(u64).Some(9)]
+  for o in xs { n += o.unwrap_or(5) }
+  if n > 0 { o : u64 = 4 ; n += o }
+  n
+}
+EOF
+  cat > "$d/loop_of_another_type.al" <<'EOF'
+two := fn() -> (u64, u64) { (1, 2) }
+main := fn() -> u64 {
+  t := two()
+  mut n : u64 = t.0 - 1
+  xs : [Option(u64); 2] = [Option(u64).Some(3), Option(u64).Some(9)]
+  for o in xs { n += o.unwrap_or(5) }
+  zs : [u64; 2] = [1, 2]
+  for o in zs { n += o }
+  n
+}
+EOF
+  cat > "$d/payload_hides_module_value.al" <<'EOF'
+vec := alloc::vec
+o : u64 = 2
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  mut n : u64 = 0
+  mut w := vec::new(u32, ptr(mut ar))
+  w.push(9).expect("p")
+  q : Option(vec::Vec(u32)) = Option.Some(w)
+  match q { Option.Some(o) => { n += u64(o.at(0)) } ; Option.None => {} }
+  n += o
+  n
+}
+EOF
+  cat > "$d/payload_bound_after.al" <<'EOF'
+vec := alloc::vec
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  mut n : u64 = 0
+  mut w := vec::new(u32, ptr(mut ar))
+  w.push(9).expect("p")
+  q : Option(vec::Vec(u32)) = Option.Some(w)
+  match q { Option.Some(o) => { n += u64(o.at(0)) } ; Option.None => {} }
+  if n > 0 { o : u64 = 4 ; n += o }
+  n
+}
+EOF
+  cat > "$d/type_argument_iter.al" <<'EOF'
+W := struct { r : Slice(u64), s : Slice(u64) }
+iter := fn(w : W) -> Slice(u64) { w.s }
+sum := fn(T : type, c : T) -> u64 {
+  mut n : u64 = 0
+  for x in c { n += x }
+  n
+}
+main := fn() -> u64 {
+  a : [u64; 3] = [3, 4, 9]
+  c := W(r = a[1..3], s = a[0..2])
+  sum(W, c)
+}
+EOF
+  cat > "$d/type_argument_iter_pointer.al" <<'EOF'
+W := struct { r : Slice(u64), s : Slice(u64) }
+iter := fn(w : W) -> Slice(u64) { w.s }
+sum := fn(T : type, c : ptr(T)) -> u64 {
+  mut n : u64 = 0
+  for x in c { n += x }
+  n
+}
+main := fn() -> u64 {
+  a : [u64; 3] = [3, 4, 9]
+  c := W(r = a[1..3], s = a[0..2])
+  sum(W, ptr(c))
+}
+EOF
+  cat > "$d/stored_narrow_view.al" <<'EOF'
+B := struct { s : Slice(u32) }
+iter := fn(b : B) -> Slice(u32) { b.s }
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut n : u64 = 0
+  a : [u32; 2] = [3, 4]
+  b := B(s = a[0..2])
+  for x in b { n += u64(x) }
+  n
 }
 EOF
   while read -r n needle; do
     ( cd "$d" && "$CC" -o "$n" "$n.al" ) > "$d/$n.log" 2>&1; got=$?
-    if [ "$got" != 0 ] && [ ! -e "$d/$n" ] && grep -qF "$needle" "$d/$n.log" && grep -qE '^  (for o in xs|s := G)' "$d/$n.log"; then echo "ok   issue1402_refused_$n: refused at its line"
+    if [ "$got" != 0 ] && [ ! -e "$d/$n" ] && grep -qF "$needle" "$d/$n.log" && grep -qE '^  (for [ox] in|match q)' "$d/$n.log"; then echo "ok   issue1402_refused_$n: refused at its line"
     else echo "FAIL issue1402_refused_$n: rc=$got, or no quoted line and [$needle]"; fail=1; fi
   done <<'EOF'
 hides_local cannot be inferred from its receiver
-narrow_module_array a range of this module array is not built
+hides_module_value cannot be inferred from its receiver
+hidden_in_the_loop cannot be inferred from its receiver
+bound_after_the_loop cannot be inferred from its receiver
+loop_of_another_type cannot be inferred from its receiver
+payload_hides_module_value cannot be inferred from its receiver
+payload_bound_after cannot be inferred from its receiver
+type_argument_iter is not chosen per instance
+type_argument_iter_pointer is not chosen per instance
+stored_narrow_view returns a view it keeps in a field
 EOF
 }
 ## #1925, #1347 (Control Flow §6, Stdlib appendix §2.4): `for x in c` walks what the container's own `iter` gives.
 issue1925_for_over_container_held_test() {
+  held_program issue1925_alias_u8 42 x86_64 <<'EOF'
+## a container and a view named by an alias (Declarations §1.3)
+vec := alloc::vec
+V := vec::Vec(u8)
+Bytes := Slice(u8)
+H := struct { k : u64, items : V, s : Bytes }
+sum := fn(v : V) -> u64 { mut n : u64 = 0 ; for x in v { n += u64(x) } ; n }
+total := fn(s : Bytes) -> u64 { mut n : u64 = 0 ; for x in s { n += u64(x) } ; n }
+same := fn(s : Bytes) -> Bytes { s }
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  mut n : u64 = 0
+  mut v : V = vec::new(u8, ptr(mut ar))
+  v.push(3).expect("p")
+  v.push(4).expect("p")
+  for x in v { n += u64(x) }
+  n += sum(v)
+  a : [u8; 2] = [3, 4]
+  h := H(k = 1, items = v, s = a[0..2])
+  for x in h.items { n += u64(x) }
+  n += total(a[0..2])
+  for x in same(a[0..2]) { n += u64(x) }
+  s := h.s
+  for x in s { n += u64(x) }
+  n
+}
+EOF
+  held_program issue1925_unannotated 21 x86_64 <<'EOF'
+## a container out of an unannotated `Option`, a copy, and pointers to one
+vec := alloc::vec
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  mut n : u64 = 0
+  mut v := vec::new(u8, ptr(mut ar))
+  v.push(3).expect("p")
+  v.push(4).expect("p")
+  o := Option(vec::Vec(u8)).Some(v)
+  match o { Option.Some(q) => { for x in q { n += u64(x) } } ; Option.None => {} }
+  p := ptr(v)
+  w := deref(p)
+  for x in w { n += u64(x) }
+  for x in p { n += u64(x) }
+  n
+}
+EOF
+  held_program issue1925_unwrapped 10 x86_64 <<'EOF'
+## a `Vec` of words whose type only the checker reads
+vec := alloc::vec
+main := fn() -> u64 {
+  mem := std::os::arena(65536).expect("arena")
+  mut ar := mem.region()
+  mut n : u64 = 0
+  mut v := vec::new(u64, ptr(mut ar))
+  v.push(3).expect("p")
+  v.push(7).expect("p")
+  z := vec::new(u64, ptr(mut ar))
+  o := Option(vec::Vec(u64)).Some(v)
+  w := o.unwrap_or(z)
+  for x in w { n += x }
+  n
+}
+EOF
+  held_program issue1925_type_argument 14 x86_64 <<'EOF'
+## a type argument whose own `iter` gives the view its value begins with
+W := struct { s : Slice(u64) }
+iter := fn(w : W) -> Slice(u64) { w.s }
+sum := fn(T : type, c : T) -> u64 { mut n : u64 = 0 ; for x in c { n += x } ; n }
+by_ptr := fn(T : type, c : ptr(T)) -> u64 { mut n : u64 = 0 ; for x in c { n += x } ; n }
+main := fn() -> u64 {
+  a : [u64; 3] = [3, 4, 9]
+  c := W(s = a[0..2])
+  sum(W, c) + by_ptr(W, ptr(c))
+}
+EOF
   held_program issue1925_u8 42 x86_64 <<'EOF'
 vec := alloc::vec
 main := fn() -> u64 {
@@ -9947,6 +10139,28 @@ EOF
 }
 ## #1591 (Stdlib appendix §3.5): a range of a fixed array is checked where it is written; only `unchecked` drops the check (CG-7).
 issue1591_array_range_bounds_held_test() {
+  held_program issue1591_module_length 11 x86_64 <<'EOF'
+## the length of a range of a module array whose elements are not one word each
+G : [u8; 4] = [1, 2, 3, 4]
+N : [str; 3] = ["a", "b", "c"]
+main := fn() -> u64 {
+  mut lo : u64 = 0
+  lo += 1
+  s := G[1..3]
+  r := N[lo..3]
+  z := G[lo..lo]
+  u64(s.len) * 4 + u64(r.len) + u64(z.len) + 1
+}
+EOF
+  held_program issue1591_module_trap 132 x86_64 <<'EOF'
+G : [u8; 4] = [1, 2, 3, 4]
+main := fn() -> u64 {
+  mut hi : u64 = 4
+  hi += 1
+  s := G[1..hi]
+  u64(s.len)
+}
+EOF
   held_program issue1591_c 42 x86_64 aarch64 riscv64 wasm <<'EOF'
 ## in range, runtime and full
 f := fn(lo : usize, hi : usize) -> u64 {

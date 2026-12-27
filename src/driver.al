@@ -2787,7 +2787,7 @@ d_iter_iter_decl := fn(decls : rt::Vec, src : ptr(u8), tb : DSpan) -> usize {
   while i < rt::vec_len(decls) {
     d := deref(decl_at(Decl, rt::vec_get(decls, i)))
     if d.is_fn and d.name_len != 0 and str_at((src + d.name_start), d.name_len) == "iter" {
-      if d_same_type(decls, src, d_idxop_self_base(src, d), tb) { return i + 1 }
+      if d_same_type(decls, src, d_idxop_self_base(decls, src, d), tb) { return i + 1 }
     }
     i += 1
   }
@@ -2931,7 +2931,7 @@ d_call_ret_base := fn(cs : usize, cl : usize, nargs : usize, ah : Option(ptr(mut
     if not arg_any(ah) { return DSpan(s = 0, n = 0) }
     ## a receiver is taken by a scoped reference too (`iter`'s `c : ptr(Counts)`), so both sides are
     ## compared seen through one
-    ab := d_pointee_base(src, d_expr_type_base(deref(arg_at(ah, "argument list ended early")).e, decls, src, body, ph, na, depth, mq))
+    ab := d_pointee_base(decls, src, d_expr_type_base(deref(arg_at(ah, "argument list ended early")).e, decls, src, body, ph, na, depth, mq))
     if ab.n == 0 { return DSpan(s = 0, n = 0) }
     mut c2 := 0
     mut h2 := 0
@@ -2939,7 +2939,7 @@ d_call_ret_base := fn(cs : usize, cl : usize, nargs : usize, ah : Option(ptr(mut
     while j < rt::vec_len(decls) {
       d2 := deref(decl_at(Decl, rt::vec_get(decls, j)))
       if d2.is_fn and d2.name_len != 0 and d2.arity == nargs and d_callee_name_matches(src, d2, cs, cl) {
-        if d_same_type(decls, src, d_idxop_self_base(src, d2), ab) { c2 = c2 + 1; h2 = j + 1 }
+        if d_same_type(decls, src, d_idxop_self_base(decls, src, d2), ab) { c2 = c2 + 1; h2 = j + 1 }
       }
       j = j + 1
     }
@@ -2967,13 +2967,24 @@ d_call_ret_base := fn(cs : usize, cl : usize, nargs : usize, ah : Option(ptr(mut
   DSpan(s = dt.name_start, n = dt.name_len)
 }
 
+## The base type name `tb` with an alias followed to the type it names (Declarations §1.3): `V := Vec(u64)`
+## and `Words := Slice(u64)` name no declaration of their own, so the alias's text is the type's, arguments
+## and all. A name that is no alias is its own answer.
+d_type_unalias := fn(decls : rt::Vec, src : ptr(u8), tb : DSpan) -> DSpan {
+  if tb.n == 0 { return tb }
+  mut dv := decls
+  u := lower_layout::targ_unalias(ptr(dv), src, tb.s, tb.n)
+  if u.s == tb.s and u.n == tb.n { return tb }
+  d_type_base_span(src, u.s, u.n)
+}
+
 ## The base type name `tb` stands for, seen through one `ptr( … )` / `ptr(mut …)`; `tb` itself when it is
 ## no pointer. A base span lies at the type's own text, so its type arguments follow it there.
-d_pointee_base := fn(src : ptr(u8), tb : DSpan) -> DSpan {
+d_pointee_base := fn(decls : rt::Vec, src : ptr(u8), tb : DSpan) -> DSpan {
   if tb.n == 0 or str_at((src + tb.s), tb.n) != "ptr" { return tb }
   mut pe := d_type_arg0_span(src, tb.s, tb.n)
   if pe.n > 4 and str_at((src + pe.s), 4) == "mut " { pe = DSpan(s = pe.s + 4, n = pe.n - 4) }
-  d_type_base_span(src, pe.s, pe.n)
+  d_type_unalias(decls, src, d_type_base_span(src, pe.s, pe.n))
 }
 
 ## The declared type `[ts, ts+tn)` of a member of the type declaration `di`, in the instance the base span
@@ -2995,7 +3006,7 @@ d_member_base := fn(decls : rt::Vec, src : ptr(u8), di : usize, inst : DSpan, ts
 ## #1925 — the base type of field `[fs, fs+fl)` of a struct (or of what a pointer to one points at) whose
 ## base type is `tb0`; `{0, 0}` when `tb0` names no struct with that field.
 d_field_type_base := fn(tb0 : DSpan, fs : usize, fl : usize, decls : rt::Vec, src : ptr(u8), na : ptr(mut rt::Arena)) -> DSpan {
-  tb := d_pointee_base(src, tb0)
+  tb := d_pointee_base(decls, src, tb0)
   if tb.n == 0 { return tb }
   mut dv := decls
   di := lower_layout::struct_decl_of(ptr(dv), src, tb.s, tb.n)
@@ -3086,17 +3097,54 @@ d_expr_type_base := fn(e : ptr(Expr), decls : rt::Vec, src : ptr(u8), body : Opt
     Expr::Field(fb, fs, fl) => { r = d_field_type_base(d_expr_type_base(fb, decls, src, body, ph, na, depth, mq), fs, fl, decls, src, na) }
     Expr::Deref(p) => {
       pt := d_expr_type_base(p, decls, src, body, ph, na, depth, mq)
-      if pt.n != 0 and str_at((src + pt.s), pt.n) == "ptr" { r = d_pointee_base(src, pt) }
+      if pt.n == 0 { r = d_addr_target_base(p, decls, src, body, ph, na, depth, mq) }
+      else if str_at((src + pt.s), pt.n) == "ptr" { r = d_pointee_base(decls, src, pt) }
     }
     Expr::StructLit(sns, snl, snn, sah) => { r = d_type_base_span(src, sns, snl) }
+    ## `Option(Vec(u64)).Some(v)`: the enum its head spells (Types §4.4)
+    Expr::EnumLit(es, el, _vs, _vl, _np, _ph) => { r = d_type_base_span(src, es, el) }
     Expr::Call(cs, cl, cnn, cah) => { r = d_call_ret_base(cs, cl, cnn, cah, decls, src, body, ph, na, depth, mq) }
     Expr::Unchecked(inner) => { r = d_expr_type_base(inner, decls, src, body, ph, na, depth, mq) }
-    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::EnumLit
+    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match
       | Expr::AddrOf | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
       | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Bitcast
       | Expr::Loop => {}
   }
-  r
+  d_type_unalias(decls, src, r)
+}
+
+## #1925 — the base type of the place whose address `e` is: `ptr(v)`, or a local without an annotation that was
+## given one (`p := ptr(v)`, and a copy of it). No text spells the pointer's own type there, so
+## `d_expr_type_base` answers `{0, 0}` for it; `{0, 0}` here for any other expression.
+d_addr_target_base := fn(e : ptr(Expr), decls : rt::Vec, src : ptr(u8), body : Option(ptr(mut Stmt)), ph : Option(ptr(mut Param)), na : ptr(mut rt::Arena), depth : usize, mq : DModQ) -> DSpan {
+  none := DSpan(s = 0, n = 0)
+  match deref(e) {
+    Expr::AddrOf(x) => { return d_expr_type_base(x, decls, src, body, ph, na, depth, mq) }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::Field | Expr::EnumLit | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
+      | Expr::Bitcast | Expr::Loop => {}
+  }
+  vn := lower_ctx::var_name_span(e)
+  if vn.n == 0 { return none }
+  mut c := mq.sc
+  loop {
+    match c {
+      Some(cq) => {
+        en := deref(cq)
+        if streq(src, en.ns, en.nl, vn.s, vn.n) {
+          if ast::local_type_span(src, en.ns, en.nl).n != 0 { return none }
+          match en.init {
+            Some(ie) => { return d_addr_target_base(ie, decls, src, body, ph, na, depth, DModQ(me = mq.me, s = mq.s, n = mq.n, sc = en.next, ar = mq.ar)) }
+            None => { return none }
+          }
+        }
+        c = en.next
+      }
+      None => { break }
+    }
+  }
+  none
 }
 
 ## A synthesized identifier for the desugar, materialized in the AST arena and handed back as a span
@@ -3196,29 +3244,103 @@ d_type_text_ours := fn(decls : rt::Vec, at : usize, me : usize) -> bool {
   not gen or own == me
 }
 
+## #1925 — the type argument `ta`, the `k`th, spelled by the result type of the generic call that made the value `e`, as that
+## call gives it (`vec::new(u64, ar)` with `-> Vec(T)`: `u64`), found through copies, `ptr(v)` and `deref(p)`.
+## `thru` says a pointer was passed on the way, where a method call's inference does not follow. `{0, 0}` for a
+## value made in any other way, and for an argument that is no name.
+DMadeTarg := struct { s : usize, n : usize, thru : bool }
+d_made_targ := fn(e : ptr(Expr), k : usize, ta : DSpan, thru : bool, decls : rt::Vec, src : ptr(u8), mq : DModQ) -> DMadeTarg {
+  none := DMadeTarg(s = 0, n = 0, thru = thru)
+  match deref(e) {
+    Expr::AddrOf(x) => { return d_made_targ(x, k, ta, true, decls, src, mq) }
+    Expr::Deref(x) => { return d_made_targ(x, k, ta, true, decls, src, mq) }
+    Expr::Unchecked(x) => { return d_made_targ(x, k, ta, thru, decls, src, mq) }
+    Expr::Call(_cs, _cl, nargs, ah) => {
+      mut i : usize = 0
+      while i < rt::vec_len(decls) {
+        d := deref(decl_at(Decl, rt::vec_get(decls, i)))
+        rb := if d.is_fn and d.ret_tl != 0 { d_type_base_span(src, d.ret_ts, d.ret_tl) } else { DSpan(s = 0, n = 0) }
+        if rb.n != 0 and lower_layout::typearg_at(src, rb.s, rb.n, k).s == ta.s {
+          if d.arity != nargs { return none }
+          mut p := d.params_head
+          mut q := ah
+          loop {
+            match p {
+              Some(pq) => {
+                pm := deref(param_p(pq))
+                match q {
+                  Some(aq) => {
+                    if str_at((src + pm.ts), pm.tl) == "type" and streq(src, pm.ns, pm.nl, ta.s, ta.n) {
+                      vn := lower_ctx::var_name_span(deref(arg_p(aq)).e)
+                      return DMadeTarg(s = vn.s, n = vn.n, thru = thru)
+                    }
+                    q = deref(arg_p(aq)).next
+                  }
+                  None => { return none }
+                }
+                p = pm.next
+              }
+              None => { return none }
+            }
+          }
+        }
+        i += 1
+      }
+      return none
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::StructLit
+      | Expr::Field | Expr::EnumLit | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Lambda | Expr::FnRef
+      | Expr::Bitcast | Expr::Loop => {}
+  }
+  vn := lower_ctx::var_name_span(e)
+  if vn.n == 0 { return none }
+  mut c := mq.sc
+  loop {
+    match c {
+      Some(cq) => {
+        en := deref(cq)
+        if streq(src, en.ns, en.nl, vn.s, vn.n) {
+          if ast::local_type_span(src, en.ns, en.nl).n != 0 { return none }
+          match en.init {
+            Some(ie) => { return d_made_targ(ie, k, ta, thru, decls, src, DModQ(me = mq.me, s = mq.s, n = mq.n, sc = en.next, ar = mq.ar)) }
+            None => { return none }
+          }
+        }
+        c = en.next
+      }
+      None => { break }
+    }
+  }
+  none
+}
+
 ## #1925 — the call `iter(E)` for `E` whose base type is `tb`, `id` being the `iter` that takes it. When `E`
 ## is a name and its type's text carries the arguments `iter` takes as type parameters, they are written
 ## out, `iter(T, ptr(E))`: the call `E.iter()` stands for (Types §4.5), with nothing left to infer. An `iter`
-## without type parameters gets the same receiver. In any
-## other case it is the method call, whose type arguments mono infers from the receiver or refuses.
-d_iterfor_call := fn(e : ptr(Expr), tb : DSpan, id : Decl, at : usize, mq : DModQ, decls : rt::Vec, src : ptr(u8), na : ptr(mut rt::Arena)) -> ptr(Expr) {
+## without type parameters gets the same receiver. `addr`: `E` is a pointer and `tb` what it points at. In any
+## other case it is the method call, whose type arguments mono infers from the receiver or refuses; `None`
+## when the receiver was reached through a pointer mono does not see through.
+d_iterfor_call := fn(e : ptr(Expr), tb : DSpan, addr : bool, id : Decl, at : usize, mq : DModQ, decls : rt::Vec, src : ptr(u8), na : ptr(mut rt::Arena)) -> Option(ptr(Expr)) {
   ic := d_iterfor_callee(id, at, src, na)
   bare := parser::gnode(na, Arg(e = e, next = Option.None))
   implicit := Expr.Call(ic.s, ic.n, 1, Option.Some(bare))
   ev := lower_ctx::var_name_span(e)
-  pb := d_pointee_base(src, tb)
-  if ev.n == 0 { return parser::newnode(na, implicit) }
+  pb := d_pointee_base(decls, src, tb)
+  if ev.n == 0 and addr { return Option(ptr(Expr)).None }
+  if ev.n == 0 { return Option(ptr(Expr)).Some(parser::newnode(na, implicit)) }
   ## the receiver as `iter` takes it: `E` itself when it already is a pointer
   mut rcv := e
-  if pb.s == tb.s { rcv = parser::newnode(na, Expr.AddrOf(e)) }
+  is_ptr := addr or pb.s != tb.s
+  if not is_ptr { rcv = parser::newnode(na, Expr.AddrOf(e)) }
   if not id.is_generic {
     ## an `iter` with a `ptr(R)` slot takes the place's address (Types §4.5); a `ptr(mut R)` one stays the
     ## method call, whose receiver's mutability `sema` asks
     sb := d_self_param_base(src, id)
-    if str_at((src + sb.s), sb.n) != "ptr" or pb.s != tb.s { return parser::newnode(na, implicit) }
+    if str_at((src + sb.s), sb.n) != "ptr" or is_ptr { return Option(ptr(Expr)).Some(parser::newnode(na, implicit)) }
     inner := d_type_arg0_span(src, sb.s, sb.n)
-    if inner.n > 4 and str_at((src + inner.s), 4) == "mut " { return parser::newnode(na, implicit) }
-    return parser::newnode(na, Expr.Call(ic.s, ic.n, 1, Option.Some(parser::gnode(na, Arg(e = rcv, next = Option.None)))))
+    if inner.n > 4 and str_at((src + inner.s), 4) == "mut " { return Option(ptr(Expr)).Some(parser::newnode(na, implicit)) }
+    return Option(ptr(Expr)).Some(parser::newnode(na, Expr.Call(ic.s, ic.n, 1, Option.Some(parser::gnode(na, Arg(e = rcv, next = Option.None))))))
   }
   mut nt : usize = 0
   mut args : Option(ptr(mut Arg)) = Option.Some(parser::gnode(na, Arg(e = rcv, next = Option.None)))
@@ -3229,8 +3351,8 @@ d_iterfor_call := fn(e : ptr(Expr), tb : DSpan, id : Decl, at : usize, mq : DMod
       Some(pq) => {
         pm := deref(param_p(pq))
         if str_at((src + pm.ts), pm.tl) == "type" { nt += 1 }
-        else if slf.n == 0 { slf = d_idxop_self_base(src, id) }
-        else { return parser::newnode(na, implicit) }
+        else if slf.n == 0 { slf = d_idxop_self_base(decls, src, id) }
+        else { return Option(ptr(Expr)).Some(parser::newnode(na, implicit)) }
         p = pm.next
       }
       None => { break }
@@ -3250,11 +3372,16 @@ d_iterfor_call := fn(e : ptr(Expr), tb : DSpan, id : Decl, at : usize, mq : DMod
         None => { break }
       }
     }
-    ta := lower_layout::typearg_at(src, pb.s, pb.n, k)
-    if ta.n == 0 or not streq(src, want.s, want.n, nm.s, nm.n) or not d_type_text_ours(decls, ta.s, mq.me) { return parser::newnode(na, implicit) }
+    mut ta := lower_layout::typearg_at(src, pb.s, pb.n, k)
+    if ta.n != 0 and not d_type_text_ours(decls, ta.s, mq.me) {
+      mt := d_made_targ(e, k, DSpan(s = ta.s, n = ta.n), addr, decls, src, mq)
+      if mt.thru { ta.s = mt.s; ta.n = mt.n }
+      if mt.thru and mt.n == 0 { return Option(ptr(Expr)).None }
+    }
+    if ta.n == 0 or not streq(src, want.s, want.n, nm.s, nm.n) or not d_type_text_ours(decls, ta.s, mq.me) { return Option(ptr(Expr)).Some(parser::newnode(na, implicit)) }
     args = Option.Some(parser::gnode(na, Arg(e = parser::newnode(na, Expr.Var(ta.s, ta.n)), next = args)))
   }
-  parser::newnode(na, Expr.Call(ic.s, ic.n, nt + 1, args))
+  Option(ptr(Expr)).Some(parser::newnode(na, Expr.Call(ic.s, ic.n, nt + 1, args)))
 }
 
 ## The receiver of `E.iter()` (`iter(E)`), a call with the method's type arguments left out; None for any
@@ -3293,14 +3420,18 @@ d_iterfor_try := fn(s : ptr(mut Stmt), fns : usize, fnl : usize, flo0 : ptr(Expr
       None => {}
     }
   }
+  mut addr := false
+  if tb.n == 0 { tb = d_addr_target_base(rcv, decls, src, body, ph, na, 0, mq); addr = tb.n != 0 }
   if tb.n == 0 { return }
   mut flo := flo0
   if ni == 0 {
-    pb := d_pointee_base(src, tb)
+    pb := d_pointee_base(decls, src, tb)
     ii := d_iter_iter_decl(decls, src, pb)
     if ii == 0 { return }
     id := deref(decl_at(Decl, rt::vec_get(decls, ii - 1)))
-    ce := d_iterfor_call(rcv, tb, id, fns, mq, decls, src, na)
+    cc : Option(ptr(Expr)) = d_iterfor_call(rcv, tb, addr, id, fns, mq, decls, src, na)
+    mut ce := rcv
+    match cc { Some(c) => { ce = c }; None => { return } }
     ib := d_type_base_span(src, id.ret_ts, id.ret_tl)
     if ib.n != 0 { ni = d_iter_next_decl(decls, src, ib) }
     if ni == 0 {
@@ -3339,9 +3470,9 @@ d_iterfor_try := fn(s : ptr(mut Stmt), fns : usize, fnl : usize, flo0 : ptr(Expr
 
 ## The SELF type's base name of an index-operator function: its first value parameter, seen through
 ## the scoped reference it takes the receiver by (`at`'s `v : ptr(Vec(T))` → `Vec`).
-d_idxop_self_base := fn(src : ptr(u8), d : Decl) -> DSpan {
-  sb := d_self_param_base(src, d)
-  d_pointee_base(src, sb)
+d_idxop_self_base := fn(decls : rt::Vec, src : ptr(u8), d : Decl) -> DSpan {
+  sb := d_type_unalias(decls, src, d_self_param_base(src, d))
+  d_pointee_base(decls, src, sb)
 }
 
 ## Does the type named `[ts, ts+tn)` declare the index-operator function `name`?
@@ -3350,7 +3481,7 @@ d_idxop_provides := fn(decls : rt::Vec, src : ptr(u8), name : str, ts : usize, t
   while i < rt::vec_len(decls) {
     d := deref(decl_at(Decl, rt::vec_get(decls, i)))
     if d.is_fn and d.name_len != 0 and str_at((src + d.name_start), d.name_len) == name {
-      sb := d_idxop_self_base(src, d)
+      sb := d_idxop_self_base(decls, src, d)
       if sb.n != 0 and streq(src, sb.s, sb.n, ts, tn) { return true }
     }
     i = i + 1
