@@ -18454,7 +18454,7 @@ ArrVia := enum { AvValue, AvInstance, AvInline }
 ## The named direct calls classify an array result (`fixed_array_ret_call`, `fixed_array_byte_return_len`). A call
 ## through a function value, a generic instance and an `@inline` expansion do not, and the first word arrives alone.
 ## So such a call goes through where nobody reads the result (`DISCARDED_CALL`), and where that word is the array:
-## stored into a place, or bound to a local through a function value. `<ts,tl>` is the declared result, of which the
+## stored into a place, or bound to a local through a function value (a one-word struct only stored). `<ts,tl>` is the declared result, of which the
 ## parser may keep only the `[`; `made` says that the body's value is an array literal, whose word no body leaves.
 refuse_array_result := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, ts : usize, tl : usize, via : ArrVia, made : bool, a : rt::Arena) {
   mut rs := fixed_array_return_span(src, ts, tl)
@@ -18464,7 +18464,7 @@ refuse_array_result := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, ts : 
   u := array_of_one(decls, src, rs.s, rs.n)
   mut ok := false
   match via {
-    AvValue => { ok = if cs == PASSED_CALL { false } else if cs == BOUND_CALL { span_is_word(src, u) } else { span_is_one_word(decls, src, u, a) } }
+    AvValue => { ok = if cs == PASSED_CALL { false } else if cs == BOUND_CALL and struct_decl_of(decls, src, u.s, u.n) >= 0 { false } else { span_is_one_word(decls, src, u, a) } }
     AvInstance => {
       ## an array handed on by reference is the callee's own parameter, which the next callee reads in place
       byte := fixed_array_byte_return_len_span(src, rs.s, rs.n)
@@ -34827,6 +34827,7 @@ emit_defer_chain := fn(in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena
       cx.ir_stop = ostop
     } else {
       inner := unchecked bitcast(ptr(Expr), cx.defer_inner[j])
+      DISCARDED_CALL = call_parts(deref(inner)).cs
       emit_gas(inner, sb, cx, a, nl)      ## the cleanup action leaves one value on the stack
       push_str(sb, "  popq %rax\n")       ## discard it (a defer's result is ignored, Memory §5.8)
     }

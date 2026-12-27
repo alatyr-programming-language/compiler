@@ -10,6 +10,9 @@ same=0; diff_=0; fail=0
 # worktrees differ there for a reason that is not behaviour.
 REFDIR=$(cd "$(dirname "$REF")" && pwd -P)
 BASEDIR=$(cd "$(dirname ./target/debug/alatyr)" && pwd -P)
+# The library beside a compiler in directory $1, as `cli::lib_dir` spells it.
+libdir_of() { case "$1" in */debug|*/release) printf '%s/lib' "${1%/*/*}" ;; *) printf '%s/lib' "${1%/*}" ;; esac; }
+REFLIB=$(libdir_of "$REFDIR"); BASELIB=$(libdir_of "$BASEDIR")
 # Since the slice-9 flip (#980) the bare x86 surface is the IR selector, the same as `x86-ir`; the
 # legacy emitter is reached by `x86-legacy`, compared when BOTH compilers list that verb.
 BACKENDS="x86 x86-ir aarch64 riscv64 wat"
@@ -27,10 +30,13 @@ for f in $(ls test/*.al | grep -E "$FILT" | sort); do
                c=$(timeout 60 ./target/debug/alatyr "$b" "$f" 2>/dev/null); rc=$? ;;
     esac
     if [ "$ra" != "$rc" ]; then echo "RC-DIFF  $b $f  ref=$ra base=$rc"; fail=$((fail+1)); continue; fi
-    # Trap comments carry the COMPILER's own absolute path (`ud2 # trap div_zero <bindir>/../../lib/…`),
+    # Trap comments carry the library's absolute path (`ud2 # trap div_zero <root>/lib/…`; before 0.8.30
+    # `<bindir>/../../lib/…`),
     # so two builds of the same source in two directories differ there for a reason that is not behaviour.
     # Normalise the compiler's own location out of both sides before comparing.
+    a=${a//"$REFDIR/../../lib"/@LIB@}; a=${a//"$REFDIR/../lib"/@LIB@}; a=${a//"$REFLIB/"/@LIB@/}
     a=${a//"$REFDIR"/@BIN@}
+    c=${c//"$BASEDIR/../../lib"/@LIB@}; c=${c//"$BASELIB/"/@LIB@/}
     c=${c//"$BASEDIR"/@BIN@}
     if [ "$a" = "$c" ]; then same=$((same+1)); else
       d=$(printf '%s' "$a" | diff - <(printf '%s' "$c") | head -4)
