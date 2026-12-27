@@ -9753,16 +9753,6 @@ EOF
 issue1402_refused_at_the_line_held_test() {
   local d="$T/issue1402_refused_at_the_line" n needle got
   rm -rf "$d"; mkdir -p "$d" || { echo "FAIL issue1402_refused_at_the_line: scratch"; fail=1; return; }
-  cat > "$d/hides_local.al" <<'EOF'
-main := fn() -> u64 {
-  o : Option(u64) = Option(u64).Some(2)
-  xs : [Option(u64); 2] = [Option(u64).Some(3), Option(u64).Some(9)]
-  mut n : u64 = 0
-  z := unwrap_or(u64, o, 5)
-  for o in xs { n += o.unwrap_or(5) }
-  n + unwrap_or(u64, o, 1)
-}
-EOF
   cat > "$d/hides_module_value.al" <<'EOF'
 o : u64 = 2
 two := fn() -> (u64, u64) { (1, 2) }
@@ -9842,7 +9832,6 @@ EOF
     if [ "$got" != 0 ] && [ ! -e "$d/$n" ] && grep -qF "$needle" "$d/$n.log" && grep -qE '^  (for [ox] in|match q)' "$d/$n.log"; then echo "ok   issue1402_refused_$n: refused at its line"
     else echo "FAIL issue1402_refused_$n: rc=$got, or no quoted line and [$needle]"; fail=1; fi
   done <<'EOF'
-hides_local cannot be inferred from its receiver
 hides_module_value cannot be inferred from its receiver
 hidden_in_the_loop cannot be inferred from its receiver
 bound_after_the_loop cannot be inferred from its receiver
@@ -9974,6 +9963,17 @@ EOF
   ( cd "$d" && "$CC" -o p p.al ) > "$d/log" 2>&1; got=$?
   if [ "$got" != 0 ] && [ ! -e "$d/p" ] && grep -qF 'already bound in this function to a struct or an enum' "$d/log" && grep -qF 'v : [u64; 2] = [3, 4]' "$d/log"; then echo "ok   issue1925_array_over_struct_name: refused at its line"
   else echo "FAIL issue1925_array_over_struct_name: rc=$got, or not refused at the declaration"; fail=1; fi
+  ## the loop variable hides the outer `o`, which keeps its own value (`x86-legacy` refuses the call)
+  held_program issue1402_loop_variable_hides_local 14 x86_64 <<'EOF'
+main := fn() -> u64 {
+  o : Option(u64) = Option(u64).Some(2)
+  xs : [Option(u64); 2] = [Option(u64).Some(3), Option(u64).Some(9)]
+  mut n : u64 = 0
+  z := unwrap_or(u64, o, 5)
+  for o in xs { n += o.unwrap_or(5) }
+  n + unwrap_or(u64, o, 1)
+}
+EOF
   held_program issue1925_unannotated_array_for 20 x86_64 <<'EOF'
 vec := alloc::vec
 main := fn() -> u64 {
