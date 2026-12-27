@@ -2087,13 +2087,13 @@ d_rewrite_named_call := fn(e : ptr(Expr), ss : usize, sl : usize, nf : usize, fh
     match od {
       Same => {}
       Other => { other = true }
-      Default(q) => { d_named_call_reject(src, callee, "selfhost: the named call leaves parameter `", d_param_name_at(decls, di, q, na), "` to its default, which would run before a written argument, and the specification does not say in which order the two run; pass the argument (Functions §5.1, §5.4)", na) }
+      Default(q) => { d_named_call_reject(src, callee, "selfhost: the named call leaves parameter `", d_param_name_at(decls, di, q, na), "` to its default, which would run before a written argument, and the order of the two cannot be shown unobservable; pass the argument (Functions §5.1, §5.4)", na) }
     }
   }
   mut to := callee
   mut ord := rt::vec_cap(deref(na), arity + 1)
   if other {
-    if not nmc::nc_can_forward(decls, di, w, amb, na, src) { d_named_call_reject(src, callee, "selfhost: the arguments of this call of `", CSpan(s = dd.name_start, n = dd.name_len), "` are written in another order than its parameters and have effects, which is not supported for a variadic callee, for one with a parameter of its own name, or where an overload takes the same names; write them in parameter order, or bind them to locals first (Functions §5.4)", na) }
+    if not nmc::nc_can_forward(decls, di, w, amb, na, src) { d_named_call_reject(src, callee, "selfhost: the arguments of this call of `", CSpan(s = dd.name_start, n = dd.name_len), "` are written in another order than its parameters, and the order cannot be shown unobservable, which is not supported for a variadic callee, for one with a type parameter of its own name, or where an overload takes the same names; write them in parameter order, or bind them to locals first (Functions §5.4)", na) }
     ord = nmc::nc_parameter_order(dd, w, na, src)
     to = nmc::nc_forward(decls, di, ord, ss, na, src)
   } else { for p in 0..arity { np := rt::vec_push(ord, p) } }

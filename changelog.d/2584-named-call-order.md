@@ -2,9 +2,9 @@
   `f`, because the arguments were put in parameter order first; Functions §5.4 orders them as written. Where the
   two orders can be told apart, the call goes through a function the compiler makes, whose parameters stand in the
   written order; every other named call compiles as before. Refused with the callee's line: a call that leaves a
-  parameter to a default which would run before a written argument (which runs first is open in the
-  specification, spec #290); one with effects out of order to a variadic callee, to a callee with a parameter of
-  its own name, or where two overloads take the same names; and named arguments in a call of a local function
+  parameter to a default which would run before a written argument, unless their order cannot be seen (which runs
+  first is open in the specification, spec #290); one with effects out of order to a variadic callee, to a callee
+  with a type parameter of its own name, or where two overloads take the same names; and named arguments in a call of a local function
   value that hides a function of its name.
 - **A named call, a call that omits its allocator and a call that is passed a capturing closure mean the function
   their name is bound to in the calling module (#2584).** Each took the last function of that name in the program,

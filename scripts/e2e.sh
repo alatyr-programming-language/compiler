@@ -14610,6 +14610,11 @@ check_accept issue2584_named_arg_text
 run issue2584_named_arg_text 42
 check_accept issue2584_named_arg_overload
 run issue2584_named_arg_overload 42
+check_accept issue2584_named_arg_quiet
+run issue2584_named_arg_quiet 42
+run_a64 issue2584_named_arg_quiet 42
+run_rv64 issue2584_named_arg_quiet 42
+run_wat issue2584_named_arg_quiet 42
 ## #1913 — FN-16 decides elision from both readings: dk(), g(35), h() and step 2 elide; x86 only,
 ## the twins trap `alloc::with` (#2154) and wasm traps sys_mmap (#1186), rows in known-deviations.tsv;
 ## the ambiguous dk(ptr(mut other)) refusal is judged by its `## expect: reject`

@@ -1210,6 +1210,60 @@ binding_head_span := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : us
   BindHead(s = hs, n = hl, ts = ts, tn = tl)
 }
 
+## The module-level value that `[s, s+n)`, bare or a path, names in the module `[ms, ms+ml)` (Modules §3, §4.1):
+## the declaration it is found at, through the aliases on the way. `NvMany`: this does not tell which one.
+pub NamedValue := enum { NvNone, NvAt(usize), NvMany }
+pub named_value := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, ms : usize, ml : usize, depth : usize) -> NamedValue {
+  if depth > 8 { return NamedValue.NvMany }
+  g := gref_split(src, s, n)
+  if g.nl == 0 { return NamedValue.NvNone }
+  cnt := rt::vec_len(deref(decls))
+  mut best : i64 = 0 - 1
+  mut at := cnt
+  mut some := false
+  for i in 0..cnt {
+    dp : ptr(Decl) = lower_ctx::decl_get(decls, i)
+    if deref(dp).name_len == g.nl and not deref(dp).is_fn {
+      d := deref(dp)
+      if d.kind == lower_layout::DECL_KIND_VALUE and d.arity == 0 and lower_ctx::streq(src, d.name_start, d.name_len, g.ns, g.nl) {
+        some = true
+        mut r : i64 = 0 - 1
+        if not g.qual { r = mod_anc_rank_from(src, d.mod_start, d.mod_len, ms, ml) }
+        else if mod_seg_eq(src, d.mod_start, d.mod_len, g.ms, g.ml) { r = 0 }
+        if r > best { best = r ; at = i }
+      }
+    }
+  }
+  if not g.qual {
+    ## a listed projection `(NAME) := m`, in this module or an ancestor nearer than the declaration
+    b := shadowing_binding_in(decls, src, g.ns, g.nl, ms, ml, BindRank(rank = best, s = 0, n = 0), true)
+    if b.rank > best {
+      h := binding_head_span(decls, src, g.ns, g.nl, b.s, b.n)
+      if h.n == 0 { return NamedValue.NvMany }
+      mut hit := cnt
+      for i in 0..cnt {
+        d := deref(lower_ctx::decl_get(decls, i))
+        if not d.is_fn and d.kind == lower_layout::DECL_KIND_VALUE and d.arity == 0 and lower_ctx::streq(src, d.name_start, d.name_len, h.ts, h.tn) and mod_seg_eq(src, d.mod_start, d.mod_len, h.s, h.n) { hit = i }
+      }
+      if hit == cnt { return NamedValue.NvMany }
+      return named_value_through(decls, src, hit, depth)
+    }
+  }
+  if at == cnt { if some { return NamedValue.NvMany } ; return NamedValue.NvNone }
+  named_value_through(decls, src, at, depth)
+}
+## Declaration `i`, or what it is another name of.
+named_value_through := fn(decls : ptr(rt::Vec), src : ptr(u8), i : usize, depth : usize) -> NamedValue {
+  d := deref(lower_ctx::decl_get(decls, i))
+  if d.ret_tl != 0 { return named_value(decls, src, d.ret_ts, d.ret_tl, d.mod_start, d.mod_len, depth + 1) }
+  if ast::local_is_mut(src, d.name_start) { return NamedValue.NvAt(i) }
+  ## null-ok: a declaration may carry no value expression, as in `gref_names_global`
+  if unchecked bitcast(usize, d.value) == 0 { return NamedValue.NvAt(i) }
+  v := var_name_span(d.value)
+  if v.n != 0 { return named_value(decls, src, v.s, v.n, d.mod_start, d.mod_len, depth + 1) }
+  NamedValue.NvAt(i)
+}
+
 ## The complete RHS of a NAMED qualified binding in module `[cs, cl)`, or 0/0. `binding_head_span`
 ## intentionally splits `M::g` into the module head and member tail for bare-call resolution; a
 ## qualified call through a MODULE alias needs the original full path (`geo::child`) so navigation can
@@ -16098,19 +16152,38 @@ ufcs_bind_expr := fn(e : ptr(Expr), ns : usize, nl : usize, tpos : usize, hs : u
 ## when it declares the name `[ts, ts+tn)`, else `cur` unchanged.
 ufcs_scope_decl := fn(ans : usize, anl : usize, v : ptr(Expr), ts : usize, tn : usize, cur : UfcsBind, src : ptr(u8)) -> UfcsBind {
   if not (lower_ctx::streq(src, ans, anl, ts, tn) and assign_is_decl(src, ans, anl)) { return cur }
+  if ast::local_is_mut(src, ans) { SCOPE_SAW_MUT = true }
   lt := local_type_span(src, ans, anl)
   if lt.n != 0 { return UfcsBind.Typed(lt.s, lt.n) }
   UfcsBind.Init(v)
 }
 
-## Is the name `[ts, ts+tn)`, which stands as an `Expr.Var` in the function whose statements are `head` and whose
-## result is `tail`, bound to a local there?
-pub name_is_local := fn(head : Option(ptr(mut Stmt)), tail : ptr(Expr), ts : usize, tn : usize, src : ptr(u8)) -> bool {
+## The local a name is bound to where it stands. `bound` is false for a parameter of the function, for a
+## module-level name, and for a name that was not found. `fixed`: no binding of the name on the way there is
+## `mut` or a by-place parameter of a lambda. The type is its annotation, else 0/0, and then `init` is its
+## initialiser, if this reads one.
+pub LocalName := struct { seen : bool, bound : bool, fixed : bool, ts : usize, tn : usize, init : Option(ptr(Expr)) }
+## Set by `ufcs_scope_decl` and by a lambda's parameters, cleared by `local_name`.
+mut SCOPE_SAW_MUT : bool = false
+## What the name `[ts, ts+tn)`, which stands as an `Expr.Var` in the function whose statements are `head` and
+## whose result is `tail`, is bound to there.
+pub local_name := fn(head : Option(ptr(mut Stmt)), tail : ptr(Expr), ts : usize, tn : usize, src : ptr(u8)) -> LocalName {
+  SCOPE_SAW_MUT = false
   r : Option(UfcsBind) = ufcs_scope_body(head, Option(ptr(Expr)).Some(tail), ts, tn, src)
+  mut l := LocalName(seen = false, bound = false, fixed = not SCOPE_SAW_MUT, ts = 0, tn = 0, init = Option(ptr(Expr)).None)
   match r {
-    Some(b) => { match b { UfcsBind::Outer => { false }; UfcsBind::Typed(_s, _n) => { true }; UfcsBind::Init(_e) => { true }; UfcsBind::Unread => { true } } }
-    None => { false }
+    Some(b) => {
+      l.seen = true
+      match b {
+        UfcsBind::Outer => {}
+        UfcsBind::Typed(s, n) => { l.bound = true ; l.ts = s ; l.tn = n }
+        UfcsBind::Init(e) => { l.bound = true ; l.init = Option(ptr(Expr)).Some(e) }
+        UfcsBind::Unread => { l.bound = true }
+      }
+    }
+    None => {}
   }
+  l
 }
 
 ## #1230 — the binding the occurrence `[ts, ts+tn)` sees in a fn body: its statement list `head`, then
@@ -16367,7 +16440,10 @@ ufcs_scope_expr := fn(e : ptr(Expr), ts : usize, tn : usize, cur : UfcsBind, src
         match q {
           Some(qq) => {
             qm := deref(param_p(qq))
-            if lower_ctx::streq(src, qm.ns, qm.nl, ts, tn) { lcur = UfcsBind.Typed(qm.ts, qm.tl) }
+            if lower_ctx::streq(src, qm.ns, qm.nl, ts, tn) {
+              lcur = UfcsBind.Typed(qm.ts, qm.tl)
+              if ast::param_by_place(qm) or ast::param_array_by_place(qm) { SCOPE_SAW_MUT = true }
+            }
             q = qm.next
           }
           None => { break }
