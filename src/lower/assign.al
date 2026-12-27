@@ -1075,11 +1075,14 @@ field_path_dest_ty := fn(pl : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> CSpan
   field_type_span(cx.decls, cx.src, bt.s, bt.n, fp.fs, fp.fl, deref(cx.mar))
 }
 
-## An array field inside a module global's byte image has a store for its elements only.
-refuse_image_array_store := fn(ts : usize, tl : usize, cx : ptr(LCtx)) {
+## An array field stored whole by a scalar arm would lose all but one word, and may write past the array: only its
+## elements have a store there. An array of one element that has a word to itself is that word when a place
+## holds it; a literal or a call leaves no such value.
+refuse_whole_array_store := fn(v : ptr(Expr), ts : usize, tl : usize, byte : bool, cx : ptr(LCtx)) {
   if array_elem_span(cx.src, ts, tl).n == 0 { return }
+  if not byte and lower_layout::parse_arr_len(cx.src, ts, tl) == 1 and (expr_is_place_path(v) or var_name_span(v).n != 0) { return }
   lower_show_src_line(cx.src, ts)
-  panic("selfhost: a whole array field (declared on the source line above) of a module global that holds its byte image has no store here; assign its elements")
+  panic("selfhost: a whole array field (declared on the source line above) has no store here; assign its elements")
 }
 
 ## The `Stmt::FieldAssign` arm of `emit_stmts`, moved out verbatim (Step 4.1). A `var.field = e`
@@ -1111,7 +1114,7 @@ pub emit_st_field_assign := fn(bns : usize, bnl : usize, fns : usize, fnl : usiz
         gwp := lower_layout::path_hop(cx.decls, cx.src, gwsli.ss, gwsli.sl, false, fns, fnl, a)
         if gwft.n != 0 and gwp.ok { gw_multi = emit_global_agg_store(fv, bns, bnl, gwp.off, gwp.byte, gwft.s, gwft.n, sb, cx, a, nl) }
         if gw_multi == false and gwp.ok and gwp.byte {
-          refuse_image_array_store(gwft.s, gwft.n, cx)
+          refuse_whole_array_store(fv, gwft.s, gwft.n, true, cx)
           emit_store_value(fv, gwft, sb, cx, a, nl)
           push_str(sb, "  leaq ")
           emit_global_label(sb, cx.decls, cx.src, bns, bnl)
@@ -1163,6 +1166,7 @@ pub emit_st_field_assign := fn(bns : usize, bnl : usize, fns : usize, fnl : usiz
       emit_image_f32_narrow(sb, cx.src, abt.s, abt.n)
       emit_packed_store_rax(sb, scalar_byte_size(cx.src, abt.s, abt.n), packed_field_byte_offset(cx.decls, cx.src, bent.sns, bent.snl, fns, fnl, deref(cx.mar)), packed_field_endian(cx.decls, cx.src, bent.sns, bent.snl, fns, fnl) == 1)
     } else {
+      refuse_whole_array_store(fv, abt.s, abt.n, abp.addressable and layout_kind_is_byte(layout_kind(cx.decls, cx.src, bent.sns, bent.snl, deref(cx.mar))), cx)
       fi := field_word_offset(cx.decls, cx.src, bent.sns, bent.snl, fns, fnl, deref(cx.mar))
       push_str(sb, "  popq %rbx\n  movq %rbx, ")
       push_int(sb, fi * 8)
@@ -1206,6 +1210,7 @@ pub emit_st_field_assign := fn(bns : usize, bnl : usize, fns : usize, fnl : usiz
     } else if wbstd {
       panic("selfhost: a standard-layout aggregate field write through a by-reference parameter needs a byte-aware aggregate value path; use indexed byte writes or a supported scalar field")
     } else {
+    refuse_whole_array_store(fv, p7t.s, p7t.n, false, cx)
     push_str(sb, "  popq %rbx\n  movq %rbx, ")
     push_int(sb, fi * 8)
     push_str(sb, "(%rax)\n")
@@ -1353,9 +1358,9 @@ pub emit_st_deref_assign := fn(dptr : ptr(Expr), val : ptr(Expr), in out sb : st
   ## #1992: the type stored, for the byte count of every arm below that moves whole words.
   dsty := deref_store_type(dptr, val, cx)
   if dvps.n != 0 and is_view_type(cx.src, dvps.s, dvps.n) {
-    emit_str_pair(val, sb, cx, a, nl)
     emit_gas(dptr, sb, cx, a, nl)
-    push_str(sb, "  popq %rax\n  popq %rcx\n  popq %rbx\n  movq %rbx, (%rax)\n  movq %rcx, 8(%rax)\n")
+    emit_str_pair(val, sb, cx, a, nl)
+    push_str(sb, "  popq %rcx\n  popq %rbx\n  popq %rax\n  movq %rbx, (%rax)\n  movq %rcx, 8(%rax)\n")
   } else if emit_standard_scalar_deref_assign(dptr, val, sb, cx, a, nl) {
     ## The standard byte-layout pointer-target writer above owns direct scalar struct literals. It
     ## returns false for unsupported aggregate fields, preserving the established word paths below.
@@ -1409,8 +1414,8 @@ pub emit_st_deref_assign := fn(dptr : ptr(Expr), val : ptr(Expr), in out sb : st
     lnw := agg_lit_store_words(val, CSpan(s = dvps.s, n = dvps.n), cx, a)
     if lnw == 0 { panic("selfhost: storing an aggregate literal through a pointer whose pointee width does not resolve — bind the value to a typed local first") }
     lsave := cx.agg_next
-    lbase := emit_agg_lit_temp(val, lnw, sb, cx, a, nl)
     emit_gas(dptr, sb, cx, a, nl)
+    lbase := emit_agg_lit_temp(val, lnw, sb, cx, a, nl)
     push_str(sb, "  popq %rax\n")
     emit_frame_block_rbx(sb, lbase)
     emit_bytes_to_place(sb, 0, whole_value_bytes(dsty.s, dsty.n, lnw, cx, a))
@@ -1513,17 +1518,20 @@ pub emit_st_deref_assign := fn(dptr : ptr(Expr), val : ptr(Expr), in out sb : st
   } else if emit_deref_place_copy(dptr, val, dsty, sb, cx, a, nl) {
     ## #1992: the arm above copied a struct or enum named by a place, or refused a longer value it cannot reach.
   } else {
-    emit_gas(val, sb, cx, a, nl)
+    ## The pointer first, then the value (Memory §1.6).
     emit_gas(dptr, sb, cx, a, nl)
+    short := dsty.n != 0 and struct_decl_of(cx.decls, cx.src, base_type_name(cx.src, dsty.s, dsty.n).s, base_type_name(cx.src, dsty.s, dsty.n).n) >= 0 and struct_words(cx.decls, cx.src, dsty.s, dsty.n, a) <= 1
+    branch := short and struct_words(cx.decls, cx.src, dsty.s, dsty.n, a) == 1 and emit_branch_struct_word(val, sb, cx, a, nl)
+    if not branch { emit_gas(val, sb, cx, a, nl) }
     ## Narrow the store to the pointee width for a KNOWN sub-word scalar pointer (`ptr(u8)`
     ## etc.); word-sized / unknown keeps the full 8-byte `movq` (else the 7 neighbouring bytes
     ## are clobbered).
     ## #1992: a struct of one word or none stores its own bytes.
-    if dsty.n != 0 and struct_decl_of(cx.decls, cx.src, base_type_name(cx.src, dsty.s, dsty.n).s, base_type_name(cx.src, dsty.s, dsty.n).n) >= 0 and struct_words(cx.decls, cx.src, dsty.s, dsty.n, a) <= 1 {
-      push_str(sb, "  popq %rbx\n  popq %rax\n")
+    if short {
+      push_str(sb, "  popq %rax\n  popq %rbx\n")
       emit_word_part_store(sb, 0, whole_value_bytes(dsty.s, dsty.n, struct_words(cx.decls, cx.src, dsty.s, dsty.n, a), cx, a))
     } else {
-      push_str(sb, "  popq %rax\n  popq %rbx\n")
+      push_str(sb, "  popq %rbx\n  popq %rax\n")
       emit_deref_store(sb, deref_store_bytes(dptr, cx))
     }
   }
@@ -1631,7 +1639,7 @@ pub emit_st_field_path_assign := fn(pl : ptr(Expr), v : ptr(Expr), in out sb : s
   }
   wgp := global_place(pl, cx, a)
   if wgp.found and global_place_scalar(wgp.ts, wgp.tl, cx) {
-    if wgp.byte { refuse_image_array_store(wgp.ts, wgp.tl, cx) }
+    if wgp.byte { refuse_whole_array_store(v, wgp.ts, wgp.tl, true, cx) }
     emit_store_value(v, pdt, sb, cx, a, nl)
     push_str(sb, "  leaq ")
     emit_global_label(sb, cx.decls, cx.src, wgp.gs, wgp.gn)
@@ -1713,6 +1721,8 @@ pub emit_st_field_path_assign := fn(pl : ptr(Expr), v : ptr(Expr), in out sb : s
         mut wfw : usize = 0
         if wis_str { wfw = 2 } else if wis_enum { wfw = 1 + enum_inst_words(cx.decls, cx.src, wfty.s, wfty.n, deref(cx.mar)) } else { wfw = struct_words(cx.decls, cx.src, wfty.s, wfty.n, deref(cx.mar)) }
         mut wdel := false
+        ## The pointer waits on the stack while the value is built (Memory §1.6).
+        if wdsb.n == 0 { emit_gas(deref_inner_expr(fp.base), sb, cx, a, nl) }
         if struct_lit_info(v).is_s { emit_struct_assign(v, cx.agg_tmp, sb, cx, a, nl); wdel = true }
         else if enum_lit_info(v).is_e { emit_enum_assign(v, cx.agg_tmp, sb, cx, a, nl); wdel = true }
         else if str_lit_info(v).is_s { emit_str_assign(v, cx.agg_tmp, sb); wdel = true }
@@ -1777,7 +1787,6 @@ pub emit_st_field_path_assign := fn(pl : ptr(Expr), v : ptr(Expr), in out sb : s
           wpent := deref(svec_at(SlotEntry, cx.slots, entry_of(cx.slots, cx.src, wpv.s, wpv.n)))
           push_str(sb, "  movq -"); push_int(sb, i64((wpent.off + 1) * 8)); push_str(sb, "(%rbp), %r13\n")
         } else {
-          emit_gas(deref_inner_expr(fp.base), sb, cx, a, nl)
           push_str(sb, "  popq %r13\n")
         }
         ## #1992: the field's own bytes, at its place in the pointee.
@@ -1799,7 +1808,7 @@ pub emit_st_field_path_assign := fn(pl : ptr(Expr), v : ptr(Expr), in out sb : s
           emit_gas(deref_inner_expr(fp.base), sb, cx, a, nl)   ## pointer → stack
           push_str(sb, "  popq %rax\n")
         }
-        if wfh.byte { refuse_image_array_store(wfty.s, wfty.n, cx) }
+        refuse_whole_array_store(v, wfty.s, wfty.n, wfh.byte, cx)
         emit_place_store(sb, cx.src, wfty.s, wfty.n, wfh.byte, wfh.off)
         fpa_done = true
       }
@@ -1961,6 +1970,35 @@ pub emit_st_index_field_assign := fn(fia : ptr(Expr), fii : ptr(Expr), ifs : usi
     emit_place_store(sb, cx.src, ifh.ts, ifh.tl, ifh.byte, 0)
   }
 }
+## The address of the scalar element `base[idx]` into %rax and the value `v` into %rbx, the element first (Memory
+## §1.6) whenever a program can tell.
+emit_elem_and_value := fn(base : ptr(Expr), idx : ptr(Expr), v : ptr(Expr), dt : CSpan, in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) {
+  if store_order_shows(elem_store_place(base, idx, cx), v, cx) {
+    emit_index_addr(base, idx, sb, cx, a, nl)
+    push_str(sb, "  pushq %rax\n")
+    emit_store_value(v, dt, sb, cx, a, nl)
+    push_str(sb, "  popq %rbx\n  popq %rax\n")
+    return
+  }
+  emit_store_value(v, dt, sb, cx, a, nl)
+  emit_index_addr(base, idx, sb, cx, a, nl)
+  push_str(sb, "  popq %rbx\n")
+}
+## The same for element `idx` of the `len` scalars of `w` bytes that start at byte `off` of the module global
+## `[gs, gs+gn)`; `len == 0` is a length nothing states, and no check.
+emit_global_elem_and_value := fn(gs : usize, gn : usize, off : i64, len : i64, w : usize, idx : ptr(Expr), v : ptr(Expr), dt : CSpan, in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) {
+  emit_gas(idx, sb, cx, a, nl)
+  push_str(sb, "  popq %rcx\n")
+  if cx.vchk and len > 0 { push_str(sb, "  cmpq $"); push_int(sb, len); push_str(sb, ", %rcx\n  jb 1f\n  ud2\n1:\n") }
+  push_str(sb, "  leaq ")
+  emit_global_label(sb, cx.decls, cx.src, gs, gn)
+  if off != 0 { push_str(sb, "+"); push_int(sb, off) }
+  push_str(sb, "(%rip), %rax\n")
+  if w == 1 { push_str(sb, "  addq %rcx, %rax\n") } else { push_str(sb, "  leaq (%rax,%rcx,8), %rax\n") }
+  push_str(sb, "  pushq %rax\n")
+  emit_store_value(v, dt, sb, cx, a, nl)
+  push_str(sb, "  popq %rbx\n  popq %rax\n")
+}
 ## The `Stmt::IndexAssign` arm of `emit_stmts`, moved out verbatim (Step 4.1). An `arr[i] = v`
 ## element store. READS the module global `cx.vchk` and writes no global. The arm's
 ## byte-packed fast path used `s = nx ; continue` to skip the rest; here it is a bare `return`,
@@ -1970,15 +2008,13 @@ pub emit_st_index_assign := fn(ib : ptr(Expr), ii : ptr(Expr), iv : ptr(Expr), i
   ## parameter, an array field), so every element store below takes the one folded word.
   fidt := folded_array_elem_of(ib, cx.slots, cx.decls, cx.src, a)
   ## BYTE-PACKED LOCAL ARRAY / TYPED BYTE-SLICE WRITE. The address helper leaves the exact byte
-  ## address in %rax; evaluate the value first so index lowering cannot consume it, then store
-  ## only `%bl` and preserve the seven neighbouring bytes.
+  ## address in %rax and the value in %rbx; store only `%bl` and preserve the seven neighbouring bytes.
   ## CLAYOUT S3(d) — `xs[i].data[j] = v` is one of them: the store dual of the byte-tier element's
   ## byte-array read. `emit_index_addr` leaves the exact byte address, so a single `movb` is the whole
   ## store and the seven neighbouring bytes are preserved. `index_base_is_byte` names every such base.
   if index_base_is_byte(ib, cx, a) {
-    emit_store_value(iv, fidt, sb, cx, a, nl)
-    emit_index_addr(ib, ii, sb, cx, a, nl)
-    push_str(sb, "  popq %rbx\n  movb %bl, (%rax)\n")
+    emit_elem_and_value(ib, ii, iv, fidt, sb, cx, a, nl)
+    push_str(sb, "  movb %bl, (%rax)\n")
     return
   }
   ## (TYP-6) the `xs[i] = <aggregate>` into a scalar-element array soundness net moved UP into
@@ -1994,13 +2030,8 @@ pub emit_st_index_assign := fn(ib : ptr(Expr), ii : ptr(Expr), iv : ptr(Expr), i
     ## to the frame-slot address path and write nowhere near the global.
     if not array_lit_info(gaiv).is_a and global_array_byte_eek(cx.decls, cx.src, gaib.s, gaib.n) != 0 {
       gnel := global_array_len(cx.decls, cx.src, gaib.s, gaib.n, gaiv)
-      emit_store_value(iv, fidt, sb, cx, a, nl)
-      emit_gas(ii, sb, cx, a, nl)
-      push_str(sb, "  leaq ")
-      emit_global_label(sb, cx.decls, cx.src, gaib.s, gaib.n)
-      push_str(sb, "(%rip), %rax\n  popq %rcx\n")
-      if cx.vchk { push_str(sb, "  cmpq $"); push_int(sb, i64(gnel)); push_str(sb, ", %rcx\n  jb 1f\n  ud2\n1:\n") }
-      push_str(sb, "  addq %rcx, %rax\n  popq %rbx\n  movb %bl, (%rax)\n")
+      emit_global_elem_and_value(gaib.s, gaib.n, 0, i64(gnel), 1, ii, iv, fidt, sb, cx, a, nl)
+      push_str(sb, "  movb %bl, (%rax)\n")
       iga_done = true
     }
     if array_lit_info(gaiv).is_a {
@@ -2010,13 +2041,8 @@ pub emit_st_index_assign := fn(ib : ptr(Expr), ii : ptr(Expr), iv : ptr(Expr), i
       ## emit a word store at `LABEL + i*8`, corrupting adjacent elements.
       gbyte := global_array_byte_eek(cx.decls, cx.src, gaib.s, gaib.n)
       if gbyte != 0 {
-        emit_store_value(iv, fidt, sb, cx, a, nl)                 ## value on the stack
-        emit_gas(ii, sb, cx, a, nl)                 ## index on top
-        push_str(sb, "  leaq ")
-        emit_global_label(sb, cx.decls, cx.src, gaib.s, gaib.n)
-        push_str(sb, "(%rip), %rax\n  popq %rcx\n")
-        if cx.vchk { push_str(sb, "  cmpq $"); push_int(sb, i64(array_lit_info(gaiv).nel)); push_str(sb, ", %rcx\n  jb 1f\n  ud2\n1:\n") }
-        push_str(sb, "  addq %rcx, %rax\n  popq %rbx\n  movb %bl, (%rax)\n")
+        emit_global_elem_and_value(gaib.s, gaib.n, 0, i64(array_lit_info(gaiv).nel), 1, ii, iv, fidt, sb, cx, a, nl)
+        push_str(sb, "  movb %bl, (%rax)\n")
         iga_done = true
       }
       gaivehi := array_lit_info(gaiv)
@@ -2200,15 +2226,8 @@ pub emit_st_index_assign := fn(ib : ptr(Expr), ii : ptr(Expr), iv : ptr(Expr), i
         panic("selfhost: `G[i] = <str>` into a module-level `[str; N]` array GLOBAL is not yet supported — each element is a two-word `{ptr, len}` cell and the scalar store would write one word mid-element, corrupting a neighbouring element. Build the array in a LOCAL and index that. [fail-loud guard: never a silent mid-element store]")
       } else if gaes.is_s == false and gbyte == 0 {
         ## a SCALAR-element array global — store one word at `LABEL + i*8`.
-        emit_store_value(iv, fidt, sb, cx, a, nl)                 ## value on the stack
-        emit_gas(ii, sb, cx, a, nl)                 ## index on top
-        push_str(sb, "  leaq ")
-        emit_global_label(sb, cx.decls, cx.src, gaib.s, gaib.n)
-        push_str(sb, "(%rip), %rax\n  popq %rcx\n")
-        ## CHECKED BOUNDS (I11 §358): trap an out-of-range index into the mutable-global SCALAR
-        ## array before the indexed store. Was missing → `TABLE[i] = v` wrote out of bounds silently.
-        if cx.vchk { push_str(sb, "  cmpq $"); push_int(sb, i64(array_lit_info(gaiv).nel)); push_str(sb, ", %rcx\n  jb 1f\n  ud2\n1:\n") }
-        push_str(sb, "  popq %rbx\n  movq %rbx, (%rax,%rcx,8)\n")
+        emit_global_elem_and_value(gaib.s, gaib.n, 0, i64(array_lit_info(gaiv).nel), 8, ii, iv, fidt, sb, cx, a, nl)
+        push_str(sb, "  movq %rbx, (%rax)\n")
         iga_done = true
       }
     }
@@ -2219,22 +2238,10 @@ pub emit_st_index_assign := fn(ib : ptr(Expr), ii : ptr(Expr), iv : ptr(Expr), i
   if iga_done == false {
     gfo := global_field_off(ib, cx, a)
     if gfo.found {
-      emit_store_value(iv, fidt, sb, cx, a, nl)                 ## value on the stack
-      emit_gas(ii, sb, cx, a, nl)                 ## index on top
-      push_str(sb, "  leaq ")
-      emit_global_label(sb, cx.decls, cx.src, gfo.gs, gfo.gn)
-      push_str(sb, "+")
-      push_int(sb, gfo.bo)
-      push_str(sb, "(%rip), %rax\n  popq %rcx\n  popq %rbx\n")
-      ## CHECKED BOUNDS (Types 6.4 / I11 358) -- the STORE dual of the read fix for issue #421, and
-      ## the ONE arm in this function that emitted no `cmpq`/`ud2` while every sibling global-array
-      ## store arm above already did. Without it `g.xs[i] = v` with an out-of-range `i` wrote over the
-      ## NEXT FIELD of the same global: a silent corruption of a neighbouring value, the write-side
-      ## twin of the read that returned it. Same static `[T; N]` length carried on `GFldOff.flen`,
-      ## same `jb` (a negative/huge-unsigned index traps too); `flen == 0` keeps the old path, and
-      ## `cx.vchk` keeps `unchecked` dropping it (CT-11 / CG-7).
-      if cx.vchk and gfo.flen > 0 { push_str(sb, "  cmpq $"); push_int(sb, gfo.flen); push_str(sb, ", %rcx\n  jb 1f\n  ud2\n1:\n") }
-      if gfo.eek == 0 { push_str(sb, "  movq %rbx, (%rax,%rcx,8)\n") } else { push_str(sb, "  movb %bl, (%rax,%rcx)\n") }
+      gfw := if gfo.eek == 0 { usize(8) } else { usize(1) }
+      ## `flen` is the field's `[T; N]` length: an index past it would write the next field of the global (Types §6.4).
+      emit_global_elem_and_value(gfo.gs, gfo.gn, gfo.bo, gfo.flen, gfw, ii, iv, fidt, sb, cx, a, nl)
+      if gfw == 8 { push_str(sb, "  movq %rbx, (%rax)\n") } else { push_str(sb, "  movb %bl, (%rax)\n") }
       iga_done = true
     }
   }
@@ -2555,9 +2562,10 @@ pub emit_st_index_assign := fn(ib : ptr(Expr), ii : ptr(Expr), iv : ptr(Expr), i
         lower_show_src_line(cx.src, var_name_span(ib).s)
         panic("selfhost: `t[i] = <view>` into a `[str; N]` / `[Slice(u8); N]` element is supported for a str literal, a range slice or a view local; bind any other value to a local first (`v := <rhs>; t[i] = v`)")
       }
-      emit_str_pair(iv, sb, cx, a, nl)                                ## stack: [ptr (deep), len (top)]
       emit_index_addr(ib, ii, sb, cx, a, nl)                          ## element word-0 address → %rax
-      push_str(sb, "  popq %rcx\n  movq %rcx, 8(%rax)\n  popq %rcx\n  movq %rcx, (%rax)\n")
+      push_str(sb, "  pushq %rax\n")
+      emit_str_pair(iv, sb, cx, a, nl)                                ## stack: [address, ptr, len (top)]
+      push_str(sb, "  popq %rcx\n  popq %rbx\n  popq %rax\n  movq %rbx, (%rax)\n  movq %rcx, 8(%rax)\n")
       iga_done = true
     }
   }
@@ -2567,16 +2575,13 @@ pub emit_st_index_assign := fn(ib : ptr(Expr), ii : ptr(Expr), iv : ptr(Expr), i
     ## adjacent bytes of a `Slice(u16)` element (the byte tier had this pairing already; Types §6.4).
     ## Rebased onto main's #1181 pair branch above, which stays first: a two-word view is a pair store,
     ## not a scalar store of any width.
-    emit_store_value(iv, fidt, sb, cx, a, nl)
-    emit_index_addr(ib, ii, sb, cx, a, nl)
-    push_str(sb, "  popq %rbx\n")
+    emit_elem_and_value(ib, ii, iv, fidt, sb, cx, a, nl)
     emit_deref_store(sb, slice_base_elem_width(ib, cx))
     iga_done = true
   }
   if iga_done == false {
-    emit_store_value(iv, fidt, sb, cx, a, nl)
-    emit_index_addr(ib, ii, sb, cx, a, nl)
-    push_str(sb, "  popq %rbx\n  movq %rbx, (%rax)\n")
+    emit_elem_and_value(ib, ii, iv, fidt, sb, cx, a, nl)
+    push_str(sb, "  movq %rbx, (%rax)\n")
   }
 }
 ## ─── The SHADOWED module constant (#589) ───────────────────────────────────

@@ -58,7 +58,7 @@ bind_global_view := fn(v : ptr(Expr), in out slots : SVec, decls : ptr(rt::Vec),
   go : Option(GView) = global_view_of(v, ptr(slots), decls, src, a)
   match go {
     None => { false }
-    Some(g) => { bind_slice_slot(slots, src, ns, nl, g.words, g.eek, g.es, g.en); true }
+    Some(g) => { bind_slice_slot(slots, src, ns, nl, g.words, u8(g.eek), g.es, g.en); true }
   }
 }
 

@@ -8849,6 +8849,63 @@ main := fn() -> i32 {
   42
 }
 EOF
+  ## The same order for one scalar, at the width and place each form has.
+  cat > "$d/place_before_scalar.al" <<'EOF'
+W := struct { k : i64, s : u8, t : u8, xs : [u16; 3] }
+Z := struct { }
+mut T : i64 = 0
+mut g := [W(k = 3, s = 1, t = 2, xs = [1, 2, 3]), W(k = 4, s = 1, t = 2, xs = [1, 2, 3])]
+mut one := W(k = 5, s = 1, t = 2, xs = [1, 2, 3])
+mut bs : [u8; 3] = [1, 2, 3]
+mut ws := [1, 2, 3]
+mut nothing := Z()
+ix := fn() -> usize { T = T * 10 + 1; 1 }
+at := fn(p : ptr(mut W)) -> ptr(mut W) { T = T * 10 + 1; p }
+az := fn(p : ptr(mut Z)) -> ptr(mut Z) { T = T * 10 + 1; p }
+mk := fn() -> u8 { T = T * 10 + 2; 7 }
+mh := fn() -> u16 { T = T * 10 + 2; 700 }
+mw := fn() -> i64 { T = T * 10 + 2; 70 }
+mz := fn() -> Z { T = T * 10 + 2; Z() }
+mv := fn(in out i : usize) -> u16 { i = 2; 9 }
+put := fn(v : Slice(u8)) { v[ix()] = mk() }
+main := fn() -> i32 {
+  g[ix()].s = mk()
+  if T != 12 or g[1].s != 7 or g[1].t != 2 or g[0].s != 1 { return 1 }
+  T = 0
+  one.xs[ix()] = mh()
+  if T != 12 or one.xs[1] != 700 or one.xs[0] != 1 or one.xs[2] != 3 { return 2 }
+  T = 0
+  deref(at(ptr(mut one))).s = mk()
+  if T != 12 or one.s != 7 or one.t != 2 { return 3 }
+  T = 0
+  bs[ix()] = mk()
+  if T != 12 or bs[1] != 7 or bs[0] != 1 or bs[2] != 3 { return 4 }
+  T = 0
+  ws[ix()] = mw()
+  if T != 12 or ws[1] != 70 or ws[0] != 1 or ws[2] != 3 { return 5 }
+  T = 0
+  deref(az(ptr(mut nothing))) = mz()
+  if T != 12 { return 6 }
+  mut l : [u8; 3] = [1, 2, 3]
+  T = 0
+  put(l[0..3])
+  if T != 12 or l[1] != 7 or l[0] != 1 or l[2] != 3 { return 7 }
+  mut i : usize = 0
+  one.xs[i] = mv(i)
+  if one.xs[0] != 9 or one.xs[2] != 3 { return 8 }
+  42
+}
+EOF
+  ## A whole array stored to a field through a pointer has no writer here; it wrote one word, past a short array.
+  cat > "$d/place_whole_array_refused.al" <<'EOF'
+A := struct { p : u8, xs : [u8; 3], q : u8 }
+put := fn(v : ptr(mut A)) { v.xs = [2, 8, 8] }
+main := fn() -> i32 {
+  mut a := A(p = 1, xs = [2, 3, 4], q = 5)
+  put(ptr(mut a))
+  i32(a.xs[1])
+}
+EOF
   ## An element of a view of narrow structs, as an `out` / `in out` argument, is the element itself.
   cat > "$d/place_view_element.al" <<'EOF'
 S := struct { a : u8 }
@@ -8959,9 +9016,11 @@ EOF
   run_x86 place_narrow_array_field 42
   run_x86 place_deep_payload 42
   run_x86 place_before_value 42
+  run_x86 place_before_scalar 42
   run_x86 place_view_element 42
   run_x86 place_empty_struct 42
   run_x86 place_global_view 42
+  build_reject_has place_whole_array_refused "a whole array field (declared on the source line above) has no store here"
   build_reject_has place_global_view_refused "this view of a module-global array (the source line above)"
   build_reject_has place_pointee_element_refused "this \`out\`/\`in out\` argument (the source line above"
 }

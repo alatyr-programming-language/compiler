@@ -64,7 +64,7 @@ ecallee_is := ast::ecallee_is
 ## the WHOLE assignment subsystem in one leaf rather than two files a lane must own together.
 ## Each is called from exactly ONE place (`emit_stmts`); the bare-name import keeps that call site
 ## unchanged and the boundary `@inline`-transparent.
-(emit_packed_load, emit_packed_load_rax, emit_packed_store_rax, emit_image_f32_widen, emit_place_load, emit_packed_assign, struct_const_lit, emit_struct_var_addr, emit_struct_assign, emit_standard_value, emit_standard_copy, emit_st_field_assign, emit_st_deref_assign, emit_st_field_path_assign, emit_st_index_field_assign, emit_st_index_assign, emit_st_assign, aggregate_bitcast_width_bytes) := assign
+(emit_packed_load, emit_packed_load_rax, emit_packed_store_rax, emit_image_f32_widen, emit_place_load, emit_place_store, emit_packed_assign, struct_const_lit, emit_struct_var_addr, emit_struct_assign, emit_standard_value, emit_standard_copy, emit_st_field_assign, emit_st_deref_assign, emit_st_field_path_assign, emit_st_index_field_assign, emit_st_index_assign, emit_st_assign, aggregate_bitcast_width_bytes) := assign
 ## FN-6 CALLS THROUGH A FUNCTION VALUE (`src/lower/fnval.al`) — a CHILD module under MOD-12; the seven
 ## `FNVR_*` memo globals travelled WITH it (nothing outside the band named them). Imported by BARE NAME.
 (fnty_skip_ws, fnty_ret_span, fnval_ty_pos, ind_call_ret_span, ind_call_ret_enum, ind_call_ret_struct_words, fnfield_call_ret_span, fnfield_call_ret_enum, fnval_call_ret_float, fnval_param_fmask, emit_ecallee_call, call_has_float_param, call_param_is_float, fn_field_call_ret_float, dyn_user_arg_is_float, lam_cap_is_float, fn_field_param_fmask) := fnval
@@ -10178,7 +10178,7 @@ slice_parts := fn(e : ptr(Expr)) -> Option(SliceParts) {
 ## struct, 3 an enum), its words and the count of the array. None for any other base. A view steps by the §6.4
 ## stride and a global keeps each element on whole words; where the two differ there is no view, and the slice is
 ## refused with its line.
-GView := struct { es : usize, en : usize, eek : u8, words : usize, nel : usize }
+GView := struct { es : usize, en : usize, eek : usize, words : usize, nel : usize }
 global_view_of := fn(e : ptr(Expr), slots : ptr(SVec), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> Option(GView) {
   po : Option(SliceParts) = slice_parts(e)
   match po {
@@ -10985,6 +10985,20 @@ emit_agg_value_addr := fn(v : ptr(Expr), how : AggSrc, nw : usize, in out sb : s
   push_str(sb, "(%rbp), %rax\n")
   true
 }
+## Push the one word of the struct `v` an `if` or `match` yields: its branches deliver a block, and as a scalar the
+## branch's literal is no value. False, with nothing emitted, for a value of another kind.
+emit_branch_struct_word := fn(v : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) -> bool {
+  how := agg_value_src(v, cx, a)
+  match how {
+    AggSrc::Branch => {}
+    AggSrc::Unknown | AggSrc::Place | AggSrc::Literal | AggSrc::StructCall | AggSrc::EnumCall => { return false }
+  }
+  save := cx.agg_next
+  if save < 0 or not emit_agg_value_addr(v, how, 1, sb, cx, a, nl) { refuse_agg_store(v, cx) }
+  push_str(sb, "  pushq (%rax)\n")
+  cx.agg_next = save
+  true
+}
 ## The struct type of the value `e` when `e` names a place that holds one, and its words; none (0 words) otherwise.
 StructPlace := struct { ok : bool, ts : usize, tl : usize, words : usize }
 pub struct_place_type := fn(e : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> StructPlace {
@@ -11045,6 +11059,83 @@ emit_agg_place_store := fn(place : ptr(Expr), v0 : ptr(Expr), in out sb : strbuf
   push_str(sb, "  popq %rax\n")
   nb := if is_s { whole_value_bytes(t.ts, t.tl, nw, cx, a) } else { nw * 8 }
   emit_bytes_to_place(sb, 0, nb)
+  cx.agg_next = save
+  true
+}
+## Does evaluating `e` run nothing and change nothing: a literal, a variable, a field of one, arithmetic on them?
+store_expr_inert := fn(e : ptr(Expr)) -> bool {
+  match deref(e) {
+    Expr::Num | Expr::BoolLit | Expr::FloatLit | Expr::StrLit | Expr::Var | Expr::FnRef => { true }
+    Expr::Field(b, fs, fl) => { store_expr_inert(b) }
+    Expr::Bin(op, l, r) => { if store_expr_inert(l) { store_expr_inert(r) } else { false } }
+    Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::EnumLit | Expr::AddrOf | Expr::Deref
+      | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::Slice | Expr::CompField | Expr::Unchecked
+      | Expr::Lambda | Expr::Bitcast | Expr::Loop => { false }
+  }
+}
+## How the address of a stored place comes about: always the same one; read from a variable that the value of the
+## store may change (an index, a pointer); or found by running code of its own.
+StorePlace := enum { Fixed, Read, Runs }
+store_place_kind := fn(e : ptr(Expr), cx : ptr(LCtx)) -> StorePlace {
+  match deref(e) {
+    Expr::Field(b, fs, fl) => { store_place_kind(b, cx) }
+    Expr::CompField(b, ci) => { store_place_kind(b, cx) }
+    Expr::Index(b, i) => {
+      if not store_expr_inert(i) { return StorePlace.Runs }
+      k := store_place_kind(b, cx)
+      match k {
+        StorePlace::Fixed => { if expr_is_numlit(i) { StorePlace.Fixed } else { StorePlace.Read } }
+        StorePlace::Read | StorePlace::Runs => { k }
+      }
+    }
+    Expr::Var(s, n) => {
+      match local_entry(cx.slots, cx.src, s, n) {
+        Some(i) => { if deref(svec_at(SlotEntry, cx.slots, usize(i))).ek == 7 { StorePlace.Read } else { StorePlace.Fixed } }
+        None => { StorePlace.Fixed }
+      }
+    }
+    Expr::Deref(p) => { if store_expr_inert(p) { StorePlace.Read } else { StorePlace.Runs } }
+    Expr::Num | Expr::BoolLit | Expr::FloatLit | Expr::StrLit | Expr::FnRef | Expr::Bin | Expr::If | Expr::Match
+      | Expr::Call | Expr::StructLit | Expr::EnumLit | Expr::AddrOf | Expr::ArrayLit | Expr::Try
+      | Expr::Slice | Expr::Unchecked | Expr::Lambda | Expr::Bitcast | Expr::Loop => { StorePlace.Runs }
+  }
+}
+## Can a program tell which side of `<place> = v` ran first?
+store_order_shows := fn(place : ptr(Expr), v : ptr(Expr), cx : ptr(LCtx)) -> bool {
+  match store_place_kind(place, cx) {
+    StorePlace::Fixed => { false }
+    StorePlace::Read => { not store_expr_inert(v) }
+    StorePlace::Runs => { not expr_is_numlit(v) }
+  }
+}
+## `<place> = v` for a plain scalar when the order of the two sides can be told apart: the place first, then the
+## value (Memory §1.6). False, with nothing emitted, when it cannot, or when the place has no address here.
+emit_scalar_place_store := fn(place : ptr(Expr), v : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) -> bool {
+  if not store_order_shows(place, v, cx) { return false }
+  t := field_path_type(place, cx, a)
+  if not t.ok or t.tl == 0 { return false }
+  ## The names `std_direct_scalar_byte_width` gives no width.
+  tn := str_at((cx.src + t.ts), t.tl)
+  if tn != "i64" and tn != "u64" and tn != "f64" and tn != "bits64" and lower_layout::std_direct_scalar_byte_width(cx.src, t.ts, t.tl) == 0 { return false }
+  ## An element outside a byte image has the width its array gives it: a word in an array field, while the type
+  ## alone does not say it for a variable or a view.
+  ix := field_base_index(place)
+  if not t.byte and ix.is_ix {
+    at := field_path_type(ix.arr, cx, a)
+    if not at.ok or at.tl == 0 or lower_layout::parse_arr_len(cx.src, at.ts, at.tl) == 0 { return false }
+  }
+  mark := sb.len
+  save := cx.agg_next
+  p := emit_place_addr(place, sb, cx, a, nl)
+  if not p.ok or p.tl == 0 or p.byte != t.byte {
+    sb.len = mark
+    cx.agg_next = save
+    return false
+  }
+  push_str(sb, "  pushq %rax\n")
+  emit_store_value(v, CSpan(s = t.ts, n = t.tl), sb, cx, a, nl)
+  push_str(sb, "  popq %rbx\n  popq %rax\n  pushq %rbx\n")
+  emit_place_store(sb, cx.src, p.ts, p.tl, p.byte, 0)
   cx.agg_next = save
   true
 }
@@ -32301,7 +32392,7 @@ emit_stmts := fn(head : Option(ptr(mut Stmt)), in out sb : strbuf::StrBuf, cx : 
           ## i.e. byte offset -(slot + 1) * 8(%rbp) — the store dual of the `Field` READ.
           Stmt::FieldAssign(bns, bnl, fns, fnl, fv, nx) => {
             fap := field_store_place(bns, bnl, fns, fnl, cx)
-            if not emit_agg_place_store(fap, fv, sb, cx, a, nl) { emit_st_field_assign(bns, bnl, fns, fnl, fv, sb, cx, a, nl) }
+            if not emit_agg_place_store(fap, fv, sb, cx, a, nl) and not emit_scalar_place_store(fap, fv, sb, cx, a, nl) { emit_st_field_assign(bns, bnl, fns, fnl, fv, sb, cx, a, nl) }
             s = nx
           }
           ## `o.i.v = <expr>` — a NESTED field store. Resolve the place's frame slot via `field_slot`
@@ -32309,7 +32400,7 @@ emit_stmts := fn(head : Option(ptr(mut Stmt)), in out sb : strbuf::StrBuf, cx : 
           ## lower the value, store it. Scalar-word field; a LOCAL struct base (`field_slot` reads the
           ## base var's frame slot — a by-ref/ptr nested base is future work).
           Stmt::FieldPathAssign(pl, v, nx) => {
-            if not emit_agg_place_store(pl, v, sb, cx, a, nl) { emit_st_field_path_assign(pl, v, sb, cx, a, nl) }
+            if not emit_agg_place_store(pl, v, sb, cx, a, nl) and not emit_scalar_place_store(pl, v, sb, cx, a, nl) { emit_st_field_path_assign(pl, v, sb, cx, a, nl) }
             s = nx
           }
           Stmt::While(cnd, b, nx) => {
@@ -32671,7 +32762,7 @@ emit_stmts := fn(head : Option(ptr(mut Stmt)), in out sb : strbuf::StrBuf, cx : 
           ## the `Index` READ.
           Stmt::IndexAssign(ib, ii, iv, nx) => {
             iap := elem_store_place(ib, ii, cx)
-            if not emit_agg_place_store(iap, iv, sb, cx, a, nl) { emit_st_index_assign(ib, ii, iv, sb, cx, a, nl) }
+            if not emit_agg_place_store(iap, iv, sb, cx, a, nl) and not emit_scalar_place_store(iap, iv, sb, cx, a, nl) { emit_st_index_assign(ib, ii, iv, sb, cx, a, nl) }
             s = nx
           }
           ## An `a[i].f = v` element-field write: lower the value (left on the stack), compute the
@@ -32680,7 +32771,7 @@ emit_stmts := fn(head : Option(ptr(mut Stmt)), in out sb : strbuf::StrBuf, cx : 
           ## READ.
           Stmt::IndexFieldAssign(fia, fii, ifs, ifl, fiv, nx) => {
             ifp := elem_field_store_place(fia, fii, ifs, ifl, cx)
-            if not emit_agg_place_store(ifp, fiv, sb, cx, a, nl) { emit_st_index_field_assign(fia, fii, ifs, ifl, fiv, sb, cx, a, nl) }
+            if not emit_agg_place_store(ifp, fiv, sb, cx, a, nl) and not emit_scalar_place_store(ifp, fiv, sb, cx, a, nl) { emit_st_index_field_assign(fia, fii, ifs, ifl, fiv, sb, cx, a, nl) }
             s = nx
           }
           ## A `for i in lo .. hi { body }`: desugar to a counted while. Store `lo` into `i`'s
