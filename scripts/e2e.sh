@@ -1836,6 +1836,58 @@ _e2e_a64() { # verb, label, name, want
   if _e2e_runtime_failure "$lb" "$got"; then return; fi
   if [ "$got" = "$want" ]; then echo "ok   $lb: $got"; else echo "FAIL $lb: got $got want $want"; fail=1; fi
 }
+## #2579 — `scripts/e2e.sh` holds this program, not `test/`: the shared IR does not lay out a module value of
+## a struct, an array or an enum yet, and the corpus counts what stays on the legacy emitter.
+global_init_convert_parts_held_test() {
+  local d="$T/global_init_convert_parts_held_test" got
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL global_init_convert_parts: scratch"; fail=1; return; }
+  cat > "$d/global_init_convert_parts.al" <<'EOF'
+## e2e (#2579) — the scalars inside a struct, an array or an enum payload of a module value are constant
+## expressions too: a converted one was stored as zero, on x86_64 in a `mut` value, in an array and an
+## enum payload on every target.
+Pt := struct { x : u64, y : i64 }
+Msg := enum { Put(u64), Stop }
+Wt := struct { f : f64, n : u64 }
+STEP := u64(4)
+mut p := Pt(x = u64(5), y = i64(-6))
+mut xs := [u64(7), STEP, STEP * 2]
+ys := [i64(-1), i64(-2)]
+## An integer literal in a float's place is a float (Types §2.3).
+mut w := Wt(f = 3, n = 4)
+mut m := Msg.Put(u64(9))
+
+held := fn() -> u64 { match m { Put(v) => { v }; Stop => { 0 } } }
+main := fn() -> u64 {
+  if p.x != 5 or p.y != -6 { return 1 }
+  if xs[0] != 7 or xs[1] != 4 or xs[2] != 8 { return 2 }
+  if ys[0] != -1 or ys[1] != -2 { return 3 }
+  if held() != 9 { return 4 }
+  if w.f != 3.0 or w.n != 4 { return 5 }
+  42
+}
+EOF
+  "$CC" -o "$d/exe" "$d/global_init_convert_parts.al" > "$d/log" 2>&1 </dev/null ||
+    { echo "FAIL global_init_convert_parts: the build failed"; head -3 "$d/log"; fail=1; return; }
+  "$d/exe" > /dev/null 2>&1 </dev/null; got=$?
+  if [ "$got" = 42 ]; then echo "ok   global_init_convert_parts (converted scalars inside a module value)"
+  else echo "FAIL global_init_convert_parts: $got, not 42"; fail=1; fi
+  ## #590, #591 — a constant struct's negative and floating-point fields on the twins.
+  cat > "$d/global_init_const_fields.al" <<'EOF'
+Pair := struct { k : i64, x : f64 }
+pair := Pair(k = -5, x = 3.5)
+main := fn() -> u64 {
+  k : i64 = pair.k
+  x : f64 = pair.x
+  if k != -5 { return 1 }
+  if x != 3.5 { return 2 }
+  42
+}
+EOF
+  local E2E_TEST="$d"
+  run_wat global_init_const_fields 42
+  run_a64 global_init_const_fields 42
+}
 
 ## #2194: a result of more than eight words assigned over the argument it was computed from, and one read
 ## with no local for it. Held here and not in test/: the legacy x86_64 emitter refuses the first (#2031) and
@@ -14199,6 +14251,11 @@ run channel_close 42
 run channel_select 42
 run channel_select_n 42
 run module_global_init_expr 42
+run global_init_convert 42
+check_ir_took global_init_convert bit low high main
+run global_init_exact 42
+check_ir_took global_init_exact bit low high main
+global_init_convert_parts_held_test
 run for_range_backends 42
 run for_range_regalloc 42
 ## regalloc 6c: `for x in Slice(u64) param` — base/len hoisted, indexed element load, register-resident loop
@@ -19720,6 +19777,8 @@ check_reject_has reject_global_call_init "CONST module-level global initialized 
 emit_reject_has wat reject_global_call_init "CONST module-level global initialized by a runtime CALL"
 emit_reject_has aarch64 reject_global_call_init "CONST module-level global initialized by a runtime CALL"
 emit_reject_has riscv64 reject_global_call_init "CONST module-level global initialized by a runtime CALL"
+check_reject_has reject_global_init_run_time_call "a module-level initializer must have a value at compile time"
+check_reject_has reject_global_init_mut_read "a module-level initializer must have a value at compile time"
 build_reject_has reject_mut_global_call_init_field "reading a FIELD of a module-level global initialized by a runtime CALL"
 p1_bytes_global_test
 run call_bind_paren 42
@@ -21170,7 +21229,7 @@ run_wat cross_match_local 42
 run_wat wat_loop_expr_value 42
 run_wat wat_labeled_value_break 25
 run_wat wat_labeled_value_break_ptr_bitcast 134
-run_wat wat_labeled_value_break_global_bitcast 134
+run_wat wat_labeled_value_break_global_bitcast 4
 ## #1149, #1141: a branch of a value `match` or `if` is a block of any length, and each arm chooses a block or
 ## a bare expression for itself. The parent refused every one of these at a line below the construct.
 run issue1149_value_blocks 42
@@ -21209,9 +21268,9 @@ check_loop_value_runs
 run issue2246_loop_value_operand 42
 check_loop_value_refused
 run_wat wat_commented_bitcast 134
-run_wat wat_target_comment_bitcast 134
-run_wat wat_inline_comment_bitcast 134
-run_wat wat_grouped_comment_global_bitcast 134
+run_wat wat_target_comment_bitcast 4
+run_wat wat_inline_comment_bitcast 4
+run_wat wat_grouped_comment_global_bitcast 4
 run_wat wat_labeled_break 21
 run_wat wat_labeled_continue 21
 ## Issue #44: named continue targets the outer statement while and range-for; value-loop and other

@@ -2892,11 +2892,12 @@ pub global_has_ro_cell := fn(src : ptr(u8), d : Decl) -> bool {
 pub emit_ro_global_cell := fn(in out sb : strbuf::StrBuf, decls : ptr(rt::Vec), src : ptr(u8), d : Decl, a : rt::Arena) -> bool {
   if d.is_fn or d.kind != lower_layout::DECL_KIND_VALUE or d.ret_tl != 0 or d.arity != 0 or global_needs_storage(src, d) { return false }
   mut word : Option(i64) = Option(i64).None
+  outer := ir::gword::gword_enter(src, d)
   if lower_layout::global_word_struct_cells(d) <= 0 {
     word = x86_const_value(decls, src, d, a, 0)
     ## A float constant's cell is its bits (`emit_float_global_cell`).
     fg : ir::fglobal::FGlobal = ir::fglobal::fglobal_of(decls, src, d)
-    match word { Some(v) => {}; None => { if not ir::fglobal::fglobal_is(fg) and not global_has_ro_cell(src, d) { return false } } }
+    match word { Some(v) => {}; None => { if not ir::fglobal::fglobal_is(fg) and not global_has_ro_cell(src, d) { ir::gword::gword_leave(outer); return false } } }
   }
   push_str(sb, ".ifndef ")
   emit_mangled_def(sb, src, d.mod_start, d.mod_len, d.name_start, d.name_len)
@@ -2926,6 +2927,7 @@ pub emit_ro_global_cell := fn(in out sb : strbuf::StrBuf, decls : ptr(rt::Vec), 
     None => { if not emit_float_global_cell(d, sb, decls, src, a) { emit_global_data_cells(d.value, sb, decls, src, a) } }
   }
   push_str(sb, "  .popsection\n.endif\n")
+  ir::gword::gword_leave(outer)
   true
 }
 ## Push the address of the immutable global `[s, n)` names, when it has such a cell or a constant array's
@@ -7187,9 +7189,7 @@ emit_global_data_cells := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, decls : 
       push_str(sb, "\n")
       mut pk : usize = 0
       while pk < ef.np {
-        push_str(sb, "  .quad ")
-        push_int(sb, global_init_value(arg_expr_at(ef.phead, pk, a), decls, src))
-        push_str(sb, "\n")
+        emit_global_word(arg_expr_at(ef.phead, pk, a), sb, decls, src, a)
         pk += 1
       }
       emxw := enum_inst_words(decls, src, ef.es, ef.el, a)
@@ -7204,11 +7204,84 @@ emit_global_data_cells := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, decls : 
       push_str(sb, str_at((src + fls.s), fls.n))
       push_str(sb, "\n")
     } else {
-      push_str(sb, "  .quad ")
-      push_int(sb, global_init_value(e, decls, src))
-      push_str(sb, "\n")
+      emit_global_word(e, sb, decls, src, a)
     }
   }
+}
+## One word of a module value's data, for the scalar `e` of the initializer `gword_enter` named: its value
+## (`ir::gword`, #2579), or the address of a module value (`ptr(X)`), whose read-only cell is laid down here
+## when `X` has no storage of its own. The old fold answers for the calls `check` leaves alone.
+emit_global_word := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) {
+  mut pa := a
+  wo : Option(i64) = ir::gword::gword_part(pa, decls, src, e)
+  match wo { Some(w) => { emit_global_quad(sb, w); return }; None => {} }
+  ti := ir::gword::gword_addr_decl(decls, src, e)
+  if ti >= 0 {
+    t : Decl = deref(lower_ctx::decl_get(decls, usize(ti)))
+    if global_needs_storage(src, t) or emit_ro_global_cell(sb, decls, src, t, a) {
+      push_str(sb, "  .quad ")
+      emit_mangled_def(sb, src, t.mod_start, t.mod_len, t.name_start, t.name_len)
+      push_str(sb, "\n")
+      return
+    }
+  }
+  if emit_global_fn_word(e, sb, decls, src) { return }
+  emit_global_quad(sb, global_init_value(e, decls, src))
+}
+## The same for a function's name or a lifted lambda: its code pointer. `mark_global_fns` keeps the function.
+## False, nothing written, for any other `e`.
+emit_global_fn_word := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, decls : ptr(rt::Vec), src : ptr(u8)) -> bool {
+  match deref(e) {
+    Expr::Var(s, n) => {
+      md := ir::gword::gword_mod()
+      q := gref_split(src, s, n)
+      mut fs := s
+      mut fl := n
+      if q.qual { fs = q.ms; fl = q.ns + q.nl - q.ms }
+      if resolve_callee_idx(decls, src, fs, fl, md.s, md.l) < 0 { return false }
+      push_str(sb, "  .quad ")
+      emit_mangled_call(sb, src, fs, fl, md.s, md.l, decls)
+      push_str(sb, "\n")
+      true
+    }
+    Expr::FnRef(fnpos, fms, fml) => {
+      push_str(sb, "  .quad ")
+      emit_mangled_def(sb, src, fms, fml, fnpos, 0)
+      push_str(sb, "\n")
+      true
+    }
+    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::Bitcast
+      | Expr::Loop => { false }
+  }
+}
+## The functions whose code pointers the initializer `e` holds are roots of the reachability walk: no body
+## names them (`emit_global_fn_word`).
+mark_global_fns := fn(e : ptr(Expr), rb : usize, decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) {
+  match deref(e) {
+    Expr::Var | Expr::FnRef => { mark_calls_expr(e, rb, decls, src, a) }
+    Expr::StructLit(ss, sl, nf, fh) => { mark_global_fn_args(fh, rb, decls, src, a) }
+    Expr::ArrayLit(nel, eh) => { mark_global_fn_args(eh, rb, decls, src, a) }
+    Expr::EnumLit(es, el, vs, vl, np, ph) => { mark_global_fn_args(ph, rb, decls, src, a) }
+    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::Field | Expr::AddrOf
+      | Expr::Deref | Expr::StrLit | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField
+      | Expr::Unchecked | Expr::Lambda | Expr::Bitcast | Expr::Loop => {}
+  }
+}
+mark_global_fn_args := fn(ah : Option(ptr(mut Arg)), rb : usize, decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) {
+  mut g := ah
+  loop {
+    match g {
+      Some(gq) => { ga := deref(arg_p(gq)); mark_global_fns(ga.e, rb, decls, src, a); g = ga.next }
+      None => { return }
+    }
+  }
+}
+emit_global_quad := fn(in out sb : strbuf::StrBuf, w : i64) {
+  push_str(sb, "  .quad ")
+  push_int(sb, w)
+  push_str(sb, "\n")
 }
 
 ## A `StrLit`-detection result: whether the expression is a string literal, and (if so) its
@@ -7352,7 +7425,7 @@ emit_float_global_cell := fn(d : Decl, in out sb : strbuf::StrBuf, decls : ptr(r
   g : ir::fglobal::FGlobal = ir::fglobal::fglobal_of(decls, src, d)
   if not ir::fglobal::fglobal_is(g) { return false }
   mut ca := a
-  bo : Option(i64) = ir::fglobal::fglobal_cell(ca, decls, src, d.value, g)
+  bo : Option(i64) = ir::fglobal::fglobal_cell(ca, decls, src, d, g)
   match bo {
     Some(x) => { push_str(sb, "  .quad "); push_int(sb, x); push_str(sb, "\n"); true }
     None => { false }
@@ -7499,7 +7572,10 @@ global_init_value := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8)) -> i
 ## The byte-array variant of a global initializer. The ordinary scalar-global image deliberately keeps
 ## its historical `global_init_value` behavior (including seed/fixpoint output); only an explicitly
 ## typed byte array needs to peel the parser's `unchecked(0 - N)` wrapper around a negative literal.
-global_byte_init_value := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8)) -> i64 {
+global_byte_init_value := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> i64 {
+  mut pa := a
+  wo : Option(i64) = ir::gword::gword_part(pa, decls, src, e)
+  match wo { Some(w) => { return w }; None => {} }
   mut res := global_init_value(e, decls, src)
   match deref(e) {
     Expr::Unchecked(inner) => { res = global_init_value(inner, decls, src) }
@@ -36141,9 +36217,17 @@ x86_const_word := fn(decls : ptr(rt::Vec), src : ptr(u8), md : Decl, e : ptr(Exp
 ## width and extended by its signedness.
 x86_const_value := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl, a : rt::Arena, depth : usize) -> Option(i64) {
   if not ir::expr_present(d.value) { return Option(i64).None }
-  v := x86_const_word(decls, src, d, d.value, a, false, depth)?
-  t : ir::VTy = x86_const_decl_vty(decls, src, d, depth)
-  x86_const_at(v, t)
+  vo : Option(i64) = x86_const_word(decls, src, d, d.value, a, false, depth)
+  match vo {
+    Some(v) => { t : ir::VTy = x86_const_decl_vty(decls, src, d, depth); x86_const_at(v, t) }
+    ## #2579: a conversion, an `if`, a comparison: the evaluator of the data cells.
+    None => {
+      mut pa := a
+      g := ir::gword::gword_of(pa, decls, src, d)?
+      if ir::vty_is_float(g.t) { return Option(i64).None }
+      Option(i64).Some(g.w)
+    }
+  }
 }
 ## `v` in the canonical form of `t`. A literal-only expression is exact (Comptime §1.1) and keeps its word;
 ## a type that is not a kernel scalar gives no value, and neither does a float one: `v` is an integer.
@@ -36721,6 +36805,14 @@ pub emit_program := fn(decls : ptr(rt::Vec), in out sb : strbuf::StrBuf, src : p
       rb_set(rb, i, 1)
     }
   }
+  for i in 0..cnt {
+    d := deref(lower_ctx::decl_get(decls, i))
+    if global_needs_storage(src, d) and ir::expr_present(d.value) {
+      _mark_ms = d.mod_start
+      _mark_ml = d.mod_len
+      mark_global_fns(d.value, rb, decls, src, a)
+    }
+  }
   ## PERF: close the reachability fixpoint by walking each fn's body EXACTLY ONCE, not once per outer
   ## iteration. The old loop re-walked ALL reachable bodies every pass until the count stabilised
   ## (~call-graph-depth passes) — and each `mark_calls` does the O(n_decls) `mark_name` scan per call
@@ -36903,6 +36995,7 @@ pub emit_program := fn(decls : ptr(rt::Vec), in out sb : strbuf::StrBuf, src : p
       gj := tms + gk
       d := deref(lower_ctx::decl_get(decls, gj))
       if global_needs_storage(src, d) {
+        ir::gword::gword_enter(src, d)
         ## the placement section: `@section("name")` overrides the derived `.data` (Memory §2.3).
         ## Emitted PER global (so an `@section` one is isolated and the next unattributed one is back
         ## in `.data`); a repeated `.data` directive is harmless.
@@ -36970,9 +37063,7 @@ pub emit_program := fn(decls : ptr(rt::Vec), in out sb : strbuf::StrBuf, src : p
           push_str(sb, "\n")
           mut eek : usize = 0
           while eek < efi.np {
-            push_str(sb, "  .quad ")
-            push_int(sb, global_init_value(arg_expr_at(efi.phead, eek, a), decls, src))
-            push_str(sb, "\n")
+            emit_global_word(arg_expr_at(efi.phead, eek, a), sb, decls, src, a)
             eek += 1
           }
           emxw := enum_inst_words(decls, src, efi.es, efi.el, a)
@@ -37010,7 +37101,7 @@ pub emit_program := fn(decls : ptr(rt::Vec), in out sb : strbuf::StrBuf, src : p
             mut bk : usize = 0
             while bk < ali.nel {
               push_str(sb, "  .byte ")
-              push_int(sb, global_byte_init_value(arg_expr_at(ali.ehead, bk, a), decls, src))
+              push_int(sb, global_byte_init_value(arg_expr_at(ali.ehead, bk, a), decls, src, a))
               push_str(sb, "\n")
               bk += 1
             }
@@ -37070,9 +37161,7 @@ pub emit_program := fn(decls : ptr(rt::Vec), in out sb : strbuf::StrBuf, src : p
                 if struct_lit_info(gpe).is_s or enum_lit_info(gpe).is_e or str_lit_info(gpe).is_s or float_lit_span(gpe).n != 0 {
                   panic("selfhost: an ENUM-element ARRAY global whose variant payload is a struct / nested-enum / str / float literal is not imaged (only SCALAR payload words are) — build that array in a local instead. [fail-loud guard: never a silent zero payload]")
                 }
-                push_str(sb, "  .quad ")
-                push_int(sb, global_init_value(gpe, decls, src))
-                push_str(sb, "\n")
+                emit_global_word(gpe, sb, decls, src, a)
                 gpk += 1
               }
               if gee.np + 1 > gaen.stride {
@@ -37088,9 +37177,7 @@ pub emit_program := fn(decls : ptr(rt::Vec), in out sb : strbuf::StrBuf, src : p
               ## struct global; the read side copies `stride` = struct_words words per element.
               emit_global_data_cells(ekx, sb, decls, src, a)
             } else {
-              push_str(sb, "  .quad ")
-              push_int(sb, global_init_value(ekx, decls, src))
-              push_str(sb, "\n")
+              emit_global_word(ekx, sb, decls, src, a)
             }
             k += 1
           }
@@ -37113,9 +37200,9 @@ pub emit_program := fn(decls : ptr(rt::Vec), in out sb : strbuf::StrBuf, src : p
           push_str(sb, "\n")
         } else {
           ## a scalar global — a single 8-byte cell.
-          push_str(sb, "  .quad ")
-          push_int(sb, global_init_value(d.value, decls, src))
-          push_str(sb, "\n")
+          mut wa := a
+          vo : Option(ir::gword::GwVal) = ir::gword::gword_of(wa, decls, src, d)
+          match vo { Some(v) => { emit_global_quad(sb, ir::gword::gword_cell(v)) }; None => { emit_global_word(d.value, sb, decls, src, a) } }
           }
         }
       }

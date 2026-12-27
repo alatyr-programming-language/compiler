@@ -19,13 +19,15 @@ pub fglobal_is_double := fn(g : FGlobal) -> bool { match g { FgDouble => { true 
 pub fglobal_of := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> FGlobal {
   if d.is_fn or d.kind != lower_layout::DECL_KIND_VALUE or d.arity != 0 or d.name_len == 0 { return FGlobal.FgNone }
   if not expr_present(d.value) { return FGlobal.FgNone }
-  if not fg_shape(decls, src, d.value) { return FGlobal.FgNone }
+  if not fg_shape(decls, src, d.value) { return fg_vty(gword::gword_type(decls, src, d)) }
   ann := ast::local_type_span(src, d.name_start, d.name_len)
   if ann.n != 0 { return fg_named(decls, src, ann.s, ann.n) }
   fg_value_ty(decls, src, d.value)
 }
 fg_named := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> FGlobal {
-  t : VTy = sema::sema_vty_name(src, s, n, decls)
+  fg_vty(sema::sema_vty_name(src, s, n, decls))
+}
+fg_vty := fn(t : VTy) -> FGlobal {
   c : VCls = t.cls
   match c {
     VcFloat => { if t.bytes == 8 { FGlobal.FgDouble } else { FGlobal.FgSingle } }
@@ -45,7 +47,7 @@ fg_value_ty := fn(decls : ptr(rt::Vec), src : ptr(u8), e : ptr(Expr)) -> FGlobal
       | Expr::Loop => { FGlobal.FgNone }
   }
 }
-## Is `e` one of the constants this module evaluates? `-x` is the parser's `0 - x` with a marked zero
+## Is `e` one of the constants this module evaluates itself? `-x` is the parser's `0 - x` with a marked zero
 ## (#1154). An integer zero written with a `-` is not one: the specification leaves its sign open (spec#87).
 fg_shape := fn(decls : ptr(rt::Vec), src : ptr(u8), e : ptr(Expr)) -> bool {
   match deref(e) {
@@ -92,24 +94,31 @@ pub fglobal_bits := fn(in out a : rt::Arena, decls : ptr(rt::Vec), src : ptr(u8)
       | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { Option(i64).None }
   }
 }
+## The same for module value `d`, a computed one (`f64(3)`, `1.5 * 2.0`, `gword`) included.
+pub fglobal_decl_bits := fn(in out a : rt::Arena, decls : ptr(rt::Vec), src : ptr(u8), d : Decl, double : bool) -> Option(i64) {
+  if fg_shape(decls, src, d.value) { return fglobal_bits(a, decls, src, d.value, double) }
+  v := gword::gword_of(a, decls, src, d)?
+  if not vty_is_float(v.t) or (v.t.bytes == 8) != double { return Option(i64).None }
+  Option(i64).Some(v.w)
+}
 ## The sign bit flipped.
-fg_neg := fn(x : i64, double : bool) -> i64 {
+pub fg_neg := fn(x : i64, double : bool) -> i64 {
   if not double { return x ^ 2147483648 }
   ## unchecked-ok: the top bit of the word, which no signed literal spells.
   top : i64 = unchecked bitcast(i64, shl(u64(1), u64(63)))
   x ^ top
 }
 
-## The word of the data cell of the float constant `e`: its value as an `f64`, rounded to `f32` first when
+## The word of the data cell of the float module value `d`: its value as an `f64`, rounded to `f32` first when
 ## that is its format.
-pub fglobal_cell := fn(in out a : rt::Arena, decls : ptr(rt::Vec), src : ptr(u8), e : ptr(Expr), g : FGlobal) -> Option(i64) {
+pub fglobal_cell := fn(in out a : rt::Arena, decls : ptr(rt::Vec), src : ptr(u8), d : Decl, g : FGlobal) -> Option(i64) {
   double := fglobal_is_double(g)
-  bo : Option(i64) = fglobal_bits(a, decls, src, e, double)
+  bo : Option(i64) = fglobal_decl_bits(a, decls, src, d, double)
   if double { return bo }
   match bo { Some(x) => { Option(i64).Some(fg_widen(x)) }; None => { Option(i64).None } }
 }
 ## The `f64` bits of the finite `f32` whose bits are `x`: exact, a subnormal included.
-fg_widen := fn(x : i64) -> i64 {
+pub fg_widen := fn(x : i64) -> i64 {
   mut frac := x & 8388607
   mut e := (x / 8388608) & 255
   mut r : i64 = 0

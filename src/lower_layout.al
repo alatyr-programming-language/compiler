@@ -9615,7 +9615,7 @@ const_int_shape := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), ms : u
 ## one is the collision #1991 is about. The fold fires ONLY where this answers 2 or more: when the
 ## name is unique its bare-name cell is the right address and the read keeps the path it takes today,
 ## so the change touches no other program's GAS (AGENTS §4, "fire on the exact shape that is broken").
-const_name_count := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> i64 {
+pub const_name_count := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> i64 {
   cnt := rt::vec_len(deref(decls))
   mut k : i64 = 0
   th := _fnv_name(src, s, n)
@@ -9630,6 +9630,37 @@ const_name_count := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize
     jc = jc + 1
   }
   k
+}
+
+## Does the program declare anything by the last segment of `[s, s+n)`?
+pub name_declared := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
+  t := name_tail(src, s, n)
+  cnt := rt::vec_len(deref(decls))
+  th := _fnv_name(src, t.s, t.n)
+  mut jc := lni_lo(decls, cnt, th)
+  jce := lni_hi(decls, cnt, th)
+  while jc < jce {
+    d := deref(decl_get(decls, lni_at(decls, cnt, jc)))
+    if streq(src, d.name_start, d.name_len, t.s, t.n) { return true }
+    jc = jc + 1
+  }
+  false
+}
+## The declaration index of the only module-level value named by the bare name `[s, s+n)`, or -1 when there
+## is none, there are several, or the name is written with a path.
+pub const_only_decl := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> i64 {
+  if type_path_head(src, s, n).n != 0 or const_name_count(decls, src, s, n) != 1 { return -1 }
+  cnt := rt::vec_len(deref(decls))
+  th := _fnv_name(src, s, n)
+  mut jc := lni_lo(decls, cnt, th)
+  jce := lni_hi(decls, cnt, th)
+  while jc < jce {
+    i := lni_at(decls, cnt, jc)
+    d := deref(decl_get(decls, i))
+    if d.is_fn == false and d.kind == DECL_KIND_VALUE and d.arity == 0 and streq(src, d.name_start, d.name_len, s, n) { return i64(i) }
+    jc = jc + 1
+  }
+  -1
 }
 
 ## The twins' comptime value of the module-level const reference `[s, s+n)` at a read site, or `None`

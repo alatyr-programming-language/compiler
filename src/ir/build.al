@@ -1119,11 +1119,12 @@ ib_bx_global := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), s : u
   }
   ib_no(bp, e, NyWhy.NwOutside)
 }
-## Whether module value `d` is a one-word scalar cell its symbol names: a literal's, or (#1960) a brand
+## Whether module value `d` is a one-word scalar cell its symbol names: a literal's or a computed one's
+## (`gword_has_cell`, #2579), or (#1960) a brand
 ## constructor's over a literal, which only x86_64 lays down (the other selectors refuse its `addr @G`), or a
 ## float constant's (`fglobal_of`), likewise.
 ib_global_cell := fn(bp : ptr(mut IbB), d : Decl) -> bool {
-  if lower_layout::global_has_scalar_cell(d) or lower_layout::global_has_brand_cell(ib_b_decls(bp), ib_b_src(bp), d) { return true }
+  if gword_has_cell(ib_b_decls(bp), ib_b_src(bp), d) or lower_layout::global_has_brand_cell(ib_b_decls(bp), ib_b_src(bp), d) { return true }
   g : FGlobal = fglobal_of(ib_b_decls(bp), ib_b_src(bp), d)
   fglobal_is(g)
 }
@@ -1134,7 +1135,7 @@ ib_bx_float_global := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr),
   k := ib_ty(bp, e)?
   if not kty_is_float(k.ty) or kty_eq(k.ty, Kty.KF64) != double { return ib_no(bp, e, NyWhy.NwDisagree) }
   if not ast::local_is_mut(ib_b_src(bp), d.name_start) {
-    bits : Option(i64) = fglobal_bits(a, ib_b_decls(bp), ib_b_src(bp), d.value, double)
+    bits : Option(i64) = fglobal_decl_bits(a, ib_b_decls(bp), ib_b_src(bp), d, double)
     return ib_fconst(bp, a, e, k, bits)
   }
   pa := ib_global_addr(bp, a, di, d)
@@ -11794,19 +11795,12 @@ ib_bs_mem_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt
 ## (`global_has_scalar_cell`: `.quad` on aarch64/riscv64, an `i64` wasm global) — the value widened to
 ## 64 bits first, so a legacy reader of the word sees the canonical value whatever width it loads.
 ##
-## The kernel type of an untyped module global's initializer: Num -> i64 signed, BoolLit -> bool.
-## `global_has_scalar_cell` already checks that the value IS one of these two; here we give it a type.
-## This mirrors `sema_vty_global`'s fallback for declarations with no type annotation (Types §2.3).
-ib_global_init_ks := fn(d : Decl) -> Option(IbKS) {
-  vp : ptr(Expr) = d.value
-  match deref(vp) {
-    Expr::Num(x, s, n) => { Option(IbKS).Some(IbKS(ty = Kty.KI64, sg = Sgn.SgS)) }
-    Expr::BoolLit(x) => { Option(IbKS).Some(IbKS(ty = Kty.KBool, sg = Sgn.SgNone)) }
-    Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
-      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index
-      | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda
-      | Expr::FnRef | Expr::Bitcast | Expr::Loop => { Option(IbKS).None }
-  }
+## The kernel type of module global `d`, declared without one: its initializer's (`gword_type`, #2579), where a
+## literal expression is an `i64` (Types §2.3, as in `sema_vty_global`).
+ib_global_init_ks := fn(bp : ptr(mut IbB), d : Decl) -> Option(IbKS) {
+  t : VTy = gword_type(ib_b_decls(bp), ib_b_src(bp), d)
+  if vty_is_lit(t) { return Option(IbKS).Some(IbKS(ty = Kty.KI64, sg = Sgn.SgS)) }
+  ib_vty_ks(t)
 }
 ib_bs_global_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), ns : usize, nl : usize, v : ptr(Expr)) {
   gd : Option(u64) = ib_global_decl(bp, ns, nl)
@@ -11824,9 +11818,8 @@ ib_bs_global_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut S
         mut ko : Option(IbKS) = Option(IbKS).None
         if lts.n != 0 { ko = ib_field_ks(ib_b_decls(bp), src, lts.s, lts.n) }
         ## When the declaration has no type annotation (`mut X := 0`), `local_type_span` returns an
-        ## empty span and `ib_name_ks` gives None.  Fall back to the declaration's initializer expression,
-        ## which `global_has_scalar_cell` already constrains to Num or BoolLit.
-        match ko { Some(k) => {}; None => { ko = ib_global_init_ks(d) } }
+        ## empty span and `ib_name_ks` gives None.  Fall back to the type of the declaration's initializer.
+        match ko { Some(k) => {}; None => { ko = ib_global_init_ks(bp, d) } }
         match ko {
           Some(k) => { ib_store_global(bp, a, di, d, k, v); return }
           None => {}

@@ -667,7 +667,7 @@ sx_addr := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), i : usi
       ## #1992: so is an array global laid out so (`global_word_array_cells`, the builder's own test in
       ## `ib_global_cells_decl`): the legacy data emitter writes one `.quad` per element at the label, and
       ## the builder's `gep` steps 8 bytes, as the aarch64 and riscv64 selectors already take it.
-      has_cell := lower_layout::global_has_scalar_cell(g) or lower_layout::global_has_folded_ptr_cell(g, x.src)
+      has_cell := ir::gword::gword_has_cell(x.decls, x.src, g) or lower_layout::global_has_folded_ptr_cell(g, x.src)
         or lower_layout::global_word_struct_cells(g) > 0 or lower_layout::global_word_array_cells(g) > 0
         or lower_layout::global_folded_array_cells(g, x.src) > 0 or lower_layout::global_has_brand_cell(x.decls, x.src, g)
         or fc
