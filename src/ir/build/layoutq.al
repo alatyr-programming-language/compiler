@@ -32,12 +32,14 @@ pub lq_bytes := fn(bp : ptr(mut IbB), in out a : rt::Arena, ae : ptr(Expr), q : 
       tt := lower_layout::tuple_typearg_span(ae, src)
       if tt.n != 0 {
         if lq_names_own(bp, tt.s, tt.n) or not lower::tuple_span_has_narrow_component(src, tt.s, tt.n) { return none }
+        due : usize = lq_due(bp, a, tt.s, tt.n, q)?
         mut tb : usize = 0
         match q {
           LqSize => { tb = lower_layout::tuple_type_size_bytes(decls, src, tt.s, tt.n, a) }
           LqAlign => { tb = lower::tuple_standard_byte_align_value(decls, src, tt.s, tt.n, a) }
         }
-        return lq_checked(bp, a, tt.s, tt.n, q, tb)
+        if tb != due { return none }
+        return Option(usize).Some(tb)
       }
       mut es : usize = 0
       mut en : usize = 0
@@ -99,24 +101,28 @@ lq_type := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : usize, q :
   decls := ib_b_decls(bp)
   ## the bool niche has no layout yet (`lower_layout::is_bool_niche_pending`)
   if lower_layout::is_bool_niche_pending(src, s, n) { return none }
-  if lower_layout::is_niche_folded(src, s, n) { return lq_checked(bp, a, s, n, q, 8) }
+  if lower_layout::is_niche_folded(src, s, n) {
+    nd : usize = lq_due(bp, a, s, n, q)?
+    if nd != 8 { return none }
+    return Option(usize).Some(8)
+  }
   bn := lower_layout::base_type_name(src, s, n)
   known := lower_layout::struct_decl_of(decls, src, bn.s, bn.n) >= 0 or lower_layout::enum_decl_of(decls, src, bn.s, bn.n) >= 0
   if ib_fn_named(bp, bn.s, bn.n) or not known and lower_layout::type_byte_size(src, s, n) != 16 { return none }
+  due : usize = lq_due(bp, a, s, n, q)?
   mut b : usize = 0
   match q {
     LqSize => { b = lower::size_fold_bytes(decls, src, s, n, a) }
     LqAlign => { b = lower::align_fold_bytes(decls, src, s, n, a) }
   }
-  lq_checked(bp, a, s, n, q, b)
-}
-## `b`, the fold's answer to `q` for the type text `[s, s+n)`, when Types §6 gives the same.
-lq_checked := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : usize, q : LayoutQ, b : usize) -> Option(usize) {
-  sb : SpecBytes = spec_bytes(ib_b_decls(bp), ib_b_src(bp), s, n, a)?
-  mut due := sb.size
-  match q { LqSize => {}; LqAlign => { due = sb.align } }
-  if b != due { return Option(usize).None }
+  if b != due { return none }
   Option(usize).Some(b)
+}
+## What Types §6 gives `q` for the type text `[s, s+n)`. It is asked before the fold: the fold stops the
+## compiler at an array length it does not read, and a query in code that never runs must not do that.
+lq_due := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : usize, q : LayoutQ) -> Option(usize) {
+  sb : SpecBytes = spec_bytes(ib_b_decls(bp), ib_b_src(bp), s, n, a)?
+  match q { LqSize => { Option(usize).Some(sb.size) }; LqAlign => { Option(usize).Some(sb.align) } }
 }
 ## Does the type text name a type parameter of the instance being built, or a local?
 lq_names_own := fn(bp : ptr(mut IbB), s : usize, n : usize) -> bool {

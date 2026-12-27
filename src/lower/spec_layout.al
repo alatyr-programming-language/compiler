@@ -4,8 +4,8 @@
 ## where Types §6 lays them out in bytes: `union { a(u8), b(u8) }` is one byte, and the fold says 8. The shared
 ## IR must not carry such an answer to a backend that refused the program before, so it asks here whether the
 ## fold is right. This calculator lays nothing out and no emitter places a byte by it: it answers what the
-## spec says, or `None` for a type it does not read in full (a layout attribute, a pinned variant, a computed
-## array length, a niche other than a pointer's).
+## spec says, or `None` for a type it does not read in full (a layout attribute, a pinned variant, a computed or
+## zero array length, an array a generic declaration spells, a niche other than a pointer's).
 ##
 ## MOD-12: a DESCENDANT of `lower` (Modules §3), as `lower::decl_index` is.
 fld_p := ast::fld_p
@@ -51,9 +51,11 @@ sl_type := fn(cp : ptr(SpecCx), s0 : usize, n0 : usize, env : Option(ptr(SpecEnv
     if last != "]" { return none }
     if lower_layout::is_view_type(src, t.s, t.n) { return sl_some(16, 8, SpecNiche.SnNone) }
     cnt : usize = array_len_exact(src, t.s, t.n)?
+    ## The fold stops the compiler at a zero length, and at an array a generic declaration spells.
+    if cnt == 0 { return none }
+    match env { Some(ep) => { return none }; None => {} }
     es := targ_arr_elem(src, t.s, t.n)
     e : SpecBytes = sl_type(cp, es.s, es.n, env, depth + 1)?
-    if cnt == 0 { return sl_some(0, 1, SpecNiche.SnNone) }
     if e.size > 1048576 or cnt > 1099511627776 { return none }
     return sl_some(cnt * round_up_to(e.size, e.align), e.align, SpecNiche.SnNone)
   }

@@ -10455,6 +10455,48 @@ EOF
   elif [ "$n" = 0 ]; then echo "skip narrow_layout_query: no twin toolchain"
   else echo "ok   narrow_layout_query: $n answers, each the spec's or a trap"; fi
 }
+## A `size` or `align` in code that never runs does not stop the compiler, whatever array length its type has.
+## The fold panics at a named, computed or zero length and at an array in a generic struct; the IR builder asked it
+## for every twin, and programs that answered 42 no longer compiled.
+dead_layout_query_held_test() {
+  local d="$T/dead_layout_query_held_test" n=0 bad=0 q b got
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL dead_layout_query_held_test: scratch"; fail=1; return; }
+  for q in 'size(S)' 'align(S)' 'size(P)' 'align(P)' 'size(W)' 'size(Z)' 'align(Z)' 'size(N)' 'align(N)' 'size(Q)' 'size(R)' \
+    'size((S, u8))' 'align((S, u8))' 'size([S; 2])' 'size(Option(S))' 'size(G(u8))' 'align(G(u8))' 'size((Z, u8))' 'size(Option(G(u8)))'; do
+    cat > "$d/q.al" <<EOF
+K : usize = 5
+S := struct { a : [u8; K], b : u8 }
+P := struct { a : [u8; (3)], b : u8 }
+W := struct { a : [u16; size(u32)], b : u8 }
+Z := struct { a : [u8; 0], b : u8 }
+N := struct { s : S, b : u8 }
+Q := @packed struct { a : [u8; K], b : u16 }
+R := @align(16) struct { a : [u8; K], b : u8 }
+G(T) := struct { v : T, a : [u8; 3] }
+u := fn(k : u64) -> u64 { if k == 9 { return u64($q) }  k }
+main := fn() -> u64 { u(42) }
+EOF
+    for b in aarch64 riscv64 wat; do
+      case "$b" in
+        wat) command -v wat2wasm >/dev/null 2>&1 && command -v wasmtime >/dev/null 2>&1 || continue
+          "$CC" wat "$d/q.al" > "$d/q.wat" 2>/dev/null && wat2wasm "$d/q.wat" -o "$d/q.elf" 2>/dev/null \
+            || { echo "FAIL dead_layout_query: $q ($b) emit or assemble"; bad=1; continue; }
+          _e2e_exec wasmtime "$d/q.elf" >/dev/null 2>&1; got=$? ;;
+        *) command -v $b-unknown-linux-gnu-as >/dev/null 2>&1 && command -v qemu-$b >/dev/null 2>&1 || continue
+          "$CC" $b "$d/q.al" > "$d/q.s" 2>/dev/null && $b-unknown-linux-gnu-as "$d/q.s" -o "$d/q.o" 2>/dev/null \
+            && $b-unknown-linux-gnu-ld "$d/q.o" -o "$d/q.elf" 2>/dev/null \
+            || { echo "FAIL dead_layout_query: $q ($b) emit, assemble or link"; bad=1; continue; }
+          _e2e_exec qemu-$b "$d/q.elf" >/dev/null 2>&1; got=$? ;;
+      esac
+      n=$((n + 1))
+      [ "$got" = 42 ] || { echo "FAIL dead_layout_query: $q ($b) answers $got, due 42"; bad=1; }
+    done
+  done
+  if [ "$bad" != 0 ]; then fail=1
+  elif [ "$n" = 0 ]; then echo "skip dead_layout_query: no twin toolchain"
+  else echo "ok   dead_layout_query: $n programs with a query that never runs answer 42"; fi
+}
 ## Control Flow §5: a `match` on an enum parameter, an array element or through a pointer to an enum reads the payload its type has.
 ## The legacy emitter copies the value into a scratch block sized by the payloads the DECLARATIONS write, so an
 ## instance at a wider struct ran down over the locals (`last` answered 9), or killed the compiler (`tag`).
@@ -17366,6 +17408,7 @@ omitted_targ_call_receiver_held_test
 wide_enum_parameter_match_held_test
 own_name_qualified_call_held_test
 narrow_layout_query_held_test
+dead_layout_query_held_test
 ## #2502: `print` with a `{}` template.
 print_template_ir_held_test
 print_char_hole_held_test
