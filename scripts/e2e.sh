@@ -10465,7 +10465,7 @@ dead_layout_query_held_test() {
   for q in 'size(S)' 'align(S)' 'size(P)' 'align(P)' 'size(W)' 'size(Z)' 'align(Z)' 'size(N)' 'align(N)' 'size(Q)' 'size(R)' \
     'size((S, u8))' 'align((S, u8))' 'size([S; 2])' 'size(Option(S))' 'size(G(u8))' 'align(G(u8))' 'size((Z, u8))' 'size(Option(G(u8)))' \
     'size(H(u16))' 'align(H(u16))' 'size(Option(H(u16)))' 'size(J)' 'size(HA(u8))' 'size(HB(u8))' 'size(C(X3))' 'size(C([u8; 3]))' \
-    'f(G(u8), 1)' 'f(H(u16), 1)' 'f(Q, 1)' 'f(R, 1)' 'f(Option(H(u16)), 1)' 'f(Option(Z), 1)' 'f(S, 1)'; do
+    'f(G(u8), 1)' 'f(H(u16), 1)' 'f(HP(u8), 1)' 'f(HR(u8), 1)' 'f(Option(H(u16)), 1)' 'f(Option(Z), 1)' 'f(X3, 1)'; do
     cat > "$d/q.al" <<EOF
 K : usize = 5
 S := struct { a : [u8; K], b : u8 }
@@ -10483,6 +10483,10 @@ XA := X3
 HA(T) := struct { v : T, s : XA }
 XN := struct { x : X3 }
 HB(T) := struct { v : T, s : XN }
+XP := @packed struct { a : [u8; 3], b : u16 }
+HP(T) := struct { v : T, s : XP }
+XR := @align(16) struct { a : [u8; 3], b : u8 }
+HR(T) := struct { v : T, s : XR }
 C(T) := struct { v : T, b : u8 }
 f := fn(T : type, k : u64) -> u64 when size(T) <= 16 { k + 1 }
 u := fn(k : u64) -> u64 { if k == 9 { return u64($q) }  k }
