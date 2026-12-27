@@ -2,8 +2,11 @@
 ##
 ## A child of `ir::build` (Modules §3): it reaches the `ib_*` helpers by bare name. A layout query is folded to
 ## a constant and needs no value of the type, so a type the builder cannot build still has an answer here:
-## the one legacy x86 folds (`lower::size_fold_bytes`, `lower::align_fold_bytes`).
+## the one legacy x86 folds (`lower::size_fold_bytes`, `lower::align_fold_bytes`), when it is the one Types §6
+## gives (`lower::spec_layout`). The fold counts whole words for a small union, an enum's one-byte tag and a
+## narrow generic struct; there the query stays refused, as it is for a type the calculator does not read.
 Expr := ast::Expr
+(SpecBytes, spec_bytes) := lower::spec_layout
 
 ## The bytes `q` asks of the operand `ae`, or `None` when the operand is not one of these:
 ##   * a local array whose stride every emitter agrees on;
@@ -29,15 +32,23 @@ pub lq_bytes := fn(bp : ptr(mut IbB), in out a : rt::Arena, ae : ptr(Expr), q : 
       tt := lower_layout::tuple_typearg_span(ae, src)
       if tt.n != 0 {
         if lq_names_own(bp, tt.s, tt.n) or not lower::tuple_span_has_narrow_component(src, tt.s, tt.n) { return none }
-        return match q {
-          LqSize => { Option(usize).Some(lower_layout::tuple_type_size_bytes(decls, src, tt.s, tt.n, a)) }
-          LqAlign => { Option(usize).Some(lower::tuple_standard_byte_align_value(decls, src, tt.s, tt.n, a)) }
+        mut tb : usize = 0
+        match q {
+          LqSize => { tb = lower_layout::tuple_type_size_bytes(decls, src, tt.s, tt.n, a) }
+          LqAlign => { tb = lower::tuple_standard_byte_align_value(decls, src, tt.s, tt.n, a) }
         }
+        return lq_checked(bp, a, tt.s, tt.n, q, tb)
       }
       mut es : usize = 0
       mut en : usize = 0
       cnt := lower_layout::array_type_lit(ae, decls, src, es, en)
       if cnt < 0 or cnt > 0 and lq_names_own(bp, es, en) { return none }
+      ## `[T]` is a view type, of two words, and the fold counts one element
+      if cnt == 1 {
+        mut p := es + en
+        while str_at((src + p), 1) == " " { p = p + 1 }
+        if str_at((src + p), 1) != ";" { return none }
+      }
       match q {
         LqSize => {
           ## no element, no bytes (Types §6.5), and no element type is recorded either
@@ -88,14 +99,24 @@ lq_type := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : usize, q :
   decls := ib_b_decls(bp)
   ## the bool niche has no layout yet (`lower_layout::is_bool_niche_pending`)
   if lower_layout::is_bool_niche_pending(src, s, n) { return none }
-  if lower_layout::is_niche_folded(src, s, n) { return Option(usize).Some(8) }
+  if lower_layout::is_niche_folded(src, s, n) { return lq_checked(bp, a, s, n, q, 8) }
   bn := lower_layout::base_type_name(src, s, n)
   known := lower_layout::struct_decl_of(decls, src, bn.s, bn.n) >= 0 or lower_layout::enum_decl_of(decls, src, bn.s, bn.n) >= 0
   if ib_fn_named(bp, bn.s, bn.n) or not known and lower_layout::type_byte_size(src, s, n) != 16 { return none }
+  mut b : usize = 0
   match q {
-    LqSize => { Option(usize).Some(lower::size_fold_bytes(decls, src, s, n, a)) }
-    LqAlign => { Option(usize).Some(lower::align_fold_bytes(decls, src, s, n, a)) }
+    LqSize => { b = lower::size_fold_bytes(decls, src, s, n, a) }
+    LqAlign => { b = lower::align_fold_bytes(decls, src, s, n, a) }
   }
+  lq_checked(bp, a, s, n, q, b)
+}
+## `b`, the fold's answer to `q` for the type text `[s, s+n)`, when Types §6 gives the same.
+lq_checked := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : usize, q : LayoutQ, b : usize) -> Option(usize) {
+  sb : SpecBytes = spec_bytes(ib_b_decls(bp), ib_b_src(bp), s, n, a)?
+  mut due := sb.size
+  match q { LqSize => {}; LqAlign => { due = sb.align } }
+  if b != due { return Option(usize).None }
+  Option(usize).Some(b)
 }
 ## Does the type text name a type parameter of the instance being built, or a local?
 lq_names_own := fn(bp : ptr(mut IbB), s : usize, n : usize) -> bool {

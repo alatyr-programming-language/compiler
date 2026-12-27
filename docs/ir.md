@@ -652,7 +652,7 @@ parameter and the result must be a kernel scalar or a pointer passed by value; a
 other spelling that names a type parameter is refused (`… outside the scalar convention`). The callee
 is not an extern or a generic overload set (`emit_generic_sig_suffix`, #472). A `when` guard is folded for
 the instance by the fold the instance pass uses (`lower::inst_guard_fold`), and the call is built when it folds
-to true. A call that leaves the one type argument out (Functions §5) is built as the same call with it written, when
+to true and every size it compares is the one Types §6 gives (`lower::guard_size_odd`). A call that leaves the one type argument out (Functions §5) is built as the same call with it written, when
 the first value parameter that names `T` is spelled `T` and its argument's type has a spelling in the source
 (`ir/build/targs.al`): a struct or enum value, or a declared scalar binding. Any other inferred call is
 `call: generic callee whose type arguments are inferred rather than written`.
@@ -1290,8 +1290,10 @@ than `IB_CT_COPIES` copies stays with the target's own emission, as does a bound
 the pointee sema recorded (`slot := f(T, …)`, `deref(slot) = x`) an instance builds `alloc::deque`'s slot
 helpers. A type the builder does not lay out still has a size: `ir::build::layoutq` folds the query for a tuple
 with a narrow component, an array type, a union, a view, an instance and an `Option` of a pointer with the fold
-the legacy emitter uses (`lower::size_fold_bytes`, `lower::align_fold_bytes`), so the two cannot disagree
-(#1992). An operand that names a type parameter inside an array or a tuple type, or a local, is still refused.
+the legacy emitter uses (`lower::size_fold_bytes`, `lower::align_fold_bytes`), when that is the size Types §6
+gives (`lower::spec_layout`, #1992). The fold counts whole words for a small union, an enum's one-byte tag
+(#2033) and a narrow generic struct; there the query stays refused, so a target that trapped does not start to
+answer wrongly. An operand that names a type parameter inside an array or a tuple type, or a local, is still refused.
 
 **Slice 18 (an `@inline` generic).** The instance is substituted at the call (Codegen §3.5 item 3), by
 `ib_inline_inst`: its body is built into the caller with a builder state of its own, so its names, module, type

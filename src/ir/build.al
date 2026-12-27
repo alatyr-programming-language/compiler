@@ -3046,8 +3046,15 @@ ib_call_generic := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs
     ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallGenericTArg)
     return CallOut.CoRefused
   }
+  ## The guard fold stops the compiler at `Option(bool)`, whose niche has no layout yet, so such a call is
+  ## refused before it: a target that compiled the program still does.
+  if expr_present(d.when_cond) and (lower_layout::is_bool_niche_pending(src, t.ts, t.tl) or lower_layout::is_bool_niche_pending(src, t.ts2, t.tl2) or lower_layout::is_bool_niche_pending(src, t.ts3, t.tl3)) {
+    ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallGeneric)
+    return CallOut.CoRefused
+  }
   ## A `when` guard that does not fold to true leaves it open whether the instance exists (CT-4).
-  if expr_present(d.when_cond) and lower::inst_guard_fold(d, decls, src, t.ts, t.tl, t.ts2, t.tl2, t.ts3, t.tl3, a) != 1 { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallGeneric); return CallOut.CoRefused }
+  ## So does one that compares a size the fold gets wrong (`lower::guard_size_odd`).
+  if expr_present(d.when_cond) and (lower::inst_guard_fold(d, decls, src, t.ts, t.tl, t.ts2, t.tl2, t.ts3, t.tl3, a) != 1 or lower::guard_size_odd()) { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallGeneric); return CallOut.CoRefused }
   ## The result first, as for a plain call.
   mut res : Option(IbKS) = Option(IbKS).None
   ## Slice 3 of #1994: a `-> T` result at a struct or enum argument is received in a fresh frame object,

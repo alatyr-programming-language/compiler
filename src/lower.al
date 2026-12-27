@@ -77,6 +77,7 @@ ecallee_is := ast::ecallee_is
 ## The MONOMORPHIZATION PRE-PASS (`src/lower/mono.al`) — a CHILD module under MOD-12. `_bdt_active`
 ## went with it; `COLLECT_BODY`/`COLLECT_MOD_*`/`EMIT_BODY`/`EMIT_PARAMS` stay HERE and are read and
 ## WRITTEN from the child through the §3 ancestor chain.
+(SpecBytes, spec_bytes) := spec_layout
 (block_decl_type, recv_full_pre, recv_full_emit, recv_full_in, collect_insts_expr, collect_insts_stmts) := mono
 ## The SCALAR-LEAF IR FAST PATH (`src/lower/leaf_ir.al`) — a CHILD module under MOD-12. All 63 `IR*` globals
 ## stay HERE (`emit_fn_ir` resets nine of them per function) and the child reads/writes them through the
@@ -30211,8 +30212,16 @@ guard_type_bytes := fn(decls : ptr(rt::Vec), src : ptr(u8), ts : usize, tl : usi
   if is_bool_niche_pending(src, ts, tl) {
     panic("selfhost: when size(Option(bool)) requires the declared bool niche; this guard fold is deferred until CLAYOUT S6")
   }
-  layout_type_size_bytes(decls, src, ts, tl, a)
+  bytes := layout_type_size_bytes(decls, src, ts, tl, a)
+  so : Option(SpecBytes) = spec_bytes(decls, src, ts, tl, a)
+  match so { Some(sb) => { if sb.size != bytes { GUARD_SIZE_ODD = true } }; None => { GUARD_SIZE_ODD = true } }
+  bytes
 }
+## Did the last `inst_guard_fold` compare a size that Types §6 does not give, or that `spec_bytes` cannot
+## check? Its answer then holds for the legacy emission only: a call the shared IR built on it would run on a
+## backend that refuses the program (#1992).
+mut GUARD_SIZE_ODD : bool = false
+pub guard_size_odd := fn() -> bool { GUARD_SIZE_ODD }
 
 ## The generic's type-PARAMETER bindings for an instantiation guard fold: up to THREE type-parameters
 ## `(gp_s,gp_l)`/`(gp2_s,gp2_l)`/`(gp3_s,gp3_l)` each bound to a concrete instance type `(its,itl)`/
@@ -36312,6 +36321,7 @@ pub inst_guard_fold := fn(gd : Decl, decls : ptr(rt::Vec), src : ptr(u8), ts : u
   ## collect up to the FIRST THREE type-PARAMETERS (params whose type spelling is `type`), each bound
   ## to the instance's concrete type slot (`ts/tl`, `ts2/tl2`, `ts3/tl3`) — so a guard over the
   ## 2nd/3rd type-param (`when size(V) <= 8`) folds against the correct instance type.
+  GUARD_SIZE_ODD = false
   mut gtn_s := 0
   mut gtn_l := 0
   mut gtn2_s := 0
