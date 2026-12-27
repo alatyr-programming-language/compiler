@@ -904,8 +904,9 @@ d_param_is_type := fn(d : Decl, i : usize, src : ptr(u8)) -> bool {
 }
 ## #2570 — is argument `i` of a call to `[cs,cl)` a primitive TYPE's name passed where a type is
 ## expected (`pick(u64, x)`, `size(u8)`)? Such a name is not a capture. The name is not a keyword
-## (Grammar §2.3), so one the enclosing function binds (`body`, `eph`) stays a capture, and so does one
-## at a position no function of that name declares `: type`: unbound there, it is refused.
+## (Grammar §2.3), so one the enclosing function binds (`body`, `eph`) stays a capture. So does one at a
+## position some function of the callee's name does not declare `: type`: unbound there, it is refused,
+## because the call could still be resolved to that function (#1376).
 d_is_type_arg := fn(cs : usize, cl : usize, i : usize, e : ptr(Expr), decls : rt::Vec, na : ptr(mut rt::Arena), body : Option(ptr(mut Stmt)), eph : Option(ptr(mut Param)), src : ptr(u8)) -> bool {
   match deref(e) {
     Expr::Var(s, n) => {
@@ -923,14 +924,17 @@ d_is_type_arg := fn(cs : usize, cl : usize, i : usize, e : ptr(Expr), decls : rt
         k += 1
       }
       nm := str_at((src + t), cl - (t - cs))
-      if nm == "size" or nm == "align" or nm == "typeinfo" or nm == "ptr" { return true }
+      mut takes := nm == "size" or nm == "align" or nm == "typeinfo" or nm == "ptr"
       mut j : usize = 0
       while j < rt::vec_len(decls) {
         d := deref(decl_at(Decl, rt::vec_get(decls, j)))
-        if d.is_fn and str_at((src + d.name_start), d.name_len) == nm and d_param_is_type(d, i, src) { return true }
+        if d.is_fn and str_at((src + d.name_start), d.name_len) == nm {
+          if not d_param_is_type(d, i, src) { return false }
+          takes = true
+        }
         j += 1
       }
-      false
+      takes
     }
     Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
       | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
