@@ -1991,6 +1991,35 @@ EOF
   else echo "FAIL a64_macho_variadic: rc=$rc"; sed 's/^/     /' "$d/mac.err" "$d/open.s" | head -12; fail=1; fi
 }
 
+## An export or import whose signature names a type two modules declare differently: `m`'s `Id` is a struct, the
+## root's a word. `aarch64-ir` built `take2` for one word, and C passed `n` in x2 (8 for 42). Each of the three
+## is refused; a program with one `Id`, a brand, is built.
+callc_export_namesake_test() {
+  local d="$T/callc_export_namesake" id take
+  for id in 'u64' 'brand(u64)'; do
+    for take in '@export("take2") take2 := @abi(c) fn(p : Id, n : i64) -> i64 { n }' '@export("make2") make2 := fn(n : i64) -> Id { Id(x = n, y = n) }' 'pub got := fn() -> i64 { im(Id(x = 1, y = 2)) }
+im := @extern fn(p : Id) -> i64'; do
+      ## `check` already refuses a construction of `m`'s struct beside a brand of its name.
+      case "$id $take" in brand*got*) continue ;; esac
+      rm -rf "$d"; mkdir -p "$d/src" || { echo "FAIL callc_export_namesake: scratch"; fail=1; return; }
+      printf '%s\n' 'app := Package(version = "0.1.0", source_dir = "src", target_dir = "target", targets = [' \
+        '  Target(arch = Arch.x86_64, os = Os.linux, env = Env.gnu, container = Container.elf, output = "callc-namesake"),' '])' > "$d/package.al"
+      printf '%s\n' "Id := $id" 'drv := @extern fn() -> i64' 'main := fn() -> i64 { drv() + m::zero() }' > "$d/src/main.al"
+      printf '%s\n' 'Id := struct { x : i64, y : i64 }' "$take" 'pub zero := fn() -> i64 { ZERO }' > "$d/src/m.al"
+      case "$take" in *got*) sed -i.bak 's/ZERO/got()/' "$d/src/m.al" ;; *) sed -i.bak 's/ZERO/0/' "$d/src/m.al" ;; esac
+      if "$CC" aarch64-ir "$d/package.al" > "$d/p.s" 2> "$d/p.err" || [ -s "$d/p.s" ] || ! grep -Eq 'C cannot call its `@export`|does not build `call: extern callee' "$d/p.err"; then
+        echo "FAIL callc_export_namesake: accepted, or refused otherwise: $id, $take"; sed 's/^/     /' "$d/p.err" | head -3; fail=1; return
+      fi
+    done
+  done
+  printf '%s\n' 'Id := brand(u64)' 'im := @extern("take2") fn(p : Id, n : i64) -> i64' 'main := fn() -> i64 { im(Id(7), 42) }' \
+    '@export("take2") take2 := @abi(c) fn(p : Id, n : i64) -> i64 { n }' > "$d/src/main.al"
+  rm -f "$d/src/m.al" "$d/src/m.al.bak"
+  if "$CC" aarch64-ir "$d/package.al" > "$d/p.s" 2> "$d/p.err" && [ -s "$d/p.s" ]; then echo "ok   callc_export_namesake"; else
+    echo "FAIL callc_export_namesake: one Id"; sed 's/^/     /' "$d/p.err" | head -3; fail=1
+  fi
+}
+
 ## #2190: generic instances with no legacy emitter beside them, in a package whose root and module `m` each
 ## declare a generic `pick` that answers a different argument. Held here and not in test/: the aarch64,
 ## riscv64 and wat verbs take the root's `pick` for `m`'s and answer 2 (#41), a wrong value the
@@ -21518,6 +21547,11 @@ check_a64_ir_refusal callc_abi_win64 'the shared IR does not build `call: extern
 check_a64_ir_refusal callc_export_struct 'C cannot call its `@export` by the convention its body is built for' 'Pt := struct { x : i64, y : i64 }\n@export("ex_s") ex_s := @abi(c) fn(p : Pt) -> i64 { p.x - p.y }\ngo := @extern fn() -> i64\nmain := fn() -> i64 { go() }\n'
 check_a64_ir_refusal callc_export_big_ret 'C cannot call its `@export` by the convention its body is built for' 'Big := struct { a : i64, b : i64, c : i64 }\n@export("ex_b") ex_b := @abi(c) fn(x : i64) -> Big { Big(a = x, b = x, c = x) }\ngo := @extern fn() -> i64\nmain := fn() -> i64 { go() }\n'
 check_a64_ir_refusal callc_export_nine 'C cannot call its `@export` by the convention its body is built for' '@export("ex_n") ex_n := fn(a : u64, b : u64, c : u64, d : u64, e : u64, f : u64, g : u64, h : u64, i : u8) -> i64 { i64(i) }\ngo := @extern fn() -> i64\nmain := fn() -> i64 { go() }\n'
+check_a64_ir_refusal callc_abi_shadow 'the shared IR does not build `call: extern callee.*' 'c := Abi(name = "my", int_arg_regs = ["x3"], int_ret_regs = ["x0"], callee_saved = ["x19"], caller_saved = ["x0", "x3"], stack_align = 16, aggregate_max_bytes = 16)\nf := @extern("g") @abi(c) fn(a : u64) -> u64\nmain := fn() -> u64 { f(42) }\n'
+check_a64_ir_refusal callc_export_bare 'this verb reads an `@export` only as .*' '@export bare := fn() -> i64 { 1 }\ngo := @extern fn() -> i64\nmain := fn() -> i64 { go() }\n'
+check_a64_ir_refusal callc_export_space 'this verb reads an `@export` only as .*' '@export( "sp" ) ## a note\nspaced := fn() -> i64 { 1 }\ngo := @extern fn() -> i64\nmain := fn() -> i64 { go() }\n'
+check_a64_ir_refusal callc_export_global 'this verb gives no global its `@export` name' '@export("gl") gl : i64 = 1\ngo := @extern fn() -> i64\nmain := fn() -> i64 { go() }\n'
+callc_export_namesake_test
 check_a64_ir_refusal callc_clash 'another symbol of the program has the same name' 'puts := @extern("p__helper") fn(x : u64) -> u64\nhelper := fn(x : u64) -> u64 { x }\nmain := fn() -> u64 { helper(1) + puts(41) }\n'
 ## #2210 — the rest of a C variadic.
 ir_a64_c_variadic_held_test

@@ -120,23 +120,65 @@ ap64_claim_decl := fn(in out labels : rt::StrBuf, ends : ptr(mut ir::WBuf), in o
   ap64_put(labels, str_at((src + ex.s), ex.n))
   ap64_claim(labels, ends, a, at2, Ap64Sym.YsExport)
 }
+## Does the declaration named at `[ns, ns+nl)` have an `@export`, before its name or before its value? Asked
+## where `lower::export_name` reads no name: a bare one, or one with a space or a comment around the name.
+ap64_has_export := fn(src : ptr(u8), ns : usize, nl : usize) -> bool {
+  vo : Option(usize) = ir::build::ib_value_attr(src, ns, nl, "export")
+  match vo { Some(v) => { return true }; None => {} }
+  mut p := ns
+  while p > 0 {
+    c := str_at((src + p - 1), 1)
+    if c == " " or c == "\t" or c == "\r" { p = p - 1 }
+    else if c == "\n" {
+      ## A comment ends the line above, or is all of it.
+      p = p - 1
+      mut q := p
+      while q > 1 and str_at((src + q - 1), 1) != "\n" { q = q - 1; if str_at((src + q - 1), 2) == "##" { p = q - 1 } }
+    }
+    else if c == ")" {
+      mut depth := 1
+      p = p - 1
+      while p > 0 and depth > 0 {
+        b := str_at((src + p - 1), 1)
+        if b == ")" { depth = depth + 1 } else if b == "(" { depth = depth - 1 }
+        p = p - 1
+      }
+    }
+    else {
+      e := p
+      while p > 0 and lower_layout::ll_ident_byte(src, p - 1) { p = p - 1 }
+      w := str_at((src + p), e - p)
+      if w != "pub" and w != "mut" {
+        if e == p or p == 0 or str_at((src + p - 1), 1) != "@" { return false }
+        if w == "export" { return true }
+        p = p - 1
+      }
+    }
+  }
+  false
+}
 ## Add every function with an `@export`: its symbol is emitted whether the program calls it or not (Modules
 ## §6.4). Called once the program has a call of an `@extern` function: what it imports may call them back, and
 ## without one they are what they were, a start-up function of the program's own among them. A declared
 ## `_start` is the entry of another start-up than this one, and is left out. An export C could not call by the
-## rule its body is built by is refused.
+## rule its body is built by is refused, and so is one this verb would leave out.
 ap64_reach_exports := fn(w : Ap64Reach, in out a : rt::Arena, decls : ptr(rt::Vec), src : ptr(u8), in out eb : rt::StrBuf) {
   mut i : usize = 0
   while i < w.ndecl {
     d : Decl = deref(lower_ctx::decl_get(decls, i))
-    if d.kind == lower_layout::DECL_KIND_FN and d.name_len != 0 and not d.is_generic {
+    if d.name_len != 0 {
       ex := lower::export_name(src, d.name_start, d.name_len)
-      if ex.n != 0 and str_at((src + ex.s), ex.n) != "_start" {
-        if ir::build::ib_callc_sig_ok(decls, src, d) { ap64_reach(w, a, i) } else {
-          ap64_refuse_head(eb, src, d, Option(usize).None)
-          ap64_put(eb, "C cannot call its `@export` by the convention its body is built for")
-          ap64_refuse_tail(eb, src, d.name_start)
-        }
+      mut no := ""
+      if ex.n == 0 { if ap64_has_export(src, d.name_start, d.name_len) { no = "this verb reads an `@export` only as `@export(\"name\")`" } }
+      else if d.kind != lower_layout::DECL_KIND_FN { no = "this verb gives no global its `@export` name" }
+      else if str_at((src + ex.s), ex.n) != "_start" {
+        if ir::build::ib_callc_sig_ok(decls, src, d) { ap64_reach(w, a, i) }
+        else { no = "C cannot call its `@export` by the convention its body is built for" }
+      }
+      if no.len != 0 {
+        ap64_refuse_head(eb, src, d, Option(usize).None)
+        ap64_put(eb, no)
+        ap64_refuse_tail(eb, src, d.name_start)
       }
     }
     i = i + 1
