@@ -69,10 +69,9 @@ ap64_reach_syms := fn(w : Ap64Reach, in out a : rt::Arena, p : ir::IrProg, src :
 Ap64Sym := enum { YsLabel, YsImport, YsExport }
 ap64_sym_code := fn(k : Ap64Sym) -> usize { match k { YsLabel => { 0 }; YsImport => { 1 }; YsExport => { 2 } } }
 ## Claim the text `labels` ends with, from `at` on, for a symbol of kind `k`: false when the program has it
-## for another thing. An overload set shares one label, and so do `c` of module `a::b` and `b__c` of module
-## `a`, the instance `f(u64)` and a function `f__u64`, or a root function `write` and the C one. `labels` holds
-## the claimed texts end to end, `ends` for each where it ends and its kind; both were reserved for every
-## entry.
+## for another thing. `c` of module `a::b` and `b__c` of module `a` share one label, and so do the instance
+## `f(u64)` and a function `f__u64`, or a root function `write` and the C one. `labels` holds the claimed
+## texts end to end, `ends` for each where it ends and its kind; both were reserved for every entry.
 ap64_claim := fn(in out labels : rt::StrBuf, ends : ptr(mut ir::WBuf), in out a : rt::Arena, at : usize, k : Ap64Sym) -> bool {
   n := labels.len - at
   kc := ap64_sym_code(k)
@@ -112,7 +111,7 @@ ap64_claim_decl := fn(in out labels : rt::StrBuf, ends : ptr(mut ir::WBuf), in o
   }
   match inst {
     Some(ii) => { sa_inst_label(labels, src, d, sa_inst_targs(ii)); return ap64_claim(labels, ends, a, at, Ap64Sym.YsLabel) }
-    None => { a64_emit_fn_label(labels, src, d) }
+    None => { sa_fn_label(labels, decls, src, d, a) }
   }
   if not ap64_claim(labels, ends, a, at, Ap64Sym.YsLabel) { return false }
   ex := lower::export_name(src, d.name_start, d.name_len)
@@ -182,16 +181,16 @@ ap64_entry := fn(decls : ptr(rt::Vec), src : ptr(u8), ems : usize, eml : usize) 
 ## `_start`: call `main` and exit with its result, 0 when it has none (ABI appendix §3.3), the wrapper
 ## `emit_a64_program` writes. On macOS `dyld` calls it as a function, so it keeps a frame, and the process
 ## ends through `libSystem`'s `exit`; the link names it, `ld -lSystem -e __start`.
-ap64_start := fn(in out sb : rt::StrBuf, src : ptr(u8), d : Decl) {
+ap64_start := fn(in out sb : rt::StrBuf, decls : ptr(rt::Vec), src : ptr(u8), d : Decl, a : rt::Arena) {
   if sa_macho() {
     ap64_put(sb, ".text\n.p2align 2\n.global __start\n__start:\n  stp x29, x30, [sp, #-16]!\n  mov x29, sp\n  bl _")
-    a64_emit_fn_label(sb, src, d)
+    sa_fn_label(sb, decls, src, d, a)
     if d.ret_tl == 0 { ap64_put(sb, "\n  mov x0, #0") }
     ap64_put(sb, "\n  bl _exit\n  brk #0\n")
     return
   }
   ap64_put(sb, ".text\n.global _start\n_start:\n  bl ")
-  a64_emit_fn_label(sb, src, d)
+  sa_fn_label(sb, decls, src, d, a)
   if d.ret_tl == 0 { ap64_put(sb, "\n  mov x0, #0") }
   ap64_put(sb, "\n  mov x8, #93\n  svc #0\n")
 }
@@ -232,7 +231,7 @@ pub emit_a64_ir_program := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src 
     Some(e) => {
       ap64_reach(w, a, e)
       ed : Decl = deref(lower_ctx::decl_get(decls, e))
-      ap64_start(sb, src, ed)
+      ap64_start(sb, decls, src, ed, a)
     }
     None => {
       AP64_REFUSED = 1

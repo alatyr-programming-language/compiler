@@ -1425,7 +1425,7 @@ check_ir_dev_verb() {
   # #1744: a module-path callee (`m::add(…)`) is resolved by x86's own resolver
   # (`lower::resolve_callee_idx`), so the caller builds. Since #1737 a callee whose signature names a
   # type both modules declare (`m::get(s : S)`) builds too: its `S` is resolved in `m`, which spells it.
-  # One of an overload set (`m::pick`) stays refused by its named cause. Before #1744 every one of these
+  # One of an overload set (`m::pick`) is the member the argument selects (#1992). Before #1744 every one of these
   # callers answered `qualified callee … no function here`.
   local q1744="$E2E_TEST/package/issue1744_qualified_callee_ir/src" o1744="$E2E_TEST/package/issue1744_qualified_overload_ir/src"
   "$CC" ir --modules "$q1744/main.al" "$q1744/m.al" > "$rep" 2>/dev/null; rc=$?
@@ -1435,9 +1435,9 @@ check_ir_dev_verb() {
     echo "ok   ir --modules #1744 qualified callee: m::add, m::mkq and m::get (a colliding signature type) callers built"
   else echo "FAIL ir --modules #1744 qualified callee: rc=$rc"; grep '^fn main::' "$rep" | sed 's/^/     /'; fail=1; fi
   "$CC" ir --modules "$o1744/main.al" "$o1744/m.al" > "$rep" 2>/dev/null; rc=$?
-  if [ "$rc" = 0 ] && grep -q '^fn main::wide NotYet(call: several functions of that name' "$rep" \
+  if [ "$rc" = 0 ] && grep -qx 'fn main::wide Built' "$rep" && grep -qx 'fn m::narrow Built' "$rep" \
      && grep -qx 'fn main::main Built' "$rep"; then
-    echo "ok   ir --modules #1744 qualified overload: a module-path call into an overload set stays refused by name"
+    echo "ok   ir --modules #1744 qualified overload: a module-path call into an overload set is built"
   else echo "FAIL ir --modules #1744 qualified overload: rc=$rc"; grep '^fn main::' "$rep" | sed 's/^/     /'; fail=1; fi
   # #1744, review of PR #1748 (B2), and #1737: `m::sum(t : T)` with `T := Inner`, a `Box` field and an `E`
   # payload after the first reach a name both modules declare. Each is resolved in `m`, which spells it,
@@ -1459,14 +1459,14 @@ check_ir_dev_verb() {
   # #1772: a bare callee whose name several modules declare is the one the calling module's own scope
   # binds (Modules §4.1, §4.1.1, §5) — its own `twice`, the alias `step := a::step`, the projection
   # `(half, dec) := b`, and `b`'s own `twice` inside `b::useb`. A bare call into the module's own
-  # overload set (`pick`) stays refused by that cause. On the parent each of the first three callers
+  # overload set (`pick`) is the member the argument selects (#1992). On the parent each of the first three callers
   # answered `several functions of that name (an overload set)`.
   local b1772="$E2E_TEST/package/issue1772_bare_callee_ir/src"
   "$CC" ir --modules "$b1772/main.al" "$b1772/a.al" "$b1772/b.al" > "$rep" 2>/dev/null; rc=$?
   if [ "$rc" = 0 ] && grep -qx 'fn main::mine Built' "$rep" && grep -qx 'fn main::imported Built' "$rep" \
-     && grep -qx 'fn b::useb Built' "$rep" && grep -q '^fn main::over NotYet(call: several functions of that name' "$rep" \
+     && grep -qx 'fn b::useb Built' "$rep" && grep -qx 'fn main::over Built' "$rep" \
      && grep -q 'verify_failed=0$' "$rep"; then
-    echo "ok   ir --modules #1772 bare callee: own, aliased and projected names built, an own overload set refused"
+    echo "ok   ir --modules #1772 bare callee: own, aliased and projected names and an own overload set built"
   else echo "FAIL ir --modules #1772 bare callee: rc=$rc"; grep -E '^fn (main|b)::' "$rep" | sed 's/^/     /'; fail=1; fi
   # #2292: a name the calling module does not bind is its nearest ancestor's (Modules §3, MOD-16): declared
   # there, two levels up, or imported by the ancestor. `other` declares each name too.
@@ -10514,6 +10514,71 @@ EOF
   local E2E_TEST="$d"
   run_x86 omitted_targ_call_receiver 42
 }
+## Grammar §3.3: a program's own `get`, called through a type of the program (`S::get`), while the library `print`
+## brings in has a `get` too. The function the call reaches is emitted, in a branch that runs and in one that never
+## does (#1992). Held here and not in test/: the legacy emitter calls the library's `get`.
+own_name_qualified_call_held_test() {
+  local d="$T/own_name_qualified_call_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL own_name_qualified_call_held_test: scratch"; fail=1; return; }
+  cat > "$d/own_name_qualified_call.al" <<'EOF'
+S := struct { v : u64 }
+get := fn(x : u64) -> u64 { x + 100 }
+runs := fn(k : u64) -> u64 { if k == 9 { return S::get(1) }  k }
+never := fn(k : u64) -> u64 { if k == 9 { return S::get(2) }  k }
+main := fn() -> u64 {
+  print("a={}\n", never(1))
+  if runs(9) == 101 and runs(3) == 3 { 42 } else { 1 }
+}
+## expect: run 42
+EOF
+  local E2E_TEST="$d"
+  run_x86 own_name_qualified_call 42
+  run_a64 own_name_qualified_call 42
+  run_rv64 own_name_qualified_call 42
+  run_wat own_name_qualified_call 42
+}
+## Types §6.1-§6.3: `size` and `align` of the types the legacy fold counts in whole words (a small union, an enum's
+## one-byte tag, a narrow generic struct). A twin answers what the spec says or traps (#713), and never gives the
+## fold's number: each program ends with the answer as its status, and 133 and 134 are the traps. `size(E)` written
+## directly is no row: the builder lays an enum out itself, with a whole word for the tag (#2033).
+narrow_layout_query_held_test() {
+  local d="$T/narrow_layout_query_held_test" n=0 bad=0 row q due b got
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL narrow_layout_query_held_test: scratch"; fail=1; return; }
+  for row in '1 size(U)' '1 align(U)' '3 size([U; 3])' '2 size((U, u8))' '6 size([E; 3])' '3 size((E, u8))' \
+    '16 size([u8])' '2 size(Option(u8))' '1 align(Option(u8))' '1 size(G(u8))' '2 size(G(u16))' '3 size(Option(H(u8)))' '16 size(Result(usize, E))'; do
+    due="${row%% *}"; q="${row#* }"
+    cat > "$d/q.al" <<EOF
+U := union { a(u8), b(u8) }
+E := enum { X(u8), Y }
+G(T) := struct { v : T }
+H(T) := struct { v : T, w : u8 }
+main := fn() -> u64 { u64($q) }
+EOF
+    for b in aarch64 riscv64 wat; do
+      case "$b" in
+        wat) command -v wat2wasm >/dev/null 2>&1 && command -v wasmtime >/dev/null 2>&1 || continue
+          "$CC" wat "$d/q.al" > "$d/q.wat" 2>/dev/null && wat2wasm "$d/q.wat" -o "$d/q.elf" 2>/dev/null \
+            || { echo "FAIL narrow_layout_query: $q ($b) emit or assemble"; bad=1; continue; }
+          _e2e_exec wasmtime "$d/q.elf" >/dev/null 2>&1; got=$? ;;
+        *) command -v $b-unknown-linux-gnu-as >/dev/null 2>&1 && command -v qemu-$b >/dev/null 2>&1 || continue
+          "$CC" $b "$d/q.al" > "$d/q.s" 2>/dev/null && $b-unknown-linux-gnu-as "$d/q.s" -o "$d/q.o" 2>/dev/null \
+            && $b-unknown-linux-gnu-ld "$d/q.o" -o "$d/q.elf" 2>/dev/null \
+            || { echo "FAIL narrow_layout_query: $q ($b) emit, assemble or link"; bad=1; continue; }
+          _e2e_exec qemu-$b "$d/q.elf" >/dev/null 2>&1; got=$? ;;
+      esac
+      n=$((n + 1))
+      case "$got" in
+        "$due"|133|134) ;;
+        *) echo "FAIL narrow_layout_query: $q ($b) answers $got, due $due or a trap"; bad=1 ;;
+      esac
+    done
+  done
+  if [ "$bad" != 0 ]; then fail=1
+  elif [ "$n" = 0 ]; then echo "skip narrow_layout_query: no twin toolchain"
+  else echo "ok   narrow_layout_query: $n answers, each the spec's or a trap"; fi
+}
 ## Control Flow §5: a `match` on an enum parameter, an array element or through a pointer to an enum reads the payload its type has.
 ## The legacy emitter copies the value into a scratch block sized by the payloads the DECLARATIONS write, so an
 ## instance at a wider struct ran down over the locals (`last` answered 9), or killed the compiler (`tag`).
@@ -17423,16 +17488,35 @@ byte_array_address_held_test
 omitted_targ_call_receiver_refused_held_test
 omitted_targ_call_receiver_held_test
 wide_enum_parameter_match_held_test
+own_name_qualified_call_held_test
+narrow_layout_query_held_test
 ## #2502: `print` with a `{}` template.
 print_template_ir_held_test
 print_char_hole_held_test
 ## #1994 slice 5: instances of generic overload-set members, under the label plus the per-signature
-## suffix (#472), with struct and enum value parameters; their callers stay legacy (`ECallOverload`).
+## suffix (#472), with struct and enum value parameters; their callers stay legacy (`ECallOverload`: a generic set).
 check_ir_took ir_inst_overload pick__u64__type_A pick__u64__type_B pick__u8__type_A pick__u8__type_B pick__u64__type_B_T pick__u8__type_B_T tag__u64__type_E tag__u64__type_A
 ## #1992: the members of a NON-generic overload set are defined from the shared IR under the label the
-## legacy callers name (`emit_overload_def_suffix`); a call to one stays legacy (`ECallOverload`).
+## callers of either path name (`emit_overload_def_suffix`).
 run_x86 ir_overload_def 42
 check_ir_took ir_overload_def w__u8 w__i8 w__u64 s__u64_u64 s__u64_P s__u64_bool big__u64 big__u32
+## #1992: a call to such a set is built too, as the member its arguments select (`ir::build::callee`).
+run_x86 ir_overload_call 42
+check_ir_took ir_overload_call scalars places aggs order scoped unscoped each inst__u64 inst__u8 main
+## #1992: a library name that several library modules declare is the function the arguments fit.
+run_x86 ir_lib_name_pick 42
+check_ir_took ir_lib_name_pick bump either__u64 either__u32 main
+## #1992: `size` and `align` of the operands the builder does not lay out (`ir::build::layoutq`).
+run_x86 ir_layout_query 42
+check_ir_took ir_layout_query in_inst__u64 in_inst__str main
+## #1992: a generic call behind a `when` guard, and one that leaves its type argument out (`ir::build::targs`).
+run_x86 ir_when_guard_call 42
+check_ir_took ir_when_guard_call fits__u64 fits__u32 mid__u32 mid__u64 either__u8__u8 either__u64__ir_when_guard_call__P same__ir_when_guard_call__P same__u8 outer__u64 main
+run_x86 ir_inferred_targ 42
+check_ir_took ir_inferred_targ scalars structs shadow once nested__ir_inferred_targ__W main
+## #1992: a method form several modules declare, and a type or a re-export as the head of a callee.
+run_x86 ir_callee_scope 42
+check_ir_took ir_callee_scope methods heads facade main
 ## #1992: an `@abi(c)` definition takes its parameters and gives its result in the System V places; the
 ## legacy callers here place the arguments, and the C stubs of `recv_*` above do from foreign code.
 run ir_abi_c_def 42
@@ -21362,6 +21446,12 @@ check_twin_build_flag
 run_a64_ir ir_a64_stack_args 42
 ## generic instances: called and defined under one label, a `T` result at its own width
 run_a64_ir ir40_generic_two_targs_narrow 42
+## calls resolved by overload, `when` guard, inferred type argument, library name and method form (#1992),
+## here with no legacy emitter beside them
+run_a64_ir ir_overload_call 42
+run_a64_ir ir_when_guard_call 42
+run_a64_ir ir_inferred_targ 42
+run_a64_ir ir_lib_name_pick 42
 ir_a64_instances_held_test
 run_a64_ir ir_a64_own_start 42
 ## a short function with a float, after a longer one was selected

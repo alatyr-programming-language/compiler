@@ -596,7 +596,7 @@ sa_stack_args := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst)) {
 }
 ## A direct call: the arguments in x0..x7, `bl` the callee's legacy label, the result from x0,
 ## re-canonicalized from the destination's type. x8 carries the address of a wide result (`sa_wide_dst`).
-sa_call := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst)) -> bool {
+sa_call := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst), a : rt::Arena) -> bool {
   n := ir::i_n(ip)
   if not sa_nargs_ok(x, n) { return false }
   ## IR-40 (#1786): beside a legacy peer a generic instance is declined. The legacy emitter spells an
@@ -605,7 +605,7 @@ sa_call := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst)) -> bool
   ## peer the program's instances are mono's, under x86_64's label.
   if ir::opnd_is_inst_sym(x.p, ir::i_ak(ip), ir::i_av(ip)) {
     if sa_mixed(x) { return false }
-    return sa_call_inst(sb, x, ip, n)
+    return sa_call_inst(sb, x, ip, n, a)
   }
   cdo : Option(ptr(Decl)) = sa_sym_decl(x, ip)
   match cdo {
@@ -621,7 +621,7 @@ sa_call := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst)) -> bool
       if not sa_wide_dst(sb, x, ip) { return false }
       sa_put(sb, "  bl ")
       sa_sym_pre(sb)
-      a64_emit_fn_label(sb, x.src, cd)
+      if sa_mixed(x) { a64_emit_fn_label(sb, x.src, cd) } else { sa_fn_label(sb, x.decls, x.src, cd, a) }
       sa_put(sb, "\n")
       sa_call_end(sb, x, ip, n)
     }
@@ -629,14 +629,14 @@ sa_call := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst)) -> bool
   }
 }
 ## The call of a generic instance. `x86_inst_label_ok` admits the ones whose definition mono's list makes
-## certain, on any target: it holds the instance, and its label is the bare one.
-sa_call_inst := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst), n : usize) -> bool {
+## certain, on any target: it holds the instance, no `when` guard drops it, and its label is the bare one.
+sa_call_inst := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst), n : usize, a : rt::Arena) -> bool {
   s := ir::SymId(usize(ir::i_av(ip)))
   gi := ir::sym_decl(x.p, s)
   to : Option(ir::IrTArgs) = ir::sym_targs(x.p, s)
   match to {
     Some(t) => {
-      if not lower::x86_inst_label_ok(x.decls, x.src, gi, t.ts, t.tl, t.ts2, t.tl2, t.ts3, t.tl3, false) { return false }
+      if not lower::x86_inst_label_ok(x.decls, x.src, gi, t.ts, t.tl, t.ts2, t.tl2, t.ts3, t.tl3, false, a) { return false }
       d : Decl = deref(lower_ctx::decl_get(x.decls, gi))
       sa_stack_args(sb, x, ip)
       sa_args(sb, x, ip)
@@ -659,6 +659,13 @@ pub sa_inst_at := fn(ii : usize) -> lower_layout::Inst {
 pub sa_inst_targs := fn(ii : usize) -> ir::IrTArgs {
   n : lower_layout::Inst = sa_inst_at(ii)
   ir::IrTArgs(ts = n.ts, tl = n.tl, ts2 = n.ts2, tl2 = n.tl2, ts3 = n.ts3, tl3 = n.tl3)
+}
+## The label of plain function `d` in a program with no legacy function. A member of an overload set carries
+## its signature, as on x86_64: the call names the member the builder chose, and the legacy emitter's bare
+## label is the same for all of them.
+pub sa_fn_label := fn(in out sb : rt::StrBuf, decls : ptr(rt::Vec), src : ptr(u8), d : Decl, a : rt::Arena) {
+  a64_emit_fn_label(sb, src, d)
+  lower::emit_overload_def_suffix(sb, decls, src, d, a)
 }
 ## The label of generic `d`'s instance at `t`, the one x86_64 defines and calls it under.
 pub sa_inst_label := fn(in out sb : rt::StrBuf, src : ptr(u8), d : Decl, t : ir::IrTArgs) {
@@ -951,7 +958,7 @@ sa_inst := fn(in out sb : rt::StrBuf, x : SaX, in out a : rt::Arena, i : usize) 
     OpZero => { sa_mem(sb, x, ip, false) }
     OpGep => { sa_gep(sb, ip) }
     OpBound => { sa_bound(sb, x, ip) }
-    OpCall => { sa_call(sb, x, ip) }
+    OpCall => { sa_call(sb, x, ip, a) }
     OpCallC => { sa_call_c(sb, x, ip) }
     OpSyscall => { sa_syscall(sb, x, ip) }
     OpBlock | OpUnch => { stk_push(x, a, i); true }
@@ -1048,7 +1055,7 @@ sa_fn := fn(in out sb : rt::StrBuf, x : SaX, d : Decl, in out a : rt::Arena) -> 
     None => {
       emit_a64_export(sb, x.src, d.name_start, d.name_len)
       sa_sym_pre(sb)
-      a64_emit_fn_label(sb, x.src, d)
+      if sa_mixed(x) { a64_emit_fn_label(sb, x.src, d) } else { sa_fn_label(sb, x.decls, x.src, d, a) }
     }
   }
   sa_put(sb, ":\n")
