@@ -8246,6 +8246,7 @@ pub targ_arr_len_is_one := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n 
 ## Does the declaration that spells the name `[s, s+n)` bind that name itself before `s`, as a parameter or a local
 ## (`N : usize`, `N := 3`)? Read off the text, so a comment that looks like a binding answers yes too.
 name_bound_before := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
+  if ast::span_is_synthetic(s) { return true }   ## a length no source text holds
   eo := spelling_decl(decls, s)
   mut p : usize = 0
   match eo {
@@ -8259,6 +8260,47 @@ name_bound_before := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usiz
       if str_at((src + q), 1) == ":" and str_at((src + q), 2) != "::" { return true }
     }
     p += 1
+  }
+  false
+}
+## Does the text name the local `[s, s+n)` again, from its binding there to the end of the block around it? Comments
+## are left out; a literal's words count, and so does another binding of the name. The block's own `}` ends the walk.
+## A name a pass made (the iterator of a `for`) stands in no text, and what made it reads it.
+pub named_in_block := fn(src : ptr(u8), s : usize, n : usize) -> bool {
+  if ast::span_is_synthetic(s) { return true }
+  mut p := s + n
+  mut depth : usize = 0
+  mut named := false
+  mut open := true
+  while open and not named {
+    c := str_at((src + p), 1)
+    if c == "#" {
+      while str_at((src + p), 1) != "\n" { p += 1 }
+    } else if c == "\"" or c == "'" {
+      q := p + 1
+      p = q
+      while str_at((src + p), 1) != c { p += if str_at((src + p), 1) == "\\" { 2 } else { 1 } }
+      if text_names(src, q, p, s, n) { named = true }
+      p += 1
+    } else if c == "{" {
+      depth += 1
+      p += 1
+    } else if c == "}" {
+      if depth == 0 { open = false } else { depth -= 1 }
+      p += 1
+    } else {
+      if streq(src, p, n, s, n) and not name_byte(src, p - 1) and not name_byte(src, p + n) { named = true }
+      p += 1
+    }
+  }
+  named
+}
+## Does the text `[p, hi)` hold the name `[s, s+n)`?
+text_names := fn(src : ptr(u8), p : usize, hi : usize, s : usize, n : usize) -> bool {
+  mut q := p
+  while q + n <= hi {
+    if streq(src, q, n, s, n) and not name_byte(src, q - 1) and not name_byte(src, q + n) { return true }
+    q += 1
   }
   false
 }

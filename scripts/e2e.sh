@@ -9276,11 +9276,11 @@ main := fn() -> u64 {
 }
 AL
   ## An array nobody reads, through a function value, a generic instance and a `defer`: the call happens and writes nothing
-  ## of the caller's. An array of one word is right where it is bound to a local or stored in a field.
+  ## of the caller's. An array of one word is right where it is stored in a field.
   cat > "$d/ir_array_result_unread.al" <<'AL'
 E3 := enum { A, B, C }
 P1 := struct { a : u64 }
-Box := struct { n : u64, r : [P1; 1], q : [P1; 1] }
+Box := struct { n : u64, r : [P1; 1], q : [P1; 1], e : [E3; 1] }
 Ops := struct { f : fn(ptr(mut u64), u64) -> [u64; 9] }
 mut HELD : u64 = 0
 mut CNT : u64 = 0
@@ -9302,18 +9302,22 @@ leg := fn(p : ptr(mut u64)) {
   gen(u64, p, 1)
   q := o.f
   for i in 0..2 { q(p, 1) }
+  _ := g(p, 1)
+  v := h(p, 1)
+  w : [u64; 9] = g(p, 1)
+  unchecked h(p, 1)
+  match z { 0 => g(p, 1); _ => h(p, 1) }
 }
 main := fn() -> u64 {
   z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst)
   mut a : [u64; 12] = [5; 12]
   leg(ptr(mut a[0]))
   for i in 0..12 { if a[i] != 5 { return 1 } }
-  if CNT != 7 { return CNT }
+  if CNT != 12 { return CNT }
   e : fn(u64) -> [E3; 1] = en
-  v : [E3; 1] = e(2)
-  if v[0] != E3.B { return 2 }
   s : fn(u64) -> [P1; 1] = st
-  b := Box(n = 35, r = s(3), q = gst(u64, 1))
+  b := Box(n = 35, r = s(3), q = gst(u64, 1), e = e(2))
+  if b.e[0] != E3.B { return 2 }
   b.n + b.r[0].a + b.q[0].a
 }
 AL
@@ -9321,6 +9325,7 @@ AL
   cat > "$d/ir_array_of_one_literal.al" <<'AL'
 C := enum { Z, A, B, Y }
 P := struct { a : u64 }
+Box := struct { v : [P; 1], w : [C; 1], x : [P; 1], y : [C; 1] }
 mut HELD : u64 = 0
 mut CNT : u64 = 0
 inc := fn(k : u64) { CNT += k }
@@ -9340,16 +9345,51 @@ main := fn() -> u64 {
   g : fn(u64) -> [C; 1] = iff
   h : fn(u64) -> [P; 1] = mat
   r : fn(u64) -> [C; 1] = ret
-  v : [P; 1] = f(5)
-  w : [C; 1] = g(5)
-  x : [P; 1] = h(5)
-  y : [C; 1] = r(5)
-  if v[0].a != 8 { return 1 }
-  if ce(w[0]) != 2 { return 2 }
-  if x[0].a != 4 { return 3 }
-  if ce(y[0]) != 2 { return 4 }
+  b := Box(v = f(5), w = g(5), x = h(5), y = r(5))
+  if b.v[0].a != 8 { return 1 }
+  if ce(b.w[0]) != 2 { return 2 }
+  if b.x[0].a != 4 { return 3 }
+  if ce(b.y[0]) != 2 { return 4 }
   if CNT != 3 { return 5 }
   42
+}
+AL
+  ## A body that hands on an array it was given answers the array's address, which a local written as an array of one
+  ## struct reads. A generic's `[T; 1]` and an `@inline` function that hands on a call's result are the word itself where
+  ## that is stored, and a short byte array is, in a local bound to the expansion and through a pointer.
+  cat > "$d/ir_array_result_handed_on.al" <<'AL'
+P1 := struct { a : u64 }
+H := struct { k : u64, v : [P1; 1] }
+W := struct { k : u64, v : [u64; 1], i : [i32; 1], p : [P1; 1] }
+mut HELD : u64 = 0
+id := fn(T : type, x : T) -> T { x }
+val := fn(x : P1) -> u64 { x.a }
+fw := fn(p : ptr(H)) -> [P1; 1] { id([P1; 1], deref(p).v) }
+gd := fn(T : type, x : T) -> [T; 1] { r : [T; 1] = [x]; r }
+one := fn(b : i32) -> [i32; 1] { r : [i32; 1] = [b]; r }
+onp := fn(b : u64) -> [P1; 1] { r : [P1; 1] = [P1(a = b)]; r }
+by3 := fn(b : u8) -> [u8; 3] { r : [u8; 3] = [b, 1, b]; r }
+@inline wr := fn(b : i32) -> [i32; 1] { one(b) }
+@inline wp := fn(b : u64) -> [P1; 1] { if b > 3 { onp(b) } else { onp(0) } }
+@inline w3 := fn(b : u8) -> [u8; 3] { return by3(b) }
+@inline w33 := fn(b : u8) -> [u8; 3] { w3(b) }
+main := fn() -> u64 {
+  z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst)
+  h := H(k = 1, v = [P1(a = 5)])
+  g : fn(ptr(H)) -> [P1; 1] = fw
+  v : [P1; 1] = g(ptr(h))
+  if val(v[0]) != 5 { return 1 }
+  mut w := W(k = 1, v = gd(u64, 6), i = wr(7), p = wp(8))
+  if w.v[0] != 6 or w.i[0] != 7 or w.p[0].a != 8 { return 2 }
+  w.v = gd(u64, 9)
+  if w.v[0] != 9 { return 3 }
+  a : [u8; 3] = w33(20)
+  if u64(a[0]) + u64(a[1]) + u64(a[2]) != 41 { return 4 }
+  t : fn(u8) -> [u8; 3] = by3
+  mut c : [u8; 3] = [9, 9, 9]
+  q := ptr(mut c)
+  deref(q) = t(20)
+  u64(c[0]) + u64(c[1]) + u64(c[2]) + 1
 }
 AL
   ## Nobody reads the result of a discarded `@inline` call, however wide it is (Codegen §3.5: the body is expanded).
@@ -9376,6 +9416,7 @@ AL
   run_x86 ir_array_result_one_word_len 42
   run_x86 ir_array_result_unread 42
   run_x86 ir_array_of_one_literal 42
+  run_x86 ir_array_result_handed_on 42
   run_x86 ir_array_inline_discard 42
   check_ir_took ir_tuple_result divmod fwd mix three pick nine sum2 via main
   run_x86 ir_run_mixed 42
@@ -9438,6 +9479,38 @@ main := fn() -> u64 {
   if u64(third(Id, is[0..3])) != 3 { return 12 }
   return 42
 }
+AL
+  ## A view local of structs is pointed at another view, by a store, in a loop and by an `if` with an array's element.
+  cat > "$d/ir_view_repoint.al" <<'AL'
+P := struct { a : u64, b : u64 }
+H := struct { k : u64, v : Slice(P) }
+sz := fn(s : Slice(P)) -> u64 { u64(s.len) }
+elem := fn(x : Slice(P), y : Slice(P)) -> u64 { s : [Slice(P); 2] = [x, y]; mut t := x; t = s[1]; sz(t) }
+fld := fn(x : Slice(P), h : H) -> u64 { mut t := x; t = h.v; sz(t) }
+lp := fn(x : Slice(P), y : Slice(P)) -> u64 { s : [Slice(P); 2] = [x, y]; mut t := x; mut n : u64 = 0; for q in s { t = q; n = n * 10 + sz(t) }; n }
+iff := fn(x : Slice(P), y : Slice(P), c : bool) -> u64 { s : [Slice(P); 2] = [x, y]; t := if c { s[1] } else { x }; sz(t) }
+main := fn() -> u64 {
+  a : [P; 3] = [P(a = 1, b = 1), P(a = 2, b = 2), P(a = 3, b = 3)]
+  x := a[0..3]
+  y := a[1..3]
+  if elem(x, y) != 2 or fld(x, H(k = 1, v = y)) != 2 { return 1 }
+  if lp(x, y) != 32 { return 2 }
+  if iff(x, y, true) != 2 or iff(x, y, false) != 3 { return 3 }
+  42
+}
+AL
+  ## A legacy callee binds an `in out` view of words as a copy (#1992), so the caller is not built either: refused, not lost.
+  cat > "$d/ir_view_inout_copy.al" <<'AL'
+cut := fn(in out s : Slice(u64)) { s.len = 1 }
+sz := fn(s : Slice(u64)) -> u64 { u64(s.len) }
+go := fn(x : Slice(u64)) -> u64 { s : [Slice(u64); 2] = [x, x]; mut t := s[1]; cut(t); sz(t) }
+main := fn() -> u64 { a : [u64; 3] = [5, 7, 9]; if go(a[0..3]) == 1 { 42 } else { 7 } }
+AL
+  ## The twins' legacy emitters read a view of `str`s out of a tuple wrongly, and trap where the array is made.
+  cat > "$d/ir_view_str_tuple.al" <<'AL'
+sz := fn(s : Slice(str)) -> u64 { u64(s.len) }
+go := fn(s : Slice(str)) -> u64 { t := (s, 1); q := t.0; sz(q) }
+main := fn() -> u64 { a : [str; 3] = ["a", "bc", "def"]; if go(a[0..3]) == 3 { 42 } else { 7 } }
 AL
   cat > "$d/ir_view_words_place.al" <<'AL'
 P := struct { a : u64, b : u64 }
@@ -9600,6 +9673,11 @@ AL
   check_ir_took ir_view_struct_both swap trim keep tup tup_p tup_i neg fld fld_w idn put
   check_ir_took ir_view_ref_whole nxt one one_e gen held part each back ptrd
   check_ir_took ir_view_words first_p first_e first_o first_s first_f cut cut_s move
+  run_x86 ir_view_repoint 42
+  check_ir_took ir_view_repoint elem fld lp iff
+  build_reject_has ir_view_inout_copy "an array or slice element of type Slice"
+  run_a64 ir_view_str_tuple 133
+  run_rv64 ir_view_str_tuple 133
   run_x86 ir_view_words_place 42
   check_ir_took ir_view_words_place shrink size taken taken_l by_value by_ptr local restore wide
   check_ir_left ir_view_words_place narrow narrows

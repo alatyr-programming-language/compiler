@@ -27,7 +27,7 @@ streq := lower_ctx::streq
 ## Array places below a name: fields of places, elements' fields (`src/ir/build/deep.al`).
 (ib_bs_agarr_copy_decl, ib_agarr_field_at, ib_agarr_field_ty, ib_agarr_pure_field, ib_arr_pure_field, ib_deep_agarr, ib_deep_agarr_ty, ib_deep_arr, ib_place_steps, ib_roots_global) := deep
 ## Views of structs, enums and views; view fields; array parameters of such elements (`src/ir/build/views.al`).
-(ib_view_ty_el, ib_vel_mem, ib_pair_inner, ib_mark_view, ib_cross_view, ib_call_view, IbVF, ib_vf_el, ib_view_fld, ib_view_fty, ib_view_fld_crosses, ib_view_fld_of, ib_view_fld_value, ib_ref_view_value, ib_st_view_el, ib_is_st_view, ib_st_view_value, ib_bs_view_fld_store, ib_view_expr_el, ib_view_el, ib_pair_elem, ib_pair_elem_value, ib_view_agg_place, ib_view_agg_type, ib_place_in_view, ib_agarr_param_of) := views
+(ib_view_ty_el, ib_vel_mem, ib_pair_inner, ib_mark_view, ib_cross_view, ib_call_view, IbVF, ib_vf_el, ib_view_fld, ib_view_fty, ib_view_fld_crosses, ib_view_fld_of, ib_view_fld_value, ib_ref_view_value, ib_st_view_el, ib_is_st_view, ib_st_view_value, ib_st_elem_view_value, ib_bs_view_fld_store, ib_view_expr_el, ib_view_el, ib_pair_elem, ib_pair_elem_value, ib_view_agg_place, ib_view_agg_type, ib_place_in_view, ib_agarr_param_of) := views
 ## Raw unions (`src/ir/build/unions.al`).
 (ib_union_named, ib_st_is_union, ib_union_lit_into, ib_union_store_ok) := unions
 ## Tuples and fixed arrays across a call, and unannotated literals (`src/ir/build/tuples.al`).
@@ -3800,7 +3800,11 @@ ib_arg := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cd : Decl, 
             vel := ib_view_el(vp)
             wpo : Option(IbVEl) = ib_view_ty_el(bp, a, pm.ts, pm.tl)
             match wpo {
-              Some(wel) => { if ib_vel_same(vel, wel) and ib_vel_by_ref(ib_b_src(bp), wel) { ib_cross_view(bp, vel); return Option(VRegId).Some(ib_addr_obj(bp, a, vp.fr)) } }
+              Some(wel) => {
+                if ib_vel_same(vel, wel) and ib_vel_by_ref(ib_b_src(bp), wel) { ib_cross_view(bp, vel); return Option(VRegId).Some(ib_addr_obj(bp, a, vp.fr)) }
+                ## the callee is a legacy one that keeps the parameter's new pair to itself: its caller stays legacy too
+                if ib_vel_legacy_copy(ib_b_src(bp), wel) { return ib_no_call(bp, e, Construct.ECallArgMode) }
+              }
               None => {}
             }
           }
@@ -9648,6 +9652,13 @@ ib_vel_by_ref := fn(src : ptr(u8), el : IbVEl) -> bool {
     }
   }
 }
+## Does x86_64's legacy emitter bind an `out` / `in out` view of `el` as a copy of the pair (`known_scalar_slice` in
+## `src/lower.al`), so that no caller sees it change?
+ib_vel_legacy_copy := fn(src : ptr(u8), el : IbVEl) -> bool {
+  if el.utf8 or el.en == 0 { return false }
+  w := str_at((src + el.es), el.en)
+  w == "str" or w == "u64" or w == "usize" or w == "i64" or w == "isize" or w == "f64"
+}
 ib_vobj_el := fn(w : IbVObj) -> IbVEl { IbVEl(ty = w.ty, sg = w.sg, stride = w.stride, es = w.es, en = w.en, utf8 = w.utf8, ek = w.ek, di = w.di) }
 ## Bind `[ns, ns+nl)` to the view in frame object `fr` of element layout `el`: a `str`, or a slice.
 ib_bind_view_el := fn(bp : ptr(mut IbB), in out a : rt::Arena, ns : usize, nl : usize, fr : FrameId, el : IbVEl) {
@@ -9890,7 +9901,11 @@ ib_view_value := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), want
       ib_b_set_unch(bp, ou)
       ib_plain(bp, a, Op.OpEnd)
     }
-    Expr::Index(xb, xi) => { got = ib_pair_elem_value(bp, a, e, xb, xi); ib_cross_got(bp, got) }
+    Expr::Index(xb, xi) => {
+      got = ib_pair_elem_value(bp, a, e, xb, xi)
+      ib_cross_got(bp, got)
+      if not ib_b_failed(bp) { match got { Some(gw) => {}; None => { got = ib_st_elem_view_value(bp, a, e, xb) } } }
+    }
     Expr::Bitcast(inner, ts, tl) => { got = ib_view_bitcast(bp, a, inner, ts, tl) }
     Expr::Deref(pe) => { if ib_deref_is_str(bp, a, e, pe) { got = ib_view_deref(bp, a, e, pe) } }
     Expr::Num | Expr::BoolLit | Expr::Bin | Expr::Match
@@ -10319,6 +10334,9 @@ ib_view_of_agarr := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), g
   match elo {
     Some(el) => {
       if el.stride != gp.stride { return Option(IbVObj).None }
+      ## the twins' legacy emitters read a view of `str`s or of a brand's words wrongly through a pointer, a field or
+      ## a payload, and trap where the array is made (#1992): the function that would hand them one stays theirs
+      if not ib_vel_agg(el) { fn_set_agg_field(ib_b_f(bp)) }
       base := ib_agarr_addr(bp, a, gp)
       nv := ib_konst(bp, a, ib_ks_i64(Sgn.SgU), i64(gp.n))
       return ib_sub_view(bp, a, e, base, nv, lo, hi, el)
@@ -10413,6 +10431,7 @@ ib_view_range := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), rb :
       match elo {
         Some(vw) => {
           if not kty_eq(vw.ty, ap.ty) or not sgn_eq(vw.sg, ap.sg) or vw.stride != ap.stride { ib_refuse_expr(bp, e, NyWhy.NwDisagree); return Option(IbVObj).None }
+          if ib_vel_by_ref(ib_b_src(bp), vw) { fn_set_agg_field(ib_b_f(bp)) }   ## as in `ib_view_of_agarr`
           if not lits {
             run : VRegId = if opndk_is_frame(ap.bk) { ib_addr_obj(bp, a, FrameId(usize(ap.bv))) } else { VRegId(usize(ap.bv)) }
             rp := ib_ptr_plus(bp, a, run, usize(ap.off))
@@ -13830,8 +13849,22 @@ ib_bs_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), n
     ## Re-assigning an unannotated array local is not built yet (#1622 builds it at its declaration).
     BdArrI(xf, xn, xes, xen) => { ib_refuse_assign(bp, h, Construct.SAssignArrInf) }
     BdRef(rv, rsd, rts, rtn) => { ib_bs_ref_assign(bp, a, h, rv, rsd, rts, rtn, v) }
-    ## Re-pointing a view local is not built yet (#1576 step 1 builds a view only at its declaration).
-    BdView(wf, wes, wen) => { ib_refuse_assign(bp, h, Construct.SAssignView) }
+    ## Re-pointing a view local is not built yet (#1576 step 1 builds a view only at its declaration), but for the
+    ## elements whose view is passed as the library's struct, which such a local was before views took them.
+    BdView(wf, wes, wen) => {
+      mut done := false
+      elo : Option(IbVEl) = if wen == 0 { Option(IbVEl).None } else { ib_view_elem(bp, a, wes, wen) }
+      match elo {
+        Some(el) => {
+          if ib_vel_by_ref(src, el) {
+            wo : Option(IbVObj) = ib_view_value(bp, a, v, elo)
+            match wo { Some(w) => { ib_copy_obj(bp, a, wf, w.fr, 16); done = true }; None => {} }
+          }
+        }
+        None => {}
+      }
+      if not done and not ib_b_failed(bp) and not ib_b_term(bp) { ib_refuse_assign(bp, h, Construct.SAssignView) }
+    }
     ## Re-pointing a `str` local: evaluate the new value as a view, then copy its `{ptr, len}` into the
     ## existing frame object — the same 16 bytes `ib_view_owned` copies for a fresh declaration.
     BdStr(sf) => { ib_bs_str_assign(bp, a, h, sf, v) }

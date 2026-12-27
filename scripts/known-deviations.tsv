@@ -145,8 +145,11 @@ aarch64	test/for_in_global_struct_array.al	run/133	#1201
 aarch64	test/for_over_slice.al	run/133	#1200
 aarch64	test/for_over_vec.al	run/133	#1200
 aarch64	test/for_slice_call_agg.al	run/133	#1201
+aarch64	test/for_slice_str_bytes.al	run/133	#1203
 aarch64	test/for_slice_str_call.al	run/133	#1203
 aarch64	test/for_slice_str_call_generic.al	run/133	#1203
+aarch64	test/for_slice_str_param.al	run/133	#1203
+aarch64	test/for_slice_str_range.al	run/133	#1203
 aarch64	test/frontend_tables_expr_callees.al	run/133	#1189
 aarch64	test/gen_sret_wide_return.al	run/133	#1191
 aarch64	test/gen_str_field.al	run/133	#1203
@@ -579,6 +582,7 @@ aarch64	test/slice_field_struct.al	run/133	#1191
 aarch64	test/slice_find_contains.al	run/133	#1200
 aarch64	test/slice_mutate.al	run/133	#1200
 aarch64	test/slice_param_copy_local.al	run/133	#1187
+aarch64	test/slice_param_range_str.al	run/133	#1203
 aarch64	test/slice_param_range_struct.al	run/133	#1288
 aarch64	test/slice_ptr_elem_bound_local.al	run/133	#1188
 aarch64	test/slice_ptr_elem_deref.al	run/133	#1188
@@ -603,6 +607,7 @@ aarch64	test/stmt_call_str_arg.al	run/133	#1184
 aarch64	test/stmt_call_view_arg.al	run/133	#1184
 aarch64	test/str_alloc.al	run/133	#1188
 aarch64	test/str_array.al	run/133	#1184
+aarch64	test/str_array_elem_byte_index.al	run/133	#1203
 aarch64	test/str_byte_ops.al	run/133	#1184
 aarch64	test/str_case.al	run/133	#1184
 aarch64	test/str_field_eq.al	run/133	#1203
@@ -810,8 +815,11 @@ riscv64	test/for_in_global_struct_array.al	run/133	#1201
 riscv64	test/for_over_slice.al	run/133	#1200
 riscv64	test/for_over_vec.al	run/133	#1200
 riscv64	test/for_slice_call_agg.al	run/133	#1201
+riscv64	test/for_slice_str_bytes.al	run/133	#1184
 riscv64	test/for_slice_str_call.al	run/133	#1184
 riscv64	test/for_slice_str_call_generic.al	run/133	#1184
+riscv64	test/for_slice_str_param.al	run/133	#1184
+riscv64	test/for_slice_str_range.al	run/133	#1184
 riscv64	test/frontend_tables_expr_callees.al	run/133	#1189
 riscv64	test/gen_str_field.al	run/133	#1203
 riscv64	test/gen_struct_ret_agg_targ.al	run/133	#1191
@@ -1243,6 +1251,7 @@ riscv64	test/slice_field_struct.al	run/133	#1191
 riscv64	test/slice_find_contains.al	run/133	#1200
 riscv64	test/slice_mutate.al	run/133	#1200
 riscv64	test/slice_param_copy_local.al	run/133	#1187
+riscv64	test/slice_param_range_str.al	run/133	#1184
 riscv64	test/slice_param_range_struct.al	run/133	#1288
 riscv64	test/slice_ptr_elem_bound_local.al	run/133	#1188
 riscv64	test/slice_ptr_elem_deref.al	run/133	#1188
@@ -1266,6 +1275,7 @@ riscv64	test/stmt_call_str_arg.al	run/133	#1184
 riscv64	test/stmt_call_view_arg.al	run/133	#1184
 riscv64	test/str_alloc.al	run/133	#1188
 riscv64	test/str_array.al	run/133	#1184
+riscv64	test/str_array_elem_byte_index.al	run/133	#1184
 riscv64	test/str_byte_ops.al	run/133	#1184
 riscv64	test/str_case.al	run/133	#1184
 riscv64	test/str_field_eq.al	run/133	#1203
@@ -1473,7 +1483,11 @@ wasm	test/for_over_nonvar.al	run/134	#1186
 wasm	test/for_over_slice.al	run/134	#1186
 wasm	test/for_over_vec.al	run/134	#1186
 wasm	test/for_slice_call_agg.al	run/134	#1201
+wasm	test/for_slice_str_bytes.al	run/134	#1184
+wasm	test/for_slice_str_call.al	run/134	#1184
 wasm	test/for_slice_str_call_generic.al	run/134	#1184
+wasm	test/for_slice_str_param.al	run/134	#1184
+wasm	test/for_slice_str_range.al	run/134	#1184
 wasm	test/frontend_tables_expr_callees.al	run/134	#1189
 wasm	test/gen_str_field.al	run/134	#1184
 wasm	test/gen_struct_ret_agg_targ.al	run/134	#1193
@@ -1905,6 +1919,7 @@ wasm	test/slice_generic_write.al	run/134	#1194
 wasm	test/slice_len_field.al	run/134	#1186
 wasm	test/slice_local_arg.al	run/134	#1186
 wasm	test/slice_mutate.al	run/134	#1200
+wasm	test/slice_param_range_str.al	run/134	#1184
 wasm	test/slice_param_range_struct.al	run/134	#1288
 wasm	test/slice_ptr_elem_bound_local.al	run/134	#1188
 wasm	test/slice_ptr_elem_deref.al	run/134	#1188
@@ -1928,6 +1943,7 @@ wasm	test/stmt_call_str_arg.al	run/134	#1184
 wasm	test/stmt_call_view_arg.al	run/134	#1184
 wasm	test/str_alloc.al	run/134	#1186
 wasm	test/str_array.al	run/134	#1184
+wasm	test/str_array_elem_byte_index.al	run/134	#1184
 wasm	test/str_byte_ops.al	run/134	#1184
 wasm	test/str_case.al	run/134	#1184
 wasm	test/str_field_eq.al	run/134	#1184

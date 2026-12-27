@@ -876,8 +876,6 @@ pub collect_slots := fn(in out slots : SVec, head : Option(ptr(mut Stmt)), src :
             } else if fixed_array_ret_call(v, decls, src, a) {
               lower_show_src_line(src, ns)
               panic("selfhost: unsupported fixed-array return shape; only [u8; N] with 1 <= N <= 16 is supported")
-            } else if value_call_array_bind(v, decls, src, ns, nl, a) {
-              bind_uninit_slot(slots, src, ns, nl, decls, a)
             } else if tuple_ret_call(v, decls, src, a) {
               ## a `name := f(…)` binding where `f` returns a TUPLE `(…)` — reserve `name` as an N-word
               ## scalar array (like a tuple LITERAL binding); the components arrive %rax/%rdx/… and are

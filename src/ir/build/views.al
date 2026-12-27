@@ -231,6 +231,32 @@ pub ib_st_view_value := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr
   }
   Option(IbVObj).None
 }
+## Element `e` of an array of such structs as a view value, where its position asks for one: the other branch of an
+## `if` is a view.
+pub ib_st_elem_view_value := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b : ptr(Expr)) -> Option(IbVObj) {
+  ao : Option(IbAgArr) = ib_deep_agarr_ty(bp, a, b)
+  match ao {
+    Some(r) => {
+      if ib_ek_pair(r.ek) { return Option(IbVObj).None }
+      eo : Option(IbVEl) = ib_st_view_el(bp, a, r.s, r.sn)
+      so : Option(IbSt) = ib_agg_named(bp, a, r.s, r.sn)
+      match eo {
+        Some(el) => {
+          match so {
+            Some(st) => {
+              oo : Option(IbObj) = ib_agg_own(bp, a, e, st)
+              match oo { Some(o) => { ib_cross_view(bp, el); return Option(IbVObj).Some(ib_vobj(o.fr, o.fresh, el)) }; None => {} }
+            }
+            None => {}
+          }
+        }
+        None => {}
+      }
+    }
+    None => {}
+  }
+  Option(IbVObj).None
+}
 ## The element layout of the `out` / `in out` view parameter `[s, s+n)` that is bound by reference as the library's
 ## struct (`ib_view_param`). Asking emits nothing.
 ib_ref_view_el := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : usize) -> Option(IbVEl) {
