@@ -359,8 +359,16 @@
 # Merged with main `e6b51a8d`: corpus 1365 (main 1428); src, lib, pilots and refused as on main.
 # With #2575 merged as well, corpus 1376: its lambda fixtures hold eleven functions the IR builder does not
 # take yet (GitHub gate runs: main 1423, main with #2575 1434).
+#
+# #1992, for the types whose layout the IR builder now decides: struct, enum, view and array elements of arrays
+# and views, raw unions, tuples and fixed arrays as parameters and results, function values, slice variadics,
+# aggregates out of `bitcast`, literals without an annotation. Measured natively with this change's own compiler
+# (`scripts/ir_census.sh --gate --targets`), with main 7dd723e4 merged:
+# corpus 1438 -> 1175 (two of them are the functions `ir_byte_view_field` holds there by an atomic operation), pilots 56 -> 41, refused 318 -> 314; src and lib do not move.
+# With main e6b51a8d merged and the delta review's findings repaired, measured on forest the same way:
+# lib 247 -> 235, corpus 1428 -> 1146, pilots 56 -> 39, refused 318 -> 314; src stays at 38.
 src=38
-lib=247
-corpus=1376
-pilots=56
-refused=318
+lib=235
+corpus=1146
+pilots=39
+refused=314
