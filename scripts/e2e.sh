@@ -3158,6 +3158,20 @@ fb := fn(v : b::Box(u64)) -> u64 { return v.id() }
 fz := fn(v : z::Box(u64)) -> u64 { return v.id() }
 main := fn() -> u64 { return fb(b::mk(u64, 1)) * 10 + fz(z::mk(u64, 1)) }
 EOF
+  held_program issue2379_method_named_len 27 x86_64 <<'EOF'
+@@ b.al
+pub Box := fn(T : type) -> type { struct { v : T, g : u64 } }
+pub mk := fn(T : type, x : T) -> Box(T) { return Box(T)(v = x, g = 2) }
+pub len := fn(T : type, b : Box(T)) -> u64 { return b.g }
+@@ z.al
+pub Box := fn(T : type) -> type { struct { g : u64, v : T } }
+pub mk := fn(T : type, x : T) -> Box(T) { return Box(T)(v = x, g = 7) }
+pub len := fn(T : type, b : Box(T)) -> u64 { return b.g }
+@@ main.al
+main := fn() -> u64 { p := b::mk(u64, 1)
+  q := z::mk(u64, 1)
+  return p.len() * 10 + q.len() }
+EOF
   held_program issue2379_alias 27 x86_64 <<'EOF'
 @@ b.al
 pub Box := fn(T : type) -> type { struct { v : T } }

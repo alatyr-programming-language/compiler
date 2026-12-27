@@ -159,8 +159,9 @@ pub fill_namesake_callee := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8
   if not nk.twins or nk.hits > 1 or concrete_on(decls, src, nm, cp.na, rd - 1) { return }
   own := generic_decl_of(decls, src, cp.cs, cp.cl, ms, ml, cp.na, cp.ah, a)
   if nk.hits == 1 {
-    if own == i64(nk.hit) and ret_call_target(decls, src, cp.cs, cp.cl, cp.na, cp.ah, a) == own { return }
+    ## Written also where the bare name already means `hit`: an emitter takes a bare `len` for the built-in one.
     if write_namesake(e, cp, r, nk.hit, decls, src, ms, ml, mar) { return }
+    if own == i64(nk.hit) and ret_call_target(decls, src, cp.cs, cp.cl, cp.na, cp.ah, a) == own { return }
   }
   method := cp.cs != 0 and str_at((src + cp.cs - 1), 1) == "."
   if nk.open or not method and bare_callee_own(decls, src, cp.cs, cp.cl, ms, ml, own) { return }
