@@ -3207,8 +3207,8 @@ ib_call_generic := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs
     return CallOut.CoRefused
   }
   ## A `when` guard that does not fold to true leaves it open whether the instance exists (CT-4).
-  ## So does one that compares a size the fold gets wrong (`lower::guard_size_odd`).
-  if expr_present(d.when_cond) and (lower::inst_guard_fold(d, decls, src, t.ts, t.tl, t.ts2, t.tl2, t.ts3, t.tl3, a) != 1 or lower::guard_size_odd()) { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallGeneric); return CallOut.CoRefused }
+  ## So does one that compares a size the fold gets wrong (`lower::ir_guard_admits`).
+  if expr_present(d.when_cond) and not lower::ir_guard_admits(d, decls, src, t.ts, t.tl, t.ts2, t.tl2, t.ts3, t.tl3, a) { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallGeneric); return CallOut.CoRefused }
   ## The result first, as for a plain call.
   mut res : Option(IbKS) = Option(IbKS).None
   ## Slice 3 of #1994: a `-> T` result at a struct or enum argument is received in a fresh frame object,

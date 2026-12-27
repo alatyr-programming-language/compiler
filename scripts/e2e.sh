@@ -10616,7 +10616,9 @@ dead_layout_query_held_test() {
   rm -rf "$d"
   mkdir -p "$d" || { echo "FAIL dead_layout_query_held_test: scratch"; fail=1; return; }
   for q in 'size(S)' 'align(S)' 'size(P)' 'align(P)' 'size(W)' 'size(Z)' 'align(Z)' 'size(N)' 'align(N)' 'size(Q)' 'size(R)' \
-    'size((S, u8))' 'align((S, u8))' 'size([S; 2])' 'size(Option(S))' 'size(G(u8))' 'align(G(u8))' 'size((Z, u8))' 'size(Option(G(u8)))'; do
+    'size((S, u8))' 'align((S, u8))' 'size([S; 2])' 'size(Option(S))' 'size(G(u8))' 'align(G(u8))' 'size((Z, u8))' 'size(Option(G(u8)))' \
+    'size(H(u16))' 'align(H(u16))' 'size(Option(H(u16)))' 'size(J)' 'size(HA(u8))' 'size(HB(u8))' 'size(C(X3))' 'size(C([u8; 3]))' \
+    'f(G(u8), 1)' 'f(H(u16), 1)' 'f(Q, 1)' 'f(R, 1)' 'f(Option(H(u16)), 1)' 'f(Option(Z), 1)' 'f(S, 1)'; do
     cat > "$d/q.al" <<EOF
 K : usize = 5
 S := struct { a : [u8; K], b : u8 }
@@ -10627,6 +10629,15 @@ N := struct { s : S, b : u8 }
 Q := @packed struct { a : [u8; K], b : u16 }
 R := @align(16) struct { a : [u8; K], b : u8 }
 G(T) := struct { v : T, a : [u8; 3] }
+X3 := struct { a : [u8; 3], b : u8 }
+H(T) := struct { v : T, s : X3 }
+J := struct { g : H(u16), b : u8 }
+XA := X3
+HA(T) := struct { v : T, s : XA }
+XN := struct { x : X3 }
+HB(T) := struct { v : T, s : XN }
+C(T) := struct { v : T, b : u8 }
+f := fn(T : type, k : u64) -> u64 when size(T) <= 16 { k + 1 }
 u := fn(k : u64) -> u64 { if k == 9 { return u64($q) }  k }
 main := fn() -> u64 { u(42) }
 EOF
