@@ -1163,9 +1163,9 @@ EOF
   ## builder does not lay out (an array component), a scalar narrower than a word. IR-38 (#1786): a pointer
   ## with no spelled type (a payload binding) takes the pointee sema recorded for the `deref` node, so
   ## `recorded` is built. IR-39 (#1786): a struct with an enum field of scalar components (`nested`) is
-  ## built; a sub-word scalar inside a nested struct (`nestn`), an enum field whose payload is an
-  ## aggregate (`nestagg`) and a by-value parameter with a signed narrow field beside an aggregate one
-  ## (`pn`) each name their own refusal.
+  ## built, and so is one with an enum field whose payload is an aggregate (`nestagg`, #2442); a sub-word
+  ## scalar inside a nested struct (`nestn`) and a by-value parameter with a signed narrow field beside an
+  ## aggregate one (`pn`) each name their own refusal.
   local dw="$T/ir_deref_why.al"
   cat > "$dw" <<'EOF'
 P := struct { a : u64, b : [u8; 2] }
@@ -1224,13 +1224,13 @@ EOF
      && grep -qE '^fn ir_deref_why::packed NotYet\(expr Deref: @packed or byte-layout struct pointee, .*ir_deref_why\.al:32:49\)$' "$rep" \
      && grep -q '^fn ir_deref_why::nested Built$' "$rep" \
      && grep -qE '^fn ir_deref_why::nestn NotYet\(expr Deref: struct pointee with a sub-word scalar in a nested aggregate field, .*ir_deref_why\.al:37:17\)$' "$rep" \
-     && grep -qE '^fn ir_deref_why::nestagg NotYet\(expr Deref: struct pointee with an enum field holding an aggregate payload, .*ir_deref_why\.al:43:17\)$' "$rep" \
+     && grep -q '^fn ir_deref_why::nestagg Built$' "$rep" \
      && grep -qE '^fn ir_deref_why::pn NotYet\(signature: struct parameter with an aggregate field and a signed or nested sub-word scalar, .*ir_deref_why\.al:47:1\)$' "$rep" \
      && grep -qE '^fn ir_deref_why::unlaid NotYet\(expr Deref: pointee aggregate the builder does not lay out, .*ir_deref_why\.al:9:15\)$' "$rep" \
      && grep -q '^fn ir_deref_why::recorded Built$' "$rep" \
      && grep -q '^fn ir_deref_why::narrow Built$' "$rep" \
      && grep -q '^fn ir_deref_why::whole Built$' "$rep" && grep -q 'verify_failed=0$' "$rep"; then
-    echo "ok   ir #1723 deref read whole: built for a spelled or recorded enum pointee, a word-per-field struct (read and narrow write), a struct with a scalar-enum field (IR-39), a BYTE-tier struct (#1998) and a narrow scalar read (#1995); each other cause names its refusal"
+    echo "ok   ir #1723 deref read whole: built for a spelled or recorded enum pointee, a word-per-field struct (read and narrow write), a struct with a scalar-enum field (IR-39) or an enum field with an aggregate payload (#2442), a BYTE-tier struct (#1998) and a narrow scalar read (#1995); each other cause names its refusal"
   else echo "FAIL ir #1723 deref read whole: rc=$rc"; grep -E '^fn ir_deref_why::' "$rep" | head -5 | sed 's/^/     /'; fail=1; fi
   ## #1723: an enum with a niche-folded `Option(ptr(T))` component. x86_64's legacy emitter lays the
   ## component out as the IR does, one pointer word (#852), so x86_64 selects `walk` from the IR. The
