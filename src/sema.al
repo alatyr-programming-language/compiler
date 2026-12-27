@@ -10341,7 +10341,7 @@ callee_param_ty := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize,
 
 ## Does the decl's LAST parameter use the bare comptime-variadic rest type `...`? The parser records it
 ## as a type span whose first two bytes are `..` (the third dot is consumed, like lower::decl_is_variadic).
-decl_is_variadic := fn(d : Decl, src : ptr(u8)) -> bool {
+pub decl_is_variadic := fn(d : Decl, src : ptr(u8)) -> bool {
   if d.arity == 0 { return false }
   mut p := d.params_head
   mut last := d.params_head
@@ -10354,7 +10354,7 @@ decl_is_variadic := fn(d : Decl, src : ptr(u8)) -> bool {
 ## accepts ANY number of trailing arguments after its fixed params (gathered into one `[T]` slice), so
 ## the arity check treats it like the comptime variadic. (The parser marks it `pmode == 3` with `ts`/`tl`
 ## = the element type — distinct from the comptime `...`, whose `ts` is the `..` span.)
-decl_is_slice_variadic := fn(d : Decl) -> bool {
+pub decl_is_slice_variadic := fn(d : Decl) -> bool {
   if d.arity == 0 { return false }
   mut p := d.params_head
   mut last := d.params_head

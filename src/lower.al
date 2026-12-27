@@ -9590,6 +9590,21 @@ is_slice_expr := fn(e : ptr(Expr)) -> bool {
   }
 }
 
+## #1591 — the pair of a range of a module array of `n` elements that the shared IR does not view: its checked
+## length (Stdlib appendix §3.5), and no address. The cells are not laid out as the view's elements are (Types
+## §6.4), so a read through them would give a wrong value; a read through address 0 stops the program.
+emit_mod_arr_range_pair := fn(n : usize, lo : ptr(Expr), hi : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) {
+  emit_gas(lo, sb, cx, a, nl)
+  emit_gas(hi, sb, cx, a, nl)
+  push_str(sb, "  popq %rax\n  popq %rbx\n")
+  if cx.vchk {
+    push_str(sb, "  cmpq $")
+    push_int(sb, i64(n))
+    push_str(sb, ", %rax\n  jbe 1f\n  ud2\n1:\n  cmpq %rax, %rbx\n  jbe 1f\n  ud2\n1:\n")
+  }
+  push_str(sb, "  subq %rbx, %rax\n  pushq $0\n  pushq %rax\n")
+}
+
 ## Emit the {ptr, len} pair for a range slice `base[lo..hi]` — the SAME stack shape `emit_sub_pair`
 ## produces (ptr deeper, len on top). Semantically `sub(base, lo, hi - lo)`:
 ##   (1) push the SOURCE str's pair (`emit_str_pair` on `base` — a str `Var`/`StrLit`/nested view);
@@ -9615,6 +9630,14 @@ emit_slice_pair := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx),
   }
   match deref(e) {
     Expr::Slice(base, lo, hi) => {
+      ## #1591 — a MODULE array's storage is its cells, not a `{ptr, len}`.
+      gb := var_name_span(base)
+      gv := global_arr_value(cx.slots, cx.decls, cx.src, gb.s, gb.n)
+      ## null-ok: global_arr_value answers a null Expr for a name that is no module array
+      if unchecked bitcast(usize, gv) != 0 and array_lit_info(gv).is_a {
+        emit_mod_arr_range_pair(array_lit_info(gv).nel, lo, hi, sb, cx, a, nl)
+        return
+      }
       emit_str_pair(base, sb, cx, a, nl)   ## stack: [sptr (deep), slen (top)]
       push_str(sb, "  popq %rbx\n")        ## discard slen; stack: [sptr (top)]
       emit_gas(lo, sb, cx, a, nl)          ## stack: [sptr, lo (top)]
@@ -9647,29 +9670,66 @@ emit_range_base_elem0 := fn(aent : SlotEntry, in out sb : strbuf::StrBuf, cx : p
   }
 }
 
+## The two words of the typed range view `arr[lo..hi]`: the data pointer, element 0's address advanced by
+## `lo` strides, in %rax, and the length `hi - lo` in %rcx. `lo` and `hi` are evaluated once each, in order,
+## and checked (`emit_range_chk`) before either word exists.
+emit_arr_range_words := fn(aent : SlotEntry, slot : usize, lo : ptr(Expr), hi : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) {
+  emit_gas(lo, sb, cx, a, nl)
+  emit_gas(hi, sb, cx, a, nl)
+  push_str(sb, "  popq %rax\n  popq %rbx\n")
+  if cx.vchk { emit_range_chk(aent, slot, sb, cx) }
+  push_str(sb, "  subq %rbx, %rax\n  pushq %rax\n")
+  emit_range_base_elem0(aent, sb, cx)
+  push_str(sb, "  imulq $")
+  ## #1289 — the element's own byte stride (Types §6.4): a byte-tier struct element is
+  ## `layout_elem_stride_bytes` apart, not `estride` words (`slot_elem_stride_bytes`, as `u[i]` reads it).
+  if is_byte_array_eek(aent.eek) { push_int(sb, 1) } else { push_int(sb, slot_elem_stride_bytes(aent, cx.decls, cx.src, a)) }
+  push_str(sb, ", %rbx\n  addq %rbx, %rax\n  popq %rcx\n")
+}
+## The bounds check of a range over the array or view at `aent` (Stdlib appendix §3.5, #1591): `hi` in %rax
+## and `lo` in %rbx, both kept; `ud2` unless `lo <= hi <= len`, unsigned. The length is the slot's own: a
+## slice parameter's block word, a view local's length word, a fixed-array parameter's declared count, or
+## a frame array's count. An array whose count the slot does not record gets the order check alone.
+emit_range_chk := fn(aent : SlotEntry, slot : usize, in out sb : strbuf::StrBuf, cx : ptr(LCtx)) {
+  mut n : usize = 0
+  mut known := true
+  if slot_is_slice_param(aent, cx.src) {
+    push_str(sb, "  movq -")
+    push_int(sb, i64((aent.off + 1) * 8))
+    push_str(sb, "(%rbp), %rcx\n  cmpq 8(%rcx), %rax\n")
+  } else if aent.is_ref and aent.is_param {
+    n = fixed_array_param_len(aent.ns, aent.nl, EMIT_PARAMS, cx.src)
+    known = n > 0
+  } else if aent.is_ref {
+    push_str(sb, "  cmpq -")
+    push_int(sb, i64(aent.off * 8))
+    push_str(sb, "(%rbp), %rax\n")
+  } else if aent.eek == 0 or aent.eek == 9 or is_byte_array_eek(aent.eek) {
+    n = aent.snl
+    known = n > 0
+  } else {
+    n = agg_arr_fill_count(cx.slots, slot) / aent.estride
+    known = n > 0
+  }
+  if n > 0 { push_str(sb, "  cmpq $"); push_int(sb, i64(n)); push_str(sb, ", %rax\n") }
+  if known { push_str(sb, "  jbe 1f\n  ud2\n1:\n") }
+  push_str(sb, "  cmpq %rax, %rbx\n  jbe 1f\n  ud2\n1:\n")
+}
+
 ## Emit the {ptr, len} pair for a TYPED ARRAY-SLICE `arr[lo..hi]` (`arr` a raw `[T; N]` local /
 ## by-ref array param) in the SAME stack shape `emit_slice_pair` produces (ptr deeper, len on top):
 ## the data pointer is element 0's ADDRESS advanced by `lo * stride * 8` (stride-aware, matching
 ## `emit_index_addr`'s element read) and the length is `hi - lo`. The PAIR dual of
 ## `emit_array_slice_assign` (which stores the same two words into a local's slots) — used wherever an
 ## array slice flows as a VALUE with no frame home: a `Slice(T)` struct-FIELD store, a by-value
-## `-> Slice(T)` return. No bounds check (the same `unchecked` view discipline as the assign form).
+## `-> Slice(T)` return.
 emit_arr_slice_pair := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) {
   match deref(e) {
     Expr::Slice(arr, lo, hi) => {
       av := var_name_span(arr)
       aent := deref(svec_at(SlotEntry, cx.slots, entry_of(cx.slots, cx.src, av.s, av.n)))
-      emit_range_base_elem0(aent, sb, cx)    ## &base element-0 → %rax
-      push_str(sb, "  pushq %rax\n")
-      emit_gas(lo, sb, cx, a, nl)             ## lo → stack
-      push_str(sb, "  popq %rcx\n  imulq $")
-      ## #1289 — the element's own byte stride (Types §6.4): a byte-tier struct element is
-      ## `layout_elem_stride_bytes` apart, not `estride` words (`slot_elem_stride_bytes`, as `u[i]` reads it).
-      if is_byte_array_eek(aent.eek) { push_int(sb, 1) } else { push_int(sb, slot_elem_stride_bytes(aent, cx.decls, cx.src, a)) }
-      push_str(sb, ", %rcx\n  popq %rax\n  addq %rcx, %rax\n  pushq %rax\n")   ## ptr = elem0 + lo*stride*8
-      emit_gas(hi, sb, cx, a, nl)             ## hi → stack
-      emit_gas(lo, sb, cx, a, nl)             ## lo → stack
-      push_str(sb, "  popq %rbx\n  popq %rax\n  subq %rbx, %rax\n  pushq %rax\n")   ## len = hi - lo
+      emit_arr_range_words(aent, entry_of(cx.slots, cx.src, av.s, av.n), lo, hi, sb, cx, a, nl)
+      push_str(sb, "  pushq %rax\n  pushq %rcx\n")
     }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
       | Expr::StructLit | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit
@@ -9698,19 +9758,10 @@ emit_array_slice_assign := fn(v : ptr(Expr), base : i64, in out sb : strbuf::Str
     Expr::Slice(arr, lo, hi) => {
       av := var_name_span(arr)
       aent := deref(svec_at(SlotEntry, cx.slots, entry_of(cx.slots, cx.src, av.s, av.n)))
-      emit_range_base_elem0(aent, sb, cx)    ## &base element-0 → %rax
-      push_str(sb, "  pushq %rax\n")
-      emit_gas(lo, sb, cx, a, nl)             ## lo → stack
-      push_str(sb, "  popq %rcx\n  imulq $")
-      ## #1289 — the element's own byte stride (Types §6.4): a byte-tier struct element is
-      ## `layout_elem_stride_bytes` apart, not `estride` words (`slot_elem_stride_bytes`, as `u[i]` reads it).
-      if is_byte_array_eek(aent.eek) { push_int(sb, 1) } else { push_int(sb, slot_elem_stride_bytes(aent, cx.decls, cx.src, a)) }
-      push_str(sb, ", %rcx\n  popq %rax\n  addq %rcx, %rax\n  movq %rax, -")   ## ptr = elem0 - lo*stride*8
+      emit_arr_range_words(aent, entry_of(cx.slots, cx.src, av.s, av.n), lo, hi, sb, cx, a, nl)
+      push_str(sb, "  movq %rax, -")
       push_int(sb, (base + 1) * 8)
-      push_str(sb, "(%rbp)\n")
-      emit_gas(hi, sb, cx, a, nl)             ## hi → stack
-      emit_gas(lo, sb, cx, a, nl)             ## lo → stack
-      push_str(sb, "  popq %rbx\n  popq %rax\n  subq %rbx, %rax\n  movq %rax, -")   ## len = hi - lo
+      push_str(sb, "(%rbp)\n  movq %rcx, -")
       push_int(sb, base * 8)
       push_str(sb, "(%rbp)\n")
     }
@@ -26537,6 +26588,13 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
     ## comptime-absent (raw wrapping instruction); save/restore the mode so a checked context
     ## surrounding the `unchecked` expression is unaffected. The emitted VALUE is the inner's value.
     Expr::Unchecked(inner) => {
+      ## #1591 — a range of an array is a two-word view, and the binding of one behind `unchecked` keeps one
+      ## word: its length was lost. Refused; the statement form binds the view.
+      if slice_arr_stride(inner, cx.slots, cx.src) != 0 {
+        rb := var_name_span(lower_layout::ex_slice_base(inner))
+        lower_show_src_line(cx.src, rb.s)
+        panic("selfhost: `unchecked xs[lo..hi]` as a value is not built in this function - write the range inside an `unchecked { … }` block")
+      }
       ov := cx.vchk
       cx.vchk = false
       emit_gas(inner, sb, cx, a, nl)

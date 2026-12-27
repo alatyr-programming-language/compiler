@@ -7904,6 +7904,10 @@ spells_instance := fn(src : ptr(u8), s : usize, n : usize) -> bool {
 type_name_of := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> TypeName {
   type_name_at(decls, src, s, n, true)
 }
+## The same, a brand answering as itself.
+pub type_name_own := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> TypeName {
+  type_name_at(decls, src, s, n, false)
+}
 type_name_at := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, through_brand : bool) -> TypeName {
   if spells_instance(src, s, n) { return TypeName.Free }
   nmod := type_naming_at(src, s)
@@ -7915,7 +7919,7 @@ type_name_at := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, th
 
 ## The declaration the module that spells `[s, s+n)` binds the name to, a projection followed and an alias
 ## not; None when no module binds it.
-type_name_decl := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> Option(u64) {
+pub type_name_decl := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> Option(u64) {
   if spells_instance(src, s, n) { return Option(u64).None }
   nmod := type_naming_at(src, s)
   match nmod {

@@ -5587,6 +5587,15 @@ emit_rv_match_arms := fn(arm : Option(ptr(mut Arm)), ens : usize, enl : usize, e
   push_str(sb, "  ebreak # match: no arm taken\n")
 }
 
+## The bounds check of a range `xs[lo..hi]` over an array of `nel` elements (Stdlib appendix §3.5): `hi` in
+## a0 and `lo` in a1, both kept; `ebreak` unless `lo <= hi <= nel`, unsigned. Dropped under `unchecked` (CG-7).
+emit_rv_range_chk := fn(nel : i64, in out sb : rt::StrBuf) {
+  if RV_CHK and nel > 0 {
+    push_str(sb, "  li a2, ") ; push_int(sb, nel)
+    push_str(sb, "\n  bgeu a2, a0, 1f\n  ebreak # bounds\n1:\n  bgeu a0, a1, 1f\n  ebreak # bounds\n1:\n")
+  }
+}
+
 ## Function epilogue: restore ra/s0, pop the frame, return.
 ## Materialize a SLICE ARGUMENT `xs[lo..hi]` into a reserved agg block and leave the block ADDRESS in a0 (the
 ## by-reference slice-arg convention). word0 = &base[lo] (= s0 + array-base-off + lo*8), word1 = hi - lo —
@@ -5600,14 +5609,15 @@ emit_rv_slice_arg := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, sr
   if sliceok {
     blk := RV_AGG
     ## word1 = hi - lo → blk+8(s0)
-    emit_rv_expr(ex_slice_hi(e), sb, a, src, params_head, pcount, body_head, decls, bind_head, bind_base)
-    push_str(sb, "  addi sp, sp, -16\n  sd a0, 0(sp)\n")
     emit_rv_expr(ex_slice_lo(e), sb, a, src, params_head, pcount, body_head, decls, bind_head, bind_base)
-    push_str(sb, "  mv a1, a0\n  ld a0, 0(sp)\n  addi sp, sp, 16\n  sub a0, a0, a1\n  sd a0, ")
-    push_int(sb, blk + 8) ; push_str(sb, "(s0)\n")
+    push_str(sb, "  addi sp, sp, -16\n  sd a0, 0(sp)\n")
+    emit_rv_expr(ex_slice_hi(e), sb, a, src, params_head, pcount, body_head, decls, bind_head, bind_base)
+    push_str(sb, "  ld a1, 0(sp)\n  addi sp, sp, 16\n")
+    emit_rv_range_chk(rv_array_nel(body_head, src, bns, bnl, a), sb)
+    push_str(sb, "  sub a0, a0, a1\n  sd a0, ")
+    push_int(sb, blk + 8) ; push_str(sb, "(s0)\n  mv a0, a1\n")
     ## word0 = &base[lo] = s0 + aoff + lo*estride*8 → blk(s0) (estride from base array; 1 = scalar, `slli 3`).
     estrideSA := rv_iter_stride(body_head, src, sbase, a, decls)
-    emit_rv_expr(ex_slice_lo(e), sb, a, src, params_head, pcount, body_head, decls, bind_head, bind_base)
     if estrideSA == 1 { push_str(sb, "  slli a0, a0, 3\n") }
     if estrideSA != 1 { push_str(sb, "  li a1, ") ; push_int(sb, estrideSA * 8) ; push_str(sb, "\n  mul a0, a0, a1\n") }
     push_str(sb, "  add a0, a0, s0\n  addi a0, a0, ")
@@ -7129,7 +7139,7 @@ emit_rv_stmts := fn(list_head : Option(ptr(mut Stmt)), in out sb : rt::StrBuf, a
             }
             if isalit and (not alitok) { push_str(sb, "  ebreak # unsupported array construct\n") }
             ## range-slice binding `s := base[lo..hi]` — store a 2-word {ptr, len} view (word0 = &base[lo] =
-            ## s0 + base-array byte-off + lo*8; word1 = hi - lo). Bounds re-evaluated per use (pure). Only a
+            ## s0 + base-array byte-off + lo*8; word1 = hi - lo). Each bound is evaluated once, checked. Only a
             ## scalar frame-array base (`aoff >= 0`) is supported; anything else is fail-loud.
             if isslice {
               sbase := ex_slice_base(v)
@@ -7139,15 +7149,16 @@ emit_rv_stmts := fn(list_head : Option(ptr(mut Stmt)), in out sb : rt::StrBuf, a
               sliceok := poff >= 0 and bnl != 0 and rv_is_array_local(body_head, src, bns, bnl, a) and aoff >= 0
               if sliceok {
                 ## word1 = hi - lo
-                emit_rv_expr(ex_slice_hi(v), sb, a, src, params_head, pcount, body_head, decls, bind_head, bind_base)
-                push_str(sb, "  addi sp, sp, -16\n  sd a0, 0(sp)\n")
                 emit_rv_expr(ex_slice_lo(v), sb, a, src, params_head, pcount, body_head, decls, bind_head, bind_base)
-                push_str(sb, "  mv a1, a0\n  ld a0, 0(sp)\n  addi sp, sp, 16\n  sub a0, a0, a1\n  sd a0, ")
-                push_int(sb, poff + 8) ; push_str(sb, "(s0)\n")
+                push_str(sb, "  addi sp, sp, -16\n  sd a0, 0(sp)\n")
+                emit_rv_expr(ex_slice_hi(v), sb, a, src, params_head, pcount, body_head, decls, bind_head, bind_base)
+                push_str(sb, "  ld a1, 0(sp)\n  addi sp, sp, 16\n")
+                emit_rv_range_chk(rv_array_nel(body_head, src, bns, bnl, a), sb)
+                push_str(sb, "  sub a0, a0, a1\n  sd a0, ")
+                push_int(sb, poff + 8) ; push_str(sb, "(s0)\n  mv a0, a1\n")
                 ## word0 = &base[lo] = s0 + aoff + lo*estride*8 (estride = the base array's element words —
                 ## 1 for a scalar array, byte-identical `slli 3`; struct/enum element scales lo by estride*8).
                 estrideS := rv_iter_stride(body_head, src, sbase, a, decls)
-                emit_rv_expr(ex_slice_lo(v), sb, a, src, params_head, pcount, body_head, decls, bind_head, bind_base)
                 if estrideS == 1 { push_str(sb, "  slli a0, a0, 3\n") }
                 if estrideS != 1 { push_str(sb, "  li a1, ") ; push_int(sb, estrideS * 8) ; push_str(sb, "\n  mul a0, a0, a1\n") }
                 push_str(sb, "  add a0, a0, s0\n  addi a0, a0, ")
