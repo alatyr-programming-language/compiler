@@ -9259,7 +9259,7 @@ main := fn() -> u64 {
         mut v := b
         v.push(40).expect("p")
         v.push(2).expect("p")
-        for x in v { n += u64(x) }
+        n = u64(vec::at(u16, ptr(v), 0)) + u64(vec::at(u16, ptr(v), 1))
       }
       Option::None => { n = 101 }
     }
@@ -9332,7 +9332,8 @@ main := fn() -> u64 {
     mut h := H(k = 1, items = vec::with_capacity(u32, 4))
     h.items.push(40).expect("p")
     h.items.push(2).expect("p")
-    for x in h.items { n += u64(x) }
+    mut v := h.items
+    n = u64(vec::at(u32, ptr(v), 0)) + u64(vec::at(u32, ptr(v), 1))
   }
   n
 }

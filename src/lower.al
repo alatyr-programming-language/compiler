@@ -9596,6 +9596,7 @@ emit_slice_pair := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx),
       ## #1591 — a MODULE array's storage is its cells, not a `{ptr, len}`.
       gb := var_name_span(base)
       gv := global_arr_value(cx.slots, cx.decls, cx.src, gb.s, gb.n)
+      ## null-ok: global_arr_value answers a null Expr for a name that is no module array
       if unchecked bitcast(usize, gv) != 0 and array_lit_info(gv).is_a {
         emit_mod_arr_range_pair(array_lit_info(gv).nel, lo, hi, sb, cx, a, nl)
         return
@@ -16613,7 +16614,7 @@ ufcs_scope_hide := fn(bs : usize, bl : usize, ts : usize, tn : usize, cur : Ufcs
 
 ## Does a `for` with the upper bound `hi` count from one bound to the other?
 ufcs_counts := fn(hi : ptr(Expr)) -> bool {
-  ## unchecked-ok: a `for` over an iterable has a null `hi` node (`Stmt::For`), tested as an address.
+  ## null-ok: a `for` over an iterable carries a null `hi` node (`Stmt::For`, ast.al)
   unchecked bitcast(usize, hi) != 0
 }
 ## #1402 — the same for a `for` variable: over an iterable (no upper bound `hi`) it is an element of what the
