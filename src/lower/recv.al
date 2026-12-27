@@ -213,7 +213,7 @@ namesake_any := fn(decls : ptr(rt::Vec), src : ptr(u8), nm : CSpan, nargs : usiz
 write_namesake := fn(e : ptr(Expr), cp : CallParts, r : RecvTy, gi : usize, decls : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : usize, mar : ptr(mut rt::Arena)) -> bool {
   a := deref(mar)
   d := deref(lower_ctx::decl_get(decls, gi))
-  q := callee_path_text(src, d, mar)
+  q := qual_decl_name(d, src, mar)
   mut nn := cp.na
   mut hd := cp.ah
   match recv_targs(d, r, cp.ah, decls, src, mar) {

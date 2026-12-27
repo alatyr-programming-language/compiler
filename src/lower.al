@@ -36000,7 +36000,7 @@ fill_targ_plain := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize)
   struct_decl_of(decls, src, s, n) == i64(hi) or enum_decl_of(decls, src, s, n) == i64(hi)
 }
 ## The path that names the function `d` from anywhere, made as text (`alloc::vec::at`), as a span off `src`.
-callee_path_text := fn(src : ptr(u8), d : Decl, mar : ptr(mut rt::Arena)) -> CSpan {
+pub qual_decl_name := fn(d : Decl, src : ptr(u8), mar : ptr(mut rt::Arena)) -> CSpan {
   ## the callee qualified by its declaration's module (`alloc__vec` → `alloc::vec::at`). The buffer
   ## never grows and `rt::sb_byte` refuses a byte once `len + 8 > cap`, so it is sized from the name
   ## it will hold: each `__` becomes `::` (same length), plus the final `::`, plus the name, plus the
@@ -36130,7 +36130,7 @@ fill_inferred_targs := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), ms
     Some(tl1) => { tq := deref(arg_p(tl1)); set_arg(deref(mar), tl1, Arg(e = tq.e, next = cp.ah)) }
     None => { return }
   }
-  q0 := callee_path_text(src, d, mar)
+  q0 := qual_decl_name(d, src, mar)
   qs := q0.s
   qn := q0.n
   nn := cp.na + ntpc
