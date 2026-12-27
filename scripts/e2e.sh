@@ -3584,6 +3584,75 @@ main := fn() -> u64 {
   x
 }
 EOF
+  held_program issue2297_item_and_parameter 42 x86_64 <<'EOF'
+m := fn(x : u64, v : u64) -> u64 { (x * 31 + v) % 65521 }
+run := fn(k : i32) -> u64 {
+  f : f64 = 2.0
+  mut x : u64 = 7
+  outer : [u64; 2] = [1, 81]
+  inner : [u64; 2] = [78, 73]
+  x = m(x, u64(k))
+  for k in outer {
+    if f == 2.0 { for k in inner { x = m(x, k) } }
+  }
+  m(x, u64(k))
+}
+main := fn() -> u64 { if run(47) == 37786 { 42 } else { 1 } }
+EOF
+  held_program issue2297_item_and_parameter_twins 133 aarch64 riscv64 <<'EOF'
+m := fn(x : u64, v : u64) -> u64 { (x * 31 + v) % 65521 }
+run := fn(k : i32) -> u64 {
+  f : f64 = 2.0
+  mut x : u64 = 7
+  outer : [u64; 2] = [1, 81]
+  inner : [u64; 2] = [78, 73]
+  x = m(x, u64(k))
+  for k in outer {
+    if f == 2.0 { for k in inner { x = m(x, k) } }
+  }
+  m(x, u64(k))
+}
+main := fn() -> u64 { if run(47) == 37786 { 42 } else { 1 } }
+EOF
+  held_program issue2297_item_and_parameter_wasm 134 wasm <<'EOF'
+m := fn(x : u64, v : u64) -> u64 { (x * 31 + v) % 65521 }
+run := fn(k : i32) -> u64 {
+  f : f64 = 2.0
+  mut x : u64 = 7
+  outer : [u64; 2] = [1, 81]
+  inner : [u64; 2] = [78, 73]
+  x = m(x, u64(k))
+  for k in outer {
+    if f == 2.0 { for k in inner { x = m(x, k) } }
+  }
+  m(x, u64(k))
+}
+main := fn() -> u64 { if run(47) == 37786 { 42 } else { 1 } }
+EOF
+  held_program issue2297_item_passed_to_a_call 42 x86_64 wasm <<'EOF'
+m := fn(x : u64, v : u64) -> u64 { (x * 31 + v) % 65521 }
+run := fn(v : u64) -> u64 {
+  f : f64 = 2.0
+  mut x : u64 = 7
+  k : Option(u64) = Option(u64).Some(v)
+  words : [u64; 2] = [5, 9]
+  if f == 2.0 { for k in words { x = m(x, k) } }
+  x
+}
+main := fn() -> u64 { if run(3) == 6891 { 42 } else { 1 } }
+EOF
+  held_program issue2297_item_passed_to_a_call_twins 133 aarch64 riscv64 <<'EOF'
+m := fn(x : u64, v : u64) -> u64 { (x * 31 + v) % 65521 }
+run := fn(v : u64) -> u64 {
+  f : f64 = 2.0
+  mut x : u64 = 7
+  k : Option(u64) = Option(u64).Some(v)
+  words : [u64; 2] = [5, 9]
+  if f == 2.0 { for k in words { x = m(x, k) } }
+  x
+}
+main := fn() -> u64 { if run(3) == 6891 { 42 } else { 1 } }
+EOF
 }
 ## The message as a literal, and as a `str` known only at run time, whose pointer and length are loaded.
 issue2287_panic_message_test() {

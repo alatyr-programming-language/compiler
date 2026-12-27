@@ -41,31 +41,48 @@ pub hides_live_local := fn(decls : ptr(rt::Vec), src : ptr(u8), body : Option(pt
   if same_bind(out, UfcsBind.Outer) and params_type(src, dd.params_head, ns, nl).n == 0 { return false }
   end := fn_text_end(decls, dd)
   w0 := HideWalk(src = src, body = body, tail = dd.value, d = ns, p = ns, n = nl)
+  ## a `for` variable is read from the place of the parameter of its name, whatever lies between them
+  if not is_local(by) and not same_bind(out, UfcsBind.Outer) and params_type(src, dd.params_head, ns, nl).n != 0
+      and param_apart(w0, decls, dd, by, own_params) and inner_read(w0, dd, end, out, by, false, false) { return true }
+  ## a local is in the place of the parameter of its name in the same way
+  if is_local(by) and not own_params and not same_bind(out, UfcsBind.Outer) and params_type(src, dd.params_head, ns, nl).n != 0 {
+    if place_mixes(w0, decls, dd, UfcsBind.Outer, by, own_params, Option(ptr(Expr)).None) { return true }
+    if hidden_read(w0, dd, end, UfcsBind.Outer, by, false) { return true }
+  }
   mut coll := Option(ptr(Expr)).None
   match hidden_kind(w0, body, Hidden.Other) {
     ## the index is the counter of its loop too: the next turn reads it
     Hidden::Counter(sq) => { if turns_again(w0, sq, out, end) { return true } }
     ## a payload keeps a place of its own, and a read of the inner name takes it for the payload
-    Hidden::Payload => { return inner_read(w0, dd, end, out, by, true) }
-    Hidden::Item(c) => { coll = Option(ptr(Expr)).Some(c) }
-    Hidden::Other => {}
+    Hidden::Payload => { return inner_read(w0, dd, end, out, by, true, false) }
+    Hidden::Item(sq) => {
+      match deref(stmt_p(Stmt, sq)) {
+        Stmt::For(_fs, _fl, lo, _hi, _b, _nx) => { coll = Option(ptr(Expr)).Some(lo) }
+        ## wildcard-ok: `hidden_kind` gives the `for` statement
+        _ => {}
+      }
+      if mixes_above(w0, decls, dd, by, own_params) { return true }
+    }
+    Hidden::Other => { if mixes_above(w0, decls, dd, by, own_params) { return true } }
   }
   ## so does a parameter that a `for` variable hides, but for an item of a struct type (`place_mixes`)
-  if same_bind(out, UfcsBind.Outer) and param_apart(w0, decls, dd, by, own_params) { return inner_read(w0, dd, end, out, by, false) }
+  if same_bind(out, UfcsBind.Outer) and param_apart(w0, decls, dd, by, own_params) { return inner_read(w0, dd, end, out, by, false, false) }
   if place_mixes(HideWalk(src = src, body = body, tail = dd.value, d = ns, p = ns, n = nl), decls, dd, out, by, own_params, coll) { return true }
   if own_params and same_bind(out, UfcsBind.Outer) { return false }
-  ## every other occurrence of the name in the text, asked for the binding it sees; the first one past the
-  ## function is in neither its statements nor its tail, and so are all that follow
-  ## there an item of a struct type takes the place of a parameter from the function's start
-  whole := not own_params and same_bind(out, UfcsBind.Outer) and is_item(by)
+  hidden_read(w0, dd, end, out, by, not own_params and same_bind(out, UfcsBind.Outer) and is_item(by))
+}
+## Is the hidden binding `out` read past the inner declaration? Every other occurrence of the name in the text is
+## asked for the binding it sees; the first one past the function is in neither its statements nor its tail, and so
+## are all that follow. `whole`: an item of a struct type takes the place of a parameter from the function's start.
+hidden_read := fn(w0 : HideWalk, d : Decl, end : usize, out : UfcsBind, by : Inner, whole : bool) -> bool {
   mut inside := Option(ptr(mut Stmt)).None
-  if not is_local(by) { inside = for_body(w0, body) }
-  mut p := dd.name_start + dd.name_len
-  while p + nl <= end {
-    if p != ns and lower_ctx::streq(src, p, nl, ns, nl) {
-      w := HideWalk(src = src, body = body, tail = dd.value, d = ns, p = p, n = nl)
-      if sees(w, p, out) and not sees_entry(w0, inside, p) and not ast::assign_is_decl(src, p, nl) and not plain_store(src, p, nl) {
-        if whole or address_kept(src, p) or read_after(w, out) { return true }
+  if not is_local(by) { inside = for_body(w0, w0.body) }
+  mut p := d.name_start + d.name_len
+  while p + w0.n <= end {
+    if p != w0.d and lower_ctx::streq(w0.src, p, w0.n, w0.d, w0.n) {
+      w := HideWalk(src = w0.src, body = w0.body, tail = w0.tail, d = w0.d, p = p, n = w0.n)
+      if sees(w, p, out) and not sees_entry(w0, inside, p) and not binds_anew(w0.src, p, w0.n) and not plain_store(w0.src, p, w0.n) {
+        if whole or address_kept(w0.src, p) or read_after(w, out) { return true }
       }
     }
     p += 1
@@ -74,7 +91,7 @@ pub hides_live_local := fn(decls : ptr(rt::Vec), src : ptr(u8), body : Option(pt
 }
 ## What the inner declaration hides, where that decides: a match payload, the index of a range `for`, the variable
 ## of a `for` over the collection given, or another binding, one in an expression block among them.
-Hidden := enum { Payload, Counter(ptr(mut Stmt)), Item(ptr(Expr)), Other }
+Hidden := enum { Payload, Counter(ptr(mut Stmt)), Item(ptr(mut Stmt)), Other }
 hidden_kind := fn(w : HideWalk, head : Option(ptr(mut Stmt)), cur0 : Hidden) -> Hidden {
   mut cur : Hidden = cur0
   mut s := head
@@ -86,12 +103,12 @@ hidden_kind := fn(w : HideWalk, head : Option(ptr(mut Stmt)), cur0 : Hidden) -> 
         if list_holds(w, s, w.d) and not list_holds(w, nx, w.d) {
           match st {
             Stmt::Assign(ans, _al, _v, _nx) => { if ans == w.d { return cur } }
-            Stmt::For(fs, fl, lo, hi, b, _nx) => {
+            Stmt::For(fs, fl, _lo, hi, b, _nx) => {
               if fs == w.d { return cur }
               if list_holds(w, b, w.d) {
                 if lower_ctx::streq(w.src, fs, fl, w.d, w.n) {
                   cur = Hidden.Counter(sq)
-                  if no_bound(hi) { cur = Hidden.Item(lo) }
+                  if no_bound(hi) { cur = Hidden.Item(sq) }
                 }
                 return hidden_kind(w, b, cur)
               }
@@ -154,6 +171,68 @@ hidden_in_arms := fn(w : HideWalk, ah : Option(ptr(mut Arm)), cur0 : Hidden) -> 
   }
   Hidden.Other
 }
+## All bindings of the name around the inner one are in its place: does one further out than the hidden one mix with it
+## (`place_mixes`)?
+mixes_above := fn(w0 : HideWalk, decls : ptr(rt::Vec), dd : Decl, by : Inner, own_params : bool) -> bool {
+  mut q := w0.d
+  mut left : usize = 8
+  while left > 0 {
+    left -= 1
+    at := HideWalk(src = w0.src, body = w0.body, tail = w0.tail, d = q, p = q, n = w0.n)
+    ## the place where the binding that `q` hides is declared
+    mut up := q
+    match hidden_kind(at, w0.body, Hidden.Other) {
+      Hidden::Item(sq) => { up = for_name(sq, q) }
+      Hidden::Counter(sq) => { up = for_name(sq, q) }
+      Hidden::Payload => { return false }
+      Hidden::Other => { up = typed_name(at, q) }
+    }
+    if up == q { return false }
+    q = up
+    mut out : UfcsBind = UfcsBind.Outer
+    match ufcs_scope_body(w0.body, Option(ptr(Expr)).Some(w0.tail), q, w0.n, w0.src) { Some(x) => { out = x }; None => { return false } }
+    ## the parameter: `hides_live_local` asks for it
+    if same_bind(out, UfcsBind.Outer) { return false }
+    w := HideWalk(src = w0.src, body = w0.body, tail = w0.tail, d = w0.d, p = w0.d, n = w0.n)
+    if is_typed(out) and place_mixes(w, decls, dd, out, by, own_params, Option(ptr(Expr)).None) { return true }
+  }
+  false
+}
+is_typed := fn(b : UfcsBind) -> bool {
+  match b {
+    UfcsBind::Typed(_s, _n) => { true }
+    UfcsBind::Init(_v) => { true }
+    ## wildcard-ok: a binding of any other kind spells no type here, a kind added later too
+    _ => { false }
+  }
+}
+## The name of the `for` statement `sq`, or `q`.
+for_name := fn(sq : ptr(mut Stmt), q : usize) -> usize {
+  match deref(stmt_p(Stmt, sq)) {
+    Stmt::For(fs, _fl, _lo, _hi, _b, _nx) => { fs }
+    ## wildcard-ok: `hidden_kind` gives the `for` statement
+    _ => { q }
+  }
+}
+## The name of the declaration `k : T` whose binding the occurrence `q` sees, or `q`.
+typed_name := fn(w : HideWalk, q : usize) -> usize {
+  match ufcs_scope_body(w.body, Option(ptr(Expr)).Some(w.tail), q, w.n, w.src) {
+    Some(b) => {
+      match b {
+        UfcsBind::Typed(s, _n) => {
+          c := back_ws(w.src, s)
+          if c == 0 or str_at((w.src + c - 1), 1) != ":" { return q }
+          e := back_ws(w.src, c - 1)
+          if e < w.n or not lower_ctx::streq(w.src, e - w.n, w.n, w.d, w.n) { return q }
+          e - w.n
+        }
+        ## wildcard-ok: a binding of any other kind has no type to find its name by
+        _ => { q }
+      }
+    }
+    None => { q }
+  }
+}
 ## May the loop `sq` take its next turn past the inner declaration in its body? A `break` of it leaves it; without a
 ## `continue` before the function's end `end`, no other jump is there.
 turns_again := fn(w : HideWalk, sq : ptr(mut Stmt), out : UfcsBind, end : usize) -> bool {
@@ -195,8 +274,9 @@ param_apart := fn(w : HideWalk, decls : ptr(rt::Vec), d : Decl, by : Inner, own_
 }
 ## Is the inner name read? With `payload`, one read through `ptr(k)` is right, and the address of the payload is
 ## the inner one's. A name past the declaration that does not see the hidden binding counts as a read; where the
-## walk cannot tell a `for` variable from a payload, one in the loop does.
-inner_read := fn(w : HideWalk, d : Decl, end : usize, out : UfcsBind, by : Inner, payload : bool) -> bool {
+## walk cannot tell a `for` variable from a payload, one in the loop does. With `passed`, only a read as an
+## argument of a call counts.
+inner_read := fn(w : HideWalk, d : Decl, end : usize, out : UfcsBind, by : Inner, payload : bool, passed : bool) -> bool {
   mut inside : Option(ptr(mut Stmt)) = Option(ptr(mut Stmt)).None
   match by { Inner::Local(_v) => {}; Inner::Index => { inside = for_body(w, w.body) }; Inner::Item(_c) => { inside = for_body(w, w.body) } }
   ## a `for` in an expression block is not found: it counts as read
@@ -207,10 +287,11 @@ inner_read := fn(w : HideWalk, d : Decl, end : usize, out : UfcsBind, by : Inner
       kept := payload and address_kept(w.src, p)
       mut inner := false
       match by {
-        Inner::Local(_v) => { if p > w.d and expr_or_list_holds(w, p) and not sees(w, p, out) and not ast::assign_is_decl(w.src, p, w.n) { inner = true } }
-        Inner::Index => { inner = sees_entry(w, inside, p) }
-        Inner::Item(_c) => { inner = sees_entry(w, inside, p) }
+        Inner::Local(_v) => { if p > w.d and expr_or_list_holds(w, p) and not sees(w, p, out) and not sees(w, p, UfcsBind.Outer) and not binds_anew(w.src, p, w.n) { inner = true } }
+        Inner::Index => { inner = sees_entry(w, inside, p) and not binds_anew(w.src, p, w.n) }
+        Inner::Item(_c) => { inner = sees_entry(w, inside, p) and not binds_anew(w.src, p, w.n) }
       }
+      if passed and not is_passed(w.src, p, w.n) { inner = false }
       if inner and not kept { return true }
       if kept and not inner and sees(w, p, out) { return true }
     }
@@ -459,6 +540,28 @@ plain_store := fn(src : ptr(u8), s : usize, n : usize) -> bool {
   op := ast::compound_assign_op_at(src, s, n)
   op.len == 0 and ast::assign_is_reassign(src, s, n)
 }
+## Is the name at `p` that of a declaration or the variable of a `for`, and so no read?
+binds_anew := fn(src : ptr(u8), p : usize, n : usize) -> bool {
+  if ast::assign_is_decl(src, p, n) { return true }
+  b := back_ws(src, p)
+  b >= 3 and b < p and str_at((src + b - 3), 3) == "for"
+}
+## Is the name at `p` a whole argument of a call that is no conversion?
+is_passed := fn(src : ptr(u8), p : usize, n : usize) -> bool {
+  mut e := p + n
+  while str_at((src + e), 1) == " " or str_at((src + e), 1) == "\n" { e += 1 }
+  if str_at((src + e), 1) != "," and str_at((src + e), 1) != ")" { return false }
+  b := back_ws(src, p)
+  if b == 0 { return false }
+  if str_at((src + b - 1), 1) == "," { return true }
+  if str_at((src + b - 1), 1) != "(" { return false }
+  f := back_ws(src, b - 1)
+  mut s := f
+  while s > 0 and lower_layout::ll_ident_byte(src, s - 1) { s -= 1 }
+  if s == f { return false }
+  nm := str_at((src + s), f - s)
+  not (lower_layout::scalar_name_is_int_conv(nm) or nm == "f64" or nm == "f32" or nm == "char" or nm == "bool" or nm == "ptr" or nm == "deref")
+}
 ## Is the address of the name at `p` bound to a name (`q := ptr(k)`)? A read through it is no occurrence of `k`.
 address_kept := fn(src : ptr(u8), p : usize) -> bool {
   mut b := back_ws(src, p)
@@ -505,6 +608,10 @@ place_mixes := fn(at : HideWalk, decls : ptr(rt::Vec), d : Decl, out : UfcsBind,
     }
   }
   match coll { Some(c) => { if not own_params and outgrows_item(k, c, by, it, i) { return true } }; None => {} }
+  ## a name with an aggregate's type is passed to a call by its address
+  if not own_params and not is_many_words(i) and ot.n != 0 and (is_many_words(o) or is_unread(o)) {
+    if inner_read(at, d, fn_text_end(decls, d), out, by, false, true) { return true }
+  }
   if param and is_item(by) { return false }
   if is_float(o) { return is_index(by) or is_narrow(i) or is_unread(i) }
   ## a `for` item spells no type to be taken for that of the inner name
