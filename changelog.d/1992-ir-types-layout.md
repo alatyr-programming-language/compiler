@@ -13,5 +13,5 @@
 - **A slice's own words read right for every element type (#1992).** `s.ptr`, `ptr(s)`, `s.len = n`, `s.ptr = p` and
   the same through a struct field answer for slices of structs, enums, `str` and slices, where several of them gave a
   wrong value or crashed.
-- **An array of one struct or enum returned as a literal answers its element (#1992).** Called through a function value,
-  `{ [P(a = 1)] }` answered an address.
+- **An array of one struct or enum returned as a literal answers its element (#1992).** Called through a function value
+  and stored, `{ [P(a = 1)] }` left an address.

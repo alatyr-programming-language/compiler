@@ -25117,6 +25117,8 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
       emit_overload_suffix(sb, cs, cl, args_head, cx, a)
       push_str(sb, "\n")
       emit_call_cleanup_shift(sb, nargs, sc_shp)
+      ## The block does not outlive this function: a body that hands the call on answers the first word, not its address.
+      if ov_wa < 0 and wa_w != 0 { push_str(sb, "  movq (%rax), %rax\n") }
       ## a float-returning callee delivers its result in %xmm0 — move it to %rax for the value stack.
       if callee_returns_float(cx.decls, cx.src, cidx2) {
         push_str(sb, "  movq %xmm0, %rax\n  pushq %rax\n")
