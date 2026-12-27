@@ -637,9 +637,6 @@ aarch64	test/thread_join_many.al	run/133	#1189
 aarch64	test/thread_spawn.al	run/133	#1200
 aarch64	test/tuple_array_eq.al	run/133	#1192
 aarch64	test/tuple_enum_later.al	run/133	#1190
-aarch64	test/tuple_mixed_size.al	run/133	#713
-aarch64	test/tuple_nested_index.al	run/133	#1194
-aarch64	test/tuple_nested_index_legacy.al	run/133	#1194
 aarch64	test/tuple_param_mixed.al	run/133	#1194
 aarch64	test/tuple_sret_wide_return.al	run/133	#1191
 aarch64	test/twice_capture.al	run/133	#1196
@@ -1311,9 +1308,6 @@ riscv64	test/thread_join_many.al	run/133	#1189
 riscv64	test/thread_spawn.al	run/133	#1200
 riscv64	test/tuple_array_eq.al	run/133	#1192
 riscv64	test/tuple_enum_later.al	run/133	#1190
-riscv64	test/tuple_mixed_size.al	run/133	#713
-riscv64	test/tuple_nested_index.al	run/133	#1191
-riscv64	test/tuple_nested_index_legacy.al	run/133	#1191
 riscv64	test/tuple_param_mixed.al	run/133	#1194
 riscv64	test/tuple_sret_wide_return.al	run/133	#1191
 riscv64	test/twice_capture.al	run/133	#1196
@@ -1985,9 +1979,6 @@ wasm	test/thread_join_many.al	run/134	#1189
 wasm	test/thread_spawn.al	run/134	#1200
 wasm	test/tuple_array_eq.al	run/134	#1192
 wasm	test/tuple_enum_later.al	run/134	#1190
-wasm	test/tuple_mixed_size.al	run/134	#713
-wasm	test/tuple_nested_index.al	run/134	#1191
-wasm	test/tuple_nested_index_legacy.al	run/134	#1191
 wasm	test/tuple_param_mixed.al	run/134	#1194
 wasm	test/tuple_sret_wide_return.al	run/134	#1191
 wasm	test/twice_capture.al	run/134	#1195

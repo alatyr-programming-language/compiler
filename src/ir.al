@@ -821,6 +821,8 @@ pub fn_set_deref_whole := fn(f : ptr(mut IrFn)) { deref(f).deref_whole = true }
 ## word, #1727), so their selectors leave such a function to the legacy emitter.
 pub fn_agg_field := fn(f : ptr(mut IrFn)) -> bool { fv : IrFn = deref(f); fv.agg_field }
 pub fn_set_agg_field := fn(f : ptr(mut IrFn)) { deref(f).agg_field = true }
+## Puts the mark back to `on`: a layout query asks for a type's layout and builds no value of it.
+pub fn_put_agg_field := fn(f : ptr(mut IrFn), on : bool) { deref(f).agg_field = on }
 pub fn_set_view_step := fn(f : ptr(mut IrFn)) { deref(f).view_step = true; fv : IrFn = deref(f); if fv.view_cross { fn_set_agg_field(f) } }
 pub fn_set_view_cross := fn(f : ptr(mut IrFn)) { deref(f).view_cross = true; fv : IrFn = deref(f); if fv.view_step { fn_set_agg_field(f) } }
 pub fn_place_scalar := fn(f : ptr(mut IrFn)) -> bool { fv : IrFn = deref(f); fv.place_scalar }

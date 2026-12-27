@@ -1935,7 +1935,13 @@ ib_call := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs : usize
   lo : Option(LayoutQ) = ib_layout_q_of(nm)
   match lo {
     Some(q) => {
-      if na == 1 { lv : Option(VRegId) = ib_bx_layout_q(bp, a, e, q, ah); return ib_call_out(lv) }
+      if na == 1 {
+        ## The answer is a constant: laying out a union for it marks nothing (`ib_union_named`).
+        was := fn_agg_field(ib_b_f(bp))
+        lv : Option(VRegId) = ib_bx_layout_q(bp, a, e, q, ah)
+        fn_put_agg_field(ib_b_f(bp), was)
+        return ib_call_out(lv)
+      }
     }
     None => {}
   }
