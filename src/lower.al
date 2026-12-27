@@ -26223,6 +26223,7 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
         if clwoff > 6 { panic("selfhost: field read off a struct-returning call selects a word past the register-return window (>7-word struct); bind the call result to a local first") }
         emit_struct_value(ccp.root, sb, cx, a, nl)
         ## a field of the call's own struct: as the concrete call above reads it (`id(N, x).b`, `v[0].b`)
+        ## unchecked-ok: the identity of two arena-linked nodes, no value read through either
         if unchecked bitcast(usize, ccp.root) == unchecked bitcast(usize, base) { emit_ret_field_word(CSpan(s = ccp.tys, n = ccp.tyn), clwoff, fs, fl, sb, cx) }
         else if clwoff > 0 {
           push_str(sb, "  movq ")

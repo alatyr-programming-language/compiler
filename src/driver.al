@@ -4159,9 +4159,7 @@ d_path_head_len := fn(src : ptr(u8), s : usize, n : usize) -> usize {
 }
 d_payload_laid_out := fn(decls : rt::Vec, src : ptr(u8), s : usize, n : usize, twin : bool) -> bool {
   mut dv := decls
-  ## an instance (`alloc::vec::Vec(u64)`) is laid out from the declaration of its head
-  h := lower_layout::base_type_name(src, s, n)
-  bo : Option(u64) = lower_layout::type_name_decl(ptr(dv), src, h.s, h.n)
+  bo : Option(u64) = lower_layout::type_name_decl(ptr(dv), src, s, n)
   match bo {
     Some(b) => {
       d := deref(decl_at(Decl, rt::vec_get(decls, usize(b))))
@@ -4169,7 +4167,6 @@ d_payload_laid_out := fn(decls : rt::Vec, src : ptr(u8), s : usize, n : usize, t
     }
     None => { return false }
   }
-  if h.n != n { return false }
   ## an alias of a struct; the variants of an enum are not found through one
   tn := lower_layout::type_name_own(ptr(dv), src, s, n)
   match tn {
