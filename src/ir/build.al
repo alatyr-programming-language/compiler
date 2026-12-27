@@ -2875,29 +2875,17 @@ ib_attr_skip := fn(src : ptr(u8), p0 : usize) -> usize {
   }
   p
 }
-## Is the calling convention of the fn named at `[name_s, name_s+name_l)` C's on aarch64 (Functions §6.2): no
-## `@abi` in its attribute run, or `@abi(c)` or `@abi(aapcs64)`? Another selector, a user-defined `Abi` value
-## among them, names other registers. The parser keeps no selector, so it is read from the source.
-ib_abi_is_aapcs64 := fn(src : ptr(u8), name_s : usize, name_l : usize) -> bool {
-  mut p := ib_attr_skip(src, name_s + name_l)
-  if str_at((src + p), 2) != ":=" { return true }
-  p = ib_attr_skip(src, p + 2)
+## The position just past attribute `want` in the run of attributes before a value, which starts at `p0`.
+pub ib_attr_find := fn(src : ptr(u8), p0 : usize, want : str) -> Option(usize) {
+  mut p := ib_attr_skip(src, p0)
   while str_at((src + p), 1) == "@" {
     p = ib_attr_skip(src, p + 1)
     ws := p
     while lower_layout::ll_ident_byte(src, p) { p = p + 1 }
-    abi := str_at((src + ws), p - ws) == "abi"
+    if str_at((src + ws), p - ws) == want { return Option(usize).Some(p) }
     p = ib_attr_skip(src, p)
     if str_at((src + p), 1) == "(" {
-      p = ib_attr_skip(src, p + 1)
-      s := p
-      while lower_layout::ll_ident_byte(src, p) { p = p + 1 }
-      if abi {
-        sel := str_at((src + s), p - s)
-        if sel != "c" and sel != "aapcs64" { return false }
-        p = ib_attr_skip(src, p)
-        if str_at((src + p), 1) != ")" { return false }
-      }
+      p = p + 1
       mut depth := 1
       while depth > 0 {
         c := str_at((src + p), 1)
@@ -2911,7 +2899,72 @@ ib_abi_is_aapcs64 := fn(src : ptr(u8), name_s : usize, name_l : usize) -> bool {
     }
     p = ib_attr_skip(src, p)
   }
-  true
+  Option(usize).None
+}
+## The attribute `want` of the value bound to the name `[name_s, name_s+name_l)`, as `ib_attr_find` answers.
+pub ib_value_attr := fn(src : ptr(u8), name_s : usize, name_l : usize, want : str) -> Option(usize) {
+  p := ib_attr_skip(src, name_s + name_l)
+  if str_at((src + p), 2) != ":=" { return Option(usize).None }
+  ib_attr_find(src, p + 2, want)
+}
+## Is the calling convention of the fn named at `[name_s, name_s+name_l)` C's on aarch64 (Functions §6.2): no
+## `@abi` in its attribute run, or `@abi(c)` or `@abi(aapcs64)`? Another selector, a user-defined `Abi` value
+## among them, names other registers, and so may one of those two names that the program declares itself. The
+## parser keeps no selector, so it is read from the source.
+ib_abi_is_aapcs64 := fn(decls : ptr(rt::Vec), src : ptr(u8), name_s : usize, name_l : usize) -> bool {
+  ao : Option(usize) = ib_value_attr(src, name_s, name_l, "abi")
+  match ao {
+    None => { true }
+    Some(q) => {
+      mut p := ib_attr_skip(src, q)
+      if str_at((src + p), 1) != "(" { return false }
+      s := ib_attr_skip(src, p + 1)
+      p = s
+      while lower_layout::ll_ident_byte(src, p) { p = p + 1 }
+      sel := str_at((src + s), p - s)
+      if sel != "c" and sel != "aapcs64" { return false }
+      n : IbNamed = ib_named_values(decls, src, sel)
+      n.hits == 0 and str_at((src + ib_attr_skip(src, p)), 1) == ")"
+    }
+  }
+}
+## How many declarations of the program, functions aside, have the bare name `nm`, and the last of them.
+IbNamed := struct { hits : usize, last : usize }
+ib_named_values := fn(decls : ptr(rt::Vec), src : ptr(u8), nm : str) -> IbNamed {
+  mut r := IbNamed(hits = 0, last = 0)
+  cnt := rt::vec_len(deref(decls))
+  mut i : usize = 0
+  while i < cnt {
+    d : Decl = deref(lower_ctx::decl_get(decls, i))
+    if not d.is_fn and d.name_len == nm.len and str_at((src + d.name_start), d.name_len) == nm { r.hits = r.hits + 1; r.last = i }
+    i = i + 1
+  }
+  r
+}
+## Does the type `[s, s+n)` of a C signature mean one thing in the whole program: a scalar's own name, a
+## pointer, or a brand or alias whose name, and every name down to its scalar, is declared once?
+## `ib_type_ks` asks a name with no regard for the module it is written in, and a struct `Id` here beside an
+## `Id := u64` elsewhere must not be passed as a word.
+ib_callc_ty_one := fn(decls : ptr(rt::Vec), src : ptr(u8), s0 : usize, n0 : usize) -> bool {
+  mut s := s0
+  mut n := n0
+  mut depth : usize = 0
+  while depth < 8 {
+    ko : Option(IbKS) = ib_name_ks(src, s, n)
+    match ko { Some(k) => { return true }; None => {} }
+    if n > 4 and str_at((src + s), 4) == "ptr(" { return true }
+    mut b := n
+    while b > 0 and lower_layout::ll_ident_byte(src, s + b - 1) { b = b - 1 }
+    r : IbNamed = ib_named_values(decls, src, str_at((src + s + b), n - b))
+    if r.hits != 1 { return false }
+    d : Decl = deref(lower_ctx::decl_get(decls, r.last))
+    if d.kind != lower_layout::DECL_KIND_VALUE { return false }
+    if d.arity == 1 and d.ret_tl != 0 { s = d.ret_ts; n = d.ret_tl }
+    else if d.alias_tl != 0 { s = d.alias_ts; n = d.alias_tl }
+    else { return false }
+    depth = depth + 1
+  }
+  false
 }
 ## What `call_c` carries of an `@extern` declaration, and what C may call of an `@export`ed function (its body
 ## reads its parameters and returns its result by the same rule): C's convention, no generic, at most
@@ -2922,7 +2975,7 @@ ib_abi_is_aapcs64 := fn(src : ptr(u8), name_s : usize, name_l : usize) -> bool {
 ## integer.
 pub ib_callc_sig_ok := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool {
   if d.is_generic or d.arity > call_c_max() { return false }
-  if not ib_abi_is_aapcs64(src, d.name_start, d.name_len) { return false }
+  if not ib_abi_is_aapcs64(decls, src, d.name_start, d.name_len) { return false }
   if d.ret_tl != 0 and not ib_callc_ty_ok(decls, src, d.ret_ts, d.ret_tl) { return false }
   mut pp := d.params_head
   loop {
@@ -2939,6 +2992,7 @@ pub ib_callc_sig_ok := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool
   true
 }
 ib_callc_ty_ok := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
+  if not ib_callc_ty_one(decls, src, s, n) { return false }
   ko : Option(IbKS) = ib_type_ks(decls, src, s, n)
   match ko { Some(k) => { call_c_ty_ok(k.ty) }; None => { false } }
 }
