@@ -144,7 +144,8 @@ one_name := fn(decls : ptr(rt::Vec), src : ptr(u8), x : usize, y : usize) -> boo
 ## function its receiver's type decides, when functions of that name are on two types of one name. The type
 ## arguments are written too where the receiver's type spells plain ones. A receiver whose type is not read
 ## here (`id(x + 1)`, or `p : U` before an instance gives `U`) leaves the call as it is: the resolvers compare
-## the declarations once they know the type (`self_is_recv`), and a function that is not generic keeps its call.
+## the declarations once they know the type (`self_is_recv`). So does a name that something nearer than the
+## generic answers (`meant_elsewhere`).
 pub fill_namesake_callee := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : usize, mar : ptr(mut rt::Arena)) {
   cp := call_parts(e)
   if not cp.is_call or cp.na == 0 or cp.cl == 0 or driver::d_colon_pos(src, cp.cs, cp.cl) >= 0 { return }
@@ -156,7 +157,7 @@ pub fill_namesake_callee := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8
   mut rd : usize = 0
   match lower_layout::type_head_decl(decls, src, r.s, r.n) { Some(x) => { rd = x + 1 }; None => { return } }
   nk := namesakes_of(decls, src, nm, cp.na, rd, a)
-  if not nk.twins or nk.hits > 1 or concrete_on(decls, src, nm, cp.na, rd - 1) { return }
+  if not nk.twins or nk.hits > 1 or meant_elsewhere(e, cp, decls, src, ms, ml, rd - 1, nk, a) { return }
   own := generic_decl_of(decls, src, cp.cs, cp.cl, ms, ml, cp.na, cp.ah, a)
   if nk.hits == 1 {
     ## Written also where the bare name already means `hit`: an emitter takes a bare `len` for the built-in one.
@@ -167,30 +168,153 @@ pub fill_namesake_callee := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8
   if nk.open or not method and bare_callee_own(decls, src, cp.cs, cp.cl, ms, ml, own) { return }
   refuse_namesake(src, cp.cs, cp.cl)
 }
-## Is there a function of the name `nm` that is not generic, takes `nargs` and has the type `rd` first? It is
-## the better match (Functions §1.4), or its type arguments decide, which the resolvers compare.
-concrete_on := fn(decls : ptr(rt::Vec), src : ptr(u8), nm : CSpan, nargs : usize, rd : usize) -> bool {
+## May the call `e` mean something other than the one generic `nk.hit` on the receiver's type `rd`, or have a
+## meaning where `nk` has none? In the order of the scopes (Declarations §6.1): what the function being walked
+## binds the name to; what its module or an enclosing one binds it to; a function that takes the call. Where
+## this cannot tell, it answers yes, and the call stays with the resolvers of `lower.al`.
+meant_elsewhere := fn(e : ptr(Expr), cp : CallParts, decls : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : usize, rd : usize, nk : Namesakes, a : rt::Arena) -> bool {
+  if local_callable(e, cp, decls, src, ms, ml, a) { return true }
+  hit : i64 = if nk.hits == 1 { i64(nk.hit) } else { -1 }
+  if binding_takes(cp, decls, src, ms, ml, rd, hit, a) { return true }
   cnt := rt::vec_len(deref(decls))
-  th := name_hash(src, nm.s, nm.n)
+  th := name_hash(src, cp.cs, cp.cl)
   je := dni_hi(cnt, th)
   mut j := dni_lo(cnt, th)
   while j < je {
     i := dni_at(cnt, j)
     j += 1
-    if dnh_skip(cnt, i, th) == false {
+    if dnh_skip(cnt, i, th) == false and i64(i) != hit {
       d := deref(lower_ctx::decl_get(decls, i))
-      if d.kind == lower_layout::DECL_KIND_FN and not d.is_generic and d.arity == nargs and lower_ctx::streq(src, d.name_start, d.name_len, nm.s, nm.n) {
-        match d.params_head {
-          Some(pq) => {
-            pm := deref(param_p(pq))
-            match lower_layout::type_head_decl(decls, src, pm.ts, pm.tl) { Some(x) => { if x == rd { return true } }; None => {} }
-          }
-          None => {}
+      if lower_ctx::streq(src, d.name_start, d.name_len, cp.cs, cp.cl) {
+        match takes_recv(decls, src, i, cp.na, rd, a) {
+          Takes::Yes => { return true }
+          ## a parameter of any type takes the receiver too, where the call can name the function bare
+          Takes::Any => { if mod_anc_rank_from(src, d.mod_start, d.mod_len, ms, ml) >= 0 { return true } }
+          Takes::No => {}
         }
       }
     }
   }
   false
+}
+## Does the function being walked bind the callee's name, where the call `e` stands, to something that may be
+## called? A binding of a type that is no function's (`len := v.len()`) does not count.
+local_callable := fn(e : ptr(Expr), cp : CallParts, decls : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : usize, a : rt::Arena) -> bool {
+  if driver::d_ovl_bind_count(cp.cs, cp.cl, src) == 0 { return false }
+  ## the scope walk looks for an occurrence of a variable: the callee stands in for one while it is asked
+  call : Expr = deref(e)
+  set_expr(e, Expr.Var(cp.cs, cp.cl))
+  b : Option(UfcsBind) = ufcs_scope_body(FILL_FN_BODY, FILL_FN_TAIL, cp.cs, cp.cl, src)
+  set_expr(e, call)
+  match b {
+    Some(x) => {
+      match x {
+        UfcsBind::Outer => {
+          mut p := FILL_FN_PARAMS
+          loop {
+            match p {
+              Some(pq) => {
+                pm := deref(param_p(pq))
+                if lower_ctx::streq(src, pm.ns, pm.nl, cp.cs, cp.cl) {
+                  return not type_is_no_fn(decls, src, pm.ts, pm.tl)
+                }
+                p = pm.next
+              }
+              None => { return false }
+            }
+          }
+          false
+        }
+        UfcsBind::Typed(ts, tn) => { not type_is_no_fn(decls, src, ts, tn) }
+        UfcsBind::Init(v) => {
+          t := recv_ty_of(v, decls, src, ms, ml, a, 0)
+          t.n == 0 or not type_is_no_fn(decls, src, t.s, t.n)
+        }
+        UfcsBind::Unread => { true }
+      }
+    }
+    None => { true }
+  }
+}
+## Is `[s, s+n)` a type no value of which is called: a scalar, a `str`, a struct or an enum?
+type_is_no_fn := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
+  b := base_type_name(src, s, n)
+  lower_layout::type_is_scalar_or_str(decls, src, b.s, b.n)
+    or lower_layout::struct_decl_of(decls, src, b.s, b.n) >= 0 or lower_layout::enum_decl_of(decls, src, b.s, b.n) >= 0
+}
+## Does the module `[ms, ms+ml)`, or one around it, bind the callee's name by an import, an alias or a value
+## that may take the call, and that is not `hit` itself?
+binding_takes := fn(cp : CallParts, decls : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : usize, rd : usize, hit : i64, a : rt::Arena) -> bool {
+  mut t : i64 = -1
+  own : Option(usize) = lower_layout::name_bound_in(decls, src, ms, ml, cp.cs, cp.cl)
+  mut bound := false
+  match own {
+    Some(i) => {
+      bound = true
+      d := deref(lower_ctx::decl_get(decls, i))
+      v := alias_path(src, d)
+      if v.n != 0 { t = fill_callee_idx(decls, src, v.s, v.n, Option(ptr(mut Arg)).None, d.mod_start, d.mod_len) }
+    }
+    None => {}
+  }
+  if t < 0 {
+    nb : Option(CSpan) = shadowing_binding_mod(decls, src, cp.cs, cp.cl, ms, ml, -1)
+    match nb {
+      Some(m) => { bound = true ; t = binding_callee_idx(decls, src, cp.cs, cp.cl, m.s, m.n) }
+      None => {}
+    }
+  }
+  if not bound { return false }
+  if t < 0 { return true }
+  if t == hit { return false }
+  match takes_recv(decls, src, usize(t), cp.na, rd, a) { Takes::Yes | Takes::Any => { true }; Takes::No => { false } }
+}
+## The name or path that the alias `d` stands for, or 0/0 for a value: in its `ret` span, or the `alias` one.
+alias_path := fn(src : ptr(u8), d : Decl) -> CSpan {
+  if d.kind != lower_layout::DECL_KIND_VALUE or d.name_len == 0 { return CSpan(s = 0, n = 0) }
+  mut v := CSpan(s = d.ret_ts, n = d.ret_tl)
+  if v.n == 0 {
+    at := base_type_name(src, d.alias_ts, d.alias_tl)
+    v = CSpan(s = at.s, n = at.n)
+  }
+  if v.n == 0 or not lower_layout::qm_path_shaped(src, v.s, v.n) { return CSpan(s = 0, n = 0) }
+  v
+}
+## Can the function `i` take a call of `nargs` values, type arguments and defaults left out, whose first is of
+## the type `rd`? `Any`: its first parameter has a type parameter's type, or one that is not read.
+Takes := enum { Yes, Any, No }
+takes_recv := fn(decls : ptr(rt::Vec), src : ptr(u8), i : usize, nargs : usize, rd : usize, a : rt::Arena) -> Takes {
+  d := deref(lower_ctx::decl_get(decls, i))
+  if d.kind != lower_layout::DECL_KIND_FN { return Takes.No }
+  mut tc : usize = 0
+  if d.is_generic { tc = tparam_count(decls, i64(i), src, a) }
+  if d.arity < nargs + tc and not decl_is_variadic(d, src, a) { return Takes.No }
+  mut need : usize = 0
+  mut p := d.params_head
+  loop {
+    match p {
+      Some(pq) => {
+        pm := deref(param_p(pq))
+        if str_at((src + pm.ts), pm.tl) != "type" and not ast::param_has_default(pm, src) { need += 1 }
+        p = pm.next
+      }
+      None => { break }
+    }
+  }
+  if nargs < need and not decl_is_variadic(d, src, a) { return Takes.No }
+  match self_param(src, d) {
+    Some(pq) => {
+      pm := deref(param_p(pq))
+      match lower_layout::type_head_decl(decls, src, pm.ts, pm.tl) {
+        Some(x) => { if x == rd { Takes.Yes } else { Takes.No } }
+        None => {
+          t := lower_layout::type_behind_ptrs(src, pm.ts, pm.tl)
+          if t.n != 0 and lower_layout::type_is_scalar_or_str(decls, src, t.s, t.n) { Takes.No } else { Takes.Any }
+        }
+      }
+    }
+    None => { Takes.No }
+  }
 }
 ## Is there a generic of the name `nm` that takes more than `nargs`?
 namesake_any := fn(decls : ptr(rt::Vec), src : ptr(u8), nm : CSpan, nargs : usize) -> bool {

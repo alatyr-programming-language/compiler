@@ -3418,6 +3418,56 @@ d_default_text_param := fn(src : ptr(u8), s : usize, e : usize, ph : Option(ptr(
   }
   false
 }
+## Does the default `[s, e)` of a parameter need what the call binds a parameter of `ph` to? A type parameter in
+## the type a literal is written with (`Option(T).None`, `P(T)(a = 40)`) is not such a read: the literal is
+## built in the caller as it stands, and its tag and its words do not come from `T`.
+d_default_reads_param := fn(decls : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8), s : usize, e : usize, ph : Option(ptr(mut Param))) -> bool {
+  mut p := s
+  loop {
+    w := lower_layout::default_next_name(src, p, e)
+    if w.n == 0 { break }
+    if d_params_have(ph, w.s, w.n, src) and not (d_param_is_type(ph, w.s, w.n, src) and d_in_literal_head(decls, na, src, s, w.s, e)) { return true }
+    p = w.s + w.n
+  }
+  false
+}
+d_param_is_type := fn(ph : Option(ptr(mut Param)), s : usize, n : usize, src : ptr(u8)) -> bool {
+  mut p : Option(ptr(mut Param)) = ph
+  loop {
+    match p {
+      Some(pq) => {
+        pm := deref(param_p(pq))
+        if streq(src, pm.ns, pm.nl, s, n) { return str_at((src + pm.ts), pm.tl) == "type" }
+        p = pm.next
+      }
+      None => { break }
+    }
+  }
+  false
+}
+## Does the name at `at` in the default `[s, e)` stand in the type arguments of a literal: inside parentheses
+## that a type's name, not a function's, opens and that a `.Case` or a `(field = …)` follows?
+d_in_literal_head := fn(decls : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8), s : usize, at : usize, e : usize) -> bool {
+  mut q := at
+  mut depth : usize = 0
+  while q > s {
+    q -= 1
+    c := str_at((src + q), 1)
+    if c == ")" { depth += 1 }
+    if c == "(" and depth > 0 { depth -= 1 }
+    else if c == "(" {
+      if q == s or not lower_layout::ll_ident_byte(src, q - 1) { return false }
+      after := d_default_type_end(src, q)
+      if after < e and (str_at((src + after), 1) == "." or str_at((src + after), 1) == "(") {
+        mut h := q
+        while h > s and lower_layout::ll_ident_byte(src, h - 1) { h -= 1 }
+        ## `mk(T).f` calls a function with `T`, and `E.Some(T)` passes it on
+        return (h == s or str_at((src + h - 1), 1) != ".") and d_value_fn_idx(decls, h, q - h, na, src) == 0
+      }
+    }
+  }
+  false
+}
 d_params_have := fn(ph : Option(ptr(mut Param)), s : usize, n : usize, src : ptr(u8)) -> bool {
   mut p : Option(ptr(mut Param)) = ph
   loop {
@@ -3565,11 +3615,12 @@ d_lift_defaults_of := fn(d : Decl, in out decls : rt::Vec, na : ptr(mut rt::Aren
           known : Option(ast::DefaultRow) = ast::default_row(e)
           mut seen := false
           match known { Some(row) => { seen = true }; None => {} }
-          reads := not seen and t.n != 0 and d_default_text_param(src, t.s, t.s + t.n, d.params_head)
+          reads := not seen and t.n != 0 and d_default_reads_param(decls, na, src, t.s, t.s + t.n, d.params_head)
           if not seen and t.n != 0 and (reads or d_default_names(t.s, t.s + t.n, d.mod_start, d.mod_len, decls, src)) {
             ty := lower_layout::type_path_whole(src, pm.ts, pm.tl)
             mut call : Option(ptr(Expr)) = Option(ptr(Expr)).None
-            if not reads and not d_default_text_param(src, pm.ts, d_default_type_end(src, pm.ts + pm.tl), d.params_head)
+            if not d_default_text_param(src, t.s, t.s + t.n, d.params_head)
+               and not d_default_text_param(src, pm.ts, d_default_type_end(src, pm.ts + pm.tl), d.params_head)
                and d_default_liftable(e, t.s, t.n, ty.s, ty.n, d.mod_start, d.mod_len, decls, src)
                and d_default_needed(d, t.s, t.n, decls, src) {
               mut nl : usize = 0
@@ -7663,15 +7714,39 @@ d_qual_args := fn(head : Option(ptr(mut Arg)), ms : usize, ml : usize, decls : r
     }
   }
 }
+## The payload names of the arms `d_qual_arms` is inside of: there they hide the module's values (Declarations
+## §6.1). Deeper than the table holds, every name counts as hidden.
+D_ARMS_MAX : usize = 64
+mut D_ARMS : [Option(ptr(mut Bind)); 64] = [Option.None; 64]
+mut D_ARMS_N : usize = 0
+d_arm_binds := fn(vs : usize, vl : usize, src : ptr(u8)) -> bool {
+  if D_ARMS_N > D_ARMS_MAX { return true }
+  for i in 0..D_ARMS_N {
+    mut b := D_ARMS[i]
+    loop {
+      match b {
+        Some(bq) => {
+          if streq(src, ast::bnd_ns(bq), ast::bnd_nl(bq), vs, vl) { return true }
+          b = ast::bnd_next(bq)
+        }
+        None => { break }
+      }
+    }
+  }
+  false
+}
 d_qual_arms := fn(head : Option(ptr(mut Arm)), ms : usize, ml : usize, decls : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8)) {
   mut arm : Option(ptr(mut Arm)) = head
   loop {
     match arm {
       Some(armq) => {
         am := deref(arm_p(armq))
+        if D_ARMS_N < D_ARMS_MAX { D_ARMS[D_ARMS_N] = am.binds_head }
+        D_ARMS_N += 1
         d_qual_stmts(am.body_stmts, ms, ml, decls, na, src)
         ## null-ok: an arm with a statement body carries a null value expression (ast.al), as in `d_lift_arms`
         if unchecked bitcast(usize, am.body) != 0 { d_qual_expr(am.body, ms, ml, decls, na, src) }
+        D_ARMS_N -= 1
         arm = am.next
       }
       None => { break }
@@ -7782,6 +7857,46 @@ d_qual_var := fn(e : ptr(Expr), vs : usize, vl : usize, decls : rt::Vec, src : p
     deref(unchecked bitcast(ptr(mut Expr), e)) = nv
   }
 }
+## Does the entry module declare the constant `d` too, with the same type and the same number? The bare read
+## then gives the same through either, and keeping both would only make the program trap.
+d_entry_has_equal := fn(d : Decl, decls : rt::Vec, src : ptr(u8)) -> bool {
+  if not d_is_number_const(d, src) { return false }
+  t := lower_layout::value_type_written(src, d)
+  mut i : usize = 0
+  while i < rt::vec_len(decls) {
+    o := deref(decl_at(Decl, rt::vec_get(decls, i)))
+    if o.kind == d.kind and streq(src, o.name_start, o.name_len, d.name_start, d.name_len) and d_in_entry(o.mod_start, o.mod_len, src) {
+      u := lower_layout::value_type_written(src, o)
+      return d_is_number_const(o, src) and streq(src, t.s, t.n, u.s, u.n) and lower_layout::type_is_scalar_or_str(ptr(decls), src, t.s, t.n)
+             and d_num_value(d.value) == d_num_value(o.value)
+    }
+    i += 1
+  }
+  false
+}
+## Is `d` a value that is not `mut`, has its type written and is a plain integer literal?
+d_is_number_const := fn(d : Decl, src : ptr(u8)) -> bool {
+  ## null-ok: a value declared without an initializer carries a null value expression (ast.al)
+  if d.is_fn or d.kind != lower_layout::DECL_KIND_VALUE or d.arity != 0 or d.name_len == 0 or unchecked bitcast(usize, d.value) == 0 { return false }
+  if d.name_start >= 4 and str_at((src + d.name_start - 4), 4) == "mut " { return false }
+  if lower_layout::value_type_written(src, d).n == 0 { return false }
+  match deref(d.value) {
+    Expr::Num => { true }
+    Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
+      | Expr::Bitcast | Expr::Loop => { false }
+  }
+}
+d_num_value := fn(e : ptr(Expr)) -> i64 {
+  match deref(e) {
+    Expr::Num(v, s, n) => { v }
+    Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
+      | Expr::Bitcast | Expr::Loop => { panic("driver: the value of an expression that is no integer literal") }
+  }
+}
 ## #2422. A bare name read or written in module `[ms, ms+ml)` keeps the module value it is bound to there:
 ## the module's own (`W := 40`), or the one a listed projection or an enclosing module gives it. That value
 ## was pruned, and the read then bound the entry module's own `W` (a wrong value) or nothing. Two kept
@@ -7789,7 +7904,7 @@ d_qual_var := fn(e : ptr(Expr), vs : usize, vl : usize, decls : rt::Vec, src : p
 ## binds is left as it was.
 d_mark_own_value := fn(vs : usize, vl : usize, ms : usize, ml : usize, decls : rt::Vec, src : ptr(u8)) {
   if D_KEEP == 0 or vl == 0 or D_QUAL_NA == 0 { return }
-  if d_in_entry(ms, ml, src) or d_qual_head_before(src, vs).n != 0 { return }
+  if d_in_entry(ms, ml, src) or d_qual_head_before(src, vs).n != 0 or d_arm_binds(vs, vl, src) { return }
   mut dv := decls
   b : Option(usize) = lower_layout::name_bound_in(ptr(dv), src, ms, ml, vs, vl)
   match b {
@@ -7797,7 +7912,7 @@ d_mark_own_value := fn(vs : usize, vl : usize, ms : usize, ml : usize, decls : r
       ## unchecked-ok: `D_KEEP` holds the reachability block's arena address (see its declaration).
       kb := unchecked bitcast(ptr(mut u8), D_KEEP)
       d := deref(decl_at(Decl, rt::vec_get(decls, i)))
-      if d.is_fn == false and d.kind == lower_layout::DECL_KIND_VALUE and rt::rec_get(kb, i) == 0 {
+      if d.is_fn == false and d.kind == lower_layout::DECL_KIND_VALUE and rt::rec_get(kb, i) == 0 and not d_entry_has_equal(d, decls, src) {
         ## unchecked-ok: `D_QUAL_NA` holds the node arena's address (`d_qual_sweep` sets it).
         na := unchecked bitcast(ptr(mut rt::Arena), D_QUAL_NA)
         if not sema::sema_lambda_binds_name(D_QUAL_PH, D_QUAL_BODY, src, vs, vl, na) { rt::rec_set(kb, i, 1) ; D_KEEP_CHANGED = 1 }
