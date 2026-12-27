@@ -1905,8 +1905,28 @@ main := fn() -> u64 {
   42
 }
 EOF
+  ## Selectors that are C's on aarch64, spelled with a comment and spaces, beside another attribute.
+  cat > "$d/ir_a64_call_c_abi.al" <<'EOF'
+## Functions §6.2: `c` and `aapcs64` name the convention an `@extern` has with no selector.
+@export("ab_add") add := @abi(c) fn(a : i8, b : u64) -> i64 { i64(a) + i64(b) }
+@export("ab_sub") sub := @abi(aapcs64) fn(a : i64, b : i32) -> i64 { a - i64(b) }
+add_c := @extern("ab_add") ## not @abi(win64)
+  @abi( c ) fn(a : i8, b : u64) -> i64
+sub_c := @extern("ab_sub") @abi(aapcs64) fn(a : i64, b : i32) -> i64
+main := fn() -> i64 { sub_c(add_c(-8, 100), 50) }
+EOF
+  ## A program that calls no C function keeps its own start-up function and an export C could not call.
+  cat > "$d/ir_a64_export_entry.al" <<'EOF'
+## Modules §6.3: `launch` is the entry another link names; this one starts at the wrapper of `main`.
+P3 := struct { a : u64, b : u64, c : u64 }
+@export("ee_sum") sum := @abi(c) fn(p : P3) -> u64 { p.a + p.b + p.c }
+main := fn() -> u64 { sum(P3(a = 10, b = 20, c = 12)) }
+launch := @export("launch") fn() { exit(main()) }
+EOF
   local E2E_TEST="$d"
   run_a64_ir ir_a64_call_c 42
+  run_a64_ir ir_a64_call_c_abi 42
+  run_a64_ir ir_a64_export_entry 42
 }
 
 ## #2190: generic instances with no legacy emitter beside them, in a package whose root and module `m` each
@@ -21297,6 +21317,12 @@ run_a64_ir extern_call 42
 ir_a64_call_c_held_test
 check_a64_ir_refusal callc_float 'the shared IR does not build `call: extern callee.*' 'root := @extern("sqrt") fn(x : f64) -> f64\nmain := fn() -> usize {\n  if root(4.0) > 1.0 { return 42 }\n  1\n}\n'
 check_a64_ir_refusal callc_nine 'the shared IR does not build `call: extern callee.*' 'nine := @extern fn(a : u64, b : u64, c : u64, d : u64, e : u64, f : u64, g : u64, h : u64, i : u64) -> u64\nmain := fn() -> u64 { nine(1, 2, 3, 4, 5, 6, 7, 8, 9) }\n'
+## The selector of an import, and the signature of an export C may call back (ABI appendix §4.4, §7).
+check_a64_ir_refusal callc_abi_own 'the shared IR does not build `call: extern callee.*' 'My := Abi(name = "my", int_arg_regs = ["x3", "x4"], int_ret_regs = ["x0"], callee_saved = ["x19"], caller_saved = ["x0", "x1", "x2", "x3", "x4"], stack_align = 16, aggregate_max_bytes = 16)\nf := @extern("asm_x3x4") @abi(My) fn(a : u64, b : u64) -> u64\nmain := fn() -> u64 { f(2, 40) }\n'
+check_a64_ir_refusal callc_abi_win64 'the shared IR does not build `call: extern callee.*' 'f := @extern("g") @abi(win64) fn(a : u64) -> u64\nmain := fn() -> u64 { f(42) }\n'
+check_a64_ir_refusal callc_export_struct 'C cannot call its `@export` by the convention its body is built for' 'Pt := struct { x : i64, y : i64 }\n@export("ex_s") ex_s := @abi(c) fn(p : Pt) -> i64 { p.x - p.y }\ngo := @extern fn() -> i64\nmain := fn() -> i64 { go() }\n'
+check_a64_ir_refusal callc_export_big_ret 'C cannot call its `@export` by the convention its body is built for' 'Big := struct { a : i64, b : i64, c : i64 }\n@export("ex_b") ex_b := @abi(c) fn(x : i64) -> Big { Big(a = x, b = x, c = x) }\ngo := @extern fn() -> i64\nmain := fn() -> i64 { go() }\n'
+check_a64_ir_refusal callc_export_nine 'C cannot call its `@export` by the convention its body is built for' '@export("ex_n") ex_n := fn(a : u64, b : u64, c : u64, d : u64, e : u64, f : u64, g : u64, h : u64, i : u8) -> i64 { i64(i) }\ngo := @extern fn() -> i64\nmain := fn() -> i64 { go() }\n'
 check_a64_ir_refusal callc_clash 'another symbol of the program has the same name' 'puts := @extern("p__helper") fn(x : u64) -> u64\nhelper := fn(x : u64) -> u64 { x }\nmain := fn() -> u64 { helper(1) + puts(41) }\n'
 run_a64 smoke 42
 run_a64 wasm_param 42

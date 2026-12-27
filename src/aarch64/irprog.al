@@ -122,14 +122,23 @@ ap64_claim_decl := fn(in out labels : rt::StrBuf, ends : ptr(mut ir::WBuf), in o
   ap64_claim(labels, ends, a, at2, Ap64Sym.YsExport)
 }
 ## Add every function with an `@export`: its symbol is emitted whether the program calls it or not (Modules
-## §6.3). A declared `_start` is the entry of another start-up than this one, and is left out.
-ap64_reach_exports := fn(w : Ap64Reach, in out a : rt::Arena, decls : ptr(rt::Vec), src : ptr(u8)) {
+## §6.4). Called once the program has a call of an `@extern` function: what it imports may call them back, and
+## without one they are what they were, a start-up function of the program's own among them. A declared
+## `_start` is the entry of another start-up than this one, and is left out. An export C could not call by the
+## rule its body is built by is refused.
+ap64_reach_exports := fn(w : Ap64Reach, in out a : rt::Arena, decls : ptr(rt::Vec), src : ptr(u8), in out eb : rt::StrBuf) {
   mut i : usize = 0
   while i < w.ndecl {
     d : Decl = deref(lower_ctx::decl_get(decls, i))
     if d.kind == lower_layout::DECL_KIND_FN and d.name_len != 0 and not d.is_generic {
       ex := lower::export_name(src, d.name_start, d.name_len)
-      if ex.n != 0 and str_at((src + ex.s), ex.n) != "_start" { ap64_reach(w, a, i) }
+      if ex.n != 0 and str_at((src + ex.s), ex.n) != "_start" {
+        if ir::build::ib_callc_sig_ok(decls, src, d) { ap64_reach(w, a, i) } else {
+          ap64_refuse_head(eb, src, d, Option(usize).None)
+          ap64_put(eb, "C cannot call its `@export` by the convention its body is built for")
+          ap64_refuse_tail(eb, src, d.name_start)
+        }
+      }
     }
     i = i + 1
   }
@@ -233,13 +242,17 @@ pub emit_a64_ir_program := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src 
       return
     }
   }
-  ap64_reach_exports(w, a, decls, src)
+  mut imports := false
   ir::ap_set_all_ir(true)
   mut k : usize = 0
   while k < ir::wb_len(w.queue) {
     e := ir::wb_get(w.queue, k)
     d : Decl = deref(lower_ctx::decl_get(decls, ap64_decl(w, e)))
     inst : Option(usize) = ap64_inst(w, e)
+    if not imports and d.is_fn and lower::extern_symbol(src, d.name_start, d.name_len).n != 0 {
+      imports = true
+      ap64_reach_exports(w, a, decls, src, eb)
+    }
     if not ap64_claim_decl(labels, ends, a, decls, src, d, inst) {
       ap64_refuse_head(eb, src, d, inst)
       ap64_put(eb, "another symbol of the program has the same name")

@@ -2864,12 +2864,63 @@ ib_sig_resolves_here := fn(bp : ptr(mut IbB), d : Decl) -> bool {
   }
   true
 }
-## What `call_c` carries of an `@extern` declaration: not generic, at most `call_c_max` parameters, each one
-## integer-class word passed by value (no float, aggregate, `out` or variadic parameter), and such a result
-## or none. The instruction keeps the declaration's types on its argument and result vregs, so a selector
-## applies its target's C ABI and decides who extends a narrow integer.
-ib_callc_sig_ok := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool {
+## The next position from `p` on that is neither whitespace nor in a `##` comment.
+ib_attr_skip := fn(src : ptr(u8), p0 : usize) -> usize {
+  mut p := p0
+  loop {
+    c := str_at((src + p), 1)
+    if c == " " or c == "\n" or c == "\t" or c == "\r" { p = p + 1 }
+    else if str_at((src + p), 2) == "##" { while str_at((src + p), 1) != "\n" { p = p + 1 } }
+    else { return p }
+  }
+  p
+}
+## Is the calling convention of the fn named at `[name_s, name_s+name_l)` C's on aarch64 (Functions §6.2): no
+## `@abi` in its attribute run, or `@abi(c)` or `@abi(aapcs64)`? Another selector, a user-defined `Abi` value
+## among them, names other registers. The parser keeps no selector, so it is read from the source.
+ib_abi_is_aapcs64 := fn(src : ptr(u8), name_s : usize, name_l : usize) -> bool {
+  mut p := ib_attr_skip(src, name_s + name_l)
+  if str_at((src + p), 2) != ":=" { return true }
+  p = ib_attr_skip(src, p + 2)
+  while str_at((src + p), 1) == "@" {
+    p = ib_attr_skip(src, p + 1)
+    ws := p
+    while lower_layout::ll_ident_byte(src, p) { p = p + 1 }
+    abi := str_at((src + ws), p - ws) == "abi"
+    p = ib_attr_skip(src, p)
+    if str_at((src + p), 1) == "(" {
+      p = ib_attr_skip(src, p + 1)
+      s := p
+      while lower_layout::ll_ident_byte(src, p) { p = p + 1 }
+      if abi {
+        sel := str_at((src + s), p - s)
+        if sel != "c" and sel != "aapcs64" { return false }
+        p = ib_attr_skip(src, p)
+        if str_at((src + p), 1) != ")" { return false }
+      }
+      mut depth := 1
+      while depth > 0 {
+        c := str_at((src + p), 1)
+        if c == "\"" {
+          p = p + 1
+          while str_at((src + p), 1) != "\"" { p = p + 1 }
+        } else if c == "(" { depth = depth + 1 }
+        else if c == ")" { depth = depth - 1 }
+        p = p + 1
+      }
+    }
+    p = ib_attr_skip(src, p)
+  }
+  true
+}
+## What `call_c` carries of an `@extern` declaration, and what C may call of an `@export`ed function (its body
+## reads its parameters and returns its result by the same rule): C's convention, no generic, at most
+## `call_c_max` parameters, each one integer-class word passed by value (no float, aggregate, `out` or variadic
+## parameter), and such a result or none. The instruction keeps the declaration's types on its argument and
+## result vregs, so a selector applies its target's C ABI and decides who extends a narrow integer.
+pub ib_callc_sig_ok := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool {
   if d.is_generic or d.arity > call_c_max() { return false }
+  if not ib_abi_is_aapcs64(src, d.name_start, d.name_len) { return false }
   if d.ret_tl != 0 and not ib_callc_ty_ok(decls, src, d.ret_ts, d.ret_tl) { return false }
   mut pp := d.params_head
   loop {
