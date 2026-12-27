@@ -30209,11 +30209,14 @@ decl_guard_fold := fn(cond : ptr(Expr), src : ptr(u8)) -> i64 {
 ## instantiation gate can call it before any function context exists. `src/`+`lib/` carry no generic
 ## `when` → never reached during the self-build → fixpoint-neutral.
 guard_type_bytes := fn(decls : ptr(rt::Vec), src : ptr(u8), ts : usize, tl : usize, a : rt::Arena) -> usize {
+  so : Option(SpecBytes) = spec_bytes(decls, src, ts, tl, a)
+  if GUARD_FOR_IR {
+    match so { Some(sb) => {}; None => { GUARD_SIZE_ODD = true; return 0 } }
+  }
   if is_bool_niche_pending(src, ts, tl) {
     panic("selfhost: when size(Option(bool)) requires the declared bool niche; this guard fold is deferred until CLAYOUT S6")
   }
   bytes := layout_type_size_bytes(decls, src, ts, tl, a)
-  so : Option(SpecBytes) = spec_bytes(decls, src, ts, tl, a)
   match so { Some(sb) => { if sb.size != bytes { GUARD_SIZE_ODD = true } }; None => { GUARD_SIZE_ODD = true } }
   bytes
 }
@@ -30221,7 +30224,16 @@ guard_type_bytes := fn(decls : ptr(rt::Vec), src : ptr(u8), ts : usize, tl : usi
 ## check? Its answer then holds for the legacy emission only: a call the shared IR built on it would run on a
 ## backend that refuses the program (#1992).
 mut GUARD_SIZE_ODD : bool = false
-pub guard_size_odd := fn() -> bool { GUARD_SIZE_ODD }
+## Is the guard folded for the shared IR? The fold of a size stops the compiler at a layout it does not read,
+## and the builder also meets calls that never run, so a type `spec_bytes` does not answer is not folded.
+mut GUARD_FOR_IR : bool = false
+## Does the guard of generic `gd` admit the instance, by sizes Types §6 gives? The shared IR builds a call only then.
+pub ir_guard_admits := fn(gd : Decl, decls : ptr(rt::Vec), src : ptr(u8), ts : usize, tl : usize, ts2 : usize, tl2 : usize, ts3 : usize, tl3 : usize, a : rt::Arena) -> bool {
+  GUARD_FOR_IR = true
+  v := inst_guard_fold(gd, decls, src, ts, tl, ts2, tl2, ts3, tl3, a)
+  GUARD_FOR_IR = false
+  v == 1 and not GUARD_SIZE_ODD
+}
 
 ## The generic's type-PARAMETER bindings for an instantiation guard fold: up to THREE type-parameters
 ## `(gp_s,gp_l)`/`(gp2_s,gp2_l)`/`(gp3_s,gp3_l)` each bound to a concrete instance type `(its,itl)`/

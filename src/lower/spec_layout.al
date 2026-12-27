@@ -5,7 +5,7 @@
 ## IR must not carry such an answer to a backend that refused the program before, so it asks here whether the
 ## fold is right. This calculator lays nothing out and no emitter places a byte by it: it answers what the
 ## spec says, or `None` for a type it does not read in full (a layout attribute, a pinned variant, a computed or
-## zero array length, an array a generic declaration spells, a niche other than a pointer's).
+## zero array length, an array anywhere below a generic declaration, a niche other than a pointer's).
 ##
 ## MOD-12: a DESCENDANT of `lower` (Modules §3), as `lower::decl_index` is.
 fld_p := ast::fld_p
@@ -17,8 +17,9 @@ pub SpecBytes := struct { size : usize, align : usize, niche : SpecNiche }
 ## `SnPtr`: a pointer's null. `SnOpen`: one this file does not fold (`bool`, an enum with spare tags).
 pub SpecNiche := enum { SnNone, SnPtr, SnOpen }
 ## A generic declaration and the instance text `[s, s+n)` its parameters are read from; `up` is what the
-## names in that text mean.
-SpecEnv := struct { di : usize, s : usize, n : usize, up : Option(ptr(SpecEnv)) }
+## names in that text mean. Without `params` it only says that a generic declaration encloses the text: a
+## declaration without parameters, an alias and a brand keep that, and their names mean themselves.
+SpecEnv := struct { di : usize, s : usize, n : usize, params : bool, up : Option(ptr(SpecEnv)) }
 ## What every step needs.
 SpecCx := struct { decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena }
 
@@ -51,7 +52,7 @@ sl_type := fn(cp : ptr(SpecCx), s0 : usize, n0 : usize, env : Option(ptr(SpecEnv
     if last != "]" { return none }
     if lower_layout::is_view_type(src, t.s, t.n) { return sl_some(16, 8, SpecNiche.SnNone) }
     cnt : usize = array_len_exact(src, t.s, t.n)?
-    ## The fold stops the compiler at a zero length, and at an array a generic declaration spells.
+    ## The fold stops the compiler at a zero length, and at an array anywhere below a generic declaration.
     if cnt == 0 { return none }
     match env { Some(ep) => { return none }; None => {} }
     es := targ_arr_elem(src, t.s, t.n)
@@ -63,7 +64,8 @@ sl_type := fn(cp : ptr(SpecCx), s0 : usize, n0 : usize, env : Option(ptr(SpecEnv
   match env {
     Some(ep) => {
       en : SpecEnv = deref(ep)
-      pos := sl_param(cp, en.di, t.s, t.n)
+      mut pos : i64 = -1
+      if en.params { pos = sl_param(cp, en.di, t.s, t.n) }
       if pos >= 0 {
         b := base_type_name(src, en.s, en.n)
         ta := typearg_at(src, b.s, b.n, usize(pos))
@@ -96,12 +98,14 @@ sl_param := fn(cp : ptr(SpecCx), di : usize, s : usize, n : usize) -> i64 {
 ## A name no builtin has: an alias, a brand, or a declared struct, enum or union.
 sl_named := fn(cp : ptr(SpecCx), s : usize, n : usize, env : Option(ptr(SpecEnv)), depth : usize) -> Option(SpecBytes) {
   none := Option(SpecBytes).None
-  top := Option(ptr(SpecEnv)).None
   c : SpecCx = deref(cp)
+  held := SpecEnv(di = 0, s = s, n = n, params = false, up = Option(ptr(SpecEnv)).None)
+  mut inner := Option(ptr(SpecEnv)).None
+  match env { Some(ep) => { inner = Option(ptr(SpecEnv)).Some(ptr(held)) }; None => {} }
   ua := targ_unalias(c.decls, c.src, s, n)
-  if ua.s != s or ua.n != n { return sl_type(cp, ua.s, ua.n, top, depth + 1) }
+  if ua.s != s or ua.n != n { return sl_type(cp, ua.s, ua.n, inner, depth + 1) }
   bu := brand_underlying(c.decls, c.src, s, n)
-  if bu.n != 0 { return sl_type(cp, bu.s, bu.n, top, depth + 1) }
+  if bu.n != 0 { return sl_type(cp, bu.s, bu.n, inner, depth + 1) }
   hd := base_type_name(c.src, s, n)
   si := struct_decl_of(c.decls, c.src, hd.s, hd.n)
   ei := enum_decl_of(c.decls, c.src, hd.s, hd.n)
@@ -110,8 +114,7 @@ sl_named := fn(cp : ptr(SpecCx), s : usize, n : usize, env : Option(ptr(SpecEnv)
   if si >= 0 { di = usize(si) } else { di = usize(ei) }
   d : Decl = deref(lower_ctx::decl_get(c.decls, di))
   kw : TypeKw = plain_type_kw(c.src, d.name_start, d.name_len)?
-  ne := SpecEnv(di = di, s = s, n = n, up = env)
-  mut inner := top
+  ne := SpecEnv(di = di, s = s, n = n, params = true, up = env)
   if d.is_generic { inner = Option(ptr(SpecEnv)).Some(ptr(ne)) }
   match kw {
     TkStruct => { if si < 0 { return none } ; sl_struct(cp, d.fields_head, inner, depth) }
