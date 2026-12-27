@@ -12024,57 +12024,6 @@ ib_bs_tail_block := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : Option(ptr(m
   ib_bs_tail(bp, a, h)
   ib_scope_drop(bp, mark)
 }
-## #1925: is `e` a call of a generic instance whose result, spelled with a type parameter (`Slice(T)`), is a view
-## of elements `rel`? `Vec`'s `iter` returns `as_slice(T, v)` so. Such a result is the same `{ptr, len}` pair a
-## `Slice(T)(ptr = …, len = …)` of the instance returns, so it is handed on as received. Asking emits nothing.
-ib_ret_inst_view := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), rel : IbVEl) -> bool {
-  match deref(e) {
-    Expr::Call(cs, cl, na, ah) => {
-      ce : IbCallee = ib_callee(bp, a, cs, cl)
-      match ce {
-        CeGen(gi) => {
-          d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), usize(gi)))
-          if d.ret_tl == 0 or na != d.arity { return false }
-          rao : Option(IbSpan) = ib_inst_ret_arg(ib_b_decls(bp), ib_b_src(bp), ib_call_inst(bp, a, usize(gi), ah), d, a)
-          match rao {
-            Some(ra) => {
-              elo : Option(IbVEl) = ib_view_type_elem(ib_b_decls(bp), ib_b_src(bp), a, ra.s, ra.n)
-              match elo { Some(el) => { return not el.utf8 and ib_vel_same(el, rel) }; None => {} }
-            }
-            None => {}
-          }
-          false
-        }
-        CeFn(di) => { false }
-        CeNo(c) => { false }
-      }
-    }
-    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::StructLit | Expr::Field
-      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
-      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
-      | Expr::Loop => { false }
-  }
-}
-## The pair the call `e` returns (`ib_ret_inst_view`), in the frame object it is received in.
-ib_view_pair_call := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), rel : IbVEl) -> Option(IbVObj) {
-  match deref(e) {
-    Expr::Call(cs, cl, na, ah) => {
-      co : CallOut = ib_call(bp, a, e, cs, cl, na, ah)
-      match co {
-        CoAgg(rf) => { return Option(IbVObj).Some(ib_vobj(rf, true, rel)) }
-        CoRefused => { return Option(IbVObj).None }
-        CoValue(v) => {}
-        CoVoid => {}
-      }
-    }
-    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::StructLit | Expr::Field
-      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
-      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
-      | Expr::Loop => {}
-  }
-  ib_refuse_expr(bp, e, NyWhy.NwOutside)
-  Option(IbVObj).None
-}
 ## Return the value of `e` as the function's result: a scalar at its declared type, or — for an aggregate
 ## result (slice 3d) — the value built in (or copied into) a fresh frame object, whose ADDRESS `ret`
 ## carries; the selector returns its words in the result registers.
@@ -12087,8 +12036,7 @@ ib_ret_expr := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) {
     rvo : Option(IbVEl) = ib_view_type_elem(bv.decls, bv.src, a, bv.rs, bv.rn)
     match rvo {
       Some(rel) => {
-        mut wo : Option(IbVObj) = Option(IbVObj).None
-        if ib_ret_inst_view(bp, a, e, rel) { wo = ib_view_pair_call(bp, a, e, rel) } else { wo = ib_view_value(bp, a, e, Option(IbVEl).Some(rel)) }
+        wo : Option(IbVObj) = ib_view_value(bp, a, e, Option(IbVEl).Some(rel))
         match wo {
           Some(w) => {
             av0 := ib_addr_obj(bp, a, w.fr)

@@ -11617,7 +11617,6 @@ subst_enum_ret_span := fn(v : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a 
       mut ci := 0 - 1
       mut ci_arity := 0 - 1
       mut ci_mod := 0 - 1
-      mut ci_om := 0 - 1
       th := name_hash(src, nm.s, nm.n)
       mut jc := dni_lo(cnt, th)
       jce := dni_hi(cnt, th)
@@ -11632,12 +11631,10 @@ subst_enum_ret_span := fn(v : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a 
             ci_arity = i64(i)
             if segcmp and mod_head_matches(src, d.mod_start, d.mod_len, pms, pml) { ci_mod = i64(i) }
           }
-          if segcmp and omitted_in_head(decls, src, cs, usize(cpq), pms, pml, i, nargs, a) { ci_om = i64(i) }
         }
         }
       }
       if ci_mod >= 0 { ci = ci_mod }
-      else if ci_om >= 0 { ci = ci_om }
       else if ci_arity >= 0 { ci = ci_arity }
       ## RECEIVER-KEYED redirect — align with `ret_call_target` so an IMPLICIT-UFCS multi-type-param
       ## method (`r.map(f)`, no arity match → last-declared, often the WRONG same-name overload) resolves
@@ -18600,7 +18597,6 @@ ret_call_target := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usiz
   mut res_arity := 0 - 1
   mut res_ntpc := 0 - 1
   mut res_mod := 0 - 1
-  mut res_om := 0 - 1
   th := name_hash(src, nm.s, nm.n)
   mut j := dni_lo(cnt, th)
   je := dni_hi(cnt, th)
@@ -18615,14 +18611,12 @@ ret_call_target := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usiz
         if ltac != 0 and d.is_generic and tparam_count(decls, i64(i), src, a) == ltac { res_ntpc = i64(i) }
         if segcmp and mod_head_matches(src, d.mod_start, d.mod_len, pms, pml) { res_mod = i64(i) }
       }
-      if segcmp and d.is_generic and omitted_in_head(decls, src, cs, usize(cpq), pms, pml, i, nargs, a) { res_om = i64(i) }
     }
     }
     j += 1
   }
   mut fin := 0 - 1
   if res_mod >= 0 { fin = res_mod }
-  else if res_om >= 0 { fin = res_om }
   else if res_ntpc >= 0 { fin = res_ntpc }
   else if res_arity >= 0 { fin = res_arity }
   else { fin = res }
@@ -18918,13 +18912,9 @@ slice_ret_elem := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a : rt:
       if ci >= 0 {
         d := deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), usize(ci))))
         if d.ret_tl != 0 {
-          rt0 := lower_layout::targ_unalias(decls, src, d.ret_ts, d.ret_tl)   ## `Words := Slice(u8)` (Declarations §1.3)
-          bn := base_type_name(src, rt0.s, rt0.n)
+          bn := base_type_name(src, d.ret_ts, d.ret_tl)
           if str_at((src + bn.s), bn.n) == "Slice" {
-            ta := typearg_at(src, bn.s, bn.n, 0)
-            ## A caller that spells the alias does not know a view of narrower-than-word elements, whose array keeps
-            ## them a word apart here (#1559); a byte is packed everywhere. The `iter` a `for` calls is read as written out.
-            if ta.n != 0 and bn.s != d.ret_ts and not ast::span_is_synthetic(cs) and slice_elem_w_known(src, ta.s, ta.n) and not packed_byte_name(src, ta.s, ta.n) { return res }
+            ta := typearg_at(src, d.ret_ts, d.ret_tl, 0)
             if ta.n != 0 {
               mut rs := ta.s
               mut rn := ta.n
@@ -20031,7 +20021,6 @@ pub generic_decl_of := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : 
   mut res_arity := 0 - 1
   mut res_ntpc := 0 - 1
   mut res_mod := 0 - 1
-  mut res_om := 0 - 1
   mut j := dni_lo(cnt, th)
   je := dni_hi(cnt, th)
   while j < je {
@@ -20048,28 +20037,13 @@ pub generic_decl_of := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : 
         if ltac != 0 and tparam_count(decls, i64(i), src, a) == ltac { res_ntpc = i64(i) }
         if segcmp and mod_head_matches(src, d.mod_start, d.mod_len, pms, pml) { res_mod = i64(i) }
       }
-      if segcmp and omitted_in_head(decls, src, cs, usize(cpq), pms, pml, i, nargs, a) { res_om = i64(i) }
     }
     }
   }
   if res_mod >= 0 { return res_mod }
-  if res_om >= 0 { return res_om }
   if res_ntpc >= 0 { return res_ntpc }
   if res_arity >= 0 { return res_arity }
   res
-}
-
-## Whether the generic `i` is the one the path of the call `[cs, …)` names, with every type argument left out
-## (`b::id(v)`, #2379): it takes `nargs` values, and its module is the one the head `[cs, cs+hl)` names where it
-## is written, or `[pms, pms+pml)` for a path the compiler made. No other module's function of that name may
-## answer such a call (Modules §4.1).
-omitted_in_head := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, hl : usize, pms : usize, pml : usize, i : usize, nargs : usize, a : rt::Arena) -> bool {
-  d := deref(lower_ctx::decl_get(decls, i))
-  if d.arity <= nargs or d.arity != nargs + tparam_count(decls, i64(i), src, a) { return false }
-  match lower_layout::head_module_at(decls, src, cs, hl) {
-    Some(m) => { mod_seg_eq(src, d.mod_start, d.mod_len, m.s, m.l) }
-    None => { mod_head_matches(src, d.mod_start, d.mod_len, pms, pml) }
-  }
 }
 
 ## The base type name of a decl's FIRST value (non-`type`) parameter — a UFCS/method call's `self`
@@ -28216,11 +28190,6 @@ slice_elem_w_known := fn(src : ptr(u8), s : usize, n : usize) -> bool {
   if t == "u64" or t == "i64" or t == "usize" or t == "isize" or t == "f64" or t == "bits64" { return true }
   false
 }
-## Is the type name `[s, s+n)` an integer byte, whose array this back end packs as its view reads it?
-packed_byte_name := fn(src : ptr(u8), s : usize, n : usize) -> bool {
-  t := str_at((src + s), n)
-  t == "u8" or t == "i8" or t == "bits8"
-}
 
 SlRef := struct { ok : bool, off : usize, is_ref : bool, is_byte : bool, ew : usize, sg : bool }
 slice_var_ref := fn(base : ptr(Expr), cx : ptr(LCtx)) -> SlRef {
@@ -31415,109 +31384,6 @@ emit_st_comp_for := fn(cst : ptr(mut Stmt), cvs : usize, cvl : usize, cisvar : u
     }
   }
 }
-## #1925 — is the value of the struct `di`, spelled `[ts, ts+tn)`, walked by its own first two words? So it is
-## when its first field is a view of 8-byte integers and its one `iter` returns that field: the counted loop then
-## reads the very view `iter` gives.
-iter_is_first_view := fn(decls : ptr(rt::Vec), src : ptr(u8), di : usize, ts : usize, tn : usize, a : rt::Arena) -> bool {
-  sd := deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), di)))
-  match sd.fields_head {
-    Some(fq) => {
-      f := deref(fld_p(fq))
-      ft := lower_layout::targ_unalias(decls, src, f.ts, f.tl)
-      mut es := lower_layout::view_elem_span(src, ft.s, ft.n)
-      if es.n == 0 { return false }
-      if sd.is_generic {
-        k := lower_layout::param_pos(decls, di, src, es.s, es.n, a)
-        if k >= 0 { es = lower_layout::typearg_at(src, ts, tn, usize(k)) }
-      }
-      w := str_at((src + es.s), es.n)
-      if w != "u64" and w != "i64" and w != "usize" and w != "isize" { return false }
-      mut hits : usize = 0
-      mut first := true
-      mut i : usize = 0
-      while i < rt::vec_len(deref(decls)) {
-        d := deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), i)))
-        if d.is_fn and d.name_len != 0 and str_at((src + d.name_start), d.name_len) == "iter" and iter_takes(d, decls, src, di) {
-          hits += 1
-          if not iter_gives_field(d, src, f.ns, f.nl) { first = false }
-        }
-        i += 1
-      }
-      hits == 1 and first
-    }
-    None => { false }
-  }
-}
-## Is `e` the `iter` call a `for` stands for (`driver::d_iterfor_callee`), of a function whose whole body is a view
-## read from a field, or a range of one?
-iter_call_gives_stored := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> bool {
-  match deref(e) {
-    Expr::Call(cs, cl, nargs, ah) => {
-      if not ast::span_is_synthetic(cs) { return false }
-      ci := ret_call_target(decls, src, cs, cl, nargs, ah, a)
-      if ci < 0 { return false }
-      d := deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), usize(ci))))
-      match d.body_stmts { Some(b) => { return false }; None => {} }
-      return stored_view(d.value)
-    }
-    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::StructLit | Expr::Field
-      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
-      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
-      | Expr::Bitcast | Expr::Loop => { return false }
-  }
-}
-stored_view := fn(e : ptr(Expr)) -> bool {
-  match deref(e) {
-    Expr::Field => { return true }
-    Expr::Slice(b, _lo, _hi) => { return stored_view(b) }
-    Expr::Unchecked(x) => { return stored_view(x) }
-    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
-      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
-      | Expr::FloatLit | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { return false }
-  }
-}
-## Is the first value parameter of `d` the struct `di`, or a pointer to it?
-iter_takes := fn(d : Decl, decls : ptr(rt::Vec), src : ptr(u8), di : usize) -> bool {
-  mut p := d.params_head
-  loop {
-    match p {
-      Some(pq) => {
-        pm := deref(param_p(pq))
-        if str_at((src + pm.ts), pm.tl) != "type" {
-          mut t := CSpan(s = pm.ts, n = pm.tl)
-          match ufcs_ref_pointee(src, t.s, t.n) { Some(x) => { t = x }; None => {} }
-          b := base_type_name(src, t.s, t.n)
-          return struct_decl_of(decls, src, b.s, b.n) == i64(di)
-        }
-        p = pm.next
-      }
-      None => { break }
-    }
-  }
-  false
-}
-## Is the whole body of `d` the field `[fs, fs+fl)` of its parameter, or of what the parameter points at?
-iter_gives_field := fn(d : Decl, src : ptr(u8), fs : usize, fl : usize) -> bool {
-  match d.body_stmts { Some(b) => { return false }; None => {} }
-  match deref(d.value) {
-    Expr::Field(b, s, n) => {
-      if not lower_ctx::streq(src, s, n, fs, fl) { return false }
-      if var_name_span(b).n != 0 { return true }
-      match deref(b) {
-        Expr::Deref(p) => { return var_name_span(p).n != 0 }
-        Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
-          | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
-          | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
-          | Expr::Bitcast | Expr::Loop => {}
-      }
-      return false
-    }
-    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
-      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
-      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
-      | Expr::Bitcast | Expr::Loop => { return false }
-  }
-}
 
 
 
@@ -32090,12 +31956,6 @@ emit_stmts := fn(head : Option(ptr(mut Stmt)), in out sb : strbuf::StrBuf, cx : 
                 elem_w = scalar_byte_size(cx.src, sri.ess, sri.esl)
                 elem_sg = str_at((cx.src + sri.ess), 1) == "i"
                 if str_at((cx.src + sri.ess), sri.esl) == "f32" { elem_w = 8 }
-                ## #1925 — the container's `iter` hands out a view it stores. If that view was taken of an array of
-                ## these elements, they lie a word apart (#1559); if of a `Vec`, packed. The view does not say.
-                if elem_w != 8 and not packed_byte_name(cx.src, sri.ess, sri.esl) and iter_call_gives_stored(flo, cx.decls, cx.src, a) {
-                  lower_show_src_line(cx.src, fns)
-                  panic("selfhost: `for` over a container whose `iter` returns a view it keeps in a field, of elements narrower than a word: this back end does not know their distance (Types §6.4, #1559) - keep the elements in a `Vec` and return its `iter`")
-                }
               }
               ## a struct/enum-element `Slice(T)`-returning call (#1211): each element is that aggregate,
               ## copied `stride` words from the temp's data ptr (by value: `b_is_ref` stays false). The
@@ -32144,37 +32004,9 @@ emit_stmts := fn(head : Option(ptr(mut Stmt)), in out sb : strbuf::StrBuf, cx : 
                 str_src = StrIterSrc.ParamBlock
               }
               ## a struct local (ek 2) whose type is `Vec(...)` → the arena-backed Vec iteration path.
-              ## The slot's type, an alias followed to the type it names (Declarations §1.3).
-              bty := lower_layout::targ_unalias(cx.decls, cx.src, bent.sns, bent.snl)
               if bent.ek == 2 and bent.snl != 0 {
-                vbn := base_type_name(cx.src, bty.s, bty.n)
+                vbn := base_type_name(cx.src, bent.sns, bent.snl)
                 if str_at((cx.src + vbn.s), vbn.n) == "Vec" { is_vec = true; vec_bslot = bent.off }
-                ## #1925 — a struct that is no view and reached here unrewritten (`driver::d_iterfor_try`): a value
-                ## of type `T` in an instance whose `T` is a container. It has no elements to count through.
-                ## Its walk stands only where the container's `iter` gives the view its first two words are.
-                sdi := struct_decl_of(cx.decls, cx.src, vbn.s, vbn.n)
-                if str_at((cx.src + vbn.s), vbn.n) != "Slice" and (bent.is_param or not is_vec) and sdi >= 0 and not iter_is_first_view(cx.decls, cx.src, usize(sdi), vbn.s, vbn.n, a) {
-                  lower_show_src_line(cx.src, fns)
-                  panic("selfhost: `for` over a value whose type is this instance's type argument, a struct: the call of its `iter` (Control Flow §6) is not chosen per instance - walk the slice of its elements instead")
-                }
-              }
-              ## The same through a pointer parameter, `c : ptr(T)`.
-              if bent.is_param {
-                pan := local_type_span(cx.src, bent.ns, bent.nl)
-                match ufcs_ref_pointee(cx.src, pan.s, pan.n) {
-                  Some(x) => {
-                    if cx.gp_l != 0 and lower_ctx::streq(cx.src, x.s, x.n, cx.gp_s, cx.gp_l) {
-                      pty := lower_layout::targ_unalias(cx.decls, cx.src, cx.it_s, cx.it_l)
-                      pbn := base_type_name(cx.src, pty.s, pty.n)
-                      pdi := struct_decl_of(cx.decls, cx.src, pbn.s, pbn.n)
-                      if str_at((cx.src + pbn.s), pbn.n) != "Slice" and pdi >= 0 and not iter_is_first_view(cx.decls, cx.src, usize(pdi), pbn.s, pbn.n, a) {
-                        lower_show_src_line(cx.src, fns)
-                        panic("selfhost: `for` over a pointer to a value whose type is this instance's type argument, a struct: the call of its `iter` (Control Flow §6) is not chosen per instance - walk the slice of its elements instead")
-                      }
-                    }
-                  }
-                  None => {}
-                }
               }
               b_is_ref = bent.is_ref
               ## a LOCAL scalar/float slice VIEW (`s := arr[lo..hi]`, bound `ek==5 is_ref`) holds its {ptr,len}
@@ -32202,14 +32034,6 @@ emit_stmts := fn(head : Option(ptr(mut Stmt)), in out sb : strbuf::StrBuf, cx : 
                 elem_sg = str_at((cx.src + bent_slice_param_elem.s), 1) == "i"
                 if str_at((cx.src + bent_slice_param_elem.s), bent_slice_param_elem.n) == "f32" { elem_w = 8 }
               }
-              ## #1591 — a view LOCAL of a packed byte array (`s := xs[lo..hi]`, `bind_slice_slot`) with no
-              ## annotation: its `{ptr, len}` lies in the frame and its elements are one byte apart, as `s[i]`
-              ## reads them. Read as a word parameter, the loop took the first elements for a block's address.
-              if bent.ek == 5 and bent.is_ref and not bent.is_param and is_byte_array_eek(bent.eek) {
-                b_is_ref = false
-                elem_w = 1
-                elem_sg = bent.eek == 10
-              }
               ## #1403 — the SAME width when the binding carries NO annotation. `r := pass(t[0..4])` with
               ## `pass : Slice(u8) -> Slice(u8)` has no `: Slice(u8)` at the binding site, so the text query
               ## above answers nothing and `elem_w` kept its default word: the loop stepped 8 bytes over
@@ -32219,15 +32043,9 @@ emit_stmts := fn(head : Option(ptr(mut Stmt)), in out sb : strbuf::StrBuf, cx : 
               ## `r[i]`, rather than a second text scan. A type PARAMETER still answers nothing here
               ## (`slice_elem_w_known` refuses `T`), so every unresolved element keeps the word it had.
               if bent_slice_param_elem.n == 0 and bent.ek == 2 and bent.snl != 0 {
-                vbn2 := base_type_name(cx.src, bty.s, bty.n)
+                vbn2 := base_type_name(cx.src, bent.sns, bent.snl)
                 if str_at((cx.src + vbn2.s), vbn2.n) == "Slice" {
-                  mut eta := typearg_at(cx.src, bent.sns, bent.snl, 0)
-                  ## The type behind an alias or a field's text: a byte only, because a narrower-than-word element
-                  ## of an array is kept a word apart here (#1559) and the view does not say which it is.
-                  if eta.n == 0 {
-                    byt := typearg_at(cx.src, vbn2.s, vbn2.n, 0)
-                    if packed_byte_name(cx.src, byt.s, byt.n) { eta = byt }
-                  }
+                  eta := typearg_at(cx.src, bent.sns, bent.snl, 0)
                   if slice_elem_w_known(cx.src, eta.s, eta.n) {
                     elem_w = scalar_byte_size(cx.src, eta.s, eta.n)
                     elem_sg = str_at((cx.src + eta.s), 1) == "i"
@@ -36189,35 +36007,6 @@ fill_targ_plain := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize)
   ## their located ambiguity refusal cannot fire here)
   struct_decl_of(decls, src, s, n) == i64(hi) or enum_decl_of(decls, src, s, n) == i64(hi)
 }
-## #987, #1925 — the path of the declaration `d` as a call spells it, its module's segments and its name
-## (`alloc__vec` and `at` → `alloc::vec::at`), as a synthesized span: a pass that has resolved a function calls
-## it by this name, which no other declaration of the bare name can answer. The bare name for a declaration
-## with no module. The buffer never grows and `rt::sb_byte` refuses a byte once `len + 8 > cap`, so it is sized
-## from the name it will hold: each `__` becomes `::` (same length), plus the final `::`, plus the name, plus
-## the 8-byte write margin — a long module path (`collections__sparse_matrix_storage`) fits.
-pub qual_decl_name := fn(d : Decl, src : ptr(u8), mar : ptr(mut rt::Arena)) -> CSpan {
-  dms := d.mod_start
-  dml := d.mod_len
-  mut msb := rt::strbuf(deref(mar), dml + 2 + d.name_len + 8)
-  mut j : usize = 0
-  ## #1652 — keep this loop's `if`/`else` multi-line: the one-line `{ <call>; j += 2 } else { <call>;
-  ## j += 1 }` form inside a `while` drops both increments (seed and tree), and the loop never ends.
-  while j < dml {
-    if j + 1 < dml and str_at((src + dms + j), 1) == "_" and str_at((src + dms + j + 1), 1) == "_" {
-      push_str(msb, "::")
-      j += 2
-    } else {
-      push_str(msb, str_at((src + dms + j), 1))
-      j += 1
-    }
-  }
-  if dml != 0 { push_str(msb, "::") }
-  qn := push_str(msb, str_at((src + d.name_start), d.name_len))
-  ## unchecked-ok: the synthesized name's address read as an integer to rebase it on `src`
-  qabs := unchecked bitcast(usize, rt::strbuf_base(msb))
-  ## unchecked-ok: modular pointer difference; every consumer wraps it back with `src + s`
-  CSpan(s = unchecked (qabs - bitcast(usize, src)), n = qn)
-}
 ## #987 — Types §4.5: a call through an AUTO-REF receiver omits the callee's type arguments
 ## (`v.at(i)` ≡ `at(T, ptr(v), i)`, and `v[i]`, which the driver rewrites to `at(v, i)`), and they are
 ## read from the receiver's type. The mono passes already name the right instance (`at__S`) through
@@ -36320,10 +36109,31 @@ fill_inferred_targs := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), ms
     Some(tl1) => { tq := deref(arg_p(tl1)); set_arg(deref(mar), tl1, Arg(e = tq.e, next = cp.ah)) }
     None => { return }
   }
-  ## the callee qualified by its declaration's module (`alloc__vec` → `alloc::vec::at`)
-  qc := qual_decl_name(d, src, mar)
-  qs := qc.s
-  qn := qc.n
+  ## the callee qualified by its declaration's module (`alloc__vec` → `alloc::vec::at`). The buffer
+  ## never grows and `rt::sb_byte` refuses a byte once `len + 8 > cap`, so it is sized from the name
+  ## it will hold: each `__` becomes `::` (same length), plus the final `::`, plus the name, plus the
+  ## 8-byte write margin — a long module path (`collections__sparse_matrix_storage`) fits.
+  dms := d.mod_start
+  dml := d.mod_len
+  mut msb := rt::strbuf(deref(mar), dml + 2 + d.name_len + 8)
+  mut j : usize = 0
+  ## #1652 — keep this loop's `if`/`else` multi-line: the one-line `{ <call>; j += 2 } else { <call>;
+  ## j += 1 }` form inside a `while` drops both increments (seed and tree), and the loop never ends.
+  while j < dml {
+    if j + 1 < dml and str_at((src + dms + j), 1) == "_" and str_at((src + dms + j + 1), 1) == "_" {
+      push_str(msb, "::")
+      j += 2
+    } else {
+      push_str(msb, str_at((src + dms + j), 1))
+      j += 1
+    }
+  }
+  if dml != 0 { push_str(msb, "::") }
+  qn := push_str(msb, str_at((src + d.name_start), d.name_len))
+  ## unchecked-ok: the synthesized name's address read as an integer to rebase it on `src`
+  qabs := unchecked bitcast(usize, rt::strbuf_base(msb))
+  ## unchecked-ok: modular pointer difference; every consumer wraps it back with `src + s`
+  qs := unchecked (qabs - bitcast(usize, src))
   nn := cp.na + ntpc
   if generic_decl_of(decls, src, qs, qn, ms, ml, nn, head, a) != di { return }
   if ret_call_target(decls, src, qs, qn, nn, head, a) != di { return }
