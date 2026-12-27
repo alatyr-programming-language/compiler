@@ -1695,6 +1695,101 @@ check_twin_package_env() {
   fi
 }
 
+# #2188 — `aarch64-ir` emits a whole package from the shared IR alone. The package has two modules that each
+# declare a private `helper`; the `aarch64` verb's bare-name prune drops both modules, so its `main` traps.
+# The second leg is the refusal: a function the mode cannot emit is one located line on stderr, nothing on
+# stdout and exit 1, never a trap in the output.
+check_a64_ir_program() {
+  local pkg="$E2E_TEST/package/issue2188_two_helpers/package.al" d="$T/a64_ir" rc got
+  mkdir -p "$d"
+  [ -f "$pkg" ] || { echo "MISS a64_ir_program: no $pkg"; fail=1; return; }
+  "$CC" aarch64-ir "$pkg" > "$d/p.s" 2> "$d/p.err"; rc=$?
+  if [ "$rc" != 0 ] || ! grep -qx 'steps__helper:' "$d/p.s" || ! grep -qx 'base__helper:' "$d/p.s"; then
+    echo "FAIL a64_ir_program: rc=$rc, due both modules' helper"; sed 's/^/     /' "$d/p.err" | head -4; fail=1
+  elif command -v aarch64-unknown-linux-gnu-as >/dev/null 2>&1 && command -v qemu-aarch64 >/dev/null 2>&1; then
+    if aarch64-unknown-linux-gnu-as "$d/p.s" -o "$d/p.o" 2>/dev/null && aarch64-unknown-linux-gnu-ld "$d/p.o" -o "$d/p.elf" 2>/dev/null; then
+      _e2e_exec qemu-aarch64 "$d/p.elf" >/dev/null 2>&1; got=$?
+      if [ "$got" = 42 ]; then echo "ok   a64_ir_program: 42"; else echo "FAIL a64_ir_program: got $got want 42"; fail=1; fi
+    else echo "FAIL a64_ir_program: as/ld"; fail=1; fi
+  else echo "skip a64_ir_program: aarch64 toolchain absent"; fi
+  printf 'half := fn(x : f64) -> f64 { return x / 2.0 }\nmain := fn() -> usize {\n  if half(4.0) > 1.0 { return 42 }\n  return 1\n}\n' > "$d/refuse.al"
+  "$CC" aarch64-ir "$d/refuse.al" > "$d/r.s" 2> "$d/r.err"; rc=$?
+  if [ "$rc" = 1 ] && [ ! -s "$d/r.s" ] && grep -q '^alatyr: aarch64-ir: .*main cannot be emitted: .* at .*refuse\.al:[0-9]*:[0-9]*$' "$d/r.err"; then
+    echo "ok   a64_ir_program(refusal): located, nothing on stdout"
+  else
+    echo "FAIL a64_ir_program(refusal): rc=$rc, stdout $(wc -c < "$d/r.s") bytes"; sed 's/^/     /' "$d/r.err" | head -4; fail=1
+  fi
+}
+
+# #2190, #2194 — `aarch64-ir` refuses the program <src> (a printf format) with <reason> at a source location,
+# on stderr, with nothing on stdout and exit 1.
+check_a64_ir_refusal() { # name, reason, src
+  local d="$T/a64_ir_ref_$1" rc
+  mkdir -p "$d"; printf "$3" > "$d/p.al"
+  "$CC" aarch64-ir "$d/p.al" > "$d/p.s" 2> "$d/p.err"; rc=$?
+  if [ "$rc" = 1 ] && [ ! -s "$d/p.s" ] && grep -q "cannot be emitted: $2 at .*p\.al:[0-9]*:[0-9]*\$" "$d/p.err"; then
+    echo "ok   a64_ir_refusal($1)"
+  else
+    echo "FAIL a64_ir_refusal($1): rc=$rc, stdout $(wc -c < "$d/p.s") bytes"; sed 's/^/     /' "$d/p.err" | head -4; fail=1
+  fi
+}
+
+# #2206 — the target of a package picks the object format of `aarch64-ir`. The Mach-O text of
+# test/package/issue2206_macho is its Linux text with the symbol prefix, the local labels, the page addresses
+# and the read-only section spelled for Apple's `as`, after a start wrapper of its own. This host cannot
+# link Mach-O, so the instructions are held by that comparison and by running the Linux program.
+check_a64_macho() {
+  local pkg="$E2E_TEST/package/issue2206_macho/package.al" d="$T/a64_macho" rc got
+  mkdir -p "$d"
+  [ -f "$pkg" ] || { echo "MISS a64_macho: no $pkg"; fail=1; return; }
+  "$CC" aarch64-ir "$pkg" --target linux > "$d/elf.s" 2> "$d/elf.err"; rc=$?
+  [ "$rc" = 0 ] && { "$CC" aarch64-ir "$pkg" --target mac > "$d/mac.s" 2> "$d/mac.err"; rc=$?; }
+  if [ "$rc" != 0 ]; then echo "FAIL a64_macho: rc=$rc"; sed 's/^/     /' "$d"/*.err | head -4; fail=1; return; fi
+  # From the first function on, past each start wrapper.
+  sed -n '/^\/\/ ir:/,$p' "$d/elf.s" > "$d/elf.body"
+  sed -n '/^\/\/ ir:/,$p' "$d/mac.s" | sed -E \
+    -e 's/_g\.//' -e 's/^_//' -e 's/^(  bl )_/\1/' -e 's/^(  adrp x11, )_?([A-Za-z0-9_]+)@PAGE$/\1\2/' \
+    -e 's/^(  add x11, x11, )_?([A-Za-z0-9_]+)@PAGEOFF$/\1:lo12:\2/' -e 's/^\.global _/.global /' \
+    -e 's/pushsection __TEXT,__const/pushsection .rodata/' -e 's/(^|[ :])Lir([0-9])/\1.Lir\2/g' > "$d/mac.body"
+  if ! cmp -s "$d/elf.body" "$d/mac.body"; then
+    echo "FAIL a64_macho: the bodies differ"; diff "$d/elf.body" "$d/mac.body" | head -6 | sed 's/^/     /'; fail=1; return
+  fi
+  if grep -qE 'svc|:lo12:|\.rodata|\.Lir' "$d/mac.s" || ! grep -qx '__start:' "$d/mac.s" || ! grep -qx '  bl _exit' "$d/mac.s" \
+    || ! grep -q '@PAGEOFF$' "$d/mac.s" || ! grep -q 'pushsection __TEXT,__const' "$d/mac.s"; then
+    echo "FAIL a64_macho: an ELF spelling, or no Mach-O start wrapper"; fail=1; return
+  fi
+  # The comparison above drops the prefix, so a symbol without one is looked for here.
+  if grep -qE '^  bl [^_]|, [^_L][^ ,]*@PAGE' "$d/mac.s"; then
+    echo "FAIL a64_macho: a symbol without its \`_\`"; fail=1; return
+  fi
+  # The start wrapper keeps the frame, calls the entry and passes its result to `exit`.
+  got=$(sed -n '1,/^\/\/ ir:/p' "$d/elf.s" | sed -n 's/^  bl //p' | head -1)
+  if [ "$(sed '/^  brk #0$/q' "$d/mac.s")" != "$(printf '.text\n.p2align 2\n.global __start\n__start:\n  stp x29, x30, [sp, #-16]!\n  mov x29, sp\n  bl _%s\n  bl _exit\n  brk #0' "$got")" ]; then
+    echo "FAIL a64_macho: the start wrapper"; sed '/^  brk #0$/q' "$d/mac.s" | sed 's/^/     /'; fail=1; return
+  fi
+  if grep -qx '_exit:' "$d/mac.s" || ! grep -qx '_g\.exit:' "$d/mac.s"; then
+    echo "FAIL a64_macho: the global \`exit\` takes the label of libSystem's function"; fail=1; return
+  fi
+  if command -v aarch64-unknown-linux-gnu-as >/dev/null 2>&1 && command -v qemu-aarch64 >/dev/null 2>&1; then
+    if ! aarch64-unknown-linux-gnu-as "$d/elf.s" -o "$d/p.o" 2>/dev/null || ! aarch64-unknown-linux-gnu-ld "$d/p.o" -o "$d/p.elf" 2>/dev/null; then
+      echo "FAIL a64_macho: as/ld"; fail=1; return
+    fi
+    _e2e_exec qemu-aarch64 "$d/p.elf" >/dev/null 2>&1; got=$?
+    [ "$got" = 42 ] || { echo "FAIL a64_macho: got $got want 42"; fail=1; return; }
+  fi
+  echo "ok   a64_macho: the Linux program in Mach-O spelling"
+  # ABI §5: no system call on macOS; and no start-up files.
+  for t in mac_syscall mac_libc; do
+    "$CC" aarch64-ir "$E2E_TEST/package/issue2206_macho_refused/package.al" --target $t > "$d/r.s" 2> "$d/r.err"; rc=$?
+    case $t in
+      mac_syscall) got='getpid cannot be emitted: macOS has no `@abi(syscall)`.* at .*main\.al:1:1$' ;;
+      *) got='the selected Machine has no linker/ABI implementation in this command' ;;
+    esac
+    if [ "$rc" = 1 ] && [ ! -s "$d/r.s" ] && grep -q "$got" "$d/r.err"; then echo "ok   a64_macho($t): refused"
+    else echo "FAIL a64_macho($t): rc=$rc"; sed 's/^/     /' "$d/r.err" | head -4; fail=1; fi
+  done
+}
+
 # `docs/ir.md` slice 0b — the twins fold a `comptime if build.<flag>` with x86's own function
 # (`lower::ctfold::closed_cond_fold`), so a flag the selected profile does not carry is refused alike on
 # every backend; before, the twins left the `comptime if` unfolded and trapped at run time.
@@ -1725,17 +1820,103 @@ check_reexport_wat() {
 # (aarch64-unknown-linux-gnu-{as,ld}), run under qemu-aarch64, check the exit code — the same verify
 # loop as the native x86_64 / wasmtime paths. Requires the cross toolchain + qemu-aarch64 (flake
 # devShell); if absent this SKIPS (an env gap is not a failure) but says so.
-run_a64() { # name, want
-  command -v aarch64-unknown-linux-gnu-as >/dev/null 2>&1 && command -v qemu-aarch64 >/dev/null 2>&1 || { echo "skip $1: aarch64 toolchain absent"; return; }
-  src="$E2E_TEST/$1.al"
-  [ -f "$src" ] || { echo "MISS $1: no $src"; fail=1; return; }
-  s="$T/e2e_$1.s"; o="$T/e2e_$1.o"; elf="$T/e2e_$1.elf"
-  "$CC" aarch64 "$src" > "$s" 2>/dev/null || { echo "FAIL $1(a64): emit"; fail=1; return; }
-  aarch64-unknown-linux-gnu-as "$s" -o "$o" 2>/dev/null || { echo "FAIL $1(a64): as"; fail=1; return; }
-  aarch64-unknown-linux-gnu-ld "$o" -o "$elf" 2>/dev/null || { echo "FAIL $1(a64): ld"; fail=1; return; }
+run_a64() { _e2e_a64 aarch64 a64 "$@"; } # name, want
+# The same through `aarch64-ir`: every function from the shared IR, none from the legacy emitter (#2188).
+run_a64_ir() { _e2e_a64 aarch64-ir a64-ir "$@"; } # name, want
+_e2e_a64() { # verb, label, name, want
+  local verb="$1" lb="$3($2)" n="$3" want="$4"
+  command -v aarch64-unknown-linux-gnu-as >/dev/null 2>&1 && command -v qemu-aarch64 >/dev/null 2>&1 || { echo "skip $n: aarch64 toolchain absent"; return; }
+  src="$E2E_TEST/$n.al"
+  [ -f "$src" ] || { echo "MISS $n: no $src"; fail=1; return; }
+  s="$T/e2e_${n//\//_}.s"; o="$T/e2e_${n//\//_}.o"; elf="$T/e2e_${n//\//_}.elf"
+  "$CC" "$verb" "$src" > "$s" 2>/dev/null || { echo "FAIL $lb: emit"; fail=1; return; }
+  aarch64-unknown-linux-gnu-as "$s" -o "$o" 2>/dev/null || { echo "FAIL $lb: as"; fail=1; return; }
+  aarch64-unknown-linux-gnu-ld "$o" -o "$elf" 2>/dev/null || { echo "FAIL $lb: ld"; fail=1; return; }
   _e2e_exec qemu-aarch64 "$elf" >/dev/null 2>&1; got=$?   # ulimit -c 0 is set in the prologue; a brk trap must not dump a core
-  if _e2e_runtime_failure "$1(a64)" "$got"; then return; fi
-  if [ "$got" = "$2" ]; then echo "ok   $1(a64): $got"; else echo "FAIL $1(a64): got $got want $2"; fail=1; fi
+  if _e2e_runtime_failure "$lb" "$got"; then return; fi
+  if [ "$got" = "$want" ]; then echo "ok   $lb: $got"; else echo "FAIL $lb: got $got want $want"; fail=1; fi
+}
+
+## #2194: a result of more than eight words assigned over the argument it was computed from, and one read
+## with no local for it. Held here and not in test/: the legacy x86_64 emitter refuses the first (#2031) and
+## misreads the second, and scripts/ir_diff.sh compares every program of test/ on both emitters.
+ir_a64_wide_over_held_test() {
+  local d="$T/ir_a64_wide_over_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_a64_wide_over: scratch"; fail=1; return; }
+  cat > "$d/ir_a64_wide_over.al" <<'EOF'
+S9 := struct { a : u64, b : u64, c : u64, d : u64, e : u64, f : u64, g : u64, h : u64, i : u64 }
+mk := fn(n : u64) -> S9 {
+  S9(a = n, b = n + 1, c = n + 2, d = n + 3, e = n + 4, f = n + 5, g = n + 6, h = n + 7, i = n + 8)
+}
+step := fn(s : S9) -> S9 {
+  t := mk(s.i)
+  S9(a = t.i, b = s.a, c = t.a, d = s.b, e = s.c, f = s.d, g = s.e, h = s.f, i = s.g)
+}
+## a field read off the result with no local for it
+part := fn() -> u64 { mk(20).h }
+main := fn() -> u64 {
+  if part() != 27 { return 2 }
+  mut s := mk(1)
+  s = step(s)
+  if s.a == 17 and s.b == 1 and s.c == 9 and s.i == 7 { return 42 }
+  1
+}
+EOF
+  local E2E_TEST="$d"
+  run_a64_ir ir_a64_wide_over 42
+}
+
+## #2190: generic instances with no legacy emitter beside them, in a package whose root and module `m` each
+## declare a generic `pick` that answers a different argument. Held here and not in test/: the aarch64,
+## riscv64 and wat verbs take the root's `pick` for `m`'s and answer 2 (#41), a wrong value the
+## cross-backend ratchet does not admit.
+ir_a64_instances_held_test() {
+  local d="$T/ir_a64_instances_held_test"
+  rm -rf "$d"
+  mkdir -p "$d/src" || { echo "FAIL ir_a64_instances: scratch"; fail=1; return; }
+  cat > "$d/package.al" <<'EOF'
+## #2190: `aarch64-ir` on a package of generic instances. `pick` is declared in the root and in `m`, and
+## the two answer different arguments; each is used at `u64` and at `u8`. Every function is built from the
+## shared IR, so the program also runs where no legacy emitter defines an instance.
+app := Package(
+  version = "0.1.0",
+  source_dir = "src",
+  target_dir = "target",
+  targets = [
+    Target(
+      arch = Arch.x86_64,
+      os = Os.linux,
+      env = Env.gnu,
+      container = Container.elf,
+      kind = Kind.executable,
+      output = "issue2190-instances",
+    ),
+  ],
+)
+EOF
+  cat > "$d/src/m.al" <<'EOF'
+## `m`'s own generic `pick` answers its second argument; the root's answers the first.
+pick := fn(T : type, a : T, b : T) -> T { b }
+pub wide := fn(a : u64, b : u64) -> u64 { pick(u64, a, b) }
+pub narrow := fn(a : u8, b : u8) -> u8 { pick(u8, a, b) }
+EOF
+  cat > "$d/src/main.al" <<'EOF'
+## `aarch64-ir` (#2190): generic instances with no legacy emitter beside them. `pick` is a generic of this
+## module and, with the arguments' order reversed, of `m`; each is used at `u64` and at `u8`, so the program
+## holds four instances whose labels differ only in the module or in the type.
+pick := fn(T : type, a : T, b : T) -> T { a }
+main := fn() -> u64 {
+  w := pick(u64, 1000, 7)
+  n := pick(u8, 200, 3)
+  if w != 1000 or n != 200 { return 1 }
+  if m::wide(1000, 7) != 7 { return 2 }
+  if m::narrow(200, 3) != 3 { return 3 }
+  42
+}
+EOF
+  local E2E_TEST="$d"
+  run_a64_ir package 42
 }
 
 # Issue #41 / Modules §6.1–§7.2 — a qualified AArch64 call must execute and its named, non-generic
@@ -21652,10 +21833,27 @@ check_sema_ct_records
 check_sema_spell_records
 check_twin_package
 check_twin_package_env
+check_a64_ir_program
+check_a64_macho
 check_twin_build_flag
 ## aarch64 backend (scalar kernel): cross-validate against the same expected exits as
 ## the x86_64 / WASM backends — literals, params, locals+reassignment, arithmetic/comparison/bitwise,
 ## direct calls, value+statement `if`, `while`, `return`.
+run_a64_ir ir_a64_stack_args 42
+## generic instances: called and defined under one label, a `T` result at its own width
+run_a64_ir ir40_generic_two_targs_narrow 42
+ir_a64_instances_held_test
+run_a64_ir ir_a64_own_start 42
+## a short function with a float, after a longer one was selected
+check_a64_ir_refusal short_float 'the aarch64 selector does not select it' 'half := fn(x : f64) -> f64 { return x / 2.0 }\ng := fn() -> u64 { x := half(4.0)\n  7 }\nmain := fn() -> u64 {\n  mut s : u64 = g()\n  s = s * 2 + 1\n  s = s * 2 + 1\n  s\n}\n'
+check_a64_ir_refusal label 'another function of the program has the same label' 'pick := fn(T : type, v : T) -> T { v }\npick__u64 := fn(v : u64) -> u64 { v + 1 }\nmain := fn() -> u64 { pick(u64, 20) + pick__u64(21) }\n'
+## #2194 — a result of more than eight words is written through x8.
+run_a64_ir ir_a64_wide_result 42
+ir_a64_wide_over_held_test
+run_a64_ir wide_struct_return 42
+run_a64_ir sret_nested_call_arg 18
+run_a64_ir sret_trailing_return 42
+check_a64_ir_refusal wide_main 'the entry `main` returns more words than its wrapper receives' 'S9 := struct { a : u64, b : u64, c : u64, d : u64, e : u64, f : u64, g : u64, h : u64, i : u64 }\nmain := fn() -> S9 { S9(a = 1, b = 1, c = 1, d = 1, e = 1, f = 1, g = 1, h = 1, i = 1) }\n'
 run_a64 smoke 42
 run_a64 wasm_param 42
 run_a64 wasm_call 42
