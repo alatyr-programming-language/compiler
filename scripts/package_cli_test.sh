@@ -4062,12 +4062,12 @@ run_pkg_exit issue403_bare_private_legal issue403-bare-private-legal 42
 # refuses it only as `unbound name`, this slice with its own located class.
 run_pkg_exit issue703_global_module_scope issue703-global-module-scope 42
 # #1744: module-path calls the shared IR now builds on x86_64, beside one it still refuses for a type
-# both modules declare, and a module-path call into an overload set the IR refuses (legacy picks the member).
+# both modules declare, and a module-path call into an overload set.
 run_pkg_exit issue1744_qualified_callee_ir issue1744-qualified-callee-ir 42
 run_pkg_exit issue1744_qualified_overload_ir issue1744-qualified-overload-ir 42
 # #1772: bare calls to a name several modules declare, built through the shared IR on x86_64 as the
 # calling module binds them (own declaration, alias import, projection), beside decoys that would change
-# the answer, and a bare call into the module's own overload set that keeps the legacy emitter.
+# the answer, and a bare call into the module's own overload set.
 run_pkg_exit issue1772_bare_callee_ir issue1772-bare-callee-ir 42
 # #2292: the same for a name an ancestor module declares or imports (Modules §3, MOD-16).
 run_pkg_exit issue2292_ancestor_callee_ir issue2292-ancestor-callee-ir 42

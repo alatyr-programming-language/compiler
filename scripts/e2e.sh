@@ -1368,9 +1368,9 @@ EOF
 check_ir_dev_verb() {
   local out="$T/ir_selftest.out" rc
   "$CC" ir --self-test > "$out" 2>&1; rc=$?
-  if [ "$rc" = 0 ] && grep -qx 'ir self-test: 47 passed, 0 failed' "$out" \
-    && [ "$(grep -c '^ok   planted #' "$out")" = 14 ]; then
-    echo "ok   ir --self-test: storage, verify, print, 14 planted violations each refused by its rule"
+  if [ "$rc" = 0 ] && grep -qx 'ir self-test: 49 passed, 0 failed' "$out" \
+    && [ "$(grep -c '^ok   planted #' "$out")" = 16 ]; then
+    echo "ok   ir --self-test: storage, verify, print, 16 planted violations each refused by its rule"
   else
     echo "FAIL ir --self-test: rc=$rc"; sed 's/^/     /' "$out" | head -30; fail=1
   fi
@@ -1425,7 +1425,7 @@ check_ir_dev_verb() {
   # #1744: a module-path callee (`m::add(…)`) is resolved by x86's own resolver
   # (`lower::resolve_callee_idx`), so the caller builds. Since #1737 a callee whose signature names a
   # type both modules declare (`m::get(s : S)`) builds too: its `S` is resolved in `m`, which spells it.
-  # One of an overload set (`m::pick`) stays refused by its named cause. Before #1744 every one of these
+  # One of an overload set (`m::pick`) is the member the argument selects (#1992). Before #1744 every one of these
   # callers answered `qualified callee … no function here`.
   local q1744="$E2E_TEST/package/issue1744_qualified_callee_ir/src" o1744="$E2E_TEST/package/issue1744_qualified_overload_ir/src"
   "$CC" ir --modules "$q1744/main.al" "$q1744/m.al" > "$rep" 2>/dev/null; rc=$?
@@ -1435,9 +1435,9 @@ check_ir_dev_verb() {
     echo "ok   ir --modules #1744 qualified callee: m::add, m::mkq and m::get (a colliding signature type) callers built"
   else echo "FAIL ir --modules #1744 qualified callee: rc=$rc"; grep '^fn main::' "$rep" | sed 's/^/     /'; fail=1; fi
   "$CC" ir --modules "$o1744/main.al" "$o1744/m.al" > "$rep" 2>/dev/null; rc=$?
-  if [ "$rc" = 0 ] && grep -q '^fn main::wide NotYet(call: several functions of that name' "$rep" \
+  if [ "$rc" = 0 ] && grep -qx 'fn main::wide Built' "$rep" && grep -qx 'fn m::narrow Built' "$rep" \
      && grep -qx 'fn main::main Built' "$rep"; then
-    echo "ok   ir --modules #1744 qualified overload: a module-path call into an overload set stays refused by name"
+    echo "ok   ir --modules #1744 qualified overload: a module-path call into an overload set is built"
   else echo "FAIL ir --modules #1744 qualified overload: rc=$rc"; grep '^fn main::' "$rep" | sed 's/^/     /'; fail=1; fi
   # #1744, review of PR #1748 (B2), and #1737: `m::sum(t : T)` with `T := Inner`, a `Box` field and an `E`
   # payload after the first reach a name both modules declare. Each is resolved in `m`, which spells it,
@@ -1459,14 +1459,14 @@ check_ir_dev_verb() {
   # #1772: a bare callee whose name several modules declare is the one the calling module's own scope
   # binds (Modules §4.1, §4.1.1, §5) — its own `twice`, the alias `step := a::step`, the projection
   # `(half, dec) := b`, and `b`'s own `twice` inside `b::useb`. A bare call into the module's own
-  # overload set (`pick`) stays refused by that cause. On the parent each of the first three callers
+  # overload set (`pick`) is the member the argument selects (#1992). On the parent each of the first three callers
   # answered `several functions of that name (an overload set)`.
   local b1772="$E2E_TEST/package/issue1772_bare_callee_ir/src"
   "$CC" ir --modules "$b1772/main.al" "$b1772/a.al" "$b1772/b.al" > "$rep" 2>/dev/null; rc=$?
   if [ "$rc" = 0 ] && grep -qx 'fn main::mine Built' "$rep" && grep -qx 'fn main::imported Built' "$rep" \
-     && grep -qx 'fn b::useb Built' "$rep" && grep -q '^fn main::over NotYet(call: several functions of that name' "$rep" \
+     && grep -qx 'fn b::useb Built' "$rep" && grep -qx 'fn main::over Built' "$rep" \
      && grep -q 'verify_failed=0$' "$rep"; then
-    echo "ok   ir --modules #1772 bare callee: own, aliased and projected names built, an own overload set refused"
+    echo "ok   ir --modules #1772 bare callee: own, aliased and projected names and an own overload set built"
   else echo "FAIL ir --modules #1772 bare callee: rc=$rc"; grep -E '^fn (main|b)::' "$rep" | sed 's/^/     /'; fail=1; fi
   # #2292: a name the calling module does not bind is its nearest ancestor's (Modules §3, MOD-16): declared
   # there, two levels up, or imported by the ancestor. `other` declares each name too.
@@ -1865,6 +1865,159 @@ main := fn() -> u64 {
 EOF
   local E2E_TEST="$d"
   run_a64_ir ir_a64_wide_over 42
+}
+
+## #2208: `call_c`. Held here and not in test/: on x86_64 its `main` stays on the legacy emitter, and the
+## census ceiling of the corpus only falls (#1992).
+ir_a64_call_c_held_test() {
+  local d="$T/ir_a64_call_c_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_a64_call_c: scratch"; fail=1; return; }
+  cat > "$d/ir_a64_call_c.al" <<'EOF'
+## #2208 — calls of `@extern` declarations in the shared IR (`call_c`, ABI appendix §4.4): narrow signed and
+## unsigned arguments and results, a `bool`, a pointer, eight arguments, no result, and one symbol imported
+## under two names. The definitions are this program's own `@export`s. `aarch64-ir` refused every such call.
+@export("cc_low") def_low := fn(a : i8, b : u8, c : i16, d : u16) -> i32 { i32(a) + i32(b) + i32(c) + i32(d) }
+@export("cc_neg") def_neg := fn(a : i32) -> i32 { 0 - a }
+@export("cc_odd") def_odd := fn(a : u32) -> bool { a % 2 == 1 }
+@export("cc_put") def_put := fn(p : ptr(mut u64), v : u32) { deref(p) = u64(v) }
+@export("cc_sum") def_sum := fn(a : u64, b : u64, c : u64, d : u64, e : u64, f : u64, g : u64, h : u64) -> u64 {
+  a + 2 * b + 3 * c + 4 * d + 5 * e + 6 * f + 7 * g + 8 * h
+}
+
+low := @extern("cc_low") fn(a : i8, b : u8, c : i16, d : u16) -> i32
+neg := @extern("cc_neg") fn(a : i32) -> i32
+minus := @extern("cc_neg") fn(a : i32) -> i32
+odd := @extern("cc_odd") fn(a : u32) -> bool
+cc_put := @extern fn(p : ptr(mut u64), v : u32)
+sum := @extern("cc_sum") fn(a : u64, b : u64, c : u64, d : u64, e : u64, f : u64, g : u64, h : u64) -> u64
+
+main := fn() -> u64 {
+  if low(-100, 200, -30000, 60000) != 30100 { return 1 }
+  if neg(7) != -7 { return 2 }
+  if minus(neg(7)) != 7 { return 3 }
+  if not odd(4294967295) { return 4 }
+  if odd(4294967294) { return 5 }
+  mut v : u64 = 1
+  cc_put(ptr(mut v), 4000000000)
+  if v != 4000000000 { return 6 }
+  if sum(1, 2, 3, 4, 5, 6, 7, 8) != 204 { return 7 }
+  42
+}
+EOF
+  ## Selectors that are C's on aarch64, spelled with a comment and spaces, beside another attribute.
+  cat > "$d/ir_a64_call_c_abi.al" <<'EOF'
+## Functions §6.2: `c` and `aapcs64` name the convention an `@extern` has with no selector.
+@export("ab_add") add := @abi(c) fn(a : i8, b : u64) -> i64 { i64(a) + i64(b) }
+@export("ab_sub") sub := @abi(aapcs64) fn(a : i64, b : i32) -> i64 { a - i64(b) }
+add_c := @extern("ab_add") ## not @abi(win64)
+  @abi( c ) fn(a : i8, b : u64) -> i64
+sub_c := @extern("ab_sub") @abi(aapcs64) fn(a : i64, b : i32) -> i64
+main := fn() -> i64 { sub_c(add_c(-8, 100), 50) }
+EOF
+  ## A program that calls no C function keeps its own start-up function and an export C could not call.
+  cat > "$d/ir_a64_export_entry.al" <<'EOF'
+## Modules §6.3: `launch` is the entry another link names; this one starts at the wrapper of `main`.
+P3 := struct { a : u64, b : u64, c : u64 }
+@export("ee_sum") sum := @abi(c) fn(p : P3) -> u64 { p.a + p.b + p.c }
+main := fn() -> u64 { sum(P3(a = 10, b = 20, c = 12)) }
+launch := @export("launch") fn() { exit(main()) }
+EOF
+  local E2E_TEST="$d"
+  run_a64_ir ir_a64_call_c 42
+  run_a64_ir ir_a64_call_c_abi 42
+  run_a64_ir ir_a64_export_entry 42
+}
+
+## #2210: the rest of a C variadic, run on Linux and read in the macOS text, where it goes in its own stack
+## slots and the named arguments in registers. Held here and not in test/, as `ir_a64_call_c_held_test`.
+ir_a64_c_variadic_held_test() {
+  local d="$T/ir_a64_c_variadic_held_test" rc
+  rm -rf "$d"
+  mkdir -p "$d/src" || { echo "FAIL ir_a64_c_variadic: scratch"; fail=1; return; }
+  cat > "$d/package.al" <<'EOF'
+## #2210 — the rest of a C variadic (`args : ...`, Functions §7.3) in `call_c`. The callees are this program's
+## own `@export`s with every parameter named: on Linux a variadic call passes the rest in the same registers.
+## On `mac` the rest goes on the stack (ABI appendix §4.4), which the test reads in the text.
+app := Package(
+    version = "0.1.0",
+    source_dir = "src",
+    target_dir = "target",
+    targets = [
+      Target(name = "host", arch = Arch.x86_64, os = Os.linux, env = Env.gnu, container = Container.elf, entry = "_start", output = "issue2210_c_variadic"),
+      Target(name = "linux", machine = Machine.Linux(Arch.x86_64), entry = "_start", output = "issue2210_c_variadic"),
+      Target(name = "mac", machine = Machine.Macos(Arch.aarch64), entry = "_start", output = "issue2210_c_variadic")
+    ]
+)
+
+_start := fn() {
+  r := main::main()
+  exit(r)
+}
+EOF
+  cat > "$d/src/main.al" <<'EOF'
+@export("cv_sum") def_sum := fn(n : i64, a : i64, b : i64, c : i64) -> i64 { n * 1000 + a * 100 + b * 10 + c }
+@export("cv_open") def_open := fn(path : ptr(mut u64), flags : i32, mode : u32) -> i32 {
+  if deref(path) != 7 { return -1 }
+  flags + i32(mode)
+}
+@export("cv_none") def_none := fn(a : u64) -> u64 { a + 1 }
+
+sum := @extern("cv_sum") @abi(c) fn(n : i64, args : ...) -> i64
+c_open := @extern("cv_open") @abi(c) fn(path : ptr(mut u64), flags : i32, args : ...) -> i32
+none := @extern("cv_none") @abi(c) fn(a : u64, args : ...) -> u64
+
+pub main := fn() -> u64 {
+  small : i8 = -2
+  yes := true
+  if unchecked sum(3, 1, small, i64(4)) != 3084 { return 1 }
+  if unchecked sum(0, yes, 2, 3) != 123 { return 2 }
+  mut path : u64 = 7
+  mode : u32 = 420
+  if unchecked c_open(ptr(mut path), 577, mode) != 997 { return 3 }
+  if unchecked none(4) != 5 { return 4 }
+  42
+}
+EOF
+  local E2E_TEST="$d"
+  run_a64_ir package 42
+  "$CC" aarch64-ir "$d/package.al" --target mac > "$d/mac.s" 2> "$d/mac.err"; rc=$?
+  # `c_open`: one argument of the rest, so 16 bytes, the mode in the first slot, and x2 not loaded.
+  grep -B7 -x '  bl _cv_open' "$d/mac.s" > "$d/open.s"
+  if [ "$rc" = 0 ] && grep -qx '  sub sp, sp, #16' "$d/open.s" && grep -qx '  str x9, \[sp, #0\]' "$d/open.s" \
+    && grep -q '^  ldr x1, ' "$d/open.s" && ! grep -q '^  ldr x2, ' "$d/open.s" \
+    && grep -A1 -x '  bl _cv_open' "$d/mac.s" | grep -qx '  add sp, sp, #16'; then
+    echo "ok   a64_macho_variadic: the rest is on the stack"
+  else echo "FAIL a64_macho_variadic: rc=$rc"; sed 's/^/     /' "$d/mac.err" "$d/open.s" | head -12; fail=1; fi
+}
+
+## An export or import whose signature names a type two modules declare differently: `m`'s `Id` is a struct, the
+## root's a word. `aarch64-ir` built `take2` for one word, and C passed `n` in x2 (8 for 42). Each of the three
+## is refused; a program with one `Id`, a brand, is built.
+callc_export_namesake_test() {
+  local d="$T/callc_export_namesake" id take
+  for id in 'u64' 'brand(u64)'; do
+    for take in '@export("take2") take2 := @abi(c) fn(p : Id, n : i64) -> i64 { n }' '@export("make2") make2 := fn(n : i64) -> Id { Id(x = n, y = n) }' 'pub got := fn() -> i64 { im(Id(x = 1, y = 2)) }
+im := @extern fn(p : Id) -> i64'; do
+      ## `check` already refuses a construction of `m`'s struct beside a brand of its name.
+      case "$id $take" in brand*got*) continue ;; esac
+      rm -rf "$d"; mkdir -p "$d/src" || { echo "FAIL callc_export_namesake: scratch"; fail=1; return; }
+      printf '%s\n' 'app := Package(version = "0.1.0", source_dir = "src", target_dir = "target", targets = [' \
+        '  Target(arch = Arch.x86_64, os = Os.linux, env = Env.gnu, container = Container.elf, output = "callc-namesake"),' '])' > "$d/package.al"
+      printf '%s\n' "Id := $id" 'drv := @extern fn() -> i64' 'main := fn() -> i64 { drv() + m::zero() }' > "$d/src/main.al"
+      printf '%s\n' 'Id := struct { x : i64, y : i64 }' "$take" 'pub zero := fn() -> i64 { ZERO }' > "$d/src/m.al"
+      case "$take" in *got*) sed -i.bak 's/ZERO/got()/' "$d/src/m.al" ;; *) sed -i.bak 's/ZERO/0/' "$d/src/m.al" ;; esac
+      if "$CC" aarch64-ir "$d/package.al" > "$d/p.s" 2> "$d/p.err" || [ -s "$d/p.s" ] || ! grep -Eq 'C cannot call its `@export`|does not build `call: extern callee' "$d/p.err"; then
+        echo "FAIL callc_export_namesake: accepted, or refused otherwise: $id, $take"; sed 's/^/     /' "$d/p.err" | head -3; fail=1; return
+      fi
+    done
+  done
+  printf '%s\n' 'Id := brand(u64)' 'im := @extern("take2") fn(p : Id, n : i64) -> i64' 'main := fn() -> i64 { im(Id(7), 42) }' \
+    '@export("take2") take2 := @abi(c) fn(p : Id, n : i64) -> i64 { n }' > "$d/src/main.al"
+  rm -f "$d/src/m.al" "$d/src/m.al.bak"
+  if "$CC" aarch64-ir "$d/package.al" > "$d/p.s" 2> "$d/p.err" && [ -s "$d/p.s" ]; then echo "ok   callc_export_namesake"; else
+    echo "FAIL callc_export_namesake: one Id"; sed 's/^/     /' "$d/p.err" | head -3; fail=1
+  fi
 }
 
 ## #2190: generic instances with no legacy emitter beside them, in a package whose root and module `m` each
@@ -10953,6 +11106,124 @@ EOF
   local E2E_TEST="$d"
   run_x86 omitted_targ_call_receiver 42
 }
+## Grammar §3.3: a program's own `get`, called through a type of the program (`S::get`), while the library `print`
+## brings in has a `get` too. The function the call reaches is emitted, in a branch that runs and in one that never
+## does (#1992). Held here and not in test/: the legacy emitter calls the library's `get`.
+own_name_qualified_call_held_test() {
+  local d="$T/own_name_qualified_call_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL own_name_qualified_call_held_test: scratch"; fail=1; return; }
+  cat > "$d/own_name_qualified_call.al" <<'EOF'
+S := struct { v : u64 }
+get := fn(x : u64) -> u64 { x + 100 }
+runs := fn(k : u64) -> u64 { if k == 9 { return S::get(1) }  k }
+never := fn(k : u64) -> u64 { if k == 9 { return S::get(2) }  k }
+main := fn() -> u64 {
+  print("a={}\n", never(1))
+  if runs(9) == 101 and runs(3) == 3 { 42 } else { 1 }
+}
+## expect: run 42
+EOF
+  local E2E_TEST="$d"
+  run_x86 own_name_qualified_call 42
+  run_a64 own_name_qualified_call 42
+  run_rv64 own_name_qualified_call 42
+  run_wat own_name_qualified_call 42
+}
+## Types §6.1-§6.3: `size` and `align` of the types the legacy fold counts in whole words (a small union, an enum's
+## one-byte tag, a narrow generic struct). A twin answers what the spec says or traps (#713), and never gives the
+## fold's number: each program ends with the answer as its status, and 133 and 134 are the traps. `size(E)` written
+## directly is no row: the builder lays an enum out itself, with a whole word for the tag (#2033).
+narrow_layout_query_held_test() {
+  local d="$T/narrow_layout_query_held_test" n=0 bad=0 row q due b got
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL narrow_layout_query_held_test: scratch"; fail=1; return; }
+  for row in '1 size(U)' '1 align(U)' '3 size([U; 3])' '2 size((U, u8))' '6 size([E; 3])' '3 size((E, u8))' \
+    '16 size([u8])' '2 size(Option(u8))' '1 align(Option(u8))' '1 size(G(u8))' '2 size(G(u16))' '3 size(Option(H(u8)))' '16 size(Result(usize, E))'; do
+    due="${row%% *}"; q="${row#* }"
+    cat > "$d/q.al" <<EOF
+U := union { a(u8), b(u8) }
+E := enum { X(u8), Y }
+G(T) := struct { v : T }
+H(T) := struct { v : T, w : u8 }
+main := fn() -> u64 { u64($q) }
+EOF
+    for b in aarch64 riscv64 wat; do
+      case "$b" in
+        wat) command -v wat2wasm >/dev/null 2>&1 && command -v wasmtime >/dev/null 2>&1 || continue
+          "$CC" wat "$d/q.al" > "$d/q.wat" 2>/dev/null && wat2wasm "$d/q.wat" -o "$d/q.elf" 2>/dev/null \
+            || { echo "FAIL narrow_layout_query: $q ($b) emit or assemble"; bad=1; continue; }
+          _e2e_exec wasmtime "$d/q.elf" >/dev/null 2>&1; got=$? ;;
+        *) command -v $b-unknown-linux-gnu-as >/dev/null 2>&1 && command -v qemu-$b >/dev/null 2>&1 || continue
+          "$CC" $b "$d/q.al" > "$d/q.s" 2>/dev/null && $b-unknown-linux-gnu-as "$d/q.s" -o "$d/q.o" 2>/dev/null \
+            && $b-unknown-linux-gnu-ld "$d/q.o" -o "$d/q.elf" 2>/dev/null \
+            || { echo "FAIL narrow_layout_query: $q ($b) emit, assemble or link"; bad=1; continue; }
+          _e2e_exec qemu-$b "$d/q.elf" >/dev/null 2>&1; got=$? ;;
+      esac
+      n=$((n + 1))
+      case "$got" in
+        "$due"|133|134) ;;
+        *) echo "FAIL narrow_layout_query: $q ($b) answers $got, due $due or a trap"; bad=1 ;;
+      esac
+    done
+  done
+  if [ "$bad" != 0 ]; then fail=1
+  elif [ "$n" = 0 ]; then echo "skip narrow_layout_query: no twin toolchain"
+  else echo "ok   narrow_layout_query: $n answers, each the spec's or a trap"; fi
+}
+## A `size` or `align` in code that never runs does not stop the compiler, whatever array length its type has.
+## The fold panics at a named, computed or zero length and at an array in a generic struct; the IR builder asked it
+## for every twin, and programs that answered 42 no longer compiled.
+dead_layout_query_held_test() {
+  local d="$T/dead_layout_query_held_test" n=0 bad=0 q b got
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL dead_layout_query_held_test: scratch"; fail=1; return; }
+  for q in 'size(S)' 'align(S)' 'size(P)' 'align(P)' 'size(W)' 'size(Z)' 'align(Z)' 'size(N)' 'align(N)' 'size(Q)' 'size(R)' \
+    'size((S, u8))' 'align((S, u8))' 'size([S; 2])' 'size(Option(S))' 'size(G(u8))' 'align(G(u8))' 'size((Z, u8))' 'size(Option(G(u8)))' \
+    'size(H(u16))' 'align(H(u16))' 'size(Option(H(u16)))' 'size(J)' 'size(HA(u8))' 'size(HB(u8))' 'size(C(X3))' 'size(C([u8; 3]))' \
+    'f(G(u8), 1)' 'f(H(u16), 1)' 'f(Q, 1)' 'f(R, 1)' 'f(Option(H(u16)), 1)' 'f(Option(Z), 1)' 'f(S, 1)'; do
+    cat > "$d/q.al" <<EOF
+K : usize = 5
+S := struct { a : [u8; K], b : u8 }
+P := struct { a : [u8; (3)], b : u8 }
+W := struct { a : [u16; size(u32)], b : u8 }
+Z := struct { a : [u8; 0], b : u8 }
+N := struct { s : S, b : u8 }
+Q := @packed struct { a : [u8; K], b : u16 }
+R := @align(16) struct { a : [u8; K], b : u8 }
+G(T) := struct { v : T, a : [u8; 3] }
+X3 := struct { a : [u8; 3], b : u8 }
+H(T) := struct { v : T, s : X3 }
+J := struct { g : H(u16), b : u8 }
+XA := X3
+HA(T) := struct { v : T, s : XA }
+XN := struct { x : X3 }
+HB(T) := struct { v : T, s : XN }
+C(T) := struct { v : T, b : u8 }
+f := fn(T : type, k : u64) -> u64 when size(T) <= 16 { k + 1 }
+u := fn(k : u64) -> u64 { if k == 9 { return u64($q) }  k }
+main := fn() -> u64 { u(42) }
+EOF
+    for b in aarch64 riscv64 wat; do
+      case "$b" in
+        wat) command -v wat2wasm >/dev/null 2>&1 && command -v wasmtime >/dev/null 2>&1 || continue
+          "$CC" wat "$d/q.al" > "$d/q.wat" 2>/dev/null && wat2wasm "$d/q.wat" -o "$d/q.elf" 2>/dev/null \
+            || { echo "FAIL dead_layout_query: $q ($b) emit or assemble"; bad=1; continue; }
+          _e2e_exec wasmtime "$d/q.elf" >/dev/null 2>&1; got=$? ;;
+        *) command -v $b-unknown-linux-gnu-as >/dev/null 2>&1 && command -v qemu-$b >/dev/null 2>&1 || continue
+          "$CC" $b "$d/q.al" > "$d/q.s" 2>/dev/null && $b-unknown-linux-gnu-as "$d/q.s" -o "$d/q.o" 2>/dev/null \
+            && $b-unknown-linux-gnu-ld "$d/q.o" -o "$d/q.elf" 2>/dev/null \
+            || { echo "FAIL dead_layout_query: $q ($b) emit, assemble or link"; bad=1; continue; }
+          _e2e_exec qemu-$b "$d/q.elf" >/dev/null 2>&1; got=$? ;;
+      esac
+      n=$((n + 1))
+      [ "$got" = 42 ] || { echo "FAIL dead_layout_query: $q ($b) answers $got, due 42"; bad=1; }
+    done
+  done
+  if [ "$bad" != 0 ]; then fail=1
+  elif [ "$n" = 0 ]; then echo "skip dead_layout_query: no twin toolchain"
+  else echo "ok   dead_layout_query: $n programs with a query that never runs answer 42"; fi
+}
 ## Control Flow §5: a `match` on an enum parameter, an array element or through a pointer to an enum reads the payload its type has.
 ## The legacy emitter copies the value into a scratch block sized by the payloads the DECLARATIONS write, so an
 ## instance at a wider struct ran down over the locals (`last` answered 9), or killed the compiler (`tag`).
@@ -17867,16 +18138,36 @@ byte_array_address_held_test
 omitted_targ_call_receiver_refused_held_test
 omitted_targ_call_receiver_held_test
 wide_enum_parameter_match_held_test
+own_name_qualified_call_held_test
+narrow_layout_query_held_test
+dead_layout_query_held_test
 ## #2502: `print` with a `{}` template.
 print_template_ir_held_test
 print_char_hole_held_test
 ## #1994 slice 5: instances of generic overload-set members, under the label plus the per-signature
-## suffix (#472), with struct and enum value parameters; their callers stay legacy (`ECallOverload`).
+## suffix (#472), with struct and enum value parameters; their callers stay legacy (`ECallOverload`: a generic set).
 check_ir_took ir_inst_overload pick__u64__type_A pick__u64__type_B pick__u8__type_A pick__u8__type_B pick__u64__type_B_T pick__u8__type_B_T tag__u64__type_E tag__u64__type_A
 ## #1992: the members of a NON-generic overload set are defined from the shared IR under the label the
-## legacy callers name (`emit_overload_def_suffix`); a call to one stays legacy (`ECallOverload`).
+## callers of either path name (`emit_overload_def_suffix`).
 run_x86 ir_overload_def 42
 check_ir_took ir_overload_def w__u8 w__i8 w__u64 s__u64_u64 s__u64_P s__u64_bool big__u64 big__u32
+## #1992: a call to such a set is built too, as the member its arguments select (`ir::build::callee`).
+run_x86 ir_overload_call 42
+check_ir_took ir_overload_call scalars places aggs order scoped unscoped each inst__u64 inst__u8 main
+## #1992: a library name that several library modules declare is the function the arguments fit.
+run_x86 ir_lib_name_pick 42
+check_ir_took ir_lib_name_pick bump either__u64 either__u32 main
+## #1992: `size` and `align` of the operands the builder does not lay out (`ir::build::layoutq`).
+run_x86 ir_layout_query 42
+check_ir_took ir_layout_query in_inst__u64 in_inst__str main
+## #1992: a generic call behind a `when` guard, and one that leaves its type argument out (`ir::build::targs`).
+run_x86 ir_when_guard_call 42
+check_ir_took ir_when_guard_call fits__u64 fits__u32 mid__u32 mid__u64 either__u8__u8 either__u64__ir_when_guard_call__P same__ir_when_guard_call__P same__u8 outer__u64 main
+run_x86 ir_inferred_targ 42
+check_ir_took ir_inferred_targ scalars structs shadow once nested__ir_inferred_targ__W main
+## #1992: a method form several modules declare, and a type or a re-export as the head of a callee.
+run_x86 ir_callee_scope 42
+check_ir_took ir_callee_scope methods heads facade main
 ## #1992: an `@abi(c)` definition takes its parameters and gives its result in the System V places; the
 ## legacy callers here place the arguments, and the C stubs of `recv_*` above do from foreign code.
 run ir_abi_c_def 42
@@ -21806,11 +22097,17 @@ check_twin_build_flag
 run_a64_ir ir_a64_stack_args 42
 ## generic instances: called and defined under one label, a `T` result at its own width
 run_a64_ir ir40_generic_two_targs_narrow 42
+## calls resolved by overload, `when` guard, inferred type argument, library name and method form (#1992),
+## here with no legacy emitter beside them
+run_a64_ir ir_overload_call 42
+run_a64_ir ir_when_guard_call 42
+run_a64_ir ir_inferred_targ 42
+run_a64_ir ir_lib_name_pick 42
 ir_a64_instances_held_test
 run_a64_ir ir_a64_own_start 42
 ## a short function with a float, after a longer one was selected
 check_a64_ir_refusal short_float 'the aarch64 selector does not select it' 'half := fn(x : f64) -> f64 { return x / 2.0 }\ng := fn() -> u64 { x := half(4.0)\n  7 }\nmain := fn() -> u64 {\n  mut s : u64 = g()\n  s = s * 2 + 1\n  s = s * 2 + 1\n  s\n}\n'
-check_a64_ir_refusal label 'another function of the program has the same label' 'pick := fn(T : type, v : T) -> T { v }\npick__u64 := fn(v : u64) -> u64 { v + 1 }\nmain := fn() -> u64 { pick(u64, 20) + pick__u64(21) }\n'
+check_a64_ir_refusal label 'another symbol of the program has the same name' 'pick := fn(T : type, v : T) -> T { v }\npick__u64 := fn(v : u64) -> u64 { v + 1 }\nmain := fn() -> u64 { pick(u64, 20) + pick__u64(21) }\n'
 ## #2194 — a result of more than eight words is written through x8.
 run_a64_ir ir_a64_wide_result 42
 ir_a64_wide_over_held_test
@@ -21818,6 +22115,26 @@ run_a64_ir wide_struct_return 42
 run_a64_ir sret_nested_call_arg 18
 run_a64_ir sret_trailing_return 42
 check_a64_ir_refusal wide_main 'the entry `main` returns more words than its wrapper receives' 'S9 := struct { a : u64, b : u64, c : u64, d : u64, e : u64, f : u64, g : u64, h : u64, i : u64 }\nmain := fn() -> S9 { S9(a = 1, b = 1, c = 1, d = 1, e = 1, f = 1, g = 1, h = 1, i = 1) }\n'
+## #2208 — `call_c`: `@extern` declarations of integer-class words, and what it refuses.
+run_a64_ir extern_call 42
+ir_a64_call_c_held_test
+check_a64_ir_refusal callc_float 'the shared IR does not build `call: extern callee.*' 'root := @extern("sqrt") fn(x : f64) -> f64\nmain := fn() -> usize {\n  if root(4.0) > 1.0 { return 42 }\n  1\n}\n'
+check_a64_ir_refusal callc_nine 'the shared IR does not build `call: extern callee.*' 'nine := @extern fn(a : u64, b : u64, c : u64, d : u64, e : u64, f : u64, g : u64, h : u64, i : u64) -> u64\nmain := fn() -> u64 { nine(1, 2, 3, 4, 5, 6, 7, 8, 9) }\n'
+## The selector of an import, and the signature of an export C may call back (ABI appendix §4.4, §7).
+check_a64_ir_refusal callc_abi_own 'the shared IR does not build `call: extern callee.*' 'My := Abi(name = "my", int_arg_regs = ["x3", "x4"], int_ret_regs = ["x0"], callee_saved = ["x19"], caller_saved = ["x0", "x1", "x2", "x3", "x4"], stack_align = 16, aggregate_max_bytes = 16)\nf := @extern("asm_x3x4") @abi(My) fn(a : u64, b : u64) -> u64\nmain := fn() -> u64 { f(2, 40) }\n'
+check_a64_ir_refusal callc_abi_win64 'the shared IR does not build `call: extern callee.*' 'f := @extern("g") @abi(win64) fn(a : u64) -> u64\nmain := fn() -> u64 { f(42) }\n'
+check_a64_ir_refusal callc_export_struct 'C cannot call its `@export` by the convention its body is built for' 'Pt := struct { x : i64, y : i64 }\n@export("ex_s") ex_s := @abi(c) fn(p : Pt) -> i64 { p.x - p.y }\ngo := @extern fn() -> i64\nmain := fn() -> i64 { go() }\n'
+check_a64_ir_refusal callc_export_big_ret 'C cannot call its `@export` by the convention its body is built for' 'Big := struct { a : i64, b : i64, c : i64 }\n@export("ex_b") ex_b := @abi(c) fn(x : i64) -> Big { Big(a = x, b = x, c = x) }\ngo := @extern fn() -> i64\nmain := fn() -> i64 { go() }\n'
+check_a64_ir_refusal callc_export_nine 'C cannot call its `@export` by the convention its body is built for' '@export("ex_n") ex_n := fn(a : u64, b : u64, c : u64, d : u64, e : u64, f : u64, g : u64, h : u64, i : u8) -> i64 { i64(i) }\ngo := @extern fn() -> i64\nmain := fn() -> i64 { go() }\n'
+check_a64_ir_refusal callc_abi_shadow 'the shared IR does not build `call: extern callee.*' 'c := Abi(name = "my", int_arg_regs = ["x3"], int_ret_regs = ["x0"], callee_saved = ["x19"], caller_saved = ["x0", "x3"], stack_align = 16, aggregate_max_bytes = 16)\nf := @extern("g") @abi(c) fn(a : u64) -> u64\nmain := fn() -> u64 { f(42) }\n'
+check_a64_ir_refusal callc_export_bare 'this verb reads an `@export` only as .*' '@export bare := fn() -> i64 { 1 }\ngo := @extern fn() -> i64\nmain := fn() -> i64 { go() }\n'
+check_a64_ir_refusal callc_export_space 'this verb reads an `@export` only as .*' '@export( "sp" ) ## a note\nspaced := fn() -> i64 { 1 }\ngo := @extern fn() -> i64\nmain := fn() -> i64 { go() }\n'
+check_a64_ir_refusal callc_export_global 'this verb gives no global its `@export` name' '@export("gl") gl : i64 = 1\ngo := @extern fn() -> i64\nmain := fn() -> i64 { go() }\n'
+callc_export_namesake_test
+check_a64_ir_refusal callc_clash 'another symbol of the program has the same name' 'puts := @extern("p__helper") fn(x : u64) -> u64\nhelper := fn(x : u64) -> u64 { x }\nmain := fn() -> u64 { helper(1) + puts(41) }\n'
+## #2210 — the rest of a C variadic.
+ir_a64_c_variadic_held_test
+check_a64_ir_refusal callc_rest_float 'the shared IR does not build `expr Var`' 'pf := @extern("printf") @abi(c) fn(f : ptr(mut u64), args : ...) -> i32\nmain := fn() -> u64 {\n  mut s : u64 = 0\n  x : f64 = 1.0\n  r := unchecked pf(ptr(mut s), x)\n  42\n}\n'
 run_a64 smoke 42
 run_a64 wasm_param 42
 run_a64 wasm_call 42

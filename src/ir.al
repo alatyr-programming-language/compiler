@@ -218,6 +218,10 @@ opndk_is_fn := fn(k : OpndK) -> bool {
   match k { OkFn => { true }; OkNone | OkVReg | OkImm | OkFrame | OkSym | OkLabel | OkLit => { false } }
 }
 
+opndk_is_sym := fn(k : OpndK) -> bool {
+  match k { OkSym => { true }; OkNone | OkVReg | OkImm | OkFrame | OkFn | OkLabel | OkLit => { false } }
+}
+
 ## The textual mnemonic of an op.
 pub op_name := fn(o : Op) -> str {
   match o {
@@ -351,6 +355,17 @@ op_is_terminator := fn(o : Op) -> bool {
       | OpFCmp | OpFAdd | OpFSub | OpFMul | OpFDiv | OpFNeg | OpIToF | OpFToI | OpFExt | OpFDemote | OpBits
       | OpLoad | OpStore | OpBSwap | OpCopy | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall
       | OpBlock | OpLoop | OpIf | OpElse | OpUnch | OpEnd | OpBrIf | OpTrapIf => { false }
+  }
+}
+## The call of an `@extern` declaration, by the target's C ABI.
+op_is_call_c := fn(o : Op) -> bool {
+  match o {
+    OpCallC => { true }
+    OpConst | OpFConst | OpAddrSym | OpAddrFrame | OpFnAddr | OpMov | OpAdd | OpSub | OpMul | OpDiv | OpRem
+      | OpAnd | OpOr | OpXor | OpNot | OpNeg | OpShl | OpShr | OpRotl | OpRotr | OpExt | OpFit | OpTrunc | OpCmp
+      | OpFCmp | OpFAdd | OpFSub | OpFMul | OpFDiv | OpFNeg | OpIToF | OpFToI | OpFExt | OpFDemote | OpBits
+      | OpLoad | OpStore | OpBSwap | OpCopy | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpSyscall | OpBlock
+      | OpLoop | OpIf | OpElse | OpUnch | OpEnd | OpBr | OpBrIf | OpSwitch | OpRet | OpTrap | OpTrapIf => { false }
   }
 }
 ## The region an opening op creates.
@@ -1544,8 +1559,25 @@ v8_args_are_vregs := fn(f : ptr(mut IrFn), ip : ptr(mut IrInst)) -> bool {
   }
   true
 }
+## The most arguments of a `call_c`: every target passes them in registers, or refuses the call.
+pub call_c_max := fn() -> usize { 8 }
+## Whether a value of type `t` may cross a `call_c`: one integer-class word.
+pub call_c_ty_ok := fn(t : Kty) -> bool { kty_is_int(t) or kty_is_bool(t) or kty_is_ptr(t) }
+## A `call_c` names a symbol, never an IR function (which has this compiler's convention, not C's), and its
+## argument and result vregs carry the declaration's own types, so a selector reads each width from them.
+v8_call_c := fn(f : ptr(mut IrFn), ip : ptr(mut IrInst)) -> bool {
+  if not opndk_is_sym(i_ak(ip)) or i_n(ip) > call_c_max() { return false }
+  mut j : usize = 0
+  while j < i_n(ip) {
+    if not call_c_ty_ok(vreg_ty(f, call_arg(f, ip, j))) { return false }
+    j = j + 1
+  }
+  if no_dst(ip) { return true }
+  opndk_is_vreg(i_dk(ip)) and vreg_in(f, i_dv(ip)) and call_c_ty_ok(vreg_ty(f, usize(i_dv(ip))))
+}
 v8_call := fn(p : IrProg, f : ptr(mut IrFn), ip : ptr(mut IrInst)) -> bool {
   if not v8_args_are_vregs(f, ip) { return false }
+  if op_is_call_c(i_op(ip)) { return v8_call_c(f, ip) }
   if not opndk_is_fn(i_ak(ip)) { return true }
   ci := i_av(ip)
   if ci < 0 or usize(ci) >= prog_len(p) { return false }
@@ -2797,6 +2829,7 @@ pub place_held := fn(decls : ptr(rt::Vec), src : ptr(u8), di : usize) -> bool {
 ## every call are then IR-built, so the plan has nothing to hold.
 mut AP_ALL_IR : bool = false
 pub ap_set_all_ir := fn(on : bool) { AP_ALL_IR = on }
+pub ap_all_ir := fn() -> bool { AP_ALL_IR }
 ## Whether the plan holds declaration `di` (with `d` its declaration) to its legacy emission.
 ap_held := fn(decls : ptr(rt::Vec), src : ptr(u8), di : usize, d : Decl) -> bool {
   if AP_ALL_IR { return false }
@@ -3362,13 +3395,14 @@ pub select_input_why := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), di :
   d : Decl = deref(dp)
   if not d.is_fn or d.name_len == 0 { return SelIn.SiLegacy }
   ## A fixed-array parameter function a legacy caller may reach stays legacy (the band comment above).
-  if ap_held(decls, src, di, d) { return SelIn.SiLegacy }
+  if ap_held(decls, src, di, d) { x86why_note(src, d, no_targs(), "held: a legacy caller may pass its fixed-array parameter"); return SelIn.SiLegacy }
   why.span = u64(d.name_start)
   ## #1781: the builder reads the tree sema typed, with each identity-class `bitcast` the emit entry
   ## erased put back for the build; the legacy lowerers read the erased one again after it.
   ast::bitcast_identity_unerase()
   out : BuildOut = build_one(p, decls, src, di, a, why)
   ast::bitcast_identity_reerase()
+  x86why_refusal(src, d, no_targs(), out, why)
   sel_verified(p, src, d, out, a)
 }
 ## #1994: the selector's input for mono's instance `ii` of generic function `gi` at the written type
@@ -3388,6 +3422,7 @@ pub select_input_inst_why := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8),
   ast::bitcast_identity_unerase()
   out : BuildOut = build_inst(p, decls, src, gi, ii, t, a, why)
   ast::bitcast_identity_reerase()
+  x86why_refusal(src, d, t, out, why)
   sel_verified(p, src, d, out, a)
 }
 ## #1994 slice 3: generic `gi` as its instance at `t` presents its result to a selector (`build`'s
@@ -3762,6 +3797,31 @@ st_plant := fn(p : IrProg, in out a : rt::Arena, which : usize) -> VRule {
     ox56 := o_vreg(y)
     k2 := e_binc(f, a, Op.OpAdd, Sgn.SgS, Kty.KI64, r, ox55, ox56, TrapKind.TkOverflow, 5)
     k3 := e_plain(f, a, Op.OpEnd)
+  } else if which == 14 {
+    ## V8 — a `call_c` of an IR function, which has no C convention.
+    mut cc := inst0(Op.OpCallC)
+    set_dst(cc, r)
+    ox60 := o_fn(FnId(0))
+    set_a(cc, ox60)
+    cc.pool = pool_push(f, a, usize(x))
+    k1 := pool_push(f, a, usize(y))
+    cc.n = 2
+    k2 := emit(f, a, cc)
+  } else if which == 15 {
+    ## V8 — a `call_c` with a float argument, which the integer registers do not carry.
+    fv := new_vreg(f, a, Kty.KF64, Sgn.SgNone)
+    ox61 := o_none()
+    mut fc := inst0(Op.OpFConst)
+    fc.ty = Kty.KF64
+    set_dst(fc, fv)
+    k1 := emit(f, a, fc)
+    mut cf := inst0(Op.OpCallC)
+    set_dst(cf, r)
+    ox62 := o_sym(SymId(0))
+    set_a(cf, ox62)
+    cf.pool = pool_push(f, a, usize(fv))
+    cf.n = 1
+    k2 := emit(f, a, cf)
   } else {
     ## V10 — a `wrap` op outside any `unchecked` region, not proven.
     ox57 := o_vreg(x)
@@ -3782,11 +3842,11 @@ st_want := fn(which : usize) -> VRule {
   if which == 4 or which == 5 { return VRule.V5 }
   if which == 6 { return VRule.V6 }
   if which == 7 or which == 8 or which == 9 { return VRule.V7 }
-  if which == 10 { return VRule.V8 }
+  if which == 10 or which == 14 or which == 15 { return VRule.V8 }
   if which == 11 { return VRule.V9 }
   VRule.V10
 }
-st_plants := fn() -> usize { 14 }
+st_plants := fn() -> usize { 16 }
 
 st_line := fn(in out sb : rt::StrBuf, ok : bool, what : str) {
   if ok { put(sb, "ok   ") } else { put(sb, "FAIL ") }
@@ -4953,6 +5013,90 @@ pub x86fn_legacy_entry := fn() {
   X86FN_LEGACY = X86FN_LEGACY + 1
   if X86FN_PENDING { X86FN_PENDING = false } else { X86FN_UNPAIRED = X86FN_UNPAIRED + 1 }
 }
+## Why the shared IR did not take a function, as the x86_64 emission itself met it (#1992): `alatyr ir` runs
+## another front half without the library modules beside the file, so its verdict may name another cause.
+##   #x86why <file>:<line>:<col> <module>::<name>[<T1>;<T2>;<T3>] | <cause>[ @ <file>:<line>:<col>]
+## The channel is fd 95, on the terms of the one above; it is apart because the census accepts only its own
+## rows there. A function the planning passes try more than once has a row for each try.
+mut X86WHY_PROBED : bool = false
+mut X86WHY_OPEN : bool = false
+x86why_fd := fn() -> usize { 95 }
+pub x86why_open := fn() -> bool {
+  if not X86WHY_PROBED {
+    X86WHY_PROBED = true
+    X86WHY_OPEN = rt::sys_write(1, x86why_fd(), 0, 0) == 0
+  }
+  X86WHY_OPEN
+}
+## A row the open channel does not take whole would read as "nothing stopped this function".
+x86why_flush := fn(in out sb : rt::StrBuf) {
+  rowlen : usize = sb.len
+  w := rt::sb_flush(sb, x86why_fd())
+  if w != isize(rowlen) { panic("selfhost: ir — a row of the fd 95 channel could not be written") }
+}
+no_targs := fn() -> IrTArgs { IrTArgs(ts = 0, tl = 0, ts2 = 0, tl2 = 0, ts3 = 0, tl3 = 0) }
+x86why_head := fn(in out sb : rt::StrBuf, src : ptr(u8), d : Decl, t : IrTArgs) {
+  put(sb, "#x86why ")
+  put_src_loc(sb, src, d.name_start)
+  put(sb, " ")
+  put_qual_name(sb, src, d)
+  if t.tl != 0 {
+    put(sb, "[")
+    put(sb, str_at((src + t.ts), t.tl))
+    if t.tl2 != 0 { put(sb, ";"); put(sb, str_at((src + t.ts2), t.tl2)) }
+    if t.tl3 != 0 { put(sb, ";"); put(sb, str_at((src + t.ts3), t.tl3)) }
+    put(sb, "]")
+  }
+  put(sb, " | ")
+}
+## The builder's refusal `why` of `d`, if it refused.
+x86why_refusal := fn(src : ptr(u8), d : Decl, t : IrTArgs, out : BuildOut, why : BuildWhy) {
+  if not x86why_open() { return }
+  match out {
+    Built(f) => {}
+    Refused => {
+      mut sb := sign_buf()
+      x86why_head(sb, src, d, t)
+      ww : NyWhy = why.w
+      if nywhy_is_gap(ww) { put(sb, nywhy_name(ww)); put(sb, ": ") }
+      wc : Construct = why.c
+      put_construct(sb, wc)
+      put(sb, " @ ")
+      put_src_loc(sb, src, usize(why.span))
+      put(sb, "\n")
+      x86why_flush(sb)
+    }
+  }
+}
+## A refusal made outside the builder: a plan's, or the selector's.
+pub x86why_note := fn(src : ptr(u8), d : Decl, t : IrTArgs, cause : str) {
+  if not x86why_open() { return }
+  mut sb := sign_buf()
+  x86why_head(sb, src, d, t)
+  put(sb, cause)
+  put(sb, "\n")
+  x86why_flush(sb)
+}
+## A refusal of the selector at instruction `at` of the built `f`, or outside its instructions (`None`).
+pub x86why_sel := fn(p : IrProg, f : ptr(mut IrFn), src : ptr(u8), d : Decl, t : IrTArgs, at : Option(usize)) {
+  if not x86why_open() { return }
+  mut sb := sign_buf()
+  x86why_head(sb, src, d, t)
+  put(sb, "selector: ")
+  match at {
+    Some(i) => {
+      ip := fn_inst(f, i)
+      put_op(sb, i_op(ip))
+      if op_is_call(i_op(ip)) { put(sb, " "); put_a(sb, p, ip) }
+      put(sb, " @ ")
+      put_inst_loc(sb, src, ip, d.name_start)
+    }
+    None => { put(sb, "label, parameters or frame") }
+  }
+  put(sb, "\n")
+  x86why_flush(sb)
+}
+op_is_call := fn(o : Op) -> bool { op_name(o) == "call" }
 ## docs/ir-slice-1.md §8.4 (e4) — the RECORDS a consumer can read at one of x86's legacy signedness
 ## decisions, in the context the emitter is in (the record-context stack above): for each operand, the
 ## record with no context, in the current instance alone, and in the current instance and iteration
