@@ -4351,6 +4351,34 @@ run := fn(v : u64) -> u64 {
 }
 main := fn() -> u64 { if run(3) == 6891 { 42 } else { 1 } }
 EOF
+  held_program issue2297_index_and_parameter 42 x86_64 aarch64 riscv64 <<'EOF'
+m := fn(x : u64, v : u64) -> u64 { (x * 31 + v) % 65521 }
+run := fn(k : i32) -> u64 {
+  f : f64 = 2.0
+  mut x : u64 = 7
+  for k in 1..4 {
+    k : u64 = 31
+    x = m(x, k)
+    if f == 3.0 { x = 0 }
+  }
+  x
+}
+main := fn() -> u64 { if run(47) == 42757 { 42 } else { 1 } }
+EOF
+  held_program issue2297_index_and_parameter_wasm 134 wasm <<'EOF'
+m := fn(x : u64, v : u64) -> u64 { (x * 31 + v) % 65521 }
+run := fn(k : i32) -> u64 {
+  f : f64 = 2.0
+  mut x : u64 = 7
+  for k in 1..4 {
+    k : u64 = 31
+    x = m(x, k)
+    if f == 3.0 { x = 0 }
+  }
+  x
+}
+main := fn() -> u64 { if run(47) == 42757 { 42 } else { 1 } }
+EOF
 }
 ## The message as a literal, and as a `str` known only at run time, whose pointer and length are loaded.
 issue2287_panic_message_test() {
