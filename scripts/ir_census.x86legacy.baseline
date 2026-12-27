@@ -337,6 +337,13 @@
 # functions of test/issue1706_ptr_computed_constant.al and test/issue1995_ptr_bool_elem.al, whose `ptr()` the
 # builder does not build. No other corpus function moved to the legacy emitter.
 #
+# #2456, #2457, #2458 and #2459 (epic #1992): the IR builder builds a struct with narrow fields reached by its
+# place, `str` arms of a `match`, fields of a constant struct, local arrays of `str`, constant expressions, and
+# several statement and range forms; the compiler's sources are typed where one type was used as another.
+# Measured on omen with this change's own compiler on main 63ede95d (`scripts/ir_census.sh --gate --targets
+# --jobs 2`, fd 96), against the ceilings gated after it:
+# src 39 -> 7, lib 376 -> 365, corpus 1618 -> 1589, pilots 76 -> 60; refused does not move.
+#
 # #1992 slice 8, for the stack that builds `f32` and `f64`: locals, literals, arithmetic, conversions, parameters,
 # results, module values and places in memory. Measured on omen with this change's own compiler
 # (`scripts/ir_census.sh --targets --part targets --jobs 4`, fd 96), merged with main `63ede95d`:
@@ -359,8 +366,16 @@
 # Merged with main `e6b51a8d`: corpus 1365 (main 1428); src, lib, pilots and refused as on main.
 # With #2575 merged as well, corpus 1376: its lambda fixtures hold eleven functions the IR builder does not
 # take yet (GitHub gate runs: main 1423, main with #2575 1434).
-src=38
-lib=247
+# The two stacks above together, on main `b27a3565` with the narrow-field fixes of #1790, measured on omen with
+# this change's own compiler (`scripts/ir_census.sh --gate --targets --jobs 6`). `main` measured the same way is
+# at its own ceilings:
+# src 39 -> 7, lib 248 -> 232, corpus 1438 -> 1408; pilots and refused do not move.
+# Merged with main `3dbf5b8b`, whose own ceilings are 38, 247, 1428, 56 and 318, measured on omen the same way
+# (`--jobs 4`). The refused program that leaves the count is the removed test/global_enum_array_call_rhs_reject.al.
+# Merged with main `e6b51a8d`, at the same ceilings, with the place of a store evaluated first: measured on forest
+# (`--jobs 4`), corpus 1398 -> 1393; the other counts do not move.
+src=6
+lib=231
 corpus=1376
 pilots=56
-refused=318
+refused=317

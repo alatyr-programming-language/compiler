@@ -2521,6 +2521,17 @@ wat_bind_pop := fn(head : Option(ptr(mut Bind))) {
   match head { Some(_h) => { WAT_BIND_DEPTH = WAT_BIND_DEPTH - 1 }; None => {} }
 }
 
+## Whether a payload binding of the current arm or of an enclosing one has the name `[ns, ns+nl)`.
+wat_bound_by_arm := fn(bind_head : Option(ptr(mut Bind)), src : ptr(u8), ns : usize, nl : usize, a : rt::Arena) -> bool {
+  if bind_list_index(bind_head, src, ns, nl, a) >= 0 { return true }
+  mut i : usize = 0
+  while i < WAT_BIND_DEPTH {
+    if bind_list_index(WAT_BIND_HEADS[i], src, ns, nl, a) >= 0 { return true }
+    i += 1
+  }
+  false
+}
+
 ## ─── §6.1 SHADOWED PARAMETERS ──────────────────────────────────────────────
 ##
 ## Declarations §6.1 lets an inner scope shadow an enclosing name, and a PARAMETER is such a name.
@@ -4395,6 +4406,43 @@ emit_wat_tmp_addr := fn(in out sb : rt::StrBuf, byte_off : i64) {
   push_str(sb, ")))")
 }
 
+## The words an enum literal in expression position writes after its discriminant: `head` lists their
+## expressions, `words` counts them. `nested` marks a payload literal that has no such list here.
+WatPayload := struct { head : Option(ptr(mut Arg)), words : usize, nested : bool }
+
+wat_enum_payload_words := fn(ah : Option(ptr(mut Arg)), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> WatPayload {
+  mut head : Option(ptr(mut Arg)) = ah
+  mut words : usize = 0
+  mut nested := false
+  mut g : Option(ptr(mut Arg)) = ah
+  loop {
+    match g {
+      Some(gq) => {
+        ga := deref(arg_p(gq))
+        words += 1
+        match deref(ga.e) {
+          Expr::StructLit(ss, sn, nf, fh) => {
+            mut only := words == 1
+            match ga.next { Some(more) => { only = false } ; None => {} }
+            if only and struct_all_scalar(decls, src, ss, sn, a) and not std_struct_is_native_u8_pair(decls, src, ss, sn, a) {
+              head = fh
+              words = struct_words(decls, src, ss, sn, a)
+            } else { nested = true }
+          }
+          Expr::EnumLit(es, en, vs, vn, nf, eh) => { nested = true }
+          Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::Field
+            | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit
+            | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
+            | Expr::Loop => {}
+        }
+        g = ga.next
+      }
+      None => { break }
+    }
+  }
+  WatPayload(head = head, words = words, nested = nested)
+}
+
 ## Materialize the bounded native `{u8, u8}` expression literal in `$__tmp` using its standard byte
 ## image. The generic expression writer below remains word-granular for every other struct shape.
 wat_std_store_tmp_u8_pair := fn(pe : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, src : ptr(u8), params_head : Option(ptr(mut Param)), pcount : i64, body_head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), bind_head : Option(ptr(mut Bind)), bind_base : i64) -> i64 {
@@ -5749,6 +5797,12 @@ emit_wat_expr := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, src : 
       ## `p.field` for a struct PARAM or LOCAL `p` in linear memory: i64.load at (p's base + offset).
       bn := expr_var_name(base)
       gagg := agg_global_base(decls, src, bn.s, bn.n, a)
+      ## An arm's payload binding shadows a module constant of its name (Declarations §6.1). This backend
+      ## has no field read of such a binding, so it traps and never reads the constant's cell (#1505).
+      if gagg >= 0 and wat_bound_by_arm(bind_head, src, bn.s, bn.n, a) {
+        push_str(sb, "(unreachable) (; field of a payload binding ;)\n")
+        return
+      }
       gstyp := global_struct_type(decls, src, bn.s, bn.n, a)
       styp0 := base_struct_type(params_head, body_head, src, bn.s, bn.n, a, decls)
       bpidx := param_find(params_head, src, bn.s, bn.n, a)
@@ -5974,9 +6028,16 @@ emit_wat_expr := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, src : 
     }
     Expr::EnumLit(es, en, vs, vn, nf, ah) => {
       ## an enum literal in expression position: construct {disc, payload…} via $__tmp, yield base.
+      ## A struct payload is written INLINE, one word per field, as the arms read it (#1505). Every other
+      ## aggregate payload literal would leave `$__tmp` at its own block, so it traps instead.
+      payload := wat_enum_payload_words(ah, decls, src, a)
       vidx := variant_index(decls, src, es, en, vs, vn, a)
-      if variant_known(decls, src, es, en, vs, vn, a) {
-        sz := 1 + enum_max_arity(decls, src, es, en, a)
+      if payload.nested {
+        push_str(sb, "(unreachable) (; aggregate enum payload literal ;)\n")
+      } else if variant_known(decls, src, es, en, vs, vn, a) {
+        mut pw := enum_max_arity(decls, src, es, en, a)
+        if payload.words > pw { pw = payload.words }
+        sz := 1 + pw
         push_str(sb, "(block (result i64) (global.set $__tmp (global.get $__sp)) (global.set $__sp (i64.add (global.get $__sp) (i64.const ")
         push_int(sb, i64(sz) * 8)
         push_str(sb, "))) (i64.store ")
@@ -5984,7 +6045,7 @@ emit_wat_expr := fn(e : ptr(Expr), in out sb : rt::StrBuf, a : rt::Arena, src : 
         push_str(sb, " (i64.const ")
         push_int(sb, vidx)
         push_str(sb, ")) ")
-        mut g : Option(ptr(mut Arg)) = ah
+        mut g : Option(ptr(mut Arg)) = payload.head
         mut k := 1
         loop {
           match g {

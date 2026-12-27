@@ -197,7 +197,7 @@ pub try_field_enum_scrut := fn(scrut : ptr(Expr), in out sb : strbuf::StrBuf, cx
     mut gpj : usize = 0
     while gpj < gpnw {
       push_str(sb, "  movq ")
-      push_int(sb, (gp.off + i64(gpj)) * 8)
+      push_int(sb, gp.bo + i64(gpj) * 8)
       push_str(sb, "(%rax), %rcx\n  movq %rcx, -")
       push_int(sb, i64((gptb - gpj + 1) * 8))
       push_str(sb, "(%rbp)\n")
@@ -374,7 +374,7 @@ pub try_index_enum_scrut := fn(scrut : ptr(Expr), in out sb : strbuf::StrBuf, cx
               push_str(sb, "  leaq ")
               emit_global_label(sb, cx.decls, cx.src, gpa.gs, gpa.gn)
               push_str(sb, "+")
-              push_int(sb, gpa.off * 8)
+              push_int(sb, gpa.bo)
               push_str(sb, "(%rip), %rax\n  popq %rcx\n")
               mut gnel := parse_arr_len(cx.src, gpa.ts, gpa.tl)
               if cx.vchk and gnel > 0 { push_str(sb, "  cmpq $"); push_int(sb, i64(gnel)); push_str(sb, ", %rcx\n  jb 1f\n  ud2\n1:\n") }
@@ -772,7 +772,7 @@ pub emit_enum_match := fn(head_in : Option(ptr(mut Arm)), si : ScrutInfo, in out
               bmns := bnd_ns(bndq)
               bmnl := bnd_nl(bndq)
               if slice_pv.is_slice {
-                push_slice_view_alias(cx.slots, bmns, bmnl, si.base - 1 - bi, slice_pv, owner_type_s, owner_type_l)
+                push_slice_view_alias(cx.slots, bmns, bmnl, si.base - 1 - bi * lower_layout::enum_payload_own_words(nbind, 1), slice_pv, owner_type_s, owner_type_l)
               } else if agg_ek == 5 {
                 ## Match aliases point into the enum's already-reserved payload block rather than owning a
                 ## newly allocated array block. Mirror bind_array_slot's filler metadata solely for checked
@@ -780,11 +780,11 @@ pub emit_enum_match := fn(head_in : Option(ptr(mut Arm)), si : ScrutInfo, in out
                 for fi in 0..(agg_nel * agg_estride) {
                   svec_push(deref(cx.slots), SlotEntry(ns = 0, nl = 0, off = 0, sns = 0, snl = 0, ek = 0, estride = 1, eek = 0, is_ref = false))
                 }
-                svec_push(deref(cx.slots), SlotEntry(ns = bmns, nl = bmnl, off = si.base - 1 - bi, sns = agg_ess, snl = agg_esl, ek = 5, estride = agg_estride, eek = 2, is_ref = false, tmod_s = owner_type_s, tmod_l = owner_type_l))
+                svec_push(deref(cx.slots), SlotEntry(ns = bmns, nl = bmnl, off = si.base - 1 - bi * lower_layout::enum_payload_own_words(nbind, 1), sns = agg_ess, snl = agg_esl, ek = 5, estride = agg_estride, eek = 2, is_ref = false, tmod_s = owner_type_s, tmod_l = owner_type_l))
               } else if agg_ek != 0 {
                 ## aggregate payload (struct ek 2 / enum ek 3): the payload words live inline at
                 ## `base+1 …`; record the type span so a field/aggregate use resolves + is passed by-ref.
-                svec_push(deref(cx.slots), SlotEntry(ns = bmns, nl = bmnl, off = si.base - 1 - bi, sns = pty.s, snl = pty.n, ek = agg_ek, estride = 1, eek = 0, is_ref = false, tmod_s = owner_type_s, tmod_l = owner_type_l))
+                svec_push(deref(cx.slots), SlotEntry(ns = bmns, nl = bmnl, off = si.base - 1 - bi * lower_layout::enum_payload_own_words(nbind, 1), sns = pty.s, snl = pty.n, ek = agg_ek, estride = 1, eek = 0, is_ref = false, tmod_s = owner_type_s, tmod_l = owner_type_l))
               } else if folded {
                 ## §8 `@niche`: the folded `Some(p)` payload IS word 0 (`si.base`) — the pointer occupies the
                 ## whole slot (no separate payload word), so bind `p` there as a scalar (ek 0) pointer value.
@@ -815,17 +815,8 @@ pub emit_enum_match := fn(head_in : Option(ptr(mut Arm)), si : ScrutInfo, in out
                 ## (ek 3). #858 — a component typed `ptr(S)` / `ptr(E)` (a one-payload `B(q)` or any component of
                 ## `D(k, q)`) is the same pointer-to-struct / pointer-to-enum local as the folded `Some(p)` above;
                 ## bound untyped, `deref(q).f` had no pointee and read 0.
-                mpf := payload_folded_ty(cx.decls, cx.src, si.es, si.el, am2.vs, am2.vl, usize(bi), deref(cx.mar))
-                bpt := variant_bind_pointee(cx.decls, cx.src, si.es, si.el, am2.vs, am2.vl, nbind, bi, deref(cx.mar))
-                mut bkind : u8 = 0
-                mut bks := 0
-                mut bkl := 0
-                if mpf.n != 0 { bkind = 3; bks = mpf.s; bkl = mpf.n }
-                else {
-                  bkind = pointee_agg_kind(cx.decls, cx.src, bpt.s, bpt.n)
-                  if bkind != 0 { bks = bpt.s; bkl = bpt.n }
-                }
-                svec_push(deref(cx.slots), SlotEntry(ns = bmns, nl = bmnl, off = si.base - 1 - bi, sns = bks, snl = bkl, ek = bkind, estride = 1, eek = 0, is_ref = false, tmod_s = owner_type_s, tmod_l = owner_type_l))
+                bk := match_bind_kind(si.es, si.el, am2.vs, am2.vl, nbind, bi, cx, a)
+                svec_push(deref(cx.slots), SlotEntry(ns = bmns, nl = bmnl, off = si.base - 1 - bi * lower_layout::enum_payload_own_words(nbind, 1), sns = bk.s, snl = bk.n, ek = bk.ek, estride = 1, eek = 0, is_ref = false, tmod_s = owner_type_s, tmod_l = owner_type_l))
               }
               bi += 1
               bnd = bnd_next(bndq)
