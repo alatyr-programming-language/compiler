@@ -4121,6 +4121,127 @@ run := fn(c : u64) -> u64 {
 }
 main := fn() -> u64 { run(1) + run(0) }
 EOF
+  held_program issue2297_item_nested 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+main := fn() -> u64 {
+  f : f64 = 2.0
+  if f == 3.0 { return 99 }
+  xs : [u64; 3] = [3, 7, 2]
+  mut x : u64 = 0
+  for k in xs {
+    x += k
+    for k in 1..5 { x += u64(k) }
+  }
+  x
+}
+EOF
+  held_program issue2297_payload_address 34 x86_64 aarch64 riscv64 <<'EOF'
+main := fn() -> u64 {
+  f : f64 = 2.0
+  if f == 3.0 { return 99 }
+  mut x : u64 = 0
+  po : Option(u64) = Option(u64).Some(7)
+  match po {
+    Some(k) => {
+      x += k
+      if x < 90 {
+        k : u64 = 20
+        q := ptr(k)
+        x += deref(q)
+      }
+      x += k
+    }
+    None => {}
+  }
+  x
+}
+EOF
+  held_program issue2297_payload_address_wasm 134 wasm <<'EOF'
+main := fn() -> u64 {
+  f : f64 = 2.0
+  if f == 3.0 { return 99 }
+  mut x : u64 = 0
+  po : Option(u64) = Option(u64).Some(7)
+  match po {
+    Some(k) => {
+      x += k
+      if x < 90 {
+        k : u64 = 20
+        q := ptr(k)
+        x += deref(q)
+      }
+      x += k
+    }
+    None => {}
+  }
+  x
+}
+EOF
+  held_program issue2297_bound_in_the_loop 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+main := fn() -> u64 {
+  f : f64 = 2.0
+  xs : [u64; 3] = [3, 7, 2]
+  mut x : u64 = 0
+  for v in xs {
+    k : u64 = v + 1
+    x += k
+    if f == 2.0 { k : u64 = 9
+     x += k }
+  }
+  x
+}
+EOF
+  held_program issue2297_index_block_leaves_the_loop 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+run := fn(n : u64) -> u64 {
+  f : f64 = 2.0
+  mut x : u64 = 0
+  for k in 0..5 {
+    if u64(k) == n { k : u64 = 20
+     return k + x }
+    if x == 1 { k : u64 = 21
+     x = k
+     break }
+    x += u64(k)
+  }
+  if f == 2.0 { x } else { 0 }
+}
+main := fn() -> u64 { run(1) + run(4) + 1 }
+EOF
+  held_program issue2297_range_index 42 x86_64 <<'EOF'
+main := fn() -> u64 {
+  f : f64 = 2.0
+  mut x : u64 = 0
+  for k in 0..3 {
+    x += u64(k)
+    if f == 2.0 { k : u64 = 13
+     x += k }
+  }
+  x
+}
+EOF
+  held_program issue2297_range_index_twins 133 aarch64 riscv64 <<'EOF'
+main := fn() -> u64 {
+  f : f64 = 2.0
+  mut x : u64 = 0
+  for k in 0..3 {
+    x += u64(k)
+    if f == 2.0 { k : u64 = 13
+     x += k }
+  }
+  x
+}
+EOF
+  held_program issue2297_range_index_wasm 134 wasm <<'EOF'
+main := fn() -> u64 {
+  f : f64 = 2.0
+  mut x : u64 = 0
+  for k in 0..3 {
+    x += u64(k)
+    if f == 2.0 { k : u64 = 13
+     x += k }
+  }
+  x
+}
+EOF
 }
 ## The message as a literal, and as a `str` known only at run time, whose pointer and length are loaded.
 issue2287_panic_message_test() {
