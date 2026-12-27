@@ -1368,9 +1368,9 @@ EOF
 check_ir_dev_verb() {
   local out="$T/ir_selftest.out" rc
   "$CC" ir --self-test > "$out" 2>&1; rc=$?
-  if [ "$rc" = 0 ] && grep -qx 'ir self-test: 47 passed, 0 failed' "$out" \
-    && [ "$(grep -c '^ok   planted #' "$out")" = 14 ]; then
-    echo "ok   ir --self-test: storage, verify, print, 14 planted violations each refused by its rule"
+  if [ "$rc" = 0 ] && grep -qx 'ir self-test: 49 passed, 0 failed' "$out" \
+    && [ "$(grep -c '^ok   planted #' "$out")" = 16 ]; then
+    echo "ok   ir --self-test: storage, verify, print, 16 planted violations each refused by its rule"
   else
     echo "FAIL ir --self-test: rc=$rc"; sed 's/^/     /' "$out" | head -30; fail=1
   fi
@@ -1865,6 +1865,130 @@ main := fn() -> u64 {
 EOF
   local E2E_TEST="$d"
   run_a64_ir ir_a64_wide_over 42
+}
+
+## #2208: `call_c`. Held here and not in test/: on x86_64 its `main` stays on the legacy emitter, and the
+## census ceiling of the corpus only falls (#1992).
+ir_a64_call_c_held_test() {
+  local d="$T/ir_a64_call_c_held_test"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL ir_a64_call_c: scratch"; fail=1; return; }
+  cat > "$d/ir_a64_call_c.al" <<'EOF'
+## #2208 — calls of `@extern` declarations in the shared IR (`call_c`, ABI appendix §4.4): narrow signed and
+## unsigned arguments and results, a `bool`, a pointer, eight arguments, no result, and one symbol imported
+## under two names. The definitions are this program's own `@export`s. `aarch64-ir` refused every such call.
+@export("cc_low") def_low := fn(a : i8, b : u8, c : i16, d : u16) -> i32 { i32(a) + i32(b) + i32(c) + i32(d) }
+@export("cc_neg") def_neg := fn(a : i32) -> i32 { 0 - a }
+@export("cc_odd") def_odd := fn(a : u32) -> bool { a % 2 == 1 }
+@export("cc_put") def_put := fn(p : ptr(mut u64), v : u32) { deref(p) = u64(v) }
+@export("cc_sum") def_sum := fn(a : u64, b : u64, c : u64, d : u64, e : u64, f : u64, g : u64, h : u64) -> u64 {
+  a + 2 * b + 3 * c + 4 * d + 5 * e + 6 * f + 7 * g + 8 * h
+}
+
+low := @extern("cc_low") fn(a : i8, b : u8, c : i16, d : u16) -> i32
+neg := @extern("cc_neg") fn(a : i32) -> i32
+minus := @extern("cc_neg") fn(a : i32) -> i32
+odd := @extern("cc_odd") fn(a : u32) -> bool
+cc_put := @extern fn(p : ptr(mut u64), v : u32)
+sum := @extern("cc_sum") fn(a : u64, b : u64, c : u64, d : u64, e : u64, f : u64, g : u64, h : u64) -> u64
+
+main := fn() -> u64 {
+  if low(-100, 200, -30000, 60000) != 30100 { return 1 }
+  if neg(7) != -7 { return 2 }
+  if minus(neg(7)) != 7 { return 3 }
+  if not odd(4294967295) { return 4 }
+  if odd(4294967294) { return 5 }
+  mut v : u64 = 1
+  cc_put(ptr(mut v), 4000000000)
+  if v != 4000000000 { return 6 }
+  if sum(1, 2, 3, 4, 5, 6, 7, 8) != 204 { return 7 }
+  42
+}
+EOF
+  ## Selectors that are C's on aarch64, spelled with a comment and spaces, beside another attribute.
+  cat > "$d/ir_a64_call_c_abi.al" <<'EOF'
+## Functions §6.2: `c` and `aapcs64` name the convention an `@extern` has with no selector.
+@export("ab_add") add := @abi(c) fn(a : i8, b : u64) -> i64 { i64(a) + i64(b) }
+@export("ab_sub") sub := @abi(aapcs64) fn(a : i64, b : i32) -> i64 { a - i64(b) }
+add_c := @extern("ab_add") ## not @abi(win64)
+  @abi( c ) fn(a : i8, b : u64) -> i64
+sub_c := @extern("ab_sub") @abi(aapcs64) fn(a : i64, b : i32) -> i64
+main := fn() -> i64 { sub_c(add_c(-8, 100), 50) }
+EOF
+  ## A program that calls no C function keeps its own start-up function and an export C could not call.
+  cat > "$d/ir_a64_export_entry.al" <<'EOF'
+## Modules §6.3: `launch` is the entry another link names; this one starts at the wrapper of `main`.
+P3 := struct { a : u64, b : u64, c : u64 }
+@export("ee_sum") sum := @abi(c) fn(p : P3) -> u64 { p.a + p.b + p.c }
+main := fn() -> u64 { sum(P3(a = 10, b = 20, c = 12)) }
+launch := @export("launch") fn() { exit(main()) }
+EOF
+  local E2E_TEST="$d"
+  run_a64_ir ir_a64_call_c 42
+  run_a64_ir ir_a64_call_c_abi 42
+  run_a64_ir ir_a64_export_entry 42
+}
+
+## #2210: the rest of a C variadic, run on Linux and read in the macOS text, where it goes in its own stack
+## slots and the named arguments in registers. Held here and not in test/, as `ir_a64_call_c_held_test`.
+ir_a64_c_variadic_held_test() {
+  local d="$T/ir_a64_c_variadic_held_test" rc
+  rm -rf "$d"
+  mkdir -p "$d/src" || { echo "FAIL ir_a64_c_variadic: scratch"; fail=1; return; }
+  cat > "$d/package.al" <<'EOF'
+## #2210 — the rest of a C variadic (`args : ...`, Functions §7.3) in `call_c`. The callees are this program's
+## own `@export`s with every parameter named: on Linux a variadic call passes the rest in the same registers.
+## On `mac` the rest goes on the stack (ABI appendix §4.4), which the test reads in the text.
+app := Package(
+    version = "0.1.0",
+    source_dir = "src",
+    target_dir = "target",
+    targets = [
+      Target(name = "host", arch = Arch.x86_64, os = Os.linux, env = Env.gnu, container = Container.elf, entry = "_start", output = "issue2210_c_variadic"),
+      Target(name = "linux", machine = Machine.Linux(Arch.x86_64), entry = "_start", output = "issue2210_c_variadic"),
+      Target(name = "mac", machine = Machine.Macos(Arch.aarch64), entry = "_start", output = "issue2210_c_variadic")
+    ]
+)
+
+_start := fn() {
+  r := main::main()
+  exit(r)
+}
+EOF
+  cat > "$d/src/main.al" <<'EOF'
+@export("cv_sum") def_sum := fn(n : i64, a : i64, b : i64, c : i64) -> i64 { n * 1000 + a * 100 + b * 10 + c }
+@export("cv_open") def_open := fn(path : ptr(mut u64), flags : i32, mode : u32) -> i32 {
+  if deref(path) != 7 { return -1 }
+  flags + i32(mode)
+}
+@export("cv_none") def_none := fn(a : u64) -> u64 { a + 1 }
+
+sum := @extern("cv_sum") @abi(c) fn(n : i64, args : ...) -> i64
+c_open := @extern("cv_open") @abi(c) fn(path : ptr(mut u64), flags : i32, args : ...) -> i32
+none := @extern("cv_none") @abi(c) fn(a : u64, args : ...) -> u64
+
+pub main := fn() -> u64 {
+  small : i8 = -2
+  yes := true
+  if unchecked sum(3, 1, small, i64(4)) != 3084 { return 1 }
+  if unchecked sum(0, yes, 2, 3) != 123 { return 2 }
+  mut path : u64 = 7
+  mode : u32 = 420
+  if unchecked c_open(ptr(mut path), 577, mode) != 997 { return 3 }
+  if unchecked none(4) != 5 { return 4 }
+  42
+}
+EOF
+  local E2E_TEST="$d"
+  run_a64_ir package 42
+  "$CC" aarch64-ir "$d/package.al" --target mac > "$d/mac.s" 2> "$d/mac.err"; rc=$?
+  # `c_open`: one argument of the rest, so 16 bytes, the mode in the first slot, and x2 not loaded.
+  grep -B7 -x '  bl _cv_open' "$d/mac.s" > "$d/open.s"
+  if [ "$rc" = 0 ] && grep -qx '  sub sp, sp, #16' "$d/open.s" && grep -qx '  str x9, \[sp, #0\]' "$d/open.s" \
+    && grep -q '^  ldr x1, ' "$d/open.s" && ! grep -q '^  ldr x2, ' "$d/open.s" \
+    && grep -A1 -x '  bl _cv_open' "$d/mac.s" | grep -qx '  add sp, sp, #16'; then
+    echo "ok   a64_macho_variadic: the rest is on the stack"
+  else echo "FAIL a64_macho_variadic: rc=$rc"; sed 's/^/     /' "$d/mac.err" "$d/open.s" | head -12; fail=1; fi
 }
 
 ## #2190: generic instances with no legacy emitter beside them, in a package whose root and module `m` each
@@ -21332,7 +21456,7 @@ ir_a64_instances_held_test
 run_a64_ir ir_a64_own_start 42
 ## a short function with a float, after a longer one was selected
 check_a64_ir_refusal short_float 'the aarch64 selector does not select it' 'half := fn(x : f64) -> f64 { return x / 2.0 }\ng := fn() -> u64 { x := half(4.0)\n  7 }\nmain := fn() -> u64 {\n  mut s : u64 = g()\n  s = s * 2 + 1\n  s = s * 2 + 1\n  s\n}\n'
-check_a64_ir_refusal label 'another function of the program has the same label' 'pick := fn(T : type, v : T) -> T { v }\npick__u64 := fn(v : u64) -> u64 { v + 1 }\nmain := fn() -> u64 { pick(u64, 20) + pick__u64(21) }\n'
+check_a64_ir_refusal label 'another symbol of the program has the same name' 'pick := fn(T : type, v : T) -> T { v }\npick__u64 := fn(v : u64) -> u64 { v + 1 }\nmain := fn() -> u64 { pick(u64, 20) + pick__u64(21) }\n'
 ## #2194 — a result of more than eight words is written through x8.
 run_a64_ir ir_a64_wide_result 42
 ir_a64_wide_over_held_test
@@ -21340,6 +21464,21 @@ run_a64_ir wide_struct_return 42
 run_a64_ir sret_nested_call_arg 18
 run_a64_ir sret_trailing_return 42
 check_a64_ir_refusal wide_main 'the entry `main` returns more words than its wrapper receives' 'S9 := struct { a : u64, b : u64, c : u64, d : u64, e : u64, f : u64, g : u64, h : u64, i : u64 }\nmain := fn() -> S9 { S9(a = 1, b = 1, c = 1, d = 1, e = 1, f = 1, g = 1, h = 1, i = 1) }\n'
+## #2208 — `call_c`: `@extern` declarations of integer-class words, and what it refuses.
+run_a64_ir extern_call 42
+ir_a64_call_c_held_test
+check_a64_ir_refusal callc_float 'the shared IR does not build `call: extern callee.*' 'root := @extern("sqrt") fn(x : f64) -> f64\nmain := fn() -> usize {\n  if root(4.0) > 1.0 { return 42 }\n  1\n}\n'
+check_a64_ir_refusal callc_nine 'the shared IR does not build `call: extern callee.*' 'nine := @extern fn(a : u64, b : u64, c : u64, d : u64, e : u64, f : u64, g : u64, h : u64, i : u64) -> u64\nmain := fn() -> u64 { nine(1, 2, 3, 4, 5, 6, 7, 8, 9) }\n'
+## The selector of an import, and the signature of an export C may call back (ABI appendix §4.4, §7).
+check_a64_ir_refusal callc_abi_own 'the shared IR does not build `call: extern callee.*' 'My := Abi(name = "my", int_arg_regs = ["x3", "x4"], int_ret_regs = ["x0"], callee_saved = ["x19"], caller_saved = ["x0", "x1", "x2", "x3", "x4"], stack_align = 16, aggregate_max_bytes = 16)\nf := @extern("asm_x3x4") @abi(My) fn(a : u64, b : u64) -> u64\nmain := fn() -> u64 { f(2, 40) }\n'
+check_a64_ir_refusal callc_abi_win64 'the shared IR does not build `call: extern callee.*' 'f := @extern("g") @abi(win64) fn(a : u64) -> u64\nmain := fn() -> u64 { f(42) }\n'
+check_a64_ir_refusal callc_export_struct 'C cannot call its `@export` by the convention its body is built for' 'Pt := struct { x : i64, y : i64 }\n@export("ex_s") ex_s := @abi(c) fn(p : Pt) -> i64 { p.x - p.y }\ngo := @extern fn() -> i64\nmain := fn() -> i64 { go() }\n'
+check_a64_ir_refusal callc_export_big_ret 'C cannot call its `@export` by the convention its body is built for' 'Big := struct { a : i64, b : i64, c : i64 }\n@export("ex_b") ex_b := @abi(c) fn(x : i64) -> Big { Big(a = x, b = x, c = x) }\ngo := @extern fn() -> i64\nmain := fn() -> i64 { go() }\n'
+check_a64_ir_refusal callc_export_nine 'C cannot call its `@export` by the convention its body is built for' '@export("ex_n") ex_n := fn(a : u64, b : u64, c : u64, d : u64, e : u64, f : u64, g : u64, h : u64, i : u8) -> i64 { i64(i) }\ngo := @extern fn() -> i64\nmain := fn() -> i64 { go() }\n'
+check_a64_ir_refusal callc_clash 'another symbol of the program has the same name' 'puts := @extern("p__helper") fn(x : u64) -> u64\nhelper := fn(x : u64) -> u64 { x }\nmain := fn() -> u64 { helper(1) + puts(41) }\n'
+## #2210 — the rest of a C variadic.
+ir_a64_c_variadic_held_test
+check_a64_ir_refusal callc_rest_float 'the shared IR does not build `expr Var`' 'pf := @extern("printf") @abi(c) fn(f : ptr(mut u64), args : ...) -> i32\nmain := fn() -> u64 {\n  mut s : u64 = 0\n  x : f64 = 1.0\n  r := unchecked pf(ptr(mut s), x)\n  42\n}\n'
 run_a64 smoke 42
 run_a64 wasm_param 42
 run_a64 wasm_call 42

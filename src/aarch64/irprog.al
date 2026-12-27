@@ -63,30 +63,84 @@ ap64_reach_syms := fn(w : Ap64Reach, in out a : rt::Arena, p : ir::IrProg, src :
   }
 }
 
-## Claim the label of function `d`: false when an earlier function of the program has the same text, as
-## `c` of module `a::b` and `b__c` of module `a`, or the instance `f(u64)`
-## and a function `f__u64`. `labels` holds the claimed ones end to end, `ends` where each of them ends; both
-## were reserved for every function.
-ap64_claim_label := fn(in out labels : rt::StrBuf, ends : ptr(mut ir::WBuf), in out a : rt::Arena, decls : ptr(rt::Vec), src : ptr(u8), d : Decl, inst : Option(usize)) -> bool {
-  at := labels.len
-  match inst {
-    Some(ii) => { sa_inst_label(labels, src, d, sa_inst_targs(ii)) }
-    None => { sa_fn_label(labels, decls, src, d, a) }
-  }
+## What a symbol of the program is: a label it defines, a name an `@extern` declaration imports, or a name
+## `@export` gives. Two of one text are two things, but for an import: it may be named twice, and it may name
+## what the program exports.
+Ap64Sym := enum { YsLabel, YsImport, YsExport }
+ap64_sym_code := fn(k : Ap64Sym) -> usize { match k { YsLabel => { 0 }; YsImport => { 1 }; YsExport => { 2 } } }
+## Claim the text `labels` ends with, from `at` on, for a symbol of kind `k`: false when the program has it
+## for another thing. `c` of module `a::b` and `b__c` of module `a` share one label, and so do the instance
+## `f(u64)` and a function `f__u64`, or a root function `write` and the C one. `labels` holds the claimed
+## texts end to end, `ends` for each where it ends and its kind; both were reserved for every entry.
+ap64_claim := fn(in out labels : rt::StrBuf, ends : ptr(mut ir::WBuf), in out a : rt::Arena, at : usize, k : Ap64Sym) -> bool {
   n := labels.len - at
+  kc := ap64_sym_code(k)
   mut from : usize = 0
   mut j : usize = 0
   while j < ir::wb_len(ends) {
     to := ir::wb_get(ends, j)
+    oc := ir::wb_get(ends, j + 1)
     if to - from == n and str_at(labels.data + from, n) == str_at(labels.data + at, n) {
       labels.len = at
+      ## A second import of the name, or an import and the export it names, which then owns it.
+      if kc == 1 { return oc != 0 }
+      if kc == 2 and oc == 1 { s := ir::wb_set(ends, j + 1, 2); return true }
       return false
     }
     from = to
-    j = j + 1
+    j = j + 2
   }
   q := ir::wb_push(ends, a, labels.len)
+  q2 := ir::wb_push(ends, a, kc)
   true
+}
+## Claim every symbol entry `d` brings: the label of a function or a global and its `@export` name, or the
+## name it imports.
+ap64_claim_decl := fn(in out labels : rt::StrBuf, ends : ptr(mut ir::WBuf), in out a : rt::Arena, decls : ptr(rt::Vec), src : ptr(u8), d : Decl, inst : Option(usize)) -> bool {
+  at := labels.len
+  im := lower::extern_symbol(src, d.name_start, d.name_len)
+  if im.n != 0 {
+    ap64_put(labels, str_at((src + im.s), im.n))
+    return ap64_claim(labels, ends, a, at, Ap64Sym.YsImport)
+  }
+  if not d.is_fn {
+    ## A global has a prefix of its own on macOS, so it is not C's function of that name.
+    sa_glob_pre(labels)
+    lower_layout::push_decl_global_label(labels, decls, src, d)
+    return ap64_claim(labels, ends, a, at, Ap64Sym.YsLabel)
+  }
+  match inst {
+    Some(ii) => { sa_inst_label(labels, src, d, sa_inst_targs(ii)); return ap64_claim(labels, ends, a, at, Ap64Sym.YsLabel) }
+    None => { sa_fn_label(labels, decls, src, d, a) }
+  }
+  if not ap64_claim(labels, ends, a, at, Ap64Sym.YsLabel) { return false }
+  ex := lower::export_name(src, d.name_start, d.name_len)
+  if ex.n == 0 { return true }
+  at2 := labels.len
+  ap64_put(labels, str_at((src + ex.s), ex.n))
+  ap64_claim(labels, ends, a, at2, Ap64Sym.YsExport)
+}
+## Add every function with an `@export`: its symbol is emitted whether the program calls it or not (Modules
+## §6.4). Called once the program has a call of an `@extern` function: what it imports may call them back, and
+## without one they are what they were, a start-up function of the program's own among them. A declared
+## `_start` is the entry of another start-up than this one, and is left out. An export C could not call by the
+## rule its body is built by is refused.
+ap64_reach_exports := fn(w : Ap64Reach, in out a : rt::Arena, decls : ptr(rt::Vec), src : ptr(u8), in out eb : rt::StrBuf) {
+  mut i : usize = 0
+  while i < w.ndecl {
+    d : Decl = deref(lower_ctx::decl_get(decls, i))
+    if d.kind == lower_layout::DECL_KIND_FN and d.name_len != 0 and not d.is_generic {
+      ex := lower::export_name(src, d.name_start, d.name_len)
+      if ex.n != 0 and str_at((src + ex.s), ex.n) != "_start" {
+        if ir::build::ib_callc_sig_ok(decls, src, d) { ap64_reach(w, a, i) } else {
+          ap64_refuse_head(eb, src, d, Option(usize).None)
+          ap64_put(eb, "C cannot call its `@export` by the convention its body is built for")
+          ap64_refuse_tail(eb, src, d.name_start)
+        }
+      }
+    }
+    i = i + 1
+  }
 }
 
 ## `alatyr: aarch64-ir: <module>::<fn> cannot be emitted: ` — the head of a refusal line. An instance adds
@@ -161,11 +215,17 @@ pub emit_a64_ir_program := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src 
   mut i : usize = 0
   while i < cnt + ninst { z := ir::wb_push(sw, a, 0); i = i + 1 }
   w := Ap64Reach(ndecl = cnt, queue = qw, seen = sw)
-  ends := ir::wb_new(a, cnt + ninst + 2)
+  ends := ir::wb_new(a, (cnt + ninst) * 4 + 8)
   mut labels := rt::strbuf(a, 65536 + (cnt + ninst) * 256)
   ## The wrapper's own label; a `_start` the program declares is never reached (`d_compile_file_multi`).
   ap64_put(labels, "_start")
-  sl := ir::wb_push(ends, a, labels.len)
+  sl := ap64_claim(labels, ends, a, 0, Ap64Sym.YsLabel)
+  ## The Mach-O wrapper calls `libSystem`'s `exit`.
+  if macho {
+    at := labels.len
+    ap64_put(labels, "exit")
+    xl := ap64_claim(labels, ends, a, at, Ap64Sym.YsImport)
+  }
   eo : Option(usize) = ap64_entry(decls, src, ems, eml)
   match eo {
     Some(e) => {
@@ -181,19 +241,22 @@ pub emit_a64_ir_program := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src 
       return
     }
   }
+  mut imports := false
   ir::ap_set_all_ir(true)
   mut k : usize = 0
   while k < ir::wb_len(w.queue) {
     e := ir::wb_get(w.queue, k)
     d : Decl = deref(lower_ctx::decl_get(decls, ap64_decl(w, e)))
-    if d.is_fn {
-      inst : Option(usize) = ap64_inst(w, e)
-      if not ap64_claim_label(labels, ends, a, decls, src, d, inst) {
-        ap64_refuse_head(eb, src, d, inst)
-        ap64_put(eb, "another function of the program has the same label")
-        ap64_refuse_tail(eb, src, d.name_start)
-      } else { ap64_fn(w, decls, e, d, sb, eb, src, a) }
+    inst : Option(usize) = ap64_inst(w, e)
+    if not imports and d.is_fn and lower::extern_symbol(src, d.name_start, d.name_len).n != 0 {
+      imports = true
+      ap64_reach_exports(w, a, decls, src, eb)
     }
+    if not ap64_claim_decl(labels, ends, a, decls, src, d, inst) {
+      ap64_refuse_head(eb, src, d, inst)
+      ap64_put(eb, "another symbol of the program has the same name")
+      ap64_refuse_tail(eb, src, d.name_start)
+    } else if d.is_fn and lower::extern_symbol(src, d.name_start, d.name_len).n == 0 { ap64_fn(w, decls, e, d, sb, eb, src, a) }
     k = k + 1
   }
   ir::ap_set_all_ir(false)
@@ -206,7 +269,7 @@ pub emit_a64_ir_program := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src 
   k = 0
   while k < ir::wb_len(w.queue) {
     d : Decl = deref(lower_ctx::decl_get(decls, ap64_decl(w, ir::wb_get(w.queue, k))))
-    if not d.is_fn { emit_a64_global(d, sb, decls, src, a) }
+    if not d.is_fn and lower::extern_symbol(src, d.name_start, d.name_len).n == 0 { emit_a64_global(d, sb, decls, src, a) }
     k = k + 1
   }
   sa_set_macho(false)
