@@ -14328,6 +14328,7 @@ emit_call_dispatch := fn(cs : usize, cl : usize, nargs : usize, args_head : Opti
       ip_vn := var_name_span(ip_a0)
       if ip_vn.n != 0 and lower_ctx::streq(cx.src, ip_vn.s, ip_vn.n, cx.cf_pay_s, cx.cf_pay_l) {
         ta = CSpan(s = cx.cf_pay_ty_s, n = cx.cf_pay_ty_l); did_impl = true
+        if ufcs_payload_no_inst(usize(gi), ip_a0, ta, cx.decls, cx.src, a) { ufcs_refuse_receiver(cx.src, ip_vn.s) }
       }
     }
     if did_impl == false and ntpc == 1 and gdd.arity != 0 and nargs == gdd.arity - ntpc {
@@ -16079,15 +16080,55 @@ ufcs_elem_type := fn(it : ptr(Expr), body : Option(ptr(mut Stmt)), tail : Option
   if str_at((src + k), 1) != ";" { return none }
   CSpan(s = es.s, n = es.n)
 }
+## Refuses a method call, at the line of its receiver's name, whose type argument is not read from that receiver.
+ufcs_refuse_receiver := fn(src : ptr(u8), s : usize) {
+  lower_show_src_line(src, s)
+  panic("selfhost: the type argument of this method call cannot be inferred from its receiver (bound by a `for` or a match arm, or copied from an expression whose type is not read); write the type argument explicitly")
+}
+## #1402 — is the name `[ts, ts+tn)` of a match arm's payload also a module's value, or bound in another way in the function?
+ufcs_payload_shares := fn(ts : usize, tn : usize, body : Option(ptr(mut Stmt)), tail : Option(ptr(Expr)), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> bool {
+  if ufcs_module_value(decls, src, ts, tn) { return true }
+  oth := ufcs_other_binds(ts, tn, 0, body, tail, decls, src, a)
+  oth.unread or oth.n != 0
+}
+## #1402 — a method call of the generic `gi` on such a payload, whose type argument `t` is the payload's own type
+## (`cf_pay_ty`): with no instance of `gi` at `t` the call names a function nothing defines. A generic of one type
+## parameter only: `t` alone does not name an instance of another.
+ufcs_payload_no_inst := fn(gi : usize, e : ptr(Expr), t : CSpan, decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> bool {
+  vn := var_name_span(e)
+  if vn.n == 0 or ast::span_is_synthetic(vn.s) { return false }
+  fb : Option(UfcsBind) = ufcs_scope_body(EMIT_BODY, EMIT_TAIL, vn.s, vn.n, src)
+  mut pay := false
+  match fb {
+    Some(b) => {
+      match b { UfcsBind::Payload => { pay = true } ; UfcsBind::Outer | UfcsBind::Typed | UfcsBind::Init | UfcsBind::Each | UfcsBind::Unread => {} }
+    }
+    None => {}
+  }
+  if not pay or not ufcs_payload_shares(vn.s, vn.n, EMIT_BODY, EMIT_TAIL, decls, src, a) { return false }
+  mut nt : usize = 0
+  mut pc := deref(lower_ctx::decl_get(decls, gi)).params_head
+  loop {
+    match pc {
+      Some(pcq) => {
+        pm := deref(param_p(pcq))
+        if str_at((src + pm.ts), pm.tl) == "type" { nt += 1 }
+        pc = pm.next
+      }
+      None => { break }
+    }
+  }
+  if nt != 1 { return false }
+  ii : Option(usize) = mono_inst_index_at(src, gi, ir::IrTArgs(ts = t.s, tl = t.n, ts2 = 0, tl2 = 0, ts3 = 0, tl3 = 0))
+  match ii { Some(_i) => { false }; None => { true } }
+}
 ## #1402 — the declared type of the name `[ts, ts+tn)` that the arm `aq` of a match over `sc` binds: the
 ## component of the variant's `( … )` group it stands for, or, where that is a type parameter of a generic
 ## enum, the argument the matched value's type gives it. One name over several components binds a tuple: 0/0. So is
 ## a name the function binds in another way too, or one that is a module's value: they would share one slot.
 ufcs_payload_type := fn(sc : ptr(Expr), aq : ptr(mut Arm), ts : usize, tn : usize, body : Option(ptr(mut Stmt)), tail : Option(ptr(Expr)), params : Option(ptr(mut Param)), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, depth : usize) -> CSpan {
   none := CSpan(s = 0, n = 0)
-  if ufcs_module_value(decls, src, ts, tn) { return none }
-  oth := ufcs_other_binds(ts, tn, 0, body, tail, decls, src, a)
-  if oth.unread or oth.n != 0 { return none }
+  if ufcs_payload_shares(ts, tn, body, tail, decls, src, a) { return none }
   et := ufcs_place_type(sc, body, tail, params, decls, src, a, depth + 1)
   if et.n == 0 { return none }
   am := deref(arm_p(aq))
@@ -21855,8 +21896,7 @@ infer_implicit_targ := fn(gi : i64, args_head : Option(ptr(mut Arg)), cx : ptr(L
                       ## 8-byte default, a silent wrong stride below 64 bits. Types §4.5 infers `T` from
                       ## the receiver's type; where that type is not read here, refuse at the call (the
                       ## explicit `push(u32, v, x)` stays expressible).
-                      lower_show_src_line(cx.src, vn.s)
-                      panic("selfhost: the type argument of this method call cannot be inferred from its receiver (bound by a `for` or a match arm, or copied from an expression whose type is not read); write the type argument explicitly")
+                      ufcs_refuse_receiver(cx.src, vn.s)
                     }
                   }
                 }
@@ -25003,6 +25043,7 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
           if ip_vn.n != 0 and lower_ctx::streq(cx.src, ip_vn.s, ip_vn.n, cx.cf_pay_s, cx.cf_pay_l) {
             impl_pay = true
             ta = CSpan(s = cx.cf_pay_ty_s, n = cx.cf_pay_ty_l)
+            if ufcs_payload_no_inst(usize(gi), ip_a0, ta, cx.decls, cx.src, a) { ufcs_refuse_receiver(cx.src, ip_vn.s) }
           }
         }
         ## GENERAL implicit type-arg (`hash(key)`, T omitted, non-derive): the call passes only value
