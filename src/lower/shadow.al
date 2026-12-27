@@ -507,15 +507,9 @@ place_mixes := fn(at : HideWalk, decls : ptr(rt::Vec), d : Decl, out : UfcsBind,
   match coll { Some(c) => { if not own_params and outgrows_item(k, c, by, it, i) { return true } }; None => {} }
   if param and is_item(by) { return false }
   if is_float(o) { return is_index(by) or is_narrow(i) or is_unread(i) }
-  if not (is_unread(o) and is_narrow(i)) { return false }
-  ## the binding of a `for` variable spells no type; its collection may
-  match coll {
-    Some(c) => {
-      e := held_of_inner(k, Inner.Item(c), elem_type(k, expr_type(k, c, 0)))
-      is_unread(e) or is_float(e)
-    }
-    None => { true }
-  }
+  ## a `for` item spells no type to be taken for that of the inner name
+  match coll { Some(_c) => { return false }; None => {} }
+  is_unread(o) and is_narrow(i)
 }
 ## Is the value of the inner name, of the type `it`, larger than an item of the hidden `for` over `c`? The place has
 ## the size of the item, so the value writes over what lies next to it. An item that is not read counts as a word.

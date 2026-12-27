@@ -3508,6 +3508,18 @@ run := fn(n : u64) -> u64 {
 }
 main := fn() -> u64 { run(1) + run(4) + 1 }
 EOF
+  held_program issue2297_narrow_over_float_item 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+main := fn() -> u64 {
+  f : f64 = 2.0
+  if f == 3.0 { return 99 }
+  mut x : u64 = 0
+  xs : [f64; 3] = [3.0, 8.0, 9.0]
+  for k in xs { if k > 2.5 { x += 8 }
+   if x < 90 { k : u8 = 6
+   x += u64(k) } }
+  x
+}
+EOF
   held_program issue2297_larger_than_the_item 42 x86_64 wasm <<'EOF'
 S := struct { a : u64, b : u64 }
 main := fn() -> u64 {
