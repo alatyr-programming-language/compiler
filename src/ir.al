@@ -2847,6 +2847,7 @@ ap_occur := fn(decls : ptr(rt::Vec), w : ptr(mut WBuf), e : ptr(mut WBuf), ho : 
     ap_hold(w, g)
     return
   }
+  if AP_VALUES { return }
   ro : Option(usize) = ap_owner(decls, lo, p)
   match ro {
     Some(r) => {
@@ -2985,6 +2986,41 @@ pub ap_callers := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Arena, 
   AP_TREE = Option(ptr(mut WBuf)).None
   ap_walk(decls, w, e, cands, src, a)
   AP_TREE = tree
+}
+## Whether `ap_scan` looks for functions named as values alone (`ap_values`).
+mut AP_VALUES : bool = false
+## #1992: set to 2 each declaration `w` marks 1 whose address the program may take: a lambda, and a name the text
+## writes anywhere but in a call. Every one is, when there is no source map to read the text by.
+pub ap_values := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Arena, w : ptr(mut WBuf)) {
+  cands := wb_new(a, 8)
+  mut i : usize = 0
+  while i < wb_len(w) {
+    d : Decl = deref(lower_ctx::decl_get(decls, i))
+    if wb_get(w, i) == 1 {
+      if d.name_len == 0 { ap_hold(w, i) } else { q := wb_push(cands, a, i) }
+    }
+    i = i + 1
+  }
+  if wb_len(cands) == 0 { return }
+  match IR_SM_OFFS {
+    Some(offs) => {
+      match IR_SM_LENS {
+        Some(lens) => {
+          AP_VALUES = true
+          ap_scan(decls, src, w, wb_new(a, 8), a, cands, offs, lens)
+          AP_VALUES = false
+          return
+        }
+        None => {}
+      }
+    }
+    None => {}
+  }
+  i = 0
+  while i < wb_len(cands) {
+    ap_hold(w, wb_get(cands, i))
+    i = i + 1
+  }
 }
 ## The end of the string or character literal that opens at `p` (Grammar §2.4), or `hi`: `lexrt::lex_rt`'s
 ## rule, a backslash taking the next byte with it.

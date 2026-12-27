@@ -7192,16 +7192,8 @@ targ_decl_named := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize)
   0 - 1
 }
 
-## Whether the bare name `[s, s+n)` is a type parameter (`T : type`) of the declaration it is spelled in
-## (the one with the greatest `name_start` not after `s`). A parameter shadows a module-level declaration
-## of its name within that declaration (Declarations §6.1), so it is not resolved to one: `T` in
-## `inner(T, h)` within `outer := fn(T : type, …)` beside a module-level `T := u8` is `outer`'s parameter,
-## which the instance's substitution replaces. Resolved as the alias, `inner` was registered at `u8`, the
-## call named `…__inner__u64`, and the link failed (#1808). One scan of the declarations finds the
-## enclosing one; the callers ask only when a module-level declaration of the name answers.
-targ_is_tparam := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
-  tl := targ_tail(src, s, n)
-  if tl.s != s or n == 0 { return false }
+## The declaration whose text offset `s` lies in: the one with the greatest `name_start` not after `s`.
+spelling_decl := fn(decls : ptr(rt::Vec), s : usize) -> Option(usize) {
   cnt := rt::vec_len(deref(decls))
   mut enc : Option(usize) = Option.None
   mut lo : usize = 0
@@ -7214,6 +7206,20 @@ targ_is_tparam := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) 
     }
     i += 1
   }
+  enc
+}
+
+## Whether the bare name `[s, s+n)` is a type parameter (`T : type`) of the declaration it is spelled in
+## (the one with the greatest `name_start` not after `s`). A parameter shadows a module-level declaration
+## of its name within that declaration (Declarations §6.1), so it is not resolved to one: `T` in
+## `inner(T, h)` within `outer := fn(T : type, …)` beside a module-level `T := u8` is `outer`'s parameter,
+## which the instance's substitution replaces. Resolved as the alias, `inner` was registered at `u8`, the
+## call named `…__inner__u64`, and the link failed (#1808). One scan of the declarations finds the
+## enclosing one; the callers ask only when a module-level declaration of the name answers.
+targ_is_tparam := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
+  tl := targ_tail(src, s, n)
+  if tl.s != s or n == 0 { return false }
+  enc := spelling_decl(decls, s)
   mut pq : Option(ptr(mut Param)) = Option.None
   match enc {
     Some(ei) => {
@@ -8173,6 +8179,85 @@ pub targ_arr_len := fn(src : ptr(u8), s : usize, n : usize) -> LSpan {
   mut e := s + n
   if e > semi + 1 and str_at((src + e - 1), 1) == "]" { e = e - 1 }
   targ_trim(src, semi + 1, e - semi - 1)
+}
+## Is the length of the array type `[E; N]` at `[s, s+n)` the constant 1: an integer literal in any base, a
+## module-level constant, or a sum or difference of two of them? Any other length answers no.
+pub targ_arr_len_is_one := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
+  t := targ_arr_len(src, s, n)
+  mut cut := t.n
+  mut i : usize = 1
+  while i < t.n {
+    c := str_at((src + t.s + i), 1)
+    if c == "+" or c == "-" { cut = i }
+    i += 1
+  }
+  l := targ_trim(src, t.s, cut)
+  xo := len_term_value(decls, src, l.s, l.n)
+  mut x : i64 = 0
+  match xo { Some(v) => { x = v }; None => { return false } }
+  if cut == t.n { return x == 1 }
+  r := targ_trim(src, t.s + cut + 1, t.n - cut - 1)
+  yo := len_term_value(decls, src, r.s, r.n)
+  match yo {
+    Some(y) => { return if str_at((src + t.s + cut), 1) == "+" { (x == 1 and y == 0) or (x == 0 and y == 1) } else { y >= 0 and x > 0 and x - 1 == y } }
+    None => { return false }
+  }
+}
+## Does the declaration that spells the name `[s, s+n)` bind that name itself before `s`, as a parameter or a local
+## (`N : usize`, `N := 3`)? Read off the text, so a comment that looks like a binding answers yes too.
+name_bound_before := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
+  eo := spelling_decl(decls, s)
+  mut p : usize = 0
+  match eo {
+    Some(ei) => { d := deref(decl_get(decls, ei)); p = d.name_start + d.name_len }
+    None => { return true }
+  }
+  while p + n < s {
+    if streq(src, p, n, s, n) and not name_byte(src, p - 1) and not name_byte(src, p + n) {
+      mut q := p + n
+      while q < s and type_text_blank(src, q) { q += 1 }
+      if str_at((src + q), 1) == ":" and str_at((src + q), 2) != "::" { return true }
+    }
+    p += 1
+  }
+  false
+}
+name_byte := fn(src : ptr(u8), p : usize) -> bool {
+  c := bytes(str_at((src + p), 1))[0]
+  c == 95 or (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122)
+}
+## The value of one term of an array length: an integer literal, or the name of a module-level constant that no
+## parameter or local of the enclosing declaration hides.
+len_term_value := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> Option(i64) {
+  if n == 0 { return Option(i64).None }
+  bs := bytes(str_at((src + s), n))
+  if bs[0] < 48 or bs[0] > 57 {
+    if name_bound_before(decls, src, s, n) { return Option(i64).None }
+    di := targ_kind0_decl(decls, src, s, n)
+    if di < 0 { return Option(i64).None }
+    return decl_int_value(decls, src, deref(decl_get(decls, usize(di))))
+  }
+  mut base : i64 = 10
+  mut i : usize = 0
+  if n > 2 and bs[0] == 48 {
+    if bs[1] == 120 { base = 16 ; i = 2 }
+    if bs[1] == 111 { base = 8 ; i = 2 }
+    if bs[1] == 98 { base = 2 ; i = 2 }
+  }
+  mut v : i64 = 0
+  while i < n {
+    c := bs[i]
+    if c != 95 {
+      mut d : i64 = 16
+      if c >= 48 and c <= 57 { d = i64(c - 48) }
+      if c >= 97 and c <= 102 { d = i64(c - 87) }
+      if c >= 65 and c <= 70 { d = i64(c - 55) }
+      if d >= base or v > 1048576 { return Option(i64).None }
+      v = v * base + d
+    }
+    i += 1
+  }
+  Option(i64).Some(v)
 }
 ## The offset of the top-level `;` of `[E; N]`, or the closing bracket's when there is none (a view
 ## `[E]`, whose length text is then empty).
@@ -9642,7 +9727,12 @@ pub const_ref_int_value := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n 
   crm := ModSpan(s = CRM_S, l = CRM_L)
   di := const_ref_decl(decls, src, s, n, crm, CRM_SET)
   if di < 0 { return none }
-  d := deref(decl_get(decls, usize(di)))
+  decl_int_value(decls, src, deref(decl_get(decls, usize(di))))
+}
+## The value of the module-level integer constant `d`, its initializer read in its own module; `None` for a `mut`
+## declaration and any other initializer.
+decl_int_value := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> Option(i64) {
+  none := Option(i64).None
   if ast::local_is_mut(src, d.name_start) { return none }
   isnull := unchecked bitcast(usize, d.value) == 0 ## null-ok: #1069 — `Decl.value` spells "no initializer" as a null ptr(Expr); guarded, never dereferenced.
   if isnull { return none }

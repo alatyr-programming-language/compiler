@@ -1801,6 +1801,8 @@ pub x86_isel_try_inst := fn(decls : ptr(rt::Vec), gi : usize, ii : usize, t : ir
   ## legacy returns without it (#1324) keeps the instance legacy.
   d : Decl = ir::inst_result_decl(decls, src, gi, t, ia)
   if ir::sig_has_narrow_view(decls, src, d) or ir::f32cell::inst_f32_cell(decls, src, d, t) { return false }
+  ## the legacy call of an instance gives an array result no hidden pointer
+  if fixed_array_return_span(src, d.ret_ts, d.ret_tl).n != 0 and ir::run_ret_words(decls, src, d.ret_ts, d.ret_tl) > 7 { return false }
   match sx_sret_words(decls, src, d, ia) {
     Some(w) => {
       gd : Decl = deref(lower_ctx::decl_get(decls, gi))
@@ -1919,7 +1921,8 @@ sx_nv_cand := fn(decls : ptr(rt::Vec), src : ptr(u8), i : usize) -> bool {
 ## #1992: a fixed-array result has no convention in the legacy emitter, but for the bytes of a `[u8; N]` up to 16:
 ## it refuses the call, and emits the called function without a word about its result. So a function with such a
 ## result is called from here only when it is IR-built itself. Word `i` is 1 while declaration `i` is such a
-## function assumed so, and 2 once the selector refused it, or a call it makes: `x86_isel_plan`'s fixpoint.
+## function assumed so, and 2 once the selector refused it, or a call it makes: `x86_isel_plan`'s fixpoint. A
+## function held to its legacy body from the start (`sx_ar_values`) is 2 or 3.
 mut SX_AR : Option(ptr(mut ir::WBuf)) = Option(ptr(mut ir::WBuf)).None
 sx_ar_held := fn(di : usize) -> bool {
   match SX_AR { Some(w) => { ir::wb_get(w, di) == 2 }; None => { false } }
@@ -1974,6 +1977,33 @@ sx_ar_round := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(u8), m
   }
   any
 }
+## Hold to its legacy body each function with a fixed-array result whose address the program may take
+## (`ir::ap_values`): a call through a function value gives a wide result no hidden pointer, and the legacy body
+## refuses the bytes it cannot return. An array of one word, but for a byte, is the same word from either body. `m` is
+## scratch. The `[u8; N]` the legacy emitter returns in registers is 3, not 2: a call of it by name stays here.
+sx_ar_values := fn(decls : ptr(rt::Vec), src : ptr(u8), in out m : rt::Arena, w : ptr(mut ir::WBuf)) {
+  cnt := ir::wb_len(w)
+  v := sx_words0(m, cnt)
+  mut i : usize = 0
+  while i < cnt {
+    d : Decl = deref(lower_ctx::decl_get(decls, i))
+    wide := ir::wb_get(w, i) == 1 and ir::run_ret_words(decls, src, d.ret_ts, d.ret_tl) > 1
+    if wide or sx_ar_bytes(decls, src, d) { k := ir::wb_set(v, i, 1) }
+    i = i + 1
+  }
+  ir::ap_values(decls, src, m, v)
+  i = 0
+  while i < cnt {
+    d : Decl = deref(lower_ctx::decl_get(decls, i))
+    if ir::wb_get(v, i) == 2 { k := ir::wb_set(w, i, if sx_ar_bytes(decls, src, d) { 3 } else { 2 }) }
+    i = i + 1
+  }
+}
+## Does `d` answer a `[u8; N]` the legacy emitter returns in registers?
+sx_ar_bytes := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool {
+  if not d.is_fn or d.is_generic or d.ret_tl == 0 { return false }
+  fixed_array_byte_return_len_span(src, d.ret_ts, d.ret_tl) >= 1 and not sx_own_copy(decls, src, d)
+}
 ## Plan the copies (see `SX_NV`), once per program before `emit_program`'s declaration loop. The table is
 ## reserved from `mar`, below the loop's scratch high-water mark; each trial selection runs in a scratch
 ## copy of `mar` above it and is rewound from `sb`.
@@ -1983,7 +2013,7 @@ pub x86_isel_plan := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(
   mut ars := false
   mut i : usize = 0
   while i < cnt and not ars {
-    ars = sx_ar_cand(decls, src, i)
+    ars = sx_ar_cand(decls, src, i) or sx_ar_bytes(decls, src, deref(lower_ctx::decl_get(decls, i)))
     i = i + 1
   }
   if ars {
@@ -1996,6 +2026,7 @@ pub x86_isel_plan := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(
     }
     mar.off = m.off
     SX_AR = Option(ptr(mut ir::WBuf)).Some(w)
+    sx_ar_values(decls, src, m, w)
   }
   ## A function held for its array result sends its callers to legacy, which the two plans in the pass counted as
   ## selected: they are made again until nothing more is held.
@@ -2300,6 +2331,7 @@ sx_ap_plan := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src : ptr(u8), ma
 ## Build, verify and select declaration `di` into `sb` under label `lk` (see `SxLbl`).
 ## Answers `XeIr` when it did; otherwise nothing was written, and the answer is why (#1993).
 sx_sel := fn(decls : ptr(rt::Vec), di : usize, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena, lk : SxLbl) -> X86Emit {
+  match SX_AR { Some(w) => { if ir::wb_get(w, di) >= 2 { return X86Emit.XeUnbuilt } }; None => {} }
   mut ia := a
   p := ir::prog_new(ia)
   si : ir::SelIn = ir::select_input(p, decls, src, di, ia)

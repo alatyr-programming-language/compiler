@@ -166,6 +166,71 @@ pub ib_view_fld_value := fn(bp : ptr(mut IbB), in out a : rt::Arena, b : ptr(Exp
   }
   Option(IbVObj).None
 }
+## The element layout of the view that a value of the struct type `[s, s+n)` is, when that is the library's
+## `Slice(T)` of a run every emitter steps alike (`ib_view_fty`). Asking emits nothing.
+pub ib_st_view_el := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : usize) -> Option(IbVEl) {
+  if n < 5 { return Option(IbVEl).None }
+  src := ib_b_src(bp)
+  if str_at((src + s), 5) != "Slice" { return Option(IbVEl).None }
+  full : IbSpan = ib_type_span_full(src, s, n)
+  if full.n < 7 or str_at((src + full.s), 6) != "Slice(" or not ib_slice_is_pair(bp, full.s, full.n) { return Option(IbVEl).None }
+  ib_view_fty(bp, a, full.s, full.n)
+}
+## The struct type of an expression whose value is held as the library's struct whatever its elements are: a name
+## bound to one, `deref(p)`, a field behind a pointer, a tuple's component, `x?`. Asking emits nothing.
+ib_st_view_type := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> Option(IbSt) {
+  match deref(e) {
+    Expr::Var(s, n) => {
+      if ib_names_global(bp, s, n) { return Option(IbSt).None }
+      bd : IbBind = ib_lookup(bp, s, n)
+      match bd {
+        BdAgg(fr, sd, ts, tn) => { return ib_agg_type_of(bp, a, e) }
+        BdRef(rv, rsd, rts, rtn) => { return ib_agg_type_of(bp, a, e) }
+        BdNone | BdVal | BdMem | BdMemRef | BdArr | BdArrI | BdArrRef | BdView | BdStr => {}
+      }
+    }
+    Expr::Deref(pe) => { return ib_deref_agg_type(bp, a, e, pe) }
+    Expr::Field(fb, fs, fl) => { if ib_place_derefs(fb) { return ib_deref_field_type(bp, a, fb, fs, fl) } }
+    Expr::Index(xb, xi) => {
+      to : Option(IbTupSel) = ib_tup_sel(bp, a, xb, xi)
+      match to { Some(sel) => { c : IbTupC = sel.c; if not c.sc { return ib_agg_named(bp, a, c.s, c.n) } }; None => {} }
+    }
+    Expr::Try(ti) => { return ib_agg_type_of(bp, a, e) }
+    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::EnumLit | Expr::AddrOf | Expr::StrLit | Expr::ArrayLit
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
+      | Expr::Loop => {}
+  }
+  Option(IbSt).None
+}
+ib_st_expr_el := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> Option(IbVEl) {
+  so : Option(IbSt) = ib_st_view_type(bp, a, e)
+  match so { Some(st) => { return ib_st_view_el(bp, a, st.s, st.n) }; None => {} }
+  Option(IbVEl).None
+}
+## Is `e` a view held as the library's struct?
+pub ib_is_st_view := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> bool {
+  eo : Option(IbVEl) = ib_st_expr_el(bp, a, e)
+  match eo { Some(el) => { true }; None => { false } }
+}
+## Such an expression as a view value: the struct built, whose two words are the pair.
+pub ib_st_view_value := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> Option(IbVObj) {
+  so : Option(IbSt) = ib_st_view_type(bp, a, e)
+  match so {
+    Some(st) => {
+      eo : Option(IbVEl) = ib_st_view_el(bp, a, st.s, st.n)
+      match eo {
+        Some(el) => {
+          oo : Option(IbObj) = ib_agg_own(bp, a, e, st)
+          match oo { Some(o) => { ib_cross_view(bp, el); return Option(IbVObj).Some(ib_vobj(o.fr, o.fresh, el)) }; None => {} }
+        }
+        None => {}
+      }
+    }
+    None => {}
+  }
+  Option(IbVObj).None
+}
 ## The element layout of the `out` / `in out` view parameter `[s, s+n)` that is bound by reference as the library's
 ## struct (`ib_view_param`). Asking emits nothing.
 ib_ref_view_el := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : usize) -> Option(IbVEl) {
@@ -173,8 +238,7 @@ ib_ref_view_el := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : usi
   bd : IbBind = ib_lookup(bp, s, n)
   match bd {
     BdRef(rv, rsd, rts, rtn) => {
-      eo : Option(IbVEl) = ib_view_ty_el(bp, a, rts, rtn)
-      match eo { Some(el) => { if ib_vel_agg(el) or (ib_vel_pair(el) and el.di != 0) { return eo } }; None => {} }
+      return ib_st_view_el(bp, a, rts, rtn)
     }
     BdNone | BdVal | BdAgg | BdMem | BdMemRef | BdArr | BdArrI | BdArrRef | BdView | BdStr => {}
   }
@@ -243,7 +307,7 @@ pub ib_view_expr_el := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)
       | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
       | Expr::Loop => {}
   }
-  Option(IbVEl).None
+  ib_st_expr_el(bp, a, e)
 }
 pub ib_view_el := fn(w : IbView) -> IbVEl { IbVEl(ty = w.ty, sg = w.sg, stride = w.stride, es = w.es, en = w.en, utf8 = w.utf8, ek = w.ek, di = w.di) }
 ## The view that `b[i]` is, when `b` is a view or an array of views. Asking emits nothing.

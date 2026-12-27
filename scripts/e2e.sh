@@ -8995,7 +8995,7 @@ AL
   cat > "$d/ir_array_result_one_word.al" <<'AL'
 mut HELD : u64 = 0
 mk := fn(b : u64) -> [u64; 1] { r : [u64; 1] = [b]; r }
-mkb := fn(b : u8) -> [u8; 1] { [b] }
+mkb := fn(b : u8) -> [u8; 1] { r : [u8; 1] = [b]; r }
 neg := fn(b : i32) -> [i32; 1] { r : [i32; 1] = [0 - b]; r }
 Ops := struct { f : fn(u64) -> [u64; 1], n : u64 }
 gid := fn(T : type, x : T) -> T { x }
@@ -9017,12 +9017,70 @@ main := fn() -> u64 {
   v[0] + w[0] + o.n + u64(c[0])
 }
 AL
+  ## The same with a length that is a constant, a literal in another base or a difference, and with an element named by an
+  ## alias or a function type. A local `N` hides the constant: `hid` is not called an array of one word.
+  cat > "$d/ir_array_result_one_word_len.al" <<'AL'
+mut HELD : u64 = 0
+N := 1
+M : usize = N
+Wd := u64
+mk := fn(b : u64) -> [u64; N] { r : [u64; N] = [b]; r }
+inc := fn(x : u64) -> u64 { x + 1 }
+fns := fn(b : u64) -> [fn(u64) -> u64; 1] { r : [fn(u64) -> u64; 1] = [inc]; r }
+al := fn(b : u64) -> [Wd; 1] { r : [Wd; 1] = [b]; r }
+main := fn() -> u64 {
+  z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst)
+  g : fn(u64) -> [u64; N] = mk
+  h : fn(u64) -> [u64; M] = mk
+  i : fn(u64) -> [u64; 0x1] = mk
+  j : fn(u64) -> [u64; 2 - 1] = mk
+  k : fn(u64) -> [Wd; 1] = al
+  f : fn(u64) -> [fn(u64) -> u64; 1] = fns
+  a : [u64; N] = g(1)
+  b : [u64; M] = h(2)
+  c : [u64; 0x1] = i(3)
+  d : [u64; 2 - 1] = j(4)
+  e : [Wd; 1] = k(5)
+  o : [fn(u64) -> u64; 1] = f(0)
+  p := o[0]
+  a[0] + b[0] + c[0] + d[0] + e[0] + p(26)
+}
+AL
+  cat > "$d/ir_array_result_one_word_hidden.al" <<'AL'
+mut HELD : u64 = 0
+N := 1
+mk := fn(b : u64) -> [u64; 3] { r : [u64; 3] = [b, 1, 2]; r }
+main := fn() -> u64 {
+  N : usize = 3
+  z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst)
+  g : fn(u64) -> [u64; N] = mk
+  v : [u64; N] = g(20)
+  v[0] + v[1] + v[2] + 19
+}
+AL
+  ## Nobody reads the result of a discarded `@inline` call, however wide it is (Codegen §3.5: the body is expanded).
+  cat > "$d/ir_array_inline_discard.al" <<'AL'
+P := struct { a : u64, b : u64 }
+mut HELD : u64 = 0
+@inline nine := fn(b : u64) -> [u64; 9] { [b, 1, 2, 3, 4, 5, 6, 7, 8] }
+@inline byt := fn(b : u8) -> [u8; 24] { [b, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23] }
+@inline two := fn(b : u64) -> [P; 2] { [P(a = b, b = 1), P(a = 2, b = b)] }
+main := fn() -> u64 {
+  k : u64 = 39
+  z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst)
+  mut n : u64 = 0
+  for i in 0..3 { nine(k); byt(7); two(k); n += 1 }
+  k + n
+}
+AL
   local E2E_TEST="$d"
   run_x86 ir_tuple_result 42
   run_x86 ir_run_discard 42
   check_ir_took ir_run_discard arr fwd six tup enm
   check_ir_left ir_run_discard leg tail
   run_x86 ir_array_result_one_word 42
+  run_x86 ir_array_result_one_word_len 42
+  run_x86 ir_array_inline_discard 42
   check_ir_took ir_tuple_result divmod fwd mix three pick nine sum2 via main
   run_x86 ir_run_mixed 42
   check_ir_took ir_run_mixed divmod bytes4 bytes9 nine
@@ -9034,7 +9092,7 @@ AL
   build_reject_has ir_array_result_legacy_callee "unsupported fixed-array return shape"
   build_reject_has ir_array_result_legacy_forward "unsupported fixed-array return shape"
   local r
-  for r in fn_value fn_field fn_returned generic inline; do
+  for r in fn_value fn_field fn_returned generic inline one_word_hidden; do
     build_reject_has ir_array_result_$r "no array result convention"
   done
   run_x86 ir_nested_tuple 42
@@ -9166,7 +9224,61 @@ main := fn() -> u64 {
 AL
   local E2E_TEST="$d"
   run_x86 ir_view_words 42
+  ## A view is one pair whether the builder holds it as a view or as the library's struct (Types §7): each may go where the
+  ## other is due, as a tuple's component, a store into an `in out` view, an argument and a field.
+  cat > "$d/ir_view_struct_both.al" <<'AL'
+P := struct { a : u64, b : u64 }
+E := enum { A, B, C }
+Id := brand(u64)
+R := struct { v : Slice(P), k : u64 }
+Rw := struct { v : Slice(u64), k : u64 }
+sz := fn(s : Slice(P)) -> u64 { u64(s.len) }
+rz := fn(r : R) -> u64 { u64(r.v.len) + r.k + r.v[0].a }
+rw := fn(r : Rw) -> u64 { u64(r.v.len) + r.k }
+ids := fn(s : Slice(Id)) -> u64 { u64(s[1]) }
+swap := fn(in out q : Slice(P), in out r : Slice(P)) { t := q; q = r; r = t }
+trim := fn(in out q : Slice(E)) { mut w := q; w.len = 1; q = w }
+keep := fn(in out q : Slice(Option(u64))) -> u64 { w := q; q.len = 1; r := u64(q.len); q = w; r }
+tup := fn(q : Slice(Option(u64))) -> u64 { w : (Slice(Option(u64)), u64) = (q, 4); u64(w.0.len) + w.1 }
+tup_p := fn(q : Slice(P)) -> u64 { w : (Slice(P), u64) = (q, 4); sz(w.0) + w.1 }
+tup_i := fn(q : Slice(Id)) -> u64 { w : (Slice(Id), u64) = (q, 4); ids(w.0) + w.1 }
+neg := fn(p : ptr(Slice(P))) -> bool { q := deref(p); n := sz(q); x : i32 = 0 - i32(n); x < 0 }
+fld := fn(p : ptr(Slice(P))) -> u64 { q := deref(p); rz(R(v = q, k = 1)) + rz(R(v = deref(p), k = 0)) }
+fld_w := fn(p : ptr(Slice(u64))) -> bool { q := deref(p); n := rw(Rw(v = q, k = 1)); x : i32 = 0 - i32(n); x < 0 }
+idn := fn(in out q : Slice(Id)) -> bool { x : i32 = 0 - i32(u64(q.len)); x < 0 }
+put := fn(p : ptr(mut Slice(P)), r : Slice(P)) { deref(p) = r }
+main := fn() -> u64 {
+  mut a : [P; 3] = [P(a = 1, b = 2), P(a = 3, b = 4), P(a = 5, b = 6)]
+  mut z : Slice(P) = a[0..3]
+  mut y : Slice(P) = a[1..2]
+  swap(z, y)
+  if z.len * 10 + y.len != 13 or z[0].a != 3 or y[2].a != 5 { return 1 }
+  mut es : [E; 2] = [E.B, E.C]
+  mut e : Slice(E) = es[0..2]
+  trim(e)
+  if e.len != 1 { return 2 }
+  mut os : [Option(u64); 3] = [Option(u64).None, Option(u64).Some(1), Option(u64).None]
+  mut o : Slice(Option(u64)) = os[0..3]
+  if keep(o) != 1 or o.len != 3 { return 3 }
+  if tup(os[0..3]) != 7 { return 4 }
+  if tup_p(a[0..3]) != 7 { return 5 }
+  mut is : [Id; 3] = [Id(1), Id(2), Id(3)]
+  if tup_i(is[0..3]) != 6 { return 6 }
+  if not neg(ptr(y)) { return 7 }
+  if fld(ptr(y)) != 9 { return 8 }
+  mut ws : [u64; 2] = [7, 8]
+  mut w : Slice(u64) = ws[0..2]
+  if not fld_w(ptr(w)) { return 9 }
+  mut i : Slice(Id) = is[0..3]
+  if not idn(i) { return 10 }
+  put(ptr(mut z), a[1..3])
+  if z.len != 2 or z[0].a != 3 { return 11 }
+  42
+}
+AL
   run_x86 ir_view_ref_whole 42
+  run_x86 ir_view_struct_both 42
+  check_ir_took ir_view_struct_both swap trim keep tup tup_p tup_i neg fld fld_w idn put
   check_ir_took ir_view_ref_whole nxt one one_e gen held part each back ptrd
   check_ir_took ir_view_words first_p first_e first_o first_s first_f cut cut_s move
   run_x86 ir_view_words_place 42
