@@ -36,6 +36,8 @@
 (decl_never, fn_returns, never_end, never_named) := build_never
 ## Raw machine instructions (`src/ir/rawins.al`), for the verifier and the printer.
 (op_is_raw, raw_ok) := rawins
+## Indivisible memory operations (`src/ir/atomics.al`).
+(AtK, at_name, atomic_ok, i_at, op_is_atomic) := atomics
 ## The golden builds `ir --self-test` runs (`src/ir/golden.al`).
 (golden_run) := golden
 arg_p := ast::arg_p
@@ -77,7 +79,7 @@ pub Op := enum {
   OpFAdd, OpFSub, OpFMul, OpFDiv, OpFNeg, OpIToF, OpFToI, OpFExt, OpFDemote, OpBits,
   OpLoad, OpStore, OpBSwap, OpCopy, OpZero,
   OpGep, OpBound,
-  OpCall, OpCallInd, OpCallC, OpSyscall, OpRaw,
+  OpCall, OpCallInd, OpCallC, OpSyscall, OpRaw, OpAtomic,
   OpBlock, OpLoop, OpIf, OpElse, OpUnch, OpEnd, OpBr, OpBrIf, OpSwitch, OpRet, OpTrap, OpTrapIf,
 }
 
@@ -148,7 +150,7 @@ pub op_is_div := fn(o : Op) -> bool {
     OpConst | OpFConst | OpAddrSym | OpAddrFrame | OpFnAddr | OpMov | OpAdd | OpSub | OpMul | OpRem | OpAnd | OpOr
       | OpXor | OpNot | OpNeg | OpShl | OpShr | OpRotl | OpRotr | OpExt | OpFit | OpTrunc | OpCmp | OpFCmp | OpFAdd
       | OpFSub | OpFMul | OpFDiv | OpFNeg | OpIToF | OpFToI | OpFExt | OpFDemote | OpBits | OpLoad | OpStore | OpBSwap
-      | OpCopy | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall | OpRaw | OpBlock | OpLoop | OpIf | OpElse
+      | OpCopy | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall | OpRaw | OpAtomic | OpBlock | OpLoop | OpIf | OpElse
       | OpUnch | OpEnd | OpBr | OpBrIf | OpSwitch | OpRet | OpTrap | OpTrapIf => { false }
   }
 }
@@ -159,7 +161,7 @@ pub op_is_access := fn(o : Op) -> bool {
     OpConst | OpFConst | OpAddrSym | OpAddrFrame | OpFnAddr | OpMov | OpAdd | OpSub | OpMul | OpDiv | OpRem | OpAnd
       | OpOr | OpXor | OpNot | OpNeg | OpShl | OpShr | OpRotl | OpRotr | OpExt | OpFit | OpTrunc | OpCmp | OpFCmp
       | OpFAdd | OpFSub | OpFMul | OpFDiv | OpFNeg | OpIToF | OpFToI | OpFExt | OpFDemote | OpBits | OpBSwap
-      | OpCopy | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall | OpRaw | OpBlock | OpLoop | OpIf | OpElse
+      | OpCopy | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall | OpRaw | OpAtomic | OpBlock | OpLoop | OpIf | OpElse
       | OpUnch | OpEnd | OpBr | OpBrIf | OpSwitch | OpRet | OpTrap | OpTrapIf => { false }
   }
 }
@@ -238,7 +240,7 @@ pub op_name := fn(o : Op) -> str {
     OpIToF => { "itof" }; OpFToI => { "ftoi" }; OpFExt => { "fext" }; OpFDemote => { "fdemote" }; OpBits => { "bits" }
     OpLoad => { "load" }; OpStore => { "store" }; OpBSwap => { "bswap" }; OpCopy => { "copy" }; OpZero => { "zero" }
     OpGep => { "gep" }; OpBound => { "bound" }
-    OpCall => { "call" }; OpCallInd => { "call_ind" }; OpCallC => { "call_c" }; OpSyscall => { "syscall" }; OpRaw => { "raw" }
+    OpCall => { "call" }; OpCallInd => { "call_ind" }; OpCallC => { "call_c" }; OpSyscall => { "syscall" }; OpRaw => { "raw" }; OpAtomic => { "atomic" }
     OpBlock => { "block" }; OpLoop => { "loop" }; OpIf => { "if" }; OpElse => { "else" }; OpUnch => { "unchecked" }
     OpEnd => { "end" }; OpBr => { "br" }; OpBrIf => { "br_if" }; OpSwitch => { "switch" }; OpRet => { "ret" }
     OpTrap => { "trap" }; OpTrapIf => { "trap_if" }
@@ -266,7 +268,7 @@ pub OpClass := enum {
   ClMem,       ## copy zero
   ClGep,       ## gep
   ClBound,     ## bound (traps)
-  ClCall,      ## call call_ind call_c syscall raw
+  ClCall,      ## call call_ind call_c syscall raw atomic
   ClOpen,      ## block loop if unchecked
   ClElse,      ## else
   ClEnd,       ## end
@@ -295,7 +297,7 @@ pub op_class := fn(o : Op) -> OpClass {
     OpCopy | OpZero => { OpClass.ClMem }
     OpGep => { OpClass.ClGep }
     OpBound => { OpClass.ClBound }
-    OpCall | OpCallInd | OpCallC | OpSyscall | OpRaw => { OpClass.ClCall }
+    OpCall | OpCallInd | OpCallC | OpSyscall | OpRaw | OpAtomic => { OpClass.ClCall }
     OpBlock | OpLoop | OpIf | OpUnch => { OpClass.ClOpen }
     OpElse => { OpClass.ClElse }
     OpEnd => { OpClass.ClEnd }
@@ -316,7 +318,7 @@ op_needs_sign := fn(o : Op) -> bool {
     OpConst | OpFConst | OpAddrSym | OpAddrFrame | OpFnAddr | OpMov | OpAdd | OpSub | OpMul | OpAnd | OpOr | OpXor
       | OpNot | OpNeg | OpShl | OpRotl | OpRotr | OpTrunc | OpCmp | OpFCmp | OpFAdd | OpFSub | OpFMul | OpFDiv
       | OpFNeg | OpFExt | OpFDemote | OpBits | OpLoad | OpStore | OpBSwap | OpCopy | OpZero | OpGep | OpBound
-      | OpCall | OpCallInd | OpCallC | OpSyscall | OpRaw | OpBlock | OpLoop | OpIf | OpElse | OpUnch | OpEnd | OpBr
+      | OpCall | OpCallInd | OpCallC | OpSyscall | OpRaw | OpAtomic | OpBlock | OpLoop | OpIf | OpElse | OpUnch | OpEnd | OpBr
       | OpBrIf | OpSwitch | OpRet | OpTrap | OpTrapIf => { false }
   }
 }
@@ -327,7 +329,7 @@ op_has_mode := fn(o : Op) -> bool {
     OpConst | OpFConst | OpAddrSym | OpAddrFrame | OpFnAddr | OpMov | OpAnd | OpOr | OpXor | OpNot | OpRotl
       | OpRotr | OpExt | OpFit | OpTrunc | OpCmp | OpFCmp | OpFAdd | OpFSub | OpFMul | OpFDiv | OpFNeg | OpIToF
       | OpFExt | OpFDemote | OpBits | OpLoad | OpStore | OpBSwap | OpCopy | OpZero | OpGep | OpBound | OpCall
-      | OpCallInd | OpCallC | OpSyscall | OpRaw | OpBlock | OpLoop | OpIf | OpElse | OpUnch | OpEnd | OpBr | OpBrIf
+      | OpCallInd | OpCallC | OpSyscall | OpRaw | OpAtomic | OpBlock | OpLoop | OpIf | OpElse | OpUnch | OpEnd | OpBr | OpBrIf
       | OpSwitch | OpRet | OpTrap | OpTrapIf => { false }
   }
 }
@@ -340,7 +342,7 @@ op_has_mode := fn(o : Op) -> bool {
 ## type must go through `ext`/`fit`.
 op_keeps_canonical := fn(o : Op) -> bool {
   match o {
-    OpAnd | OpOr | OpXor | OpLoad | OpConst | OpExt | OpFit | OpMov | OpCall | OpCallInd | OpCallC | OpBSwap | OpBits => { true }
+    OpAnd | OpOr | OpXor | OpLoad | OpConst | OpExt | OpFit | OpMov | OpCall | OpCallInd | OpCallC | OpAtomic | OpBSwap | OpBits => { true }
     OpFConst | OpAddrSym | OpAddrFrame | OpFnAddr | OpAdd | OpSub | OpMul | OpDiv | OpRem | OpNot | OpNeg | OpShl
       | OpShr | OpRotl | OpRotr | OpTrunc | OpCmp | OpFCmp | OpFAdd | OpFSub | OpFMul | OpFDiv | OpFNeg | OpIToF
       | OpFToI | OpFExt | OpFDemote | OpStore | OpCopy | OpZero | OpGep | OpBound | OpSyscall | OpRaw
@@ -355,7 +357,7 @@ op_is_terminator := fn(o : Op) -> bool {
     OpConst | OpFConst | OpAddrSym | OpAddrFrame | OpFnAddr | OpMov | OpAdd | OpSub | OpMul | OpDiv | OpRem
       | OpAnd | OpOr | OpXor | OpNot | OpNeg | OpShl | OpShr | OpRotl | OpRotr | OpExt | OpFit | OpTrunc | OpCmp
       | OpFCmp | OpFAdd | OpFSub | OpFMul | OpFDiv | OpFNeg | OpIToF | OpFToI | OpFExt | OpFDemote | OpBits
-      | OpLoad | OpStore | OpBSwap | OpCopy | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall | OpRaw
+      | OpLoad | OpStore | OpBSwap | OpCopy | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall | OpRaw | OpAtomic
       | OpBlock | OpLoop | OpIf | OpElse | OpUnch | OpEnd | OpBrIf | OpTrapIf => { false }
   }
 }
@@ -366,7 +368,7 @@ op_is_call_c := fn(o : Op) -> bool {
     OpConst | OpFConst | OpAddrSym | OpAddrFrame | OpFnAddr | OpMov | OpAdd | OpSub | OpMul | OpDiv | OpRem
       | OpAnd | OpOr | OpXor | OpNot | OpNeg | OpShl | OpShr | OpRotl | OpRotr | OpExt | OpFit | OpTrunc | OpCmp
       | OpFCmp | OpFAdd | OpFSub | OpFMul | OpFDiv | OpFNeg | OpIToF | OpFToI | OpFExt | OpFDemote | OpBits
-      | OpLoad | OpStore | OpBSwap | OpCopy | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpSyscall | OpRaw | OpBlock
+      | OpLoad | OpStore | OpBSwap | OpCopy | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpSyscall | OpRaw | OpAtomic | OpBlock
       | OpLoop | OpIf | OpElse | OpUnch | OpEnd | OpBr | OpBrIf | OpSwitch | OpRet | OpTrap | OpTrapIf => { false }
   }
 }
@@ -378,7 +380,7 @@ op_region := fn(o : Op) -> RegionK {
     OpConst | OpFConst | OpAddrSym | OpAddrFrame | OpFnAddr | OpMov | OpAdd | OpSub | OpMul | OpDiv | OpRem
       | OpAnd | OpOr | OpXor | OpNot | OpNeg | OpShl | OpShr | OpRotl | OpRotr | OpExt | OpFit | OpTrunc | OpCmp
       | OpFCmp | OpFAdd | OpFSub | OpFMul | OpFDiv | OpFNeg | OpIToF | OpFToI | OpFExt | OpFDemote | OpBits
-      | OpLoad | OpStore | OpBSwap | OpCopy | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall | OpRaw
+      | OpLoad | OpStore | OpBSwap | OpCopy | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall | OpRaw | OpAtomic
       | OpElse | OpEnd | OpBr | OpBrIf | OpSwitch | OpRet | OpTrap | OpTrapIf => { RegionK.RkNone }
   }
 }
@@ -550,6 +552,8 @@ pub IrInst := struct {
   from : Kty, fsg : Sgn,
   off : i64, n : usize, pool : usize, lbl : usize,
   has_span : bool, span : usize, proven : bool,
+  ## What an `atomic` does (`ir::atomics`).
+  at : AtK,
 }
 
 ## One function. Parameters are vregs `%0 .. %(nparams-1)`. `name_p`/`name_n` name it; `has_ret` with
@@ -930,7 +934,7 @@ pub inst0 := fn(o : Op) -> IrInst {
   IrInst(op = o, ty = Kty.KNone, sg = Sgn.SgNone, md = Mode.MdNone, cc = Cc.CcNone, tk = TrapKind.TkNone,
        dk = OpndK.OkNone, dv = 0, ak = OpndK.OkNone, av = 0, bk = OpndK.OkNone, bv = 0,
        from = Kty.KNone, fsg = Sgn.SgNone, off = 0, n = 0, pool = 0, lbl = 0,
-       has_span = false, span = 0, proven = false)
+       has_span = false, span = 0, proven = false, at = AtK.AtNone)
 }
 pub set_dst := fn(in out it : IrInst, v : VRegId) { it.dk = OpndK.OkVReg; it.dv = i64(usize(v)) }
 ## A `call`'s aggregate result is received in frame object `k` (slice 3d): the selector stores the
@@ -1032,6 +1036,14 @@ put_attrs := fn(in out sb : rt::StrBuf, ip : ptr(mut IrInst)) {
   if not mode_is_none(i_md(ip)) { put(sb, "."); put_mode(sb, i_md(ip)) }
   if not sgn_is_none(i_sg(ip)) { put(sb, "."); put_sgn(sb, i_sg(ip)) }
 }
+## `.cas.s i32` — what an `atomic` does and the type of its location.
+put_atomic := fn(in out sb : rt::StrBuf, ip : ptr(mut IrInst)) {
+  s := at_name(i_at(ip))
+  put(sb, ".")
+  put(sb, s)
+  put_attrs(sb, ip)
+  if not kty_is_none(i_ty(ip)) { put(sb, " "); put_kty(sb, i_ty(ip)) }
+}
 ## `[a + off]` — a memory operand.
 put_mem := fn(in out sb : rt::StrBuf, p : IrProg, ip : ptr(mut IrInst)) {
   put(sb, "[")
@@ -1129,7 +1141,7 @@ put_inst := fn(in out sb : rt::StrBuf, p : IrProg, f : ptr(mut IrFn), ip : ptr(m
     }
     ClGep => { put_def(sb, p, ip); put(sb, "gep "); put_a(sb, p, ip); put(sb, ", "); put_b(sb, p, ip); put(sb, ", "); put_i(sb, i_off(ip)) }
     ClBound => { put(sb, "bound "); put_a(sb, p, ip); put(sb, ", "); put_b(sb, p, ip); put(sb, " "); put_trap(sb, i_tk(ip)) }
-    ClCall => { if op_is_raw(o) { put_op(sb, o); return }; put_def(sb, p, ip); put_op(sb, o); put(sb, " "); put_a(sb, p, ip); put_args(sb, f, ip) }
+    ClCall => { if op_is_raw(o) { put_op(sb, o); return }; put_def(sb, p, ip); put_op(sb, o); if op_is_atomic(o) { put_atomic(sb, ip) }; put(sb, " "); put_a(sb, p, ip); put_args(sb, f, ip) }
     ClOpen => { put_open(sb, p, ip, op_region(o)) }
     ClElse => { put(sb, "} else {") }
     ClEnd => { put(sb, "}") }
@@ -1285,7 +1297,7 @@ is_shift := fn(o : Op) -> bool {
     OpConst | OpFConst | OpAddrSym | OpAddrFrame | OpFnAddr | OpMov | OpAdd | OpSub | OpMul | OpDiv | OpRem | OpAnd
       | OpOr | OpXor | OpNot | OpNeg | OpExt | OpFit | OpTrunc | OpCmp | OpFCmp | OpFAdd | OpFSub | OpFMul | OpFDiv
       | OpFNeg | OpIToF | OpFToI | OpFExt | OpFDemote | OpBits | OpLoad | OpStore | OpBSwap | OpCopy | OpZero | OpGep
-      | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall | OpRaw | OpBlock | OpLoop | OpIf | OpElse | OpUnch | OpEnd | OpBr
+      | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall | OpRaw | OpAtomic | OpBlock | OpLoop | OpIf | OpElse | OpUnch | OpEnd | OpBr
       | OpBrIf | OpSwitch | OpRet | OpTrap | OpTrapIf => { false }
   }
 }
@@ -1303,7 +1315,7 @@ op_is_copy := fn(o : Op) -> bool {
       | OpRem | OpAnd | OpOr | OpXor | OpNot | OpNeg | OpShl | OpShr | OpRotl | OpRotr | OpExt
       | OpFit | OpTrunc | OpCmp | OpFCmp | OpFAdd | OpFSub | OpFMul | OpFDiv | OpFNeg | OpIToF
       | OpFToI | OpFExt | OpFDemote | OpBits | OpLoad | OpStore | OpBSwap | OpZero | OpGep | OpBound
-      | OpCall | OpCallInd | OpCallC | OpSyscall | OpRaw | OpBlock | OpLoop | OpIf | OpElse | OpUnch | OpEnd
+      | OpCall | OpCallInd | OpCallC | OpSyscall | OpRaw | OpAtomic | OpBlock | OpLoop | OpIf | OpElse | OpUnch | OpEnd
       | OpBr | OpBrIf | OpSwitch | OpRet | OpTrap | OpTrapIf => { false }
   }
 }
@@ -1315,7 +1327,7 @@ op_is_brif := fn(o : Op) -> bool {
       | OpRem | OpAnd | OpOr | OpXor | OpNot | OpNeg | OpShl | OpShr | OpRotl | OpRotr | OpExt
       | OpFit | OpTrunc | OpCmp | OpFCmp | OpFAdd | OpFSub | OpFMul | OpFDiv | OpFNeg | OpIToF
       | OpFToI | OpFExt | OpFDemote | OpBits | OpLoad | OpStore | OpBSwap | OpCopy | OpZero | OpGep
-      | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall | OpRaw | OpBlock | OpLoop | OpIf | OpElse
+      | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall | OpRaw | OpAtomic | OpBlock | OpLoop | OpIf | OpElse
       | OpUnch | OpEnd | OpBr | OpSwitch | OpRet | OpTrap | OpTrapIf => { false }
   }
 }
@@ -1327,7 +1339,7 @@ op_is_trapif := fn(o : Op) -> bool {
       | OpRem | OpAnd | OpOr | OpXor | OpNot | OpNeg | OpShl | OpShr | OpRotl | OpRotr | OpExt
       | OpFit | OpTrunc | OpCmp | OpFCmp | OpFAdd | OpFSub | OpFMul | OpFDiv | OpFNeg | OpIToF
       | OpFToI | OpFExt | OpFDemote | OpBits | OpLoad | OpStore | OpBSwap | OpCopy | OpZero | OpGep
-      | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall | OpRaw | OpBlock | OpLoop | OpIf | OpElse
+      | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall | OpRaw | OpAtomic | OpBlock | OpLoop | OpIf | OpElse
       | OpUnch | OpEnd | OpBr | OpBrIf | OpSwitch | OpRet | OpTrap => { false }
   }
 }
@@ -1354,7 +1366,7 @@ v1_conv := fn(f : ptr(mut IrFn), ip : ptr(mut IrInst)) -> bool {
     OpConst | OpFConst | OpAddrSym | OpAddrFrame | OpFnAddr | OpMov | OpAdd | OpSub | OpMul | OpDiv | OpRem | OpAnd
       | OpOr | OpXor | OpNot | OpNeg | OpShl | OpShr | OpRotl | OpRotr | OpExt | OpFit | OpTrunc | OpCmp | OpFCmp
       | OpFAdd | OpFSub | OpFMul | OpFDiv | OpFNeg | OpLoad | OpStore | OpBSwap | OpCopy | OpZero | OpGep | OpBound
-      | OpCall | OpCallInd | OpCallC | OpSyscall | OpRaw | OpBlock | OpLoop | OpIf | OpElse | OpUnch | OpEnd | OpBr | OpBrIf
+      | OpCall | OpCallInd | OpCallC | OpSyscall | OpRaw | OpAtomic | OpBlock | OpLoop | OpIf | OpElse | OpUnch | OpEnd | OpBr | OpBrIf
       | OpSwitch | OpRet | OpTrap | OpTrapIf => { false }
   }
 }
@@ -1367,7 +1379,7 @@ v1_addr := fn(f : ptr(mut IrFn), ip : ptr(mut IrInst)) -> bool {
     OpConst | OpFConst | OpMov | OpAdd | OpSub | OpMul | OpDiv | OpRem | OpAnd | OpOr | OpXor | OpNot | OpNeg | OpShl
       | OpShr | OpRotl | OpRotr | OpExt | OpFit | OpTrunc | OpCmp | OpFCmp | OpFAdd | OpFSub | OpFMul | OpFDiv | OpFNeg
       | OpIToF | OpFToI | OpFExt | OpFDemote | OpBits | OpLoad | OpStore | OpBSwap | OpCopy | OpZero | OpGep | OpBound
-      | OpCall | OpCallInd | OpCallC | OpSyscall | OpRaw | OpBlock | OpLoop | OpIf | OpElse | OpUnch | OpEnd | OpBr | OpBrIf
+      | OpCall | OpCallInd | OpCallC | OpSyscall | OpRaw | OpAtomic | OpBlock | OpLoop | OpIf | OpElse | OpUnch | OpEnd | OpBr | OpBrIf
       | OpSwitch | OpRet | OpTrap | OpTrapIf => { false }
   }
 }
@@ -1519,7 +1531,7 @@ v4_conv := fn(f : ptr(mut IrFn), ip : ptr(mut IrInst)) -> bool {
     OpFExt | OpFDemote | OpBits | OpConst | OpFConst | OpAddrSym | OpAddrFrame | OpFnAddr | OpMov | OpAdd | OpSub
       | OpMul | OpDiv | OpRem | OpAnd | OpOr | OpXor | OpNot | OpNeg | OpShl | OpShr | OpRotl | OpRotr | OpExt | OpFit
       | OpTrunc | OpCmp | OpFCmp | OpFAdd | OpFSub | OpFMul | OpFDiv | OpFNeg | OpLoad | OpStore | OpBSwap | OpCopy
-      | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall | OpRaw | OpBlock | OpLoop | OpIf | OpElse | OpUnch
+      | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall | OpRaw | OpAtomic | OpBlock | OpLoop | OpIf | OpElse | OpUnch
       | OpEnd | OpBr | OpBrIf | OpSwitch | OpRet | OpTrap | OpTrapIf => { true }
   }
 }
@@ -1583,6 +1595,7 @@ call_c_scalar := fn(t : Kty) -> bool { call_c_ty_ok(t) or kty_is_float(t) }
 v8_call := fn(p : IrProg, f : ptr(mut IrFn), ip : ptr(mut IrInst)) -> bool {
   if op_is_raw(i_op(ip)) { return raw_ok(f, ip, V_AT) }
   if not v8_args_are_vregs(f, ip) { return false }
+  if op_is_atomic(i_op(ip)) { return atomic_ok(f, ip) }
   if op_is_call_c(i_op(ip)) { return v8_call_c(f, ip) }
   if not opndk_is_fn(i_ak(ip)) { return true }
   ci := i_av(ip)
@@ -1615,7 +1628,7 @@ v9_needs := fn(ip : ptr(mut IrInst)) -> bool {
     OpConst | OpFConst | OpAddrSym | OpAddrFrame | OpFnAddr | OpMov | OpAdd | OpSub | OpMul | OpDiv | OpRem | OpAnd
       | OpOr | OpXor | OpNot | OpNeg | OpShl | OpShr | OpRotl | OpRotr | OpExt | OpTrunc | OpCmp | OpFCmp | OpFAdd
       | OpFSub | OpFMul | OpFDiv | OpFNeg | OpIToF | OpFToI | OpFExt | OpFDemote | OpBits | OpLoad | OpStore | OpBSwap
-      | OpCopy | OpZero | OpGep | OpCall | OpCallInd | OpCallC | OpSyscall | OpRaw | OpBlock | OpLoop | OpIf | OpElse | OpUnch
+      | OpCopy | OpZero | OpGep | OpCall | OpCallInd | OpCallC | OpSyscall | OpRaw | OpAtomic | OpBlock | OpLoop | OpIf | OpElse | OpUnch
       | OpEnd | OpBr | OpBrIf | OpSwitch | OpRet => { false }
   }
 }
@@ -3831,6 +3844,16 @@ st_plant := fn(p : IrProg, in out a : rt::Arena, which : usize) -> VRule {
     k0 := emit(f, a, ri)
     k1 := e_const(f, a, Kty.KI64, Sgn.SgS, r, 1)
     k2 := emit(f, a, ri)
+  } else if which == 17 {
+    ## V8 — an `atomic` whose address is an integer.
+    mut ac := inst0(Op.OpAtomic)
+    ac.at = AtK.AtLoad
+    ac.ty = Kty.KI64
+    ac.sg = Sgn.SgS
+    set_dst(ac, r)
+    ox63 := o_vreg(x)
+    set_a(ac, ox63)
+    k := emit(f, a, ac)
   } else {
     ## V10 — a `wrap` op outside any `unchecked` region, not proven.
     ox57 := o_vreg(x)
@@ -3851,11 +3874,11 @@ st_want := fn(which : usize) -> VRule {
   if which == 4 or which == 5 { return VRule.V5 }
   if which == 6 { return VRule.V6 }
   if which == 7 or which == 8 or which == 9 { return VRule.V7 }
-  if which == 10 or which == 14 or which == 15 or which == 16 { return VRule.V8 }
+  if which == 10 or which == 14 or which == 15 or which == 16 or which == 17 { return VRule.V8 }
   if which == 11 { return VRule.V9 }
   VRule.V10
 }
-st_plants := fn() -> usize { 17 }
+st_plants := fn() -> usize { 18 }
 
 st_line := fn(in out sb : rt::StrBuf, ok : bool, what : str) {
   if ok { put(sb, "ok   ") } else { put(sb, "FAIL ") }
@@ -4227,7 +4250,7 @@ sty_get_key := fn(sp : StySpace, k : usize, iw : usize, tw : usize) -> VTy {
 ## no declaration spells (`SfBytesView`), or the native signed integer an unannotated literal defaults
 ## to (`SfI64`, Types §9.1; `SfCharLit` where that literal is a `char`), or the byte a byte view holds (`SfU8`), or the type of the tuple literal at the
 ## node `call`, whose components differ and are each spelled on their own (`SfTupleLit`, Types §6.1) — these
-## have no text.
+## have no text. A compare-and-swap call is such a node too: its `(T, bool)` is written nowhere (Concurrency §2).
 pub SpellForm := enum { SfText, SfBytesView, SfI64, SfCharLit, SfU8, SfTupleLit }
 ## `layers` wraps that type, outermost first in base 4 from the low digit: 1 a pointer to it (`ptr(x)`
 ## of a value of that type), 2 an array of it (`[e0, e1, …]`), 3 a view of it (`a[lo..hi]` of such an

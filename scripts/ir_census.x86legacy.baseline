@@ -368,8 +368,11 @@
 # #1992, raw machine instructions and naked functions (part 2): measured with this change's own Stage1 on
 # native x86_64, `scripts/ir_census.sh --targets --part targets --jobs 4`: lib 247 -> 246 and corpus
 # 1339 -> 1321; src, pilots and refused do not move. The new raw fixture is IR-selected on x86_64.
+# #1992, atomics, fences and volatile accesses (part 3): measured with this change's own Stage1 on
+# native x86_64, `scripts/ir_census.sh --gate --quiet --part all --jobs 4`: lib 246 -> 241, corpus
+# 1321 -> 1311 and pilots 56 -> 51; src and refused do not move.
 src=38
-lib=246
-corpus=1321
-pilots=56
+lib=241
+corpus=1311
+pilots=51
 refused=318

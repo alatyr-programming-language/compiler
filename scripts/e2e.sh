@@ -1459,9 +1459,9 @@ EOF
 check_ir_dev_verb() {
   local out="$T/ir_selftest.out" rc
   "$CC" ir --self-test > "$out" 2>&1; rc=$?
-  if [ "$rc" = 0 ] && grep -qx 'ir self-test: 50 passed, 0 failed' "$out" \
-    && [ "$(grep -c '^ok   planted #' "$out")" = 17 ]; then
-    echo "ok   ir --self-test: storage, verify, print, 17 planted violations each refused by its rule"
+  if [ "$rc" = 0 ] && grep -qx 'ir self-test: 51 passed, 0 failed' "$out" \
+    && [ "$(grep -c '^ok   planted #' "$out")" = 18 ]; then
+    echo "ok   ir --self-test: storage, verify, print, 18 planted violations each refused by its rule"
   else
     echo "FAIL ir --self-test: rc=$rc"; sed 's/^/     /' "$out" | head -30; fail=1
   fi
@@ -18564,6 +18564,10 @@ run_x86 ir_raw_runs 42
 check_ir_took ir_raw_runs forty two beside leave main
 check_ir_took raw_asm_escape main
 check_ir_took raw_asm_shift shifty main
+# #1992: atomic operations, fences and volatile accesses through the shared IR.
+run_x86 ir_atomics 42
+check_ir_took ir_atomics narrow signed cas cas_narrow device counter main
+check_ir_took atomics_cas main
 run_x86 direct_jmp 42
 check_x86_gas direct_jmp
 fmt_test_has direct_jmp 42 "@label(done)"
