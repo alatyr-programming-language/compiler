@@ -14277,15 +14277,24 @@ sema_spell_cas_part := fn(k : usize, ah : Option(ptr(mut Arg)), decls : ptr(rt::
 sema_cas_ok_part := fn(sp : ir::TySpell, ix : ptr(Expr)) -> bool {
   if not ir::spell_tuple_lit(sp) { return false }
   match sp.call {
-    Some(e) => {
-      ## A literal tuple is an ArrayLit and has no call argument list. A CAS spelling is a Call
-      ## with its arguments, so the shared accessor distinguishes the two without another probe.
-      match lower_layout::ex_call_argh(e) {
-        Some(aq) => { sema_is_num(ix, 1) }
-        None => { false }
+    Some(e) => { sema_is_call(e) and sema_is_num(ix, 1) }
+    None => { false }
+  }
+}
+## Is `e` a call expression? The argument accessor recognizes calls with arguments; a zero-argument
+## call also has no argument list, so the fallback keeps the exhaustive shape answer for that case.
+sema_is_call := fn(e : ptr(Expr)) -> bool {
+  match lower_layout::ex_call_argh(e) {
+    Some(aq) => { true }
+    None => {
+      match deref(e) {
+        Expr::Call(cs, cl, na, ah) => { true }
+        Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::StructLit | Expr::Field
+          | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+          | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
+          | Expr::Loop => { false }
       }
     }
-    None => { false }
   }
 }
 sema_is_num := fn(e : ptr(Expr), want : i64) -> bool {
