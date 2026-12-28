@@ -33,6 +33,8 @@
 ## namespace), so every name here carries the `sx_`/`Sx`/`x86_` prefix, as theirs carry their own.
 (Decl) := ast
 (sxc_call, sxc_extern, sxc_idx, sxc_is_c, sxc_params, sxc_pool, sxc_takes) := ccall
+## Raw machine instructions and naked functions (`src/lower/isel/rawsel.al`).
+(sxr_naked, sxr_raw) := rawsel
 
 ## What one function is selected against: the IR, the program its symbols index, the source, the
 ## declaration list, a per-program function number for local labels, the function's own name span
@@ -180,7 +182,7 @@ sx_op_is_const := fn(o : ir::Op) -> bool {
     OpFConst | OpAddrSym | OpAddrFrame | OpFnAddr | OpMov | OpAdd | OpSub | OpMul | OpDiv | OpRem | OpAnd | OpOr
       | OpXor | OpNot | OpNeg | OpShl | OpShr | OpRotl | OpRotr | OpExt | OpFit | OpTrunc | OpCmp | OpFCmp | OpFAdd
       | OpFSub | OpFMul | OpFDiv | OpFNeg | OpIToF | OpFToI | OpFExt | OpFDemote | OpBits | OpLoad | OpStore | OpBSwap
-      | OpCopy | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall | OpBlock | OpLoop | OpIf | OpElse
+      | OpCopy | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall | OpRaw | OpBlock | OpLoop | OpIf | OpElse
       | OpUnch | OpEnd | OpBr | OpBrIf | OpSwitch | OpRet | OpTrap | OpTrapIf => { false }
   }
 }
@@ -1243,7 +1245,7 @@ sx_region := fn(x : SxX, k : SxAt) -> Option(SxRegion) {
     OpConst | OpFConst | OpAddrSym | OpAddrFrame | OpFnAddr | OpMov | OpAdd | OpSub | OpMul | OpDiv | OpRem
       | OpAnd | OpOr | OpXor | OpNot | OpNeg | OpShl | OpShr | OpRotl | OpRotr | OpExt | OpFit | OpTrunc | OpCmp
       | OpFCmp | OpFAdd | OpFSub | OpFMul | OpFDiv | OpFNeg | OpIToF | OpFToI | OpFExt | OpFDemote | OpBits
-      | OpLoad | OpStore | OpBSwap | OpCopy | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall
+      | OpLoad | OpStore | OpBSwap | OpCopy | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall | OpRaw
       | OpEnd | OpBr | OpBrIf | OpSwitch | OpRet | OpTrap | OpTrapIf => { Option(SxRegion).None }
   }
 }
@@ -1422,6 +1424,7 @@ sx_inst := fn(in out sb : rt::StrBuf, x : SxX, in out a : rt::Arena, i : usize, 
     }
     OpCallC => { sxc_extern(sb, x, ip, a) }
     OpSyscall => { sx_syscall(sb, x, ip) }
+    OpRaw => { sxr_raw(sb, x, ip, a) }
     OpFnAddr | OpNot | OpNeg | OpTrunc
       | OpCallInd | OpSwitch => { false }
   }
@@ -1494,6 +1497,7 @@ sx_fn_plain_label := fn(in out sb : rt::StrBuf, x : SxX, d : Decl, a : rt::Arena
 ## `frame` is `x.ftop` plus the sixteen bytes of the hidden result pointer's slot when it has one
 ## (`sx_fn`); `np` is the parameter count, read there too.
 sx_fn_body := fn(in out sb : rt::StrBuf, x : SxX, d : Decl, in out a : rt::Arena, np : usize, frame : i64) -> bool {
+  if fn_is_naked(x.src, d.name_start, d.name_len) { return sxr_naked(sb, x, a) }
   sx_put(sb, ":\n  pushq %rbp\n  movq %rsp, %rbp\n")
   ## The kernel starts the process with an aligned stack and no return address on it (ABI §3.3), so the push
   ## above leaves the entry eight bytes off the alignment every call needs (ABI §3.2).

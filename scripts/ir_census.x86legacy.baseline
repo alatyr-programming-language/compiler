@@ -364,8 +364,12 @@
 # `88dbcca25`, `scripts/ir_census.sh --targets --part targets --jobs 8`: corpus 1376 -> 1339; src, lib,
 # pilots and refused do not move. The 29 corpus-manifest DETAIL-CHANGED rows are x86_64 linker hash
 # diagnostics, not run-result changes; scripts/corpus.expected-delta declares exactly those rows.
+#
+# #1992, raw machine instructions and naked functions (part 2): measured with this change's own Stage1 on
+# native x86_64, `scripts/ir_census.sh --targets --part targets --jobs 4`: lib 247 -> 246 and corpus
+# 1339 -> 1321; src, pilots and refused do not move. The new raw fixture is IR-selected on x86_64.
 src=38
-lib=247
-corpus=1339
+lib=246
+corpus=1321
 pilots=56
 refused=318

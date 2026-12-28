@@ -1459,9 +1459,9 @@ EOF
 check_ir_dev_verb() {
   local out="$T/ir_selftest.out" rc
   "$CC" ir --self-test > "$out" 2>&1; rc=$?
-  if [ "$rc" = 0 ] && grep -qx 'ir self-test: 49 passed, 0 failed' "$out" \
-    && [ "$(grep -c '^ok   planted #' "$out")" = 16 ]; then
-    echo "ok   ir --self-test: storage, verify, print, 16 planted violations each refused by its rule"
+  if [ "$rc" = 0 ] && grep -qx 'ir self-test: 50 passed, 0 failed' "$out" \
+    && [ "$(grep -c '^ok   planted #' "$out")" = 17 ]; then
+    echo "ok   ir --self-test: storage, verify, print, 17 planted violations each refused by its rule"
   else
     echo "FAIL ir --self-test: rc=$rc"; sed 's/^/     /' "$out" | head -30; fail=1
   fi
@@ -17707,7 +17707,7 @@ run ir_abi_c_view 42
 check_ir_took ir_abi_c_view views place
 run ir_inst_enum_result 42
 check_ir_took ir_inst_enum_result pick read three seven from_legacy
-check_ir_took naked_add main
+check_ir_took naked_add add2 main
 ## #1992 (the review of #2449): a store through a scalar place of an `@abi(c)` definition is a whole word. A C
 ## caller's `unsigned *` names four bytes, so such a definition stays with `emit_fn`, which traps on the checked
 ## `v + 1` here: the selector's body answered 100, the neighbour overwritten in silence. 42 is right too.
@@ -18559,6 +18559,11 @@ run_x86 raw_asm_logic 42
 run_x86 raw_asm_shift 42
 run_x86 raw_asm_mul 42
 run_x86 raw_asm_escape 42
+# #1992: raw instructions and naked functions through the shared IR.
+run_x86 ir_raw_runs 42
+check_ir_took ir_raw_runs forty two beside leave main
+check_ir_took raw_asm_escape main
+check_ir_took raw_asm_shift shifty main
 run_x86 direct_jmp 42
 check_x86_gas direct_jmp
 fmt_test_has direct_jmp 42 "@label(done)"

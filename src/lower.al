@@ -36300,12 +36300,11 @@ x86_plain_label := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool {
 }
 ## #1992: whether the x86 IR selector may DEFINE `d` under the label `emit_fn` gives it (the mangled name,
 ## and `emit_overload_def_suffix` for a member of an overload set): an ordinary named non-generic
-## function with a body, not `@abi(naked)` (no convention). An `@abi(c)` one takes the System V places of
-## its parameters and result (`sxc_params`). A call asks `x86_call_label`.
+## function with a body. An `@abi(c)` one takes the System V places of its parameters and result
+## (`sxc_params`), an `@abi(naked)` one has no convention (`sxr_naked`). A call asks `x86_call_label`.
 x86_def_label := fn(src : ptr(u8), d : Decl) -> bool {
   if not d.is_fn or d.is_generic or d.kind != lower_layout::DECL_KIND_FN or d.name_len == 0 { return false }
-  if extern_symbol(src, d.name_start, d.name_len).n != 0 { return false }
-  not fn_is_naked(src, d.name_start, d.name_len)
+  extern_symbol(src, d.name_start, d.name_len).n == 0
 }
 ## #2191: whether a CALL reaches `d` at the label its definition has, under the legacy internal convention: a
 ## function `x86_def_label` admits that is not `@abi(c)`, or a bodyless `@abi(syscall)` declaration (ABI §5). `emit_syscall_fn`

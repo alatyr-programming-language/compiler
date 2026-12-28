@@ -34,6 +34,8 @@
 (f32_cells_plan, f32_in_type) := f32cell
 ## Functions that never return (`src/ir/build_never.al`), for the builder.
 (decl_never, fn_returns, never_end, never_named) := build_never
+## Raw machine instructions (`src/ir/rawins.al`), for the verifier and the printer.
+(op_is_raw, raw_ok) := rawins
 ## The golden builds `ir --self-test` runs (`src/ir/golden.al`).
 (golden_run) := golden
 arg_p := ast::arg_p
@@ -75,7 +77,7 @@ pub Op := enum {
   OpFAdd, OpFSub, OpFMul, OpFDiv, OpFNeg, OpIToF, OpFToI, OpFExt, OpFDemote, OpBits,
   OpLoad, OpStore, OpBSwap, OpCopy, OpZero,
   OpGep, OpBound,
-  OpCall, OpCallInd, OpCallC, OpSyscall,
+  OpCall, OpCallInd, OpCallC, OpSyscall, OpRaw,
   OpBlock, OpLoop, OpIf, OpElse, OpUnch, OpEnd, OpBr, OpBrIf, OpSwitch, OpRet, OpTrap, OpTrapIf,
 }
 
@@ -146,7 +148,7 @@ pub op_is_div := fn(o : Op) -> bool {
     OpConst | OpFConst | OpAddrSym | OpAddrFrame | OpFnAddr | OpMov | OpAdd | OpSub | OpMul | OpRem | OpAnd | OpOr
       | OpXor | OpNot | OpNeg | OpShl | OpShr | OpRotl | OpRotr | OpExt | OpFit | OpTrunc | OpCmp | OpFCmp | OpFAdd
       | OpFSub | OpFMul | OpFDiv | OpFNeg | OpIToF | OpFToI | OpFExt | OpFDemote | OpBits | OpLoad | OpStore | OpBSwap
-      | OpCopy | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall | OpBlock | OpLoop | OpIf | OpElse
+      | OpCopy | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall | OpRaw | OpBlock | OpLoop | OpIf | OpElse
       | OpUnch | OpEnd | OpBr | OpBrIf | OpSwitch | OpRet | OpTrap | OpTrapIf => { false }
   }
 }
@@ -157,7 +159,7 @@ pub op_is_access := fn(o : Op) -> bool {
     OpConst | OpFConst | OpAddrSym | OpAddrFrame | OpFnAddr | OpMov | OpAdd | OpSub | OpMul | OpDiv | OpRem | OpAnd
       | OpOr | OpXor | OpNot | OpNeg | OpShl | OpShr | OpRotl | OpRotr | OpExt | OpFit | OpTrunc | OpCmp | OpFCmp
       | OpFAdd | OpFSub | OpFMul | OpFDiv | OpFNeg | OpIToF | OpFToI | OpFExt | OpFDemote | OpBits | OpBSwap
-      | OpCopy | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall | OpBlock | OpLoop | OpIf | OpElse
+      | OpCopy | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall | OpRaw | OpBlock | OpLoop | OpIf | OpElse
       | OpUnch | OpEnd | OpBr | OpBrIf | OpSwitch | OpRet | OpTrap | OpTrapIf => { false }
   }
 }
@@ -236,7 +238,7 @@ pub op_name := fn(o : Op) -> str {
     OpIToF => { "itof" }; OpFToI => { "ftoi" }; OpFExt => { "fext" }; OpFDemote => { "fdemote" }; OpBits => { "bits" }
     OpLoad => { "load" }; OpStore => { "store" }; OpBSwap => { "bswap" }; OpCopy => { "copy" }; OpZero => { "zero" }
     OpGep => { "gep" }; OpBound => { "bound" }
-    OpCall => { "call" }; OpCallInd => { "call_ind" }; OpCallC => { "call_c" }; OpSyscall => { "syscall" }
+    OpCall => { "call" }; OpCallInd => { "call_ind" }; OpCallC => { "call_c" }; OpSyscall => { "syscall" }; OpRaw => { "raw" }
     OpBlock => { "block" }; OpLoop => { "loop" }; OpIf => { "if" }; OpElse => { "else" }; OpUnch => { "unchecked" }
     OpEnd => { "end" }; OpBr => { "br" }; OpBrIf => { "br_if" }; OpSwitch => { "switch" }; OpRet => { "ret" }
     OpTrap => { "trap" }; OpTrapIf => { "trap_if" }
@@ -264,7 +266,7 @@ pub OpClass := enum {
   ClMem,       ## copy zero
   ClGep,       ## gep
   ClBound,     ## bound (traps)
-  ClCall,      ## call call_ind call_c syscall
+  ClCall,      ## call call_ind call_c syscall raw
   ClOpen,      ## block loop if unchecked
   ClElse,      ## else
   ClEnd,       ## end
@@ -293,7 +295,7 @@ pub op_class := fn(o : Op) -> OpClass {
     OpCopy | OpZero => { OpClass.ClMem }
     OpGep => { OpClass.ClGep }
     OpBound => { OpClass.ClBound }
-    OpCall | OpCallInd | OpCallC | OpSyscall => { OpClass.ClCall }
+    OpCall | OpCallInd | OpCallC | OpSyscall | OpRaw => { OpClass.ClCall }
     OpBlock | OpLoop | OpIf | OpUnch => { OpClass.ClOpen }
     OpElse => { OpClass.ClElse }
     OpEnd => { OpClass.ClEnd }
@@ -314,7 +316,7 @@ op_needs_sign := fn(o : Op) -> bool {
     OpConst | OpFConst | OpAddrSym | OpAddrFrame | OpFnAddr | OpMov | OpAdd | OpSub | OpMul | OpAnd | OpOr | OpXor
       | OpNot | OpNeg | OpShl | OpRotl | OpRotr | OpTrunc | OpCmp | OpFCmp | OpFAdd | OpFSub | OpFMul | OpFDiv
       | OpFNeg | OpFExt | OpFDemote | OpBits | OpLoad | OpStore | OpBSwap | OpCopy | OpZero | OpGep | OpBound
-      | OpCall | OpCallInd | OpCallC | OpSyscall | OpBlock | OpLoop | OpIf | OpElse | OpUnch | OpEnd | OpBr
+      | OpCall | OpCallInd | OpCallC | OpSyscall | OpRaw | OpBlock | OpLoop | OpIf | OpElse | OpUnch | OpEnd | OpBr
       | OpBrIf | OpSwitch | OpRet | OpTrap | OpTrapIf => { false }
   }
 }
@@ -325,7 +327,7 @@ op_has_mode := fn(o : Op) -> bool {
     OpConst | OpFConst | OpAddrSym | OpAddrFrame | OpFnAddr | OpMov | OpAnd | OpOr | OpXor | OpNot | OpRotl
       | OpRotr | OpExt | OpFit | OpTrunc | OpCmp | OpFCmp | OpFAdd | OpFSub | OpFMul | OpFDiv | OpFNeg | OpIToF
       | OpFExt | OpFDemote | OpBits | OpLoad | OpStore | OpBSwap | OpCopy | OpZero | OpGep | OpBound | OpCall
-      | OpCallInd | OpCallC | OpSyscall | OpBlock | OpLoop | OpIf | OpElse | OpUnch | OpEnd | OpBr | OpBrIf
+      | OpCallInd | OpCallC | OpSyscall | OpRaw | OpBlock | OpLoop | OpIf | OpElse | OpUnch | OpEnd | OpBr | OpBrIf
       | OpSwitch | OpRet | OpTrap | OpTrapIf => { false }
   }
 }
@@ -341,7 +343,7 @@ op_keeps_canonical := fn(o : Op) -> bool {
     OpAnd | OpOr | OpXor | OpLoad | OpConst | OpExt | OpFit | OpMov | OpCall | OpCallInd | OpCallC | OpBSwap | OpBits => { true }
     OpFConst | OpAddrSym | OpAddrFrame | OpFnAddr | OpAdd | OpSub | OpMul | OpDiv | OpRem | OpNot | OpNeg | OpShl
       | OpShr | OpRotl | OpRotr | OpTrunc | OpCmp | OpFCmp | OpFAdd | OpFSub | OpFMul | OpFDiv | OpFNeg | OpIToF
-      | OpFToI | OpFExt | OpFDemote | OpStore | OpCopy | OpZero | OpGep | OpBound | OpSyscall
+      | OpFToI | OpFExt | OpFDemote | OpStore | OpCopy | OpZero | OpGep | OpBound | OpSyscall | OpRaw
       | OpBlock | OpLoop | OpIf | OpElse | OpUnch | OpEnd | OpBr | OpBrIf | OpSwitch | OpRet | OpTrap | OpTrapIf => { false }
   }
 }
@@ -353,7 +355,7 @@ op_is_terminator := fn(o : Op) -> bool {
     OpConst | OpFConst | OpAddrSym | OpAddrFrame | OpFnAddr | OpMov | OpAdd | OpSub | OpMul | OpDiv | OpRem
       | OpAnd | OpOr | OpXor | OpNot | OpNeg | OpShl | OpShr | OpRotl | OpRotr | OpExt | OpFit | OpTrunc | OpCmp
       | OpFCmp | OpFAdd | OpFSub | OpFMul | OpFDiv | OpFNeg | OpIToF | OpFToI | OpFExt | OpFDemote | OpBits
-      | OpLoad | OpStore | OpBSwap | OpCopy | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall
+      | OpLoad | OpStore | OpBSwap | OpCopy | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall | OpRaw
       | OpBlock | OpLoop | OpIf | OpElse | OpUnch | OpEnd | OpBrIf | OpTrapIf => { false }
   }
 }
@@ -364,7 +366,7 @@ op_is_call_c := fn(o : Op) -> bool {
     OpConst | OpFConst | OpAddrSym | OpAddrFrame | OpFnAddr | OpMov | OpAdd | OpSub | OpMul | OpDiv | OpRem
       | OpAnd | OpOr | OpXor | OpNot | OpNeg | OpShl | OpShr | OpRotl | OpRotr | OpExt | OpFit | OpTrunc | OpCmp
       | OpFCmp | OpFAdd | OpFSub | OpFMul | OpFDiv | OpFNeg | OpIToF | OpFToI | OpFExt | OpFDemote | OpBits
-      | OpLoad | OpStore | OpBSwap | OpCopy | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpSyscall | OpBlock
+      | OpLoad | OpStore | OpBSwap | OpCopy | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpSyscall | OpRaw | OpBlock
       | OpLoop | OpIf | OpElse | OpUnch | OpEnd | OpBr | OpBrIf | OpSwitch | OpRet | OpTrap | OpTrapIf => { false }
   }
 }
@@ -376,7 +378,7 @@ op_region := fn(o : Op) -> RegionK {
     OpConst | OpFConst | OpAddrSym | OpAddrFrame | OpFnAddr | OpMov | OpAdd | OpSub | OpMul | OpDiv | OpRem
       | OpAnd | OpOr | OpXor | OpNot | OpNeg | OpShl | OpShr | OpRotl | OpRotr | OpExt | OpFit | OpTrunc | OpCmp
       | OpFCmp | OpFAdd | OpFSub | OpFMul | OpFDiv | OpFNeg | OpIToF | OpFToI | OpFExt | OpFDemote | OpBits
-      | OpLoad | OpStore | OpBSwap | OpCopy | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall
+      | OpLoad | OpStore | OpBSwap | OpCopy | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall | OpRaw
       | OpElse | OpEnd | OpBr | OpBrIf | OpSwitch | OpRet | OpTrap | OpTrapIf => { RegionK.RkNone }
   }
 }
@@ -1127,7 +1129,7 @@ put_inst := fn(in out sb : rt::StrBuf, p : IrProg, f : ptr(mut IrFn), ip : ptr(m
     }
     ClGep => { put_def(sb, p, ip); put(sb, "gep "); put_a(sb, p, ip); put(sb, ", "); put_b(sb, p, ip); put(sb, ", "); put_i(sb, i_off(ip)) }
     ClBound => { put(sb, "bound "); put_a(sb, p, ip); put(sb, ", "); put_b(sb, p, ip); put(sb, " "); put_trap(sb, i_tk(ip)) }
-    ClCall => { put_def(sb, p, ip); put_op(sb, o); put(sb, " "); put_a(sb, p, ip); put_args(sb, f, ip) }
+    ClCall => { if op_is_raw(o) { put_op(sb, o); return }; put_def(sb, p, ip); put_op(sb, o); put(sb, " "); put_a(sb, p, ip); put_args(sb, f, ip) }
     ClOpen => { put_open(sb, p, ip, op_region(o)) }
     ClElse => { put(sb, "} else {") }
     ClEnd => { put(sb, "}") }
@@ -1283,7 +1285,7 @@ is_shift := fn(o : Op) -> bool {
     OpConst | OpFConst | OpAddrSym | OpAddrFrame | OpFnAddr | OpMov | OpAdd | OpSub | OpMul | OpDiv | OpRem | OpAnd
       | OpOr | OpXor | OpNot | OpNeg | OpExt | OpFit | OpTrunc | OpCmp | OpFCmp | OpFAdd | OpFSub | OpFMul | OpFDiv
       | OpFNeg | OpIToF | OpFToI | OpFExt | OpFDemote | OpBits | OpLoad | OpStore | OpBSwap | OpCopy | OpZero | OpGep
-      | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall | OpBlock | OpLoop | OpIf | OpElse | OpUnch | OpEnd | OpBr
+      | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall | OpRaw | OpBlock | OpLoop | OpIf | OpElse | OpUnch | OpEnd | OpBr
       | OpBrIf | OpSwitch | OpRet | OpTrap | OpTrapIf => { false }
   }
 }
@@ -1301,7 +1303,7 @@ op_is_copy := fn(o : Op) -> bool {
       | OpRem | OpAnd | OpOr | OpXor | OpNot | OpNeg | OpShl | OpShr | OpRotl | OpRotr | OpExt
       | OpFit | OpTrunc | OpCmp | OpFCmp | OpFAdd | OpFSub | OpFMul | OpFDiv | OpFNeg | OpIToF
       | OpFToI | OpFExt | OpFDemote | OpBits | OpLoad | OpStore | OpBSwap | OpZero | OpGep | OpBound
-      | OpCall | OpCallInd | OpCallC | OpSyscall | OpBlock | OpLoop | OpIf | OpElse | OpUnch | OpEnd
+      | OpCall | OpCallInd | OpCallC | OpSyscall | OpRaw | OpBlock | OpLoop | OpIf | OpElse | OpUnch | OpEnd
       | OpBr | OpBrIf | OpSwitch | OpRet | OpTrap | OpTrapIf => { false }
   }
 }
@@ -1313,7 +1315,7 @@ op_is_brif := fn(o : Op) -> bool {
       | OpRem | OpAnd | OpOr | OpXor | OpNot | OpNeg | OpShl | OpShr | OpRotl | OpRotr | OpExt
       | OpFit | OpTrunc | OpCmp | OpFCmp | OpFAdd | OpFSub | OpFMul | OpFDiv | OpFNeg | OpIToF
       | OpFToI | OpFExt | OpFDemote | OpBits | OpLoad | OpStore | OpBSwap | OpCopy | OpZero | OpGep
-      | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall | OpBlock | OpLoop | OpIf | OpElse
+      | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall | OpRaw | OpBlock | OpLoop | OpIf | OpElse
       | OpUnch | OpEnd | OpBr | OpSwitch | OpRet | OpTrap | OpTrapIf => { false }
   }
 }
@@ -1325,7 +1327,7 @@ op_is_trapif := fn(o : Op) -> bool {
       | OpRem | OpAnd | OpOr | OpXor | OpNot | OpNeg | OpShl | OpShr | OpRotl | OpRotr | OpExt
       | OpFit | OpTrunc | OpCmp | OpFCmp | OpFAdd | OpFSub | OpFMul | OpFDiv | OpFNeg | OpIToF
       | OpFToI | OpFExt | OpFDemote | OpBits | OpLoad | OpStore | OpBSwap | OpCopy | OpZero | OpGep
-      | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall | OpBlock | OpLoop | OpIf | OpElse
+      | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall | OpRaw | OpBlock | OpLoop | OpIf | OpElse
       | OpUnch | OpEnd | OpBr | OpBrIf | OpSwitch | OpRet | OpTrap => { false }
   }
 }
@@ -1352,7 +1354,7 @@ v1_conv := fn(f : ptr(mut IrFn), ip : ptr(mut IrInst)) -> bool {
     OpConst | OpFConst | OpAddrSym | OpAddrFrame | OpFnAddr | OpMov | OpAdd | OpSub | OpMul | OpDiv | OpRem | OpAnd
       | OpOr | OpXor | OpNot | OpNeg | OpShl | OpShr | OpRotl | OpRotr | OpExt | OpFit | OpTrunc | OpCmp | OpFCmp
       | OpFAdd | OpFSub | OpFMul | OpFDiv | OpFNeg | OpLoad | OpStore | OpBSwap | OpCopy | OpZero | OpGep | OpBound
-      | OpCall | OpCallInd | OpCallC | OpSyscall | OpBlock | OpLoop | OpIf | OpElse | OpUnch | OpEnd | OpBr | OpBrIf
+      | OpCall | OpCallInd | OpCallC | OpSyscall | OpRaw | OpBlock | OpLoop | OpIf | OpElse | OpUnch | OpEnd | OpBr | OpBrIf
       | OpSwitch | OpRet | OpTrap | OpTrapIf => { false }
   }
 }
@@ -1365,7 +1367,7 @@ v1_addr := fn(f : ptr(mut IrFn), ip : ptr(mut IrInst)) -> bool {
     OpConst | OpFConst | OpMov | OpAdd | OpSub | OpMul | OpDiv | OpRem | OpAnd | OpOr | OpXor | OpNot | OpNeg | OpShl
       | OpShr | OpRotl | OpRotr | OpExt | OpFit | OpTrunc | OpCmp | OpFCmp | OpFAdd | OpFSub | OpFMul | OpFDiv | OpFNeg
       | OpIToF | OpFToI | OpFExt | OpFDemote | OpBits | OpLoad | OpStore | OpBSwap | OpCopy | OpZero | OpGep | OpBound
-      | OpCall | OpCallInd | OpCallC | OpSyscall | OpBlock | OpLoop | OpIf | OpElse | OpUnch | OpEnd | OpBr | OpBrIf
+      | OpCall | OpCallInd | OpCallC | OpSyscall | OpRaw | OpBlock | OpLoop | OpIf | OpElse | OpUnch | OpEnd | OpBr | OpBrIf
       | OpSwitch | OpRet | OpTrap | OpTrapIf => { false }
   }
 }
@@ -1517,7 +1519,7 @@ v4_conv := fn(f : ptr(mut IrFn), ip : ptr(mut IrInst)) -> bool {
     OpFExt | OpFDemote | OpBits | OpConst | OpFConst | OpAddrSym | OpAddrFrame | OpFnAddr | OpMov | OpAdd | OpSub
       | OpMul | OpDiv | OpRem | OpAnd | OpOr | OpXor | OpNot | OpNeg | OpShl | OpShr | OpRotl | OpRotr | OpExt | OpFit
       | OpTrunc | OpCmp | OpFCmp | OpFAdd | OpFSub | OpFMul | OpFDiv | OpFNeg | OpLoad | OpStore | OpBSwap | OpCopy
-      | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall | OpBlock | OpLoop | OpIf | OpElse | OpUnch
+      | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall | OpRaw | OpBlock | OpLoop | OpIf | OpElse | OpUnch
       | OpEnd | OpBr | OpBrIf | OpSwitch | OpRet | OpTrap | OpTrapIf => { true }
   }
 }
@@ -1579,6 +1581,7 @@ v8_call_c := fn(f : ptr(mut IrFn), ip : ptr(mut IrInst)) -> bool {
 }
 call_c_scalar := fn(t : Kty) -> bool { call_c_ty_ok(t) or kty_is_float(t) }
 v8_call := fn(p : IrProg, f : ptr(mut IrFn), ip : ptr(mut IrInst)) -> bool {
+  if op_is_raw(i_op(ip)) { return raw_ok(f, ip, V_AT) }
   if not v8_args_are_vregs(f, ip) { return false }
   if op_is_call_c(i_op(ip)) { return v8_call_c(f, ip) }
   if not opndk_is_fn(i_ak(ip)) { return true }
@@ -1612,7 +1615,7 @@ v9_needs := fn(ip : ptr(mut IrInst)) -> bool {
     OpConst | OpFConst | OpAddrSym | OpAddrFrame | OpFnAddr | OpMov | OpAdd | OpSub | OpMul | OpDiv | OpRem | OpAnd
       | OpOr | OpXor | OpNot | OpNeg | OpShl | OpShr | OpRotl | OpRotr | OpExt | OpTrunc | OpCmp | OpFCmp | OpFAdd
       | OpFSub | OpFMul | OpFDiv | OpFNeg | OpIToF | OpFToI | OpFExt | OpFDemote | OpBits | OpLoad | OpStore | OpBSwap
-      | OpCopy | OpZero | OpGep | OpCall | OpCallInd | OpCallC | OpSyscall | OpBlock | OpLoop | OpIf | OpElse | OpUnch
+      | OpCopy | OpZero | OpGep | OpCall | OpCallInd | OpCallC | OpSyscall | OpRaw | OpBlock | OpLoop | OpIf | OpElse | OpUnch
       | OpEnd | OpBr | OpBrIf | OpSwitch | OpRet => { false }
   }
 }
@@ -3819,6 +3822,15 @@ st_plant := fn(p : IrProg, in out a : rt::Arena, which : usize) -> VRule {
     ox62 := o_sym(SymId(0))
     set_a(cf, ox62)
     k2 := emit(f, a, cf)
+  } else if which == 16 {
+    ## V8 — a `raw` instruction apart from the run the first one began.
+    mut ri := inst0(Op.OpRaw)
+    ox61 := o_imm(0)
+    set_a(ri, ox61)
+    set_span(ri, 0)
+    k0 := emit(f, a, ri)
+    k1 := e_const(f, a, Kty.KI64, Sgn.SgS, r, 1)
+    k2 := emit(f, a, ri)
   } else {
     ## V10 — a `wrap` op outside any `unchecked` region, not proven.
     ox57 := o_vreg(x)
@@ -3839,11 +3851,11 @@ st_want := fn(which : usize) -> VRule {
   if which == 4 or which == 5 { return VRule.V5 }
   if which == 6 { return VRule.V6 }
   if which == 7 or which == 8 or which == 9 { return VRule.V7 }
-  if which == 10 or which == 14 or which == 15 { return VRule.V8 }
+  if which == 10 or which == 14 or which == 15 or which == 16 { return VRule.V8 }
   if which == 11 { return VRule.V9 }
   VRule.V10
 }
-st_plants := fn() -> usize { 16 }
+st_plants := fn() -> usize { 17 }
 
 st_line := fn(in out sb : rt::StrBuf, ok : bool, what : str) {
   if ok { put(sb, "ok   ") } else { put(sb, "FAIL ") }
