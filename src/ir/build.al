@@ -5796,7 +5796,7 @@ ib_tup_local := fn(bp : ptr(mut IbB), b : ptr(Expr)) -> Option(IbTupAt) {
       if ib_names_global(bp, s, n) { return Option(IbTupAt).None }
       bd : IbBind = ib_lookup(bp, s, n)
       match bd {
-        BdAgg(fr, sd, ts, tn) => { 
+        BdAgg(fr, sd, ts, tn) => {
           if sd == IB_TUP_DI { return Option(IbTupAt).Some(IbTupAt(fr = fr, ts = ts, tn = 0)) }
           if sd == IB_CAS_DI { return Option(IbTupAt).Some(IbTupAt(fr = fr, ts = ts, tn = tn)) }
         }
