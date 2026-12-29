@@ -1381,7 +1381,7 @@ v1_call := fn(f : ptr(mut IrFn), ip : ptr(mut IrInst)) -> bool {
     OpConst | OpFConst | OpAddrSym | OpAddrFrame | OpFnAddr | OpMov | OpAdd | OpSub | OpMul | OpDiv | OpRem | OpAnd
       | OpOr | OpXor | OpNot | OpNeg | OpShl | OpShr | OpRotl | OpRotr | OpExt | OpFit | OpTrunc | OpCmp | OpFCmp
       | OpFAdd | OpFSub | OpFMul | OpFDiv | OpFNeg | OpIToF | OpFToI | OpFExt | OpFDemote | OpBits | OpLoad | OpStore
-      | OpBSwap | OpCopy | OpZero | OpGep | OpBound | OpCall | OpCallC | OpSyscall | OpBlock | OpLoop | OpIf | OpElse
+      | OpBSwap | OpCopy | OpZero | OpGep | OpBound | OpCall | OpCallC | OpSyscall | OpRaw | OpBlock | OpLoop | OpIf | OpElse
       | OpUnch | OpEnd | OpBr | OpBrIf | OpSwitch | OpRet | OpTrap | OpTrapIf => { true }
   }
 }
