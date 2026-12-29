@@ -9628,6 +9628,48 @@ main := fn() -> u64 { mut a : [u64; 4] = [10, 20, 30, 40]; mut g := 5; mut t := 
   _vps deref_param_annotated both "$cutu
 via := fn(in out s : Slice(u64)) { q : ptr(mut Slice(u64)) = ptr(mut s); cut(deref(q)) }
 main := fn() -> u64 { mut a : [u64; 4] = [10, 20, 30, 40]; mut g := 5; mut t := a[0..4]; via(t); if t.len == 1 and a[1] == 20 and g == 5 { 42 } else { 7 } }"
+  ## An annotated copy of a slice parameter is a view of its own: two words, and the parameter keeps its length.
+  local arr='main := fn() -> u64 { mut a : [u64; 4] = [10, 20, 30, 42]; mut t : Slice(u64) = a[0..4]; via(t) }'
+  local rd='rd := fn(in out s : Slice(u64)) -> u64 { s[3] }'
+  _vps copy_annotated both "$cutu
+via := fn(in out s : Slice(u64)) -> u64 { mut z : Slice(u64) = s; cut(z); if z.len == 1 and s.len == 4 { z = s; z[3] } else { 7 } }
+$arr"
+  _vps copy_deref both "$rd
+via := fn(in out s : Slice(u64)) -> u64 { mut z : Slice(u64) = s; q := ptr(mut z); rd(deref(q)) }
+$arr"
+  _vps copy_deref_annotated both "$rd
+via := fn(s : Slice(u64)) -> u64 { mut z : Slice(u64) = s; q : ptr(mut Slice(u64)) = ptr(mut z); rd(deref(q)) }
+$arr"
+  _vps copy_variadic both "$rd
+via := fn(xs : ...u64) -> u64 { mut z : Slice(u64) = xs; q := ptr(mut z); rd(deref(q)) }
+main := fn() -> u64 { via(10, 20, 30, 42) }"
+  _vps copy_struct both "P := struct { a : u64, b : u64 }
+rd := fn(in out s : Slice(P)) -> u64 { s[1].b }
+via := fn(in out s : Slice(P)) -> u64 { mut z : Slice(P) = s; q := ptr(mut z); rd(deref(q)) }
+main := fn() -> u64 { mut a : [P; 2] = [P(a = 1, b = 2), P(a = 3, b = 42)]; mut t : Slice(P) = a[0..2]; via(t) }"
+  ## The callee's parameter is a view through a type parameter or an alias.
+  _vps deref_type_param both "cut := fn(T : type, in out s : T) { s.len = 1 }
+via := fn(in out s : Slice(u64)) { q := ptr(mut s); cut(Slice(u64), deref(q)) }
+main := fn() -> u64 { mut a : [u64; 4] = [10, 20, 30, 40]; mut t := a[0..4]; via(t); if t.len == 1 and a[1] == 20 { 42 } else { 7 } }"
+  _vps deref_type_param_nested both "cut := fn(T : type, in out s : T) { s.len = 1 }
+via := fn(U : type, in out s : U) { q := ptr(mut s); cut(U, deref(q)) }
+main := fn() -> u64 { mut a : [u64; 4] = [10, 20, 30, 40]; mut t := a[0..4]; via(Slice(u64), t); if t.len == 1 and a[1] == 20 { 42 } else { 7 } }"
+  _vps deref_type_param_str both "cut := fn(T : type, in out s : T) { s.len = 1 }
+via := fn(in out s : str) { q := ptr(mut s); cut(str, deref(q)) }
+main := fn() -> u64 { mut t := \"abc\"; via(t); if t.len == 1 { 42 } else { 7 } }"
+  _vps deref_alias both "V := Slice(u64)
+cut := fn(in out s : V) { s.len = 1 }
+via := fn(in out s : Slice(u64)) { q := ptr(mut s); cut(deref(q)) }
+main := fn() -> u64 { mut a : [u64; 4] = [10, 20, 30, 40]; mut t := a[0..4]; via(t); if t.len == 1 and a[1] == 20 { 42 } else { 7 } }"
+  _vps type_param_slice both 'via := fn(U : type, in out s : U) { s.len = 1 }
+main := fn() -> u64 { mut a : [u64; 4] = [10, 42, 30, 40]; mut t := a[0..4]; via(Slice(u64), t); if t.len == 1 and a[1] == 42 { 42 } else { 7 } }'
+  _vps type_param_slice_deref both 'cut := fn(in out s : Slice(u64)) { s.len = 1 }
+via := fn(U : type, in out s : U) { q := ptr(mut s); cut(deref(q)) }
+main := fn() -> u64 { mut a : [u64; 4] = [10, 42, 30, 40]; mut t := a[0..4]; via(Slice(u64), t); if t.len == 1 and a[1] == 42 { 42 } else { 7 } }'
+  _vps type_param_slice_read both 'via := fn(U : type, in out s : U) -> u64 { s[1] }
+main := fn() -> u64 { mut a : [u64; 4] = [10, 42, 30, 40]; mut t := a[0..4]; via(Slice(u64), t) }'
+  _vps type_param_str both 'via := fn(U : type, in out s : U) { s.len = 1 }
+main := fn() -> u64 { mut t := "hello"; via(str, t); if t.len == 1 { 42 } else { 7 } }'
   ## A `str` global is written at its label, not in the first parameter's slot.
   _vps global_len both "mut LAST : str = \"none\"
 note := fn(in out s : str) { LAST.len = 1 }

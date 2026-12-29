@@ -6078,8 +6078,7 @@ emit_view_place_arg := fn(e : ptr(Expr), view : bool, in out sb : strbuf::StrBuf
     }
     Expr::Var(s, n) => {
       if slot_of(cx.slots, cx.src, s, n) >= 0 { return false }
-      gmv := mut_global_value(cx.decls, cx.src, s, n)
-      if unchecked bitcast(usize, gmv) == 0 or not str_lit_info(gmv).is_s { return false }
+      if not is_mut_str_global(s, n, cx) { return false }
       push_str(sb, "  leaq ")
       emit_global_label(sb, cx.decls, cx.src, s, n)
       push_str(sb, "(%rip), %rax\n  pushq %rax\n")
@@ -6093,19 +6092,64 @@ emit_view_place_arg := fn(e : ptr(Expr), view : bool, in out sb : strbuf::StrBuf
   false
 }
 
+## Is parameter `pidx` of the callee at `cidx` a view (`str`, `[T]`, `Slice(T)`) in this call? The declared
+## type may be an alias of one, or a type parameter whose argument the call writes at `skip`, `skip2` or
+## `skip3` and which may itself be written over the enclosing instance's parameters.
+callee_param_is_view := fn(cidx : i64, pidx : usize, args_head : Option(ptr(mut Arg)), skip : i64, skip2 : i64, skip3 : i64, cx : ptr(LCtx), a : rt::Arena) -> bool {
+  mut t := callee_param_ty_span(cx.decls, cidx, pidx)
+  mut at : i64 = -1
+  if callee_param_named(cidx, skip, t, cx) { at = skip }
+  else if callee_param_named(cidx, skip2, t, cx) { at = skip2 }
+  else if callee_param_named(cidx, skip3, t, cx) { at = skip3 }
+  if at >= 0 {
+    w := type_arg_full_at(args_head, usize(at), cx.decls, cx.src, a)
+    t = call_targ_span(cx, w.s, w.n)
+  }
+  u := lower_layout::targ_unalias(cx.decls, cx.src, t.s, t.n)
+  if is_view_type(cx.src, u.s, u.n) { return true }
+  h := base_type_name(cx.src, u.s, u.n)
+  str_at((cx.src + h.s), h.n) == "Slice"
+}
+
+## Does parameter `pidx` of the callee at `cidx` carry the name spelled `t`? False for `pidx` -1.
+callee_param_named := fn(cidx : i64, pidx : i64, t : CSpan, cx : ptr(LCtx)) -> bool {
+  if cidx < 0 or pidx < 0 or t.n == 0 { return false }
+  d := deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(cx.decls), usize(cidx))))
+  mut pp := d.params_head
+  mut k : i64 = 0
+  loop {
+    match pp {
+      Some(ppq) => {
+        pm := deref(param_p(ppq))
+        if k == pidx { return lower_ctx::streq(cx.src, pm.ns, pm.nl, t.s, t.n) }
+        k += 1
+        pp = pm.next
+      }
+      None => { break }
+    }
+  }
+  false
+}
+
+## Is `[s, n)` a `mut` module global whose initial value is a `str` literal?
+is_mut_str_global := fn(s : usize, n : usize, cx : ptr(LCtx)) -> bool {
+  if not is_module_mut_global(cx.decls, cx.src, s, n) { return false }
+  str_lit_info(mut_global_value(cx.decls, cx.src, s, n)).is_s
+}
+
 ## The ONE per-parameter argument dispatch of `emit_call_args`, for its stack-arg and register-arg
 ## loops alike: an out-scalar parameter takes the argument's address, a folded `Option(ptr(T))`
 ## parameter a staged word, a byte-packed array parameter a staged byte block (#795), and every other
 ## argument the shape-driven `emit_arg`.
-emit_param_arg := fn(e : ptr(Expr), cidx : i64, pidx : usize, tmp_off : i64, in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) {
+emit_param_arg := fn(e : ptr(Expr), cidx : i64, pidx : usize, args_head : Option(ptr(mut Arg)), skip : i64, skip2 : i64, skip3 : i64, tmp_off : i64, in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) {
   reject_scalar_str_elem_arg(e, cx, cidx, pidx)
+  mut view := false
   if callee_param_by_place(cx.decls, cidx, pidx) {
-    pts := callee_param_ty_span(cx.decls, cidx, pidx)
-    pbn := base_type_name(cx.src, pts.s, pts.n)
-    view := is_view_type(cx.src, pts.s, pts.n) or str_at((cx.src + pbn.s), pbn.n) == "Slice"
+    view = callee_param_is_view(cidx, pidx, args_head, skip, skip2, skip3, cx, a)
     if emit_view_place_arg(e, view, sb, cx, a, nl) { return }
   }
-  if callee_out_scalar(cx.decls, cx.src, a, cidx, pidx) {
+  ## `callee_out_scalar` reads the type as written, so `in out s : U` with `U = Slice(T)` is a scalar to it.
+  if not view and callee_out_scalar(cx.decls, cx.src, a, cidx, pidx) {
     opts := callee_param_ty_span(cx.decls, cidx, pidx)
     emit_out_scalar_arg(e, byte_type_eek(cx.src, opts.s, opts.n) != 0, sb, cx, a, nl)
   } else if callee_folded_arg(e, cidx, pidx, cx, a) {
@@ -6316,13 +6360,13 @@ emit_call_args := fn(args_head : Option(ptr(mut Arg)), skip : i64, skip2 : i64, 
   while k > reg_cap {
     k = k - 1
     ea := arg_expr_at(args_head, arg_src_idx(k, skip, skip2, skip3), a)
-    emit_param_arg(ea, cidx, arg_src_idx(k, skip, skip2, skip3), str_arg_tmp_off(args_head, skip, skip2, skip3, k, cx, a), sb, cx, a, nl)
+    emit_param_arg(ea, cidx, arg_src_idx(k, skip, skip2, skip3), args_head, skip, skip2, skip3, str_arg_tmp_off(args_head, skip, skip2, skip3, k, cx, a), sb, cx, a, nl)
   }
   ## register args (indices 0..min(nvals,6)-1): lower onto the stack, then pop in reverse
   nreg := if nvals > reg_cap { reg_cap } else { nvals }
   for i in 0..nreg {
     ra := arg_expr_at(args_head, arg_src_idx(i, skip, skip2, skip3), a)
-    emit_param_arg(ra, cidx, arg_src_idx(i, skip, skip2, skip3), str_arg_tmp_off(args_head, skip, skip2, skip3, i, cx, a), sb, cx, a, nl)
+    emit_param_arg(ra, cidx, arg_src_idx(i, skip, skip2, skip3), args_head, skip, skip2, skip3, str_arg_tmp_off(args_head, skip, skip2, skip3, i, cx, a), sb, cx, a, nl)
   }
   ## Pop the register args (in reverse — top of stack = the last arg) into their SysV registers.
   ## INTEGER-ONLY callees (the entire self-host source + any all-int call) take the byte-identical
@@ -8925,24 +8969,6 @@ slice_arr_espan := fn(v : ptr(Expr), slots : ptr(SVec), src : ptr(u8)) -> CSpan 
   }
 }
 
-## Recover the element type from a PARAMETER written `name : Slice(T)` without widening
-## `SlotEntry`/`LCtx`. The parser stores generic parameter types as the bare head (`Slice`), so this
-## source scan supplies the erased `T` where the lower needs aggregate stride/field metadata.
-## Is the binding at name span `s`/`n` an ANNOTATED declaration (`name : T`, a parameter or a typed
-## local) rather than an inferred one (`name := <value>`)? A source-scan past the name: the next
-## non-space byte is `:` AND the one after it is not `=`. It answers a question about the SPELLING
-## only. Whether a slot is a parameter is `SlotEntry.is_param` (#1182): a typed local
-## `xs : Slice(P) = t[0..2]` is annotated and is not a parameter. Same source-scan technique as
-## `slice_ann_elem_span` / `local_is_mut`.
-slot_name_is_annotated := fn(src : ptr(u8), s : usize, n : usize) -> bool {
-  mut p := s + n
-  end := LOWER_SRC_N
-  while p < end and lower_ctx::slice_scan_ws(src, end, p) { p = p + 1 }
-  if lower_ctx::slice_scan_has(src, end, p, ":") == false { return false }
-  p = p + 1
-  lower_ctx::slice_scan_has(src, end, p, "=") == false
-}
-
 ## Does `ent` hold a POINTER to a caller's `{ptr, len}` Slice block — a by-reference `Slice(T)`
 ## PARAMETER — rather than the view's own data pointer (a range-view LOCAL, whose slot IS word 0) or
 ## element 0 (a fixed-array `[T; N]` parameter)? Every address path that starts from such a slot must
@@ -8958,6 +8984,9 @@ slot_is_slice_param := fn(ent : SlotEntry, src : ptr(u8)) -> bool {
   ent.sns == 1 or (ent.is_param and (ent.eek == 2 or ent.eek == 3) and slice_ann_elem_span(src, ent.ns, ent.nl).n != 0)
 }
 
+## Recover the element type from a PARAMETER written `name : Slice(T)` without widening
+## `SlotEntry`/`LCtx`. The parser stores generic parameter types as the bare head (`Slice`), so this
+## source scan supplies the erased `T` where the lower needs aggregate stride/field metadata.
 slice_ann_elem_span := fn(src : ptr(u8), s : usize, n : usize) -> CSpan {
   mut p := s + n
   end := LOWER_SRC_N
@@ -16642,7 +16671,7 @@ deref_pointee_bytes := fn(p : ptr(Expr), cx : ptr(LCtx)) -> usize {
     ## (mod 256 = the first byte), while `if deref(q) != 104` compared the full word and took the WRONG
     ## branch — two spellings disagreeing on the same read, plus a 7-byte OVER-READ past a short str.
     ## `byte_ptr_local` recovers the pointee by SOURCE-SCANNING the binding (the established
-    ## `local_type_span` / `slot_name_is_annotated` idiom) — it fires only for an INFERRED `q := <view>.ptr`
+    ## `local_type_span` idiom) — it fires only for an INFERRED `q := <view>.ptr`
     ## local, and neither `src/` nor `lib/` binds one → fixpoint-neutral.
     Expr::Var(vs, vn) => { if byte_ptr_local(cx, vs, vn) { w = 1 } }
     ## #1254 — a pointer a CALL returns, declared `-> ptr(mut T)` (`deref(dq_elem(T, d, i))` in
@@ -16663,8 +16692,8 @@ deref_pointee_bytes := fn(p : ptr(Expr), cx : ptr(LCtx)) -> usize {
 }
 
 ## Is the local named `[s, n)` bound as `q := <view>.ptr`, where `<view>` is a `str` / byte-element
-## view — i.e. is `q` a `ptr(u8)`? SOURCE-SCAN from the slot's DECLARATION name span (`ent.ns`/`ent.nl`,
-## the same anchor `slot_name_is_annotated` uses): the next non-space bytes must be `:=`, then an
+## view — i.e. is `q` a `ptr(u8)`? SOURCE-SCAN from the slot's DECLARATION name span (`ent.ns`/`ent.nl`):
+## the next non-space bytes must be `:=`, then an
 ## IDENTIFIER, then `.ptr`, then a terminator. The identifier's own slot decides: `ek == 4` is a `str`
 ## local/param/view (`str` IS `[u8]`, appendix 160 §3.5); an `ek == 2` `Slice(u8)` value and an `ek == 5`
 ## byte-element slice are the `Slice` duals. Anything else (a `ptr(u64)`-yielding `.ptr`, an annotated
@@ -16719,7 +16748,7 @@ byte_ptr_local := fn(cx : ptr(LCtx), s : usize, n : usize) -> bool {
 
 ## WHICH LOCAL does the INFERRED pointer `q := ptr(<view local>)` hold the ADDRESS OF — the span of
 ## that identifier, or {0,0} when `[s, n)` is not that shape? SOURCE-SCAN from the slot's DECLARATION
-## name span (`ent.ns`/`ent.nl`), the same anchor `byte_ptr_local` and `slot_name_is_annotated` use:
+## name span (`ent.ns`/`ent.nl`), the same anchor `byte_ptr_local` uses:
 ## the next non-space bytes must be `:=`, then `ptr(`, an optional `mut `, an IDENTIFIER, `)`, and a
 ## terminator — the RHS must be EXACTLY `ptr(<ident>)`, so `ptr(s) + k` or `ptr(s.f)` is not this
 ## shape. The identifier's own slot decides whether it qualifies: `view_dest_is_local` is the existing

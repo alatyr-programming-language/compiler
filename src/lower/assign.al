@@ -1041,8 +1041,7 @@ emit_view_field_store := fn(bent : SlotEntry, bns : usize, bnl : usize, fns : us
   mut word : i64 = 0
   if fnm == "len" { word = 1 } else if fnm != "ptr" { word = -1 }
   if not local {
-    gmv := mut_global_value(cx.decls, cx.src, bns, bnl)
-    if word < 0 or unchecked bitcast(usize, gmv) == 0 or not str_lit_info(gmv).is_s { refuse_unplaced_field_store(-1, fns, cx) }
+    if word < 0 or not is_mut_str_global(bns, bnl, cx) { refuse_unplaced_field_store(-1, fns, cx) }
     emit_store_value(fv, CSpan(s = 0, n = 0), sb, cx, a, nl)
     push_str(sb, "  popq %rax\n  movq %rax, ")
     emit_global_label(sb, cx.decls, cx.src, bns, bnl)
