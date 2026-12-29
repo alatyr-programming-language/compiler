@@ -1831,6 +1831,21 @@ pub field_index := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize,
   res
 }
 
+## Is `[s, s+n)` the prelude's `Slice`, `{ptr, len}`? A program may declare a struct of its own under that name.
+pub is_view_struct := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
+  if str_at((src + s), n) != "Slice" { return false }
+  di := struct_decl_of(decls, src, s, n)
+  if di < 0 { return false }
+  d := deref(decl_at(Decl, rt::vec_get(deref(decls), usize(di))))
+  match d.fields_head {
+    Some(fq) => {
+      fd := deref(fld_p(fq))
+      str_at((src + fd.ns), fd.nl) == "ptr"
+    }
+    None => { false }
+  }
+}
+
 ## STRUCT-WITH-ARRAY-FIELD tier — the total SIZE IN WORDS of struct `[s, s+n)` (the sum of
 ## every field's `wsize`: 1 for a scalar field, N for a `[T; N]` array field). This is the
 ## number of contiguous frame words a struct value occupies (replacing the old `nfields`

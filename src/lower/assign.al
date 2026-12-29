@@ -2466,12 +2466,12 @@ pub emit_st_index_assign := fn(ib : ptr(Expr), ii : ptr(Expr), iv : ptr(Expr), i
   ## #1181 — `t[i] = v` into an array, or a view of one, whose element is a two-word view (`[str; N]`,
   ## `[Slice(u8); N]`: eek 4, stride 2). Types §7: the element holds the `{ptr, len}` pair itself, so
   ## the store writes both words. The word-sized tail below writes the pointer only, and the element
-  ## keeps its old length. A value `emit_str_pair` cannot deliver is refused for a local array; for a view it
-  ## still takes that tail, which is right when the lengths agree (#2519).
+  ## keeps its old length. A value `emit_str_pair` cannot deliver is refused for a local array and a local
+  ## view; for a view parameter it still takes that tail, which is right when the lengths agree (#2519).
   if iga_done == false and var_name_span(ib).n != 0 {
     vwent := deref(svec_at(SlotEntry, cx.slots, index_base_entry(ib, cx.slots, cx.src)))
     vwpair := pair_value_expr(iv, cx) or (vwent.is_ref and (is_str_operand(iv, cx) or generic_inferred_str_ret(iv, cx, a)))
-    if vwent.ek == 5 and vwent.eek == 4 and (vwpair or not vwent.is_ref) {
+    if vwent.ek == 5 and vwent.eek == 4 and (vwpair or not vwent.is_param or not vwent.is_ref) {
       if not vwpair {
         lower_show_src_line(cx.src, var_name_span(ib).s)
         panic("selfhost: `t[i] = <view>` into a `[str; N]` / `[Slice(u8); N]` element is supported for a str literal, a range slice or a view local; bind any other value to a local first (`v := <rhs>; t[i] = v`)")
@@ -2488,6 +2488,7 @@ pub emit_st_index_assign := fn(ib : ptr(Expr), ii : ptr(Expr), iv : ptr(Expr), i
     }
   }
   if iga_done == false and slice_base_elem_width(ib, cx) != 0 {
+    refuse_named_view_elem(ib, true, "selfhost: a store into an element of a view whose type is an alias or a type argument naming a `Slice` of structs, enums or `str` is not lowered; declare it `Slice(T)`", cx)
     ## #1238 — a `Slice(T)` view element write pairs the address `emit_index_addr` just computed with
     ## a store of the ELEMENT's own width. The generic tail is word-sized and would clobber the seven
     ## adjacent bytes of a `Slice(u16)` element (the byte tier had this pairing already; Types §6.4).
