@@ -3,9 +3,9 @@
 ## `M : i64 = 5 - 9223372036854775807 - 6` is i64 MIN, `N := 5 - 6` is -1. Neither is an unsigned
 ## subtraction that borrows (Concurrency §6.5: the guard follows the operand type).
 ##
-## Expected: 42 on x86_64. aarch64 / riscv64 / wasm stay at 133 / 133 / 134 after this fix: they do
-## not lay down a module constant's arithmetic initializer at all (even `K : i64 = 7 - 2` traps there),
-## which is #923 / #590, not the literal's context, so e2e asserts x86_64 only until those land.
+## Expected: 42 on all four backends. Until #2457 aarch64 / riscv64 / wasm answered 133 / 133 / 134: they
+## do not lay down a module constant's arithmetic initializer (#923 / #590). The shared IR now folds it
+## where it is read (Comptime §1.1), so no cell is needed here.
 ## Measured on the parent (main `c4e20937`, the committed seed 0.2.19 = its Stage1; native x86_64):
 ## 132 / 133 / 133 / 134 (x86_64: the unsigned borrow guard traps).
 

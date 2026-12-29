@@ -1831,6 +1831,21 @@ pub field_index := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize,
   res
 }
 
+## Is `[s, s+n)` the prelude's `Slice`, `{ptr, len}`? A program may declare a struct of its own under that name.
+pub is_view_struct := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
+  if str_at((src + s), n) != "Slice" { return false }
+  di := struct_decl_of(decls, src, s, n)
+  if di < 0 { return false }
+  d := deref(decl_at(Decl, rt::vec_get(deref(decls), usize(di))))
+  match d.fields_head {
+    Some(fq) => {
+      fd := deref(fld_p(fq))
+      str_at((src + fd.ns), fd.nl) == "ptr"
+    }
+    None => { false }
+  }
+}
+
 ## STRUCT-WITH-ARRAY-FIELD tier — the total SIZE IN WORDS of struct `[s, s+n)` (the sum of
 ## every field's `wsize`: 1 for a scalar field, N for a `[T; N]` array field). This is the
 ## number of contiguous frame words a struct value occupies (replacing the old `nfields`
@@ -1991,7 +2006,7 @@ pub array_type_has_array_element := fn(src : ptr(u8), ts : usize, tl : usize) ->
 ## The explicitly byte-sized scalar element types accepted by the packed-field byte layout.
 ## Keep this local to the layout module: the ordinary word-model layout still treats byte arrays
 ## as word arrays until its own slice is proven.
-layout_byte_type_eek := fn(src : ptr(u8), ts : usize, tl : usize) -> u8 {
+pub layout_byte_type_eek := fn(src : ptr(u8), ts : usize, tl : usize) -> u8 {
   if tl == 2 and str_at((src + ts), 2) == "u8" { return 8 }
   if tl == 2 and str_at((src + ts), 2) == "i8" { return 10 }
   if tl == 5 and str_at((src + ts), 5) == "bits8" { return 11 }
@@ -2003,7 +2018,7 @@ layout_byte_type_eek := fn(src : ptr(u8), ts : usize, tl : usize) -> u8 {
 ## name as a known byte-layout field would make a later semantic error observable as a layout change.
 ## A struct enters this slice only when EVERY field is a known direct scalar and at least one is narrow;
 ## word-only structs retain the word model.
-std_direct_scalar_byte_width := fn(src : ptr(u8), ts : usize, tl : usize) -> usize {
+pub std_direct_scalar_byte_width := fn(src : ptr(u8), ts : usize, tl : usize) -> usize {
   sw := scalar_width::subword_bytes(src, ts, tl)
   if sw != 0 { return sw }
   if tl == 2 and str_at((src + ts), 2) == "u64" { return 8 }
@@ -2188,6 +2203,25 @@ pub field_byte_place := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : u
   }
   if off < 0 { return FieldPlace(off = 0, addressable = false) }
   FieldPlace(off = off, addressable = true)
+}
+
+## #1992: ONE HOP of a field path (`t.s.f`) on x86_64, in bytes. A BYTE-tier struct nested in a word-tier one
+## is always WRITTEN as its Types §6.1 image, in a field as many words long as that image, so its fields are
+## read and stored at their byte offsets; every other struct keeps a word per field. `inbyte` says an outer
+## hop is already in byte form; what lies inside an image is part of it. `byte` answers the same for this hop,
+## and the leaf of a `byte` hop takes a load or store of its own width. The answer is a property of the
+## types alone, whatever the path starts at. `ok = false` means the struct has no such field, or no place
+## for it.
+pub PathHop := struct { ok : bool, off : i64, byte : bool }
+pub path_hop := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, inbyte : bool, fs : usize, fl : usize, a : rt::Arena) -> PathHop {
+  byte := inbyte or struct_is_byte_image(decls, src, s, n, a)
+  mut off : i64 = 0 - 1
+  if byte { off = layout_field_offset_bytes(decls, src, s, n, fs, fl, a) }
+  else {
+    w := field_word_offset(decls, src, s, n, fs, fl, a)
+    if w >= 0 { off = w * 8 }
+  }
+  PathHop(ok = off >= 0, off = off, byte = byte)
 }
 
 ## ─── THE PER-HOP HALF OF THE ORACLE ──────────────────────────────────────────────────────────────
@@ -2392,7 +2426,8 @@ pub std_copy_image_bytes := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n
 ## `seen` is the running leaf count — it is what lets one recursive walk answer both "how many steps"
 ## and "what is step i" without a second traversal, and without an `in out` accumulator threaded
 ## through a recursion.
-LCopyStep := struct { found : bool, seen : usize, sbo : i64, dwo : i64, sz : usize, signed : bool }
+## `[ts, ts+tl)` is the leaf's type.
+LCopyStep := struct { found : bool, seen : usize, sbo : i64, dwo : i64, sz : usize, signed : bool, ts : usize, tl : usize }
 
 ## The recursive walk. `want` is the step index to report (a NEGATIVE `want` reports none, which is how
 ## `layout_copy_nsteps` counts). `sbias` is the accumulated §6.1 byte offset of this struct inside the
@@ -2400,7 +2435,7 @@ LCopyStep := struct { found : bool, seen : usize, sbo : i64, dwo : i64, sz : usi
 ## the two layouts walked side by side, each read from the query that OWNS it
 ## (`standard_field_byte_offset` and `field_word_offset`), which is the whole point of doing this once.
 _copy_walk := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, sbias : i64, dbias : i64, want : i64, seen0 : usize, a : rt::Arena) -> LCopyStep {
-  mut r := LCopyStep(found = false, seen = seen0, sbo = 0, dwo = 0, sz = 0, signed = false)
+  mut r := LCopyStep(found = false, seen = seen0, sbo = 0, dwo = 0, sz = 0, signed = false, ts = 0, tl = 0)
   di := struct_decl_of(decls, src, s, n)
   if di < 0 { return r }
   d := deref(decl_at(Decl, rt::vec_get(deref(decls), usize(di))))
@@ -2422,14 +2457,14 @@ _copy_walk := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, sbia
           sub := _copy_walk(decls, src, eff.s, eff.n, sbias + bo, dbias + wo, want, r.seen, a)
           mut take := false
           if sub.found and (not r.found) { take = true }
-          if take { r = LCopyStep(found = true, seen = sub.seen, sbo = sub.sbo, dwo = sub.dwo, sz = sub.sz, signed = sub.signed) }
-          if not take { r = LCopyStep(found = r.found, seen = sub.seen, sbo = r.sbo, dwo = r.dwo, sz = r.sz, signed = r.signed) }
+          if take { r = LCopyStep(found = true, seen = sub.seen, sbo = sub.sbo, dwo = sub.dwo, sz = sub.sz, signed = sub.signed, ts = sub.ts, tl = sub.tl) }
+          if not take { r = LCopyStep(found = r.found, seen = sub.seen, sbo = r.sbo, dwo = r.dwo, sz = r.sz, signed = r.signed, ts = r.ts, tl = r.tl) }
         }
         if not nested {
           mut hit := false
           if (not r.found) and i64(r.seen) == want { hit = true }
-          if hit { r = LCopyStep(found = true, seen = r.seen + 1, sbo = sbias + bo, dwo = dbias + wo, sz = scalar_byte_size(src, eff.s, eff.n), signed = eff.n != 0 and str_at((src + eff.s), 1) == "i") }
-          if not hit { r = LCopyStep(found = r.found, seen = r.seen + 1, sbo = r.sbo, dwo = r.dwo, sz = r.sz, signed = r.signed) }
+          if hit { r = LCopyStep(found = true, seen = r.seen + 1, sbo = sbias + bo, dwo = dbias + wo, sz = scalar_byte_size(src, eff.s, eff.n), signed = eff.n != 0 and str_at((src + eff.s), 1) == "i", ts = eff.s, tl = eff.n) }
+          if not hit { r = LCopyStep(found = r.found, seen = r.seen + 1, sbo = r.sbo, dwo = r.dwo, sz = r.sz, signed = r.signed, ts = r.ts, tl = r.tl) }
         }
         f = fd.next
       }
@@ -5246,6 +5281,12 @@ pub global_word_struct_cells := fn(d : Decl) -> i64 {
   if n == 0 { return 0 - 1 }
   i64(n)
 }
+## #1992: is a value of struct `[s, s+n)` its Types §6.1 image on x86_64 wherever it lies: a local, a
+## parameter, a field, an array element, an enum payload, a module global's cells? A property of the type
+## alone, so a pointer never has to say which place it names (`path_hop` answers from the same test).
+pub struct_is_byte_image := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, a : rt::Arena) -> bool {
+  layout_kind_is_byte(layout_kind(decls, src, s, n, a)) and std_struct_is_byte_writable(decls, src, s, n, a)
+}
 ## Is `v` a compile-time SCALAR literal (a number or a bool), and what is its value? The two are
 ## separate because a value of 0 is indistinguishable from "not a literal" in the second answer.
 pub ex_value_is_scalar := fn(v : ptr(Expr)) -> bool {
@@ -7038,6 +7079,14 @@ pub payload_folded_ty := fn(decls : ptr(rt::Vec), src : ptr(u8), es : usize, en 
   if tup.n == 0 or str_at((src + tup.s), 1) != "(" { return z }
   ct := typearg_at(src, tup.s, 0, k)
   if is_niche_folded(src, ct.s, ct.n) { return ct }
+  ## A component may be the enum's own type parameter (`A(u64, T)`): its argument decides.
+  hd := base_type_name(src, es, en)
+  di := enum_decl_of(decls, src, hd.s, hd.n)
+  if di < 0 or ct.n == 0 { return z }
+  pos := param_pos(decls, usize(di), src, ct.s, ct.n, a)
+  if pos < 0 { return z }
+  ta := typearg_at(src, hd.s, hd.n, usize(pos))
+  if is_niche_folded(src, ta.s, ta.n) { return ta }
   z
 }
 
@@ -9073,6 +9122,14 @@ pub eff_field_wsize := fn(decls : ptr(rt::Vec), src : ptr(u8), sns : usize, snl 
   ct_arr_len(decls, src, sns, snl, fdts, fdtl, a)
 }
 
+## The words one of the `np` payload values of a variant owns, being `w` words itself: a lone value its own,
+## each of several exactly one, whatever its size. The writer of a global's cells and the arm that binds the
+## values both ask here.
+pub enum_payload_own_words := fn(np : usize, w : usize) -> usize {
+  if np > 1 { return 1 }
+  w
+}
+
 ## The payload WORD count of an enum INSTANCE whose head span is `[s, s+n)` — the generic-aware
 ## dual of `enum_max_arity`. For a NON-generic enum it is exactly `enum_max_arity` (drop-in). For a
 ## GENERIC enum (`Result := fn(T,E)->type{enum{Ok(T),Err(E)}}`) it SUBSTITUTES the instance's
@@ -9283,6 +9340,50 @@ pub variant_bind_pointee := fn(decls : ptr(rt::Vec), src : ptr(u8), es : usize, 
             if ppos >= 0 { return typearg_at(src, ebn.s, ebn.n, usize(ppos)) }
           }
           return LSpan(s = ps, n = pn)
+        }
+        f = fd.next
+      }
+      None => { break }
+    }
+  }
+  z
+}
+
+## The declared type of the same component, a type parameter replaced by the instance's argument.
+pub variant_bind_type := fn(decls : ptr(rt::Vec), src : ptr(u8), es : usize, en : usize, vs : usize, vn : usize, nbind : usize, bi : usize, a : rt::Arena) -> LSpan {
+  z := LSpan(s = 0, n = 0)
+  ar := alias_rhs(decls, src, es, en)
+  mut inst_s := es
+  mut inst_n := en
+  if ar.n != 0 { inst_s = ar.s; inst_n = ar.n }
+  ebn := base_type_name(src, inst_s, inst_n)
+  di := enum_decl_of(decls, src, ebn.s, ebn.n)
+  if di < 0 { return z }
+  d := deref(decl_at(Decl, rt::vec_get(deref(decls), usize(di))))
+  mut f := d.fields_head
+  loop {
+    match f {
+      Some(fq) => {
+        fd := deref(fld_p(fq))
+        if streq(src, fd.ns, fd.nl, vs, vn) and fd.arity >= 1 {
+          if nbind != fd.arity or bi >= nbind { return z }
+          ## The `( … )` group opens right after the variant name; `typearg_at` reads component `bi` of it.
+          mut op := fd.ns + fd.nl
+          while str_at((src + op), 1) != "(" { op = op + 1 }
+          comp := typearg_at(src, op, 0, bi)
+          if comp.n == 0 { return z }
+          mut ts := comp.s
+          mut tl := comp.n
+          if d.is_generic {
+            pos := param_pos(decls, usize(di), src, ts, tl, a)
+            if pos >= 0 {
+              ta := typearg_at(src, ebn.s, ebn.n, usize(pos))
+              if ta.n == 0 { return z }
+              ts = ta.s
+              tl = ta.n
+            }
+          }
+          return LSpan(s = ts, n = tl)
         }
         f = fd.next
       }

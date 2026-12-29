@@ -3,6 +3,7 @@
 ## The accepted form is the direct typed literal `xs[i].arr[j] = P(...)`; this residual keeps the same
 ## runtime indices and root while proving that aggregate copies are still fail-loud.
 ## Baseline origin/main e82a54e: x86_64=0, AArch64=133, RV64=133, WAT=134; post-fix remains unchanged.
+## Since #1992 the shared IR builds the function on every target: each stores the element and answers 0.
 P := struct { a : u64, b : u64 }
 S := struct { pad : u64, arr : [P; 2], tail : u64 }
 

@@ -2201,7 +2201,7 @@ manifest_validate_target_call := fn(in out a : rt::Arena, mtext : str, open : us
   machine_off := MANIFEST_FIELD_OFFSET
   mut mixed := false
   mut fields := ["arch", "os", "env", "container"]
-  mut i := 0
+  mut i : usize = 0
   while i < 4 {
     if manifest_call_field_value(mtext, open, end, fields[i]) {
       mixed = true
@@ -6998,6 +6998,8 @@ pub run_cli := fn(in out a : rt::Arena) -> usize {
       ## emitters, not a second semantic implementation; reject before assembling anything.
       crc := driver::check_files(paths, a, lim_ceiling)
       if crc != 0 { return crc }
+      ## The x86 pass above left the builder on x86_64's C convention; the cross selector has its own rule.
+      ir::build::externc::xc_set_sysv(false)
       tsb = driver::compile_files_cross_test(paths, a, target_backend, lim_ceiling)
       cross_test = true
     }
