@@ -846,9 +846,7 @@ pub collect_slots := fn(in out slots : SVec, head : Option(ptr(mut Stmt)), src :
               ## a `s := arr[lo..hi]` binding whose base is a raw SCALAR/FLOAT array — a TYPED slice VIEW
               ## (ek 5 is_ref + a runtime len word), NOT a str byte-view, so `s[i]` reads elements (§4).
               sesp := slice_arr_espan(v, ptr(slots), src)
-              saps := slice_ptrstruct_span(v, ptr(slots), decls, src)
-              if saps.n != 0 { bind_slice_slot(slots, src, ns, nl, 1, 7, saps.s, saps.n) }
-              else { bind_slice_slot(slots, src, ns, nl, slice_arr_stride(v, ptr(slots), src), slice_arr_eek(v, ptr(slots), src), sesp.s, sesp.n) }
+              bind_slice_slot(slots, src, ns, nl, slice_arr_stride(v, ptr(slots), src), slice_arr_eek(v, ptr(slots), src), sesp.s, sesp.n)
             } else if bind_global_view(v, slots, decls, src, ns, nl, a) {
               ## a `s := G[lo..hi]` binding over a module-global array of structs or enums: the same typed view.
             } else if is_sub_call(v, decls, src, a) or is_strat_call(v, decls, src) or is_bytes_call(v, decls, src) or is_slice_expr(v) {
@@ -1051,13 +1049,13 @@ pub collect_slots := fn(in out slots : SVec, head : Option(ptr(mut Stmt)), src :
               ## struct-copy path fires). The bind-mid dual of the direct `deref(deref(pp)).field`.
               ppp := deref_ptrptr_pointee_span(v, ptr(slots), src)
               bind_ptrstruct_slot(slots, src, ns, nl, ppp.s, ppp.n)
-            } else if index_elem_ptrstruct_span(v, ptr(slots), decls, src).n != 0 {
+            } else if index_elem_ptrstruct_span(v, ptr(slots), src).n != 0 {
               ## a `p := s[i]` binding where `s` is a POINTER-element slice (eek 7, from a `[ptr(mut b0), …]`
               ## literal) — record `p` as a pointer-to-struct (ek 7) carrying the pointee span, so a later
               ## `deref(p).field` resolves through it (the element's inferred type is `ptr(mut <pointee>)`).
               ## Without this `p` bound scalar and `deref(p).field` read 0. The pointer VALUE stores 1-word
               ## (the scalar Assign emit). The element-read dual of the `p := ptr(x)` / `n := node.next` binds.
-              ips := index_elem_ptrstruct_span(v, ptr(slots), decls, src)
+              ips := index_elem_ptrstruct_span(v, ptr(slots), src)
               bind_ptrstruct_slot(slots, src, ns, nl, ips.s, ips.n)
             } else if deref_struct_span(v, ptr(slots), src).n != 0 {
               ## a `s := deref(p)` binding where p is a pointer-to-struct — reserve `s` as that struct
@@ -1289,9 +1287,7 @@ pub collect_slots := fn(in out slots : SVec, head : Option(ptr(mut Stmt)), src :
               ## decl — `ek 2` — whose ordinary 2-word struct-var copy path was already correct.)
               vsvn := var_name_span(v)
               vsent := deref(svec_at(SlotEntry, ptr(slots), entry_of(ptr(slots), src, vsvn.s, vsvn.n)))
-              vsps := slot_elem_ptrstruct_span(vsent, decls, src)
-              if vsps.n != 0 { bind_slice_slot(slots, src, ns, nl, vsent.estride, 7, vsps.s, vsps.n) }
-              else { bind_slice_slot(slots, src, ns, nl, vsent.estride, vsent.eek, vsent.sns, vsent.snl) }
+              bind_slice_slot(slots, src, ns, nl, vsent.estride, vsent.eek, vsent.sns, vsent.snl)
             } else if field_read_agg(v, ptr(slots), decls, src, a).kind == 2 {
               ## `x := s.f` where `f` is a STRUCT field — reserve `x` as that struct; the emit copies the
               ## field's words from the base struct (an aggregate-field extract, not a scalar).
@@ -1607,7 +1603,6 @@ pub collect_slots := fn(in out slots : SVec, head : Option(ptr(mut Stmt)), src :
             ## has a Var iterable to inspect; a range-`for`'s `flo` is the lo bound.
             mut lv_float := false
             mut lv_agg : u8 = 0        ## 2 = struct-element array, 3 = enum-element array (the loop var is that aggregate)
-            mut lv_ptr := CSpan(s = 0, n = 0)   ## the struct an element of pointers to structs points to
             mut lv_str := false        ## a str-ELEMENT slice/array (eek 4): the loop var is a 2-word str
             mut lv_es := 0
             mut lv_el := 0
@@ -1625,7 +1620,6 @@ pub collect_slots := fn(in out slots : SVec, head : Option(ptr(mut Stmt)), src :
               } else {
                 if fbv.n != 0 {
                   fse := deref(svec_at(SlotEntry, ptr(slots), entry_of(ptr(slots), src, fbv.s, fbv.n)))
-                  if lower_ctx::streq(src, fse.ns, fse.nl, fbv.s, fbv.n) { lv_ptr = slot_elem_ptrstruct_span(fse, decls, src) }
                   if fse.ek == 5 and fse.eek == 9 { lv_float = true }
                   if fse.ek == 5 and fse.eek == 2 { lv_agg = 2; lv_es = fse.sns; lv_el = fse.snl }
                   if fse.ek == 5 and fse.eek == 3 { lv_agg = 3; lv_es = fse.sns; lv_el = fse.snl }
@@ -1644,9 +1638,7 @@ pub collect_slots := fn(in out slots : SVec, head : Option(ptr(mut Stmt)), src :
             if lv_agg == 2 { bind_struct_slot(slots, decls, src, fns, fnl, lv_es, lv_el, struct_words(decls, src, lv_es, lv_el, a)) } else {
               if lv_agg == 3 { bind_enum_slot(slots, decls, src, fns, fnl, lv_es, lv_el, 1 + enum_inst_words(decls, src, lv_es, lv_el, a)) } else {
                 if lv_str { bind_str_slot(slots, src, fns, fnl) } else {
-                  if lv_float { bind_float_slot(slots, src, fns, fnl) } else {
-                    if lv_ptr.n != 0 { bind_ptrstruct_slot(slots, src, fns, fnl, lv_ptr.s, lv_ptr.n) } else { bind_slot(slots, src, fns, fnl) }
-                  }
+                  if lv_float { bind_float_slot(slots, src, fns, fnl) } else { bind_slot(slots, src, fns, fnl) }
                 }
               }
             }
