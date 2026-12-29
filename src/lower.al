@@ -1908,7 +1908,7 @@ slice_view_cmp_kind := fn(e : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> usize
   ## multi-word aggregates whose padding/unused payload words are indeterminate, so word-wise
   ## equality is not the answer — fail loud.
   if ent.eek == 2 or ent.eek == 3 or ent.eek == 4 or ent.eek == 7 {
-    if slice_ann_elem_span(cx.src, ent.ns, ent.nl).n != 0 { return 2 }
+    if slot_slice_elem(cx.src, ent).n != 0 { return 2 }
     if ent.is_param == false { return 2 }
   }
   0
@@ -5751,7 +5751,7 @@ emit_arg := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt
       ## #1182) holds a POINTER to the caller's block and forwards that pointer through
       ## `emit_agg_base_addr` below; `leaq` there passed the address of the pointer slot, so the callee
       ## read the pointer as the data word and a stale frame word as the length (#1405).
-      if ent.ek == 5 and ent.is_ref and (ent.eek == 2 or ent.eek == 3) and ent.is_param == false {
+      if ent.ek == 5 and ent.is_ref and (ent.eek == 2 or ent.eek == 3 or ent.eek == 7) and ent.is_param == false {
         push_str(sb, "  leaq -")
         push_int(sb, (i64(ent.off) + 1) * 8)
         push_str(sb, "(%rbp), %rax\n  pushq %rax\n")
@@ -6081,7 +6081,7 @@ emit_place_through_ptr := fn(p : AddrPlace, in out sb : strbuf::StrBuf, cx : ptr
 place_elem_span := fn(ent : SlotEntry, idx : ptr(Expr), cx : ptr(LCtx)) -> CSpan {
   tc := tcomp_find(cx, ent.off, usize(num_lit_value(idx)))
   if tc.estride != 0 and tc.snl != 0 { return CSpan(s = tc.sns, n = tc.snl) }
-  ann := slice_ann_elem_span(cx.src, ent.ns, ent.nl)
+  ann := slot_slice_elem(cx.src, ent)
   if ann.n != 0 { return inst_tparam_cx(ann.s, ann.n, cx) }
   if ent.ek == 5 and (ent.eek == 2 or ent.eek == 3) and ent.snl != 0 { return CSpan(s = ent.sns, n = ent.snl) }
   CSpan(s = 0, n = 0)
@@ -6647,8 +6647,8 @@ callee_param_is_view := fn(cidx : i64, pidx : usize, args_head : Option(ptr(mut 
     w := type_arg_full_at(args_head, usize(at), cx.decls, cx.src, a)
     t = call_targ_span(cx, w.s, w.n)
   }
-  u := lower_layout::targ_unalias(cx.decls, cx.src, t.s, t.n)
-  if is_view_type(cx.src, u.s, u.n) { return true }
+  u := lower_layout::targ_unalias_brackets(cx.decls, cx.src, t.s, t.n)
+  if is_view_type(cx.src, u.s, u.n) or view_targ_elem(cx.src, u.s, u.n).n != 0 { return true }
   h := base_type_name(cx.src, u.s, u.n)
   str_at((cx.src + h.s), h.n) == "Slice"
 }
@@ -6663,13 +6663,8 @@ slice_type_expr := fn(e : ptr(Expr), at : usize, cx : ptr(LCtx), a : rt::Arena) 
     lower_show_src_line(cx.src, at)
     panic("selfhost: the type argument given for this parameter (the source line above) is a bracketed type whose element the x86_64 emitter cannot read; name the type first")
   }
-  mut i := w.s + w.n
-  loop {
-    c := str_at((cx.src + i), 1)
-    if c != " " and c != "\n" and c != "\t" and c != "\r" { return c == "]" }
-    i += 1
-  }
-  false
+  i := skip_blank_comment(cx.src, LOWER_SRC_N, w.s + w.n)
+  i < LOWER_SRC_N and str_at((cx.src + i), 1) == "]"
 }
 
 ## Is `[s, n)` a `mut` module global whose initial value is a `str` literal?
@@ -9471,7 +9466,7 @@ array_elem_span := fn(src : ptr(u8), ts : usize, tl : usize) -> CSpan {
   mut es := ts + 1
   while es < ts + tl and str_at((src + es), 1) == " " { es = es + 1 }
   mut ee := es
-  while ee < ts + tl and str_at((src + ee), 1) != ";" and str_at((src + ee), 1) != "]" { ee = ee + 1 }
+  while ee < ts + tl and str_at((src + ee), 1) != ";" and str_at((src + ee), 1) != "]" and str_at((src + ee), 1) != "#" { ee = ee + 1 }
   mut et := ee
   while et > es and str_at((src + et - 1), 1) == " " { et = et - 1 }
   CSpan(s = es, n = et - es)
@@ -9629,7 +9624,56 @@ slice_arr_espan := fn(v : ptr(Expr), slots : ptr(SVec), src : ptr(u8)) -> CSpan 
 ## `emit_array_slice_assign` / `emit_arr_slice_pair` ask it for a range slice `xs[lo..hi]` (#1180).
 slot_is_slice_param := fn(ent : SlotEntry, src : ptr(u8)) -> bool {
   if ent.ek != 5 or not ent.is_ref { return false }
-  ent.sns == 1 or (ent.is_param and (ent.eek == 2 or ent.eek == 3) and slice_ann_elem_span(src, ent.ns, ent.nl).n != 0)
+  ent.sns == 1 or (ent.is_param and (ent.eek == 2 or ent.eek == 3) and slot_slice_elem(src, ent).n != 0)
+}
+
+## The element type of the slice variable in slot `ent`: the one `bind_param` recorded for a parameter whose
+## view type its own text does not show (`s : U`, or an alias), else the one its annotation writes.
+pub slot_slice_elem := fn(src : ptr(u8), ent : SlotEntry) -> CSpan {
+  if ent.is_param and ent.ek == 5 and ent.ppl != 0 { return CSpan(s = ent.pps, n = ent.ppl) }
+  slice_ann_elem_span(src, ent.ns, ent.nl)
+}
+
+## The first byte at or after `p` and before `end` that is neither a blank nor inside a `##` comment.
+skip_blank_comment := fn(src : ptr(u8), end : usize, p : usize) -> usize {
+  mut i := p
+  while i < end {
+    c := str_at((src + i), 1)
+    if c == "#" {
+      while i < end and str_at((src + i), 1) != "\n" { i += 1 }
+    } else if c == " " or c == "\n" or c == "\t" or c == "\r" { i += 1 }
+    else { return i }
+  }
+  end
+}
+
+## The element type of the view type `[s, s+n)`, written `[T]` or `Slice(T)`; 0/0 for `[T; N]`, for `str` and
+## for every other type.
+view_targ_elem := fn(src : ptr(u8), s : usize, n : usize) -> CSpan {
+  no := CSpan(s = 0, n = 0)
+  if n < 3 { return no }
+  h := base_type_name(src, s, n)
+  if str_at((src + h.s), h.n) == "Slice" {
+    ta := typearg_at(src, h.s, h.n, 0)
+    return CSpan(s = ta.s, n = ta.n)
+  }
+  if str_at((src + s), 1) != "[" { return no }
+  end := s + n
+  es := skip_blank_comment(src, end, s + 1)
+  mut depth : usize = 0
+  mut last := es
+  mut i := es
+  while i < end {
+    c := str_at((src + i), 1)
+    if depth == 0 and (c == "]" or c == ";" or c == "#") { break }
+    if c == "(" or c == "[" { depth += 1 }
+    if c == ")" or c == "]" { depth -= 1 }
+    i += 1
+    if c != " " and c != "\n" and c != "\t" and c != "\r" { last = i }
+  }
+  i = skip_blank_comment(src, end, i)
+  if i >= end or last == es or str_at((src + i), 1) != "]" { return no }
+  CSpan(s = es, n = last - es)
 }
 
 ## Recover the element type from a PARAMETER written `name : Slice(T)` without widening
@@ -9701,7 +9745,7 @@ view_var_kind := fn(v : ptr(Expr), slots : ptr(SVec), src : ptr(u8)) -> u8 {
   if ent.ek == 5 and ent.is_ref {
     if ent.eek == 2 or ent.eek == 3 or ent.eek == 7 {
       if ent.is_param == false { return 5 }
-      if slice_ann_elem_span(src, ent.ns, ent.nl).n != 0 { return 5 }
+      if slot_slice_elem(src, ent).n != 0 { return 5 }
     } else if ent.snl == 1 { return 5 }
   }
   0
@@ -11780,7 +11824,7 @@ idx_field_hop := fn(arr : ptr(Expr), idx : ptr(Expr), fs : usize, fl : usize, cx
   mut en := ent.snl
   if tc.estride != 0 and tc.snl != 0 { es = tc.sns; en = tc.snl }
   if field_word_offset(cx.decls, cx.src, es, en, fs, fl, a) < 0 and ent.ek == 5 and ent.is_ref {
-    eta := slice_ann_elem_span(cx.src, ent.ns, ent.nl)
+    eta := slot_slice_elem(cx.src, ent)
     if eta.n != 0 { es = eta.s; en = eta.n }
   }
   ## SOUNDNESS (§8): a field not resolvable in the resolved element type means the element type is WRONG
@@ -13685,6 +13729,14 @@ inst_enum_span_cx := fn(s : usize, n : usize, cx : ptr(LCtx)) -> CSpan {
   call_targ_span(cx, full.s, full.n)
 }
 
+## `payload_folded_ty` of a literal `E(T).V(…)`: the enclosing instance's arguments are put in first, or a
+## `T` of `Option(ptr(U))` would not be seen as the one folded word it is.
+lit_payload_folded_ty := fn(es : usize, el : usize, vs : usize, vl : usize, k : usize, cx : ptr(LCtx)) -> CSpan {
+  t := inst_enum_span_cx(es, el, cx)
+  f := payload_folded_ty(cx.decls, cx.src, t.s, t.n, vs, vl, k, deref(cx.mar))
+  CSpan(s = f.s, n = f.n)
+}
+
 ## The PARAM dual of `subst_enum_ret_span`: given a PARAM's type span `[pts, pts+ptl)` and the 3-way
 ## instance Subst (`gps/gpl → its/itl`, `gps2 → its2`, `gps3 → its3`), synthesize the SUBSTITUTED enum
 ## instance span when the param type is a GENERIC enum `G(<typeparam>…)` at least one of whose top-level
@@ -14779,7 +14831,7 @@ emit_enum_value := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx),
       mut pderef := false
       ## #852 — a payload declared `Option(ptr(T))` is one folded word: it takes the scalar register
       ## path with `emit_store_value`, never the multi-word enum shift.
-      pf0 := payload_folded_ty(cx.decls, cx.src, es, el, vs, vl, 0, deref(cx.mar))
+      pf0 := lit_payload_folded_ty(es, el, vs, vl, 0, cx)
       if arg_any(phead) and np == 1 and pf0.n == 0 {
         ga0 := deref(arg_at(phead, "argument list ended early"))
         reject_unsupported_enum_call_payload(es, el, vs, vl, ga0.e, cx, a)
@@ -14939,7 +14991,7 @@ emit_enum_value := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx),
           match gs {
             Some(gsq) => {
               gsa := deref(arg_p(gsq))
-              gsf := payload_folded_ty(cx.decls, cx.src, es, el, vs, vl, usize(cnt), deref(cx.mar))
+              gsf := lit_payload_folded_ty(es, el, vs, vl, usize(cnt), cx)
               if gsf.n == 0 and (payload_agg_words(gsa.e, cx, a) != 0 or payload_enum_words(gsa.e, cx, a) != 0) { allscalar = false }
               cnt += 1
               gs = gsa.next
@@ -14955,7 +15007,7 @@ emit_enum_value := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx),
           match gp {
             Some(gpq) => {
               gpa := deref(arg_p(gpq))
-              gpf := payload_folded_ty(cx.decls, cx.src, es, el, vs, vl, gk, deref(cx.mar))
+              gpf := lit_payload_folded_ty(es, el, vs, vl, gk, cx)
               emit_store_value(gpa.e, CSpan(s = gpf.s, n = gpf.n), sb, cx, a, nl)
               gk += 1
               gp = gpa.next
@@ -15673,16 +15725,14 @@ emit_call_dispatch := fn(cs : usize, cl : usize, nargs : usize, args_head : Opti
     mut tpi2 := -1
     if ntpc >= 2 {
       tpi2 = i64(tparam_idx2(cx.decls, gi, cx.src, a))
-      ta2 = type_arg_full_at(args_head, usize(tpi2), cx.decls, cx.src, a)
-      if is_fn_name(cx.decls, cx.src, ta2.s, ta2.n) { ta2 = CSpan(s = 0, n = 0) }
+      ta2 = type_arg_text_at(args_head, usize(tpi2), cx.decls, cx.src, a)
       ta2 = call_targ_span(cx, ta2.s, ta2.n)
     }
     mut ta3 := CSpan(s = 0, n = 0)
     mut tpi3 := -1
     if ntpc >= 3 {
       tpi3 = i64(tparam_idx3(cx.decls, gi, cx.src, a))
-      ta3 = type_arg_full_at(args_head, usize(tpi3), cx.decls, cx.src, a)
-      if is_fn_name(cx.decls, cx.src, ta3.s, ta3.n) { ta3 = CSpan(s = 0, n = 0) }
+      ta3 = type_arg_text_at(args_head, usize(tpi3), cx.decls, cx.src, a)
       ta3 = call_targ_span(cx, ta3.s, ta3.n)
     }
     ## IMPLICIT type-arg (`hash(key)`, T omitted): infer T from the value arg's type; erase nothing.
@@ -18204,12 +18254,29 @@ addr_var_span := fn(e : ptr(Expr)) -> CSpan {
   res
 }
 
+## The name of the `{ptr, len}` struct `Slice` where it is declared; 0/0 in a program that never names it, whose
+## views no pointer to that struct can reach.
+slice_struct_name := fn(src : ptr(u8)) -> CSpan {
+  match MONO_DECLS {
+    Some(dp) => {
+      for i in 0..rt::vec_len(deref(dp)) {
+        d := deref(lower_ctx::decl_get(dp, i))
+        if d.kind == lower_layout::DECL_KIND_STRUCT and collect_ty_is_slice(src, d.name_start, d.name_len) { return CSpan(s = d.name_start, n = d.name_len) }
+      }
+    }
+    None => {}
+  }
+  CSpan(s = 0, n = 0)
+}
+
 ## If `e` is `ptr(<struct-local>)`, the pointee struct's TYPE span (so `p := ptr(s)` binds p as a
 ## pointer-to-struct, `ek = 7`); 0/0 otherwise.
 addr_struct_span := fn(e : ptr(Expr), slots : ptr(SVec), src : ptr(u8)) -> CSpan {
   av := addr_var_span(e)
   if av.n == 0 { return CSpan(s = 0, n = 0) }
   ent := deref(svec_at(SlotEntry, slots, entry_of(slots, src, av.s, av.n)))
+  ## A parameter whose type argument is a view is bound by its element, not by the struct's name.
+  if ent.is_param and ent.ek == 5 and ent.ppl != 0 { return slice_struct_name(src) }
   if ent.ek != 2 { return CSpan(s = 0, n = 0) }
   CSpan(s = ent.sns, n = ent.snl)
 }
@@ -18653,19 +18720,49 @@ index_var_span := fn(e : ptr(Expr)) -> CSpan {
   }
 }
 
+## The struct that the elements of the view or array in slot `ent` point to: the one a `[ptr(b0), …]` literal
+## recorded (`eek == 7`), or the pointee in the element type of a view parameter. 0/0 for any other element.
+slot_elem_ptrstruct_span := fn(ent : SlotEntry, decls : ptr(rt::Vec), src : ptr(u8)) -> CSpan {
+  if ent.ek == 5 and ent.eek == 7 { return CSpan(s = ent.sns, n = ent.snl) }
+  if not ent.is_param { return CSpan(s = 0, n = 0) }
+  es := slot_slice_elem(src, ent)
+  if es.n == 0 { return CSpan(s = 0, n = 0) }
+  ps := ptr_target_pointee_s(src, es.s, es.n)
+  pn := ptr_target_pointee_n(src, es.s, es.n)
+  if pn == 0 or struct_decl_of(decls, src, ps, pn) < 0 { return CSpan(s = 0, n = 0) }
+  CSpan(s = ps, n = pn)
+}
+
+## The same for a range slice `x[lo..hi]` of a variable.
+slice_ptrstruct_span := fn(e : ptr(Expr), slots : ptr(SVec), decls : ptr(rt::Vec), src : ptr(u8)) -> CSpan {
+  match deref(e) {
+    Expr::Slice(base, lo, hi) => {
+      b := var_name_span(base)
+      if b.n == 0 { return CSpan(s = 0, n = 0) }
+      ent := deref(svec_at(SlotEntry, slots, entry_of(slots, src, b.s, b.n)))
+      if not lower_ctx::streq(src, ent.ns, ent.nl, b.s, b.n) { return CSpan(s = 0, n = 0) }
+      slot_elem_ptrstruct_span(ent, decls, src)
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
+      | Expr::StructLit | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit
+      | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit | Expr::CompField | Expr::Unchecked
+      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { CSpan(s = 0, n = 0) }
+  }
+}
+
 ## If `e` is `deref(s[i])` where `s` is an ek-5 slice/array whose element is a POINTER-to-struct
 ## (`eek == 7` — bound by a `[ptr(mut b0), …]` literal), the POINTEE struct's TYPE span — so an inline
 ## `deref(s[i]).field` selects the field through the element pointer (loaded by the scalar `s[i]` read).
 ## 0/0 otherwise. The array/slice dual of `deref_struct_span` (a plain ek-7 `Var`) and
 ## `deref_field_ptrstruct_span` (a `ptr(Struct)` FIELD). Peels Deref → Index → the base Var's slot.
-deref_index_ptrstruct_span := fn(e : ptr(Expr), slots : ptr(SVec), src : ptr(u8)) -> CSpan {
+deref_index_ptrstruct_span := fn(e : ptr(Expr), slots : ptr(SVec), decls : ptr(rt::Vec), src : ptr(u8)) -> CSpan {
   inner := deref_inner_expr(e)
   if unchecked bitcast(usize, inner) == 0 { return CSpan(s = 0, n = 0) }
   ib := index_var_span(inner)
   if ib.n == 0 { return CSpan(s = 0, n = 0) }
   ent := deref(svec_at(SlotEntry, slots, entry_of(slots, src, ib.s, ib.n)))
-  if lower_ctx::streq(src, ent.ns, ent.nl, ib.s, ib.n) and ent.ek == 5 and ent.eek == 7 { return CSpan(s = ent.sns, n = ent.snl) }
-  CSpan(s = 0, n = 0)
+  if not lower_ctx::streq(src, ent.ns, ent.nl, ib.s, ib.n) { return CSpan(s = 0, n = 0) }
+  slot_elem_ptrstruct_span(ent, decls, src)
 }
 
 ## Fail-loud guard for the GENERIC form `deref(s[i]).field` where `s` is a `Slice(ptr(mut T))` PARAM:
@@ -18684,7 +18781,7 @@ deref_index_ptr_param_unresolved := fn(e : ptr(Expr), slots : ptr(SVec), src : p
   if ib.n == 0 { return false }
   ent := deref(svec_at(SlotEntry, slots, entry_of(slots, src, ib.s, ib.n)))
   if lower_ctx::streq(src, ent.ns, ent.nl, ib.s, ib.n) == false { return false }
-  eta := slice_ann_elem_span(src, ent.ns, ent.nl)   ## element text of the declared `s : Slice(<…>)`
+  eta := slot_slice_elem(src, ent)   ## element text of the declared `s : Slice(<…>)`
   if eta.n < 4 { return false }
   str_at((src + eta.s), 4) == "ptr("
 }
@@ -18692,12 +18789,12 @@ deref_index_ptr_param_unresolved := fn(e : ptr(Expr), slots : ptr(SVec), src : p
 ## The pointee struct span of a BARE `s[i]` element read where `s` is an eek-7 pointer-element slice —
 ## so `p := s[i]` binds `p` as a pointer-to-struct (ek 7) and `deref(p).field` resolves through it.
 ## The Deref-free dual of `deref_index_ptrstruct_span` (used at the whole-element bound-local BIND site).
-index_elem_ptrstruct_span := fn(e : ptr(Expr), slots : ptr(SVec), src : ptr(u8)) -> CSpan {
+index_elem_ptrstruct_span := fn(e : ptr(Expr), slots : ptr(SVec), decls : ptr(rt::Vec), src : ptr(u8)) -> CSpan {
   ib := index_var_span(e)
   if ib.n == 0 { return CSpan(s = 0, n = 0) }
   ent := deref(svec_at(SlotEntry, slots, entry_of(slots, src, ib.s, ib.n)))
-  if lower_ctx::streq(src, ent.ns, ent.nl, ib.s, ib.n) and ent.ek == 5 and ent.eek == 7 { return CSpan(s = ent.sns, n = ent.snl) }
-  CSpan(s = 0, n = 0)
+  if not lower_ctx::streq(src, ent.ns, ent.nl, ib.s, ib.n) { return CSpan(s = 0, n = 0) }
+  slot_elem_ptrstruct_span(ent, decls, src)
 }
 
 ## ============ POINTER-TO-POINTER-to-struct (depth-2 nested deref) ============
@@ -21874,7 +21971,8 @@ pub tuple_typearg_span := fn(e : ptr(Expr), src : ptr(u8), a : rt::Arena) -> CSp
       while back and op > 0 {
         op = op - 1
         c := str_at((src + op), 1)
-        if c == "(" { is_br = false; back = false }
+        ## The `(` of an application (`ptr(` before the pointee of a first element `ptr(T)`) opens no tuple.
+        if c == "(" and not (op > 0 and lower_layout::ll_ident_byte(src, op - 1)) { is_br = false; back = false }
         else if c == "[" { is_br = true; back = false }
       }
       ## scan forward at bracket depth to the matching close (`)` for a tuple, `]` for an array).
@@ -21883,6 +21981,8 @@ pub tuple_typearg_span := fn(e : ptr(Expr), src : ptr(u8), a : rt::Arena) -> CSp
       mut cl := op
       mut fwd := true
       while fwd {
+        ## A bracket inside a comment closes nothing.
+        if str_at((src + i), 1) == "#" { while str_at((src + i), 1) != "\n" { i += 1 } }
         c := str_at((src + i), 1)
         mut isopen := false
         mut isclose := false
@@ -22068,6 +22168,14 @@ pub type_arg_full_at := fn(args_head : Option(ptr(mut Arg)), ti : usize, decls :
     return full_app_span(src, raw.s, raw.n)
   }
   CSpan(s = 0, n = 0)
+}
+
+## The text of the type argument at source index `ti`, one written in brackets (`[T]`, `[T; N]`, `(T0, T1)`)
+## included; 0/0 when the call writes no type there.
+pub type_arg_text_at := fn(args_head : Option(ptr(mut Arg)), ti : usize, decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> CSpan {
+  t := type_arg_full_at(args_head, ti, decls, src, a)
+  if t.n != 0 and is_fn_name(decls, src, t.s, t.n) == false { return t }
+  tuple_typearg_span(arg_expr_at(args_head, ti, a), src, a)
 }
 
 ## Walk the AST post-order, emitting x86_64 GAS for a stack machine into `sb`. The result
@@ -22652,7 +22760,7 @@ slice_param_signedness_type_span := fn(e : ptr(Expr), cx : ptr(LCtx)) -> CSpan {
       if bv.n == 0 { return CSpan(s = 0, n = 0) }
       ent := deref(svec_at(SlotEntry, cx.slots, entry_of(cx.slots, cx.src, bv.s, bv.n)))
       if ent.ek != 5 or ent.is_ref == false or ent.sns != 1 or ent.snl != 1 { return CSpan(s = 0, n = 0) }
-      es := slice_ann_elem_span(cx.src, ent.ns, ent.nl)
+      es := slot_slice_elem(cx.src, ent)
       if es.n != 0 and cli::mf_is_int_type(str_at((cx.src + es.s), es.n)) { return es }
     }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
@@ -26255,8 +26363,7 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
         mut tpi2 := -1
         if ntpc >= 2 {
           tpi2 = i64(tparam_idx2(cx.decls, gi, cx.src, a))
-          ta2 = type_arg_full_at(args_head, usize(tpi2), cx.decls, cx.src, a)
-          if is_fn_name(cx.decls, cx.src, ta2.s, ta2.n) { ta2 = CSpan(s = 0, n = 0) }
+          ta2 = type_arg_text_at(args_head, usize(tpi2), cx.decls, cx.src, a)
           ta2 = call_targ_span(cx, ta2.s, ta2.n)
         }
         ## THIRD type-param (`Result::map(T, E, U, …)`): its type-arg + skip; erase all three leading args.
@@ -26264,8 +26371,7 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
         mut tpi3 := -1
         if ntpc >= 3 {
           tpi3 = i64(tparam_idx3(cx.decls, gi, cx.src, a))
-          ta3 = type_arg_full_at(args_head, usize(tpi3), cx.decls, cx.src, a)
-          if is_fn_name(cx.decls, cx.src, ta3.s, ta3.n) { ta3 = CSpan(s = 0, n = 0) }
+          ta3 = type_arg_text_at(args_head, usize(tpi3), cx.decls, cx.src, a)
           ta3 = call_targ_span(cx, ta3.s, ta3.n)
         }
         ## IMPLICIT payload type-arg (derive's enum `hash(p)`): a single-type-param generic called with
@@ -27136,7 +27242,7 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
       ddif := resolve_deep_idx_field(base, fs, fl, cx)
       dcf := deref_call_struct_span(base, cx.decls, cx.src, a)
       dfps := deref_field_ptrstruct_span(base, cx.slots, cx.decls, cx.src, deref(cx.mar))
-      dix := deref_index_ptrstruct_span(base, cx.slots, cx.src)
+      dix := deref_index_ptrstruct_span(base, cx.slots, cx.decls, cx.src)
       dddx := deref_deref_struct_span(base, cx.slots, cx.src)
       ## GENERIC `deref(s[i]).f` over a `Slice(ptr(mut T))` PARAM — the pointee `T` is erased in the
       ## param's source text (no per-instance mono binding here), so fail LOUD rather than emit a wrong
@@ -29514,7 +29620,7 @@ slice_var_ref := fn(base : ptr(Expr), cx : ptr(LCtx)) -> SlRef {
         ## declared `name : Slice(<…>)`" (used at :6435, :7881, :13656) — so the annotation, which is
         ## what the programmer wrote, stays the arbiter of the element's width.
         if slice_elem_w_known(cx.src, es, en) == false {
-          aes := slice_ann_elem_span(cx.src, ent.ns, ent.nl)
+          aes := slot_slice_elem(cx.src, ent)
           if slice_elem_w_known(cx.src, aes.s, aes.n) { es = aes.s ; en = aes.n }
         }
         mut isb := false
@@ -30249,7 +30355,7 @@ emit_enum_assign := fn(v : ptr(Expr), base : i64, in out sb : strbuf::StrBuf, cx
             pwd := payload_deref_struct_words(ga.e, cx, a)
             ## #852 — a payload component declared `Option(ptr(T))` is one folded word, whatever its value
             ## form (a bare `Option.Some/None`, a folded local or field, a call).
-            pft := payload_folded_ty(cx.decls, cx.src, es, el, vs, vl, pci, deref(cx.mar))
+            pft := lit_payload_folded_ty(es, el, vs, vl, pci, cx)
             pci += 1
             if pft.n != 0 {
               emit_store_value(ga.e, CSpan(s = pft.s, n = pft.n), sb, cx, a, nl)
@@ -33346,7 +33452,7 @@ emit_stmts := fn(head : Option(ptr(mut Stmt)), in out sb : strbuf::StrBuf, cx : 
               bslot = bent.off
               b_snl = bent.snl
               b_estride = bent.estride
-              bent_slice_param_elem := slice_ann_elem_span(cx.src, bent.ns, bent.nl)
+              bent_slice_param_elem := slot_slice_elem(cx.src, bent)
               ## A concrete Slice(u8) PARAM/LOCAL is still a two-word view, but its iterable element is one
               ## byte. Keep this text-path control correct beside the RA byte-load seam; arrays do not return a
               ## Slice element span here and remain on their existing word/aggregate branches.
@@ -33355,7 +33461,9 @@ emit_stmts := fn(head : Option(ptr(mut Stmt)), in out sb : strbuf::StrBuf, cx : 
               }
               ## #1238 — the element's width and interpretation, from the same annotation span, when it names
               ## a type this backend knows the width of (a type PARAMETER keeps the word, as before).
-              if bent_slice_param_elem.n != 0 and slice_elem_w_known(cx.src, bent_slice_param_elem.s, bent_slice_param_elem.n) {
+              ## A view given as a type argument (`ppl`) steps a word for each element (`bind_param_shape`).
+              by_type_arg := bent.is_param and bent.ek == 5 and bent.ppl != 0
+              if not by_type_arg and bent_slice_param_elem.n != 0 and slice_elem_w_known(cx.src, bent_slice_param_elem.s, bent_slice_param_elem.n) {
                 elem_w = scalar_byte_size(cx.src, bent_slice_param_elem.s, bent_slice_param_elem.n)
                 elem_sg = str_at((cx.src + bent_slice_param_elem.s), 1) == "i"
                 if str_at((cx.src + bent_slice_param_elem.s), bent_slice_param_elem.n) == "f32" { elem_w = 8 }
@@ -34036,6 +34144,19 @@ bind_param_shape := fn(in out slots : SVec, pm : Param, src : ptr(u8), decls : p
     else if gpl2 != 0 and itl2 != 0 and lower_ctx::streq(src, ess0, esn0, gps2, gpl2) { ess0 = its2; esn0 = itl2 }
     else if gpl3 != 0 and itl3 != 0 and lower_ctx::streq(src, ess0, esn0, gps3, gpl3) { ess0 = its3; esn0 = itl3 }
   }
+  ## A view the parameter's own text does not show: `s : U` whose argument is `[T]` or `Slice(T)`, or an alias
+  ## of one. The slot then records the element, which no annotation gives (`slot_slice_elem`).
+  mut via := CSpan(s = 0, n = 0)
+  mut via_direct := false
+  if esn0 == 0 and (pm.pmode == 0 or pm.pmode == 2) {
+    vu := lower_layout::targ_unalias_brackets(decls, src, pts, ptl)
+    if pts != pm.ts or vu.s != pts {
+      via = view_targ_elem(src, vu.s, vu.n)
+      via_direct = vu.s == pts and str_at((src + pts), 1) != "["
+      ess0 = via.s
+      esn0 = via.n
+    }
+  }
   early_slice := CSpan(s = ess0, n = esn0)
   if early_slice.n != 0 {
     mut sstride0 := 1
@@ -34061,16 +34182,64 @@ bind_param_shape := fn(in out slots : SVec, pm : Param, src : ptr(u8), decls : p
     ## #1181 — a `Slice(Slice(u8))` element is the same two-word view pair (Types §7); a wider
     ## `Slice(T)` element is refused (`reject_wide_slice_elem`).
     mut vel := early_slice
-    if early_slice.n > 6 and str_at((src + early_slice.s), 6) == "Slice(" { vel = balanced_type_span(src, early_slice.s) }
+    if early_slice.n > 6 and str_at((src + early_slice.s), 6) == "Slice(" and (via.n == 0 or via_direct) { vel = balanced_type_span(src, early_slice.s) }
     reject_wide_slice_elem(src, vel.s, vel.n, pm.ns)
     is_str_slice := esl0 == "str" or byte_view_elem(src, vel.s, vel.n)
     known_scalar_slice := esl0 == "u64" or esl0 == "usize" or esl0 == "i64" or esl0 == "isize" or esl0 == "f64"
     if is_str_slice { sstride0 = 2; seek0 = 4 }
+    if via.n != 0 and esl0 == "f64" { seek0 = 9 }
     if seek0 == 2 or seek0 == 3 or known_scalar_slice or is_str_slice {
       if known_scalar_slice or is_str_slice { ssns0 = 1; ssnl0 = 1 }
       off0 := svec_len(ptr(slots))
-      svec_push(slots, SlotEntry(ns = pm.ns, nl = pm.nl, off = off0, sns = ssns0, snl = ssnl0, ek = 5, estride = sstride0, eek = seek0, is_ref = true))
+      svec_push(slots, SlotEntry(ns = pm.ns, nl = pm.nl, off = off0, sns = ssns0, snl = ssnl0, ek = 5, estride = sstride0, eek = seek0, is_ref = true, pps = via.s, ppl = via.n))
       return
+    }
+    if via.n != 0 and not via_direct {
+      if byte_type_eek(src, via.s, via.n) == 0 {
+        ## An array of any other element keeps one word for each, and the view steps the same way.
+        mut vstride := 1
+        mut veek : u8 = 0
+        mut vsns := 1
+        mut vsnl := 1
+        vb := base_type_name(src, via.s, via.n)
+        if vb.n != via.n and struct_decl_of(decls, src, vb.s, vb.n) >= 0 {
+          ## An instance of a generic struct: its own size, and its fields by its type arguments.
+          if is_packed(decls, src, vb.s, vb.n) {
+            lower_show_src_line(src, pm.ns)
+            panic("selfhost: the parameter on the source line above is a view whose element is a @packed struct, which the x86_64 emitter does not index")
+          }
+          vstride = struct_words(decls, src, via.s, via.n, a)
+          veek = 2
+          vsns = vb.s
+          vsnl = vb.n   ## the bare name, as a struct slot records it: the arguments are read behind it
+        } else if is_niche_folded(src, via.s, via.n) { vstride = enum_elem_words(decls, src, via.s, via.n, a); veek = 3; vsns = via.s; vsnl = via.n }
+        else if vb.n != via.n and enum_decl_of(decls, src, vb.s, vb.n) >= 0 { vstride = 1 + enum_inst_words(decls, src, via.s, via.n, a); veek = 3; vsns = via.s; vsnl = via.n }
+        else if type_is_float(decls, src, via.s, via.n) { veek = 9 }
+        voff := svec_len(ptr(slots))
+        svec_push(slots, SlotEntry(ns = pm.ns, nl = pm.nl, off = voff, sns = vsns, snl = vsnl, ek = 5, estride = vstride, eek = veek, is_ref = true, pps = via.s, ppl = via.n))
+        return
+      }
+      ## A byte element is packed: the parameter is bound as the struct `Slice(<elem>)`, whose text gives the width.
+      mut vsb := rt::strbuf(deref(synth), via.n + 16)
+      push_str(vsb, "  Slice(")
+      push_str(vsb, str_at((src + via.s), via.n))
+      push_str(vsb, ")")
+      ## unchecked-ok: the synthesized text's address read as an integer to rebase it on `src`
+      vbase := unchecked bitcast(usize, rt::strbuf_base(vsb))
+      ## unchecked-ok: INTENTIONAL modular underflow, the rebase seam
+      vts := unchecked (vbase + 2 - bitcast(usize, src))
+      if struct_decl_of(decls, src, vts, 5) >= 0 {
+        pts = vts
+        ptl = vsb.len - 2
+      } else if byte_type_eek(src, via.s, via.n) == 10 {
+        lower_show_src_line(src, pm.ns)
+        panic("selfhost: the parameter on the source line above is a view of `i8` elements given as a bracketed type argument, which the x86_64 emitter binds only in a program that names `Slice`; write the parameter as Slice(i8)")
+      } else {
+        ## `Slice` is not in the program at all: unsigned bytes are read as those of a `str`.
+        voff := svec_len(ptr(slots))
+        svec_push(slots, SlotEntry(ns = pm.ns, nl = pm.nl, off = voff, sns = 0, snl = 0, ek = 4, estride = 1, eek = 0, is_ref = true))
+        return
+      }
     }
   }
   ## Types §9.4: a generic-STRUCT param whose type-args name the callee's OWN type-parameters

@@ -9697,8 +9697,91 @@ go := fn(x : Slice(u64)) -> u64 { mut t := el(x); cut(t); szu(t) }
 $gou"
   _vps type_arg_slice both "f := fn(U : type, in out s : U) { s.len = 1 }
 main := fn() -> u64 { mut a : [u64; 4] = [10, 42, 30, 40]; mut t := a[0..4]; f([u64], t); if t.len == 1 and a[1] == 42 { 42 } else { 7 } }"
-  ## An element of a view of structs or enums is stored in the caller's array; the store was lost or refused.
   local st='P := struct { a : u64, b : u64 }' nw='P := struct { t : u8, u : u8, h : u16 }' form b how
+  ## The review of ef1e2155e: a view given as a type argument is indexed, stored and iterated by its element, whichever
+  ## way the argument is spelled (`[T]`, an alias, `ptr` inside the brackets, a second type parameter, a comment).
+  local ta_main='main := fn() -> u64 { mut a : [u64; 4] = [10, 41, 30, 40]; mut t := a[0..4]; f' sp
+  for sp in '[u64]' 'V' 'W' '[u64 ## words
+ ]'; do
+    b=$(printf '%s' "$sp" | tr -cd 'a-zA-Z0-9'); [ "$sp" = '[u64]' ] && b=br
+    _vps "targ_${b}_read" both "V := Slice(u64)
+W := [u64]
+f := fn(U : type, in out s : U) -> u64 { s[0] = 1; s[1] += 1; s[1] }
+$ta_main($sp, t) }"
+    _vps "targ_${b}_for" both "V := Slice(u64)
+W := [u64]
+f := fn(U : type, in out s : U) -> u64 { for i in 0..4 { s[i] = 10 }; mut n : u64 = 2; for x in s { n = n + x }; n }
+$ta_main($sp, t) }"
+    _vps "targ_${b}_sub" both "V := Slice(u64)
+W := [u64]
+f := fn(U : type, in out s : U) -> u64 { z := s[1..3]; if z.len == 2 { z[0] + 1 } else { 7 } }
+$ta_main($sp, t) }"
+    _vps "targ_${b}_len" both "V := Slice(u64)
+W := [u64]
+f := fn(U : type, in out s : U) { s.len = 1 }
+$ta_main($sp, t); u64(t.len) + a[1] }"
+    _vps "targ_${b}_ptr" both "V := Slice(u64)
+W := [u64]
+rd := fn(s : Slice(u64)) -> u64 { s[1] + 1 }
+f := fn(U : type, s : U) -> u64 { q := ptr(mut s); rd(deref(q)) }
+$ta_main($sp, t) }"
+  done
+  _vps targ_second both "f := fn(W : type, U : type, in out s : U, k : W) -> u64 { s[1] = s[1] + k; s[1] }
+${ta_main}(u64, [u64], t, 1) }"
+  _vps targ_third both "f := fn(W : type, X : type, U : type, in out s : U, k : W, m : X) -> u64 { s[1] = s[1] + k; u64(s.len) - 4 + s[1] }
+${ta_main}(u64, u64, [u64], t, 1, 2) }"
+  _vps targ_narrow both "f := fn(U : type, s : U) -> u64 { mut n : u64 = 0; for x in s { n = u64(x) }; if s[0] == u32(7) { n } else { 5 } }
+main := fn() -> u64 { mut a : [u32; 2] = [u32(7), u32(42)]; mut t := a[0..2]; f([u32], t) }"
+  _vps targ_struct both "$st
+f := fn(U : type, in out s : U) -> u64 { s[1] = P(a = 40, b = 2); s[1].a + s[1].b }
+main := fn() -> u64 { mut a : [P; 2] = [P(a = 1, b = 2), P(a = 1, b = 2)]; mut t := a[0..2]; f([P], t) }"
+  _vps targ_pointer both "f := fn(U : type, in out s : U) -> u64 { deref(s[1]) + u64(s.len) }
+main := fn() -> u64 { mut x : u64 = 7; mut y : u64 = 40; mut a : [ptr(u64); 2] = [ptr(x), ptr(y)]; mut t := a[0..2]; f([ptr(u64)], t) }"
+  ## An element that is an instance of a generic struct or enum, or a pointer to a struct: by its own size and fields.
+  local gen='Q := fn(T : type) -> type { struct { v : T, w : u64 } }
+P := struct { a : u64, b : u64 }'
+  local gen_main='main := fn() -> u64 { mut a : [Q(P); 2] = [Q(P)(v = P(a = 1, b = 5), w = 9), Q(P)(v = P(a = 1, b = 41), w = 8)]; mut t := a[0..2]; f([Q(P)], t)'
+  _vps targ_generic_read both "$gen
+f := fn(U : type, s : U) -> u64 { s[1].v.b + 1 }
+$gen_main }"
+  _vps targ_generic_bind both "$gen
+f := fn(U : type, s : U) -> u64 { z := s[1]; z.v.b + 1 }
+$gen_main }"
+  _vps targ_generic_for both "$gen
+f := fn(U : type, s : U) -> u64 { mut n : u64 = 0; for x in s { n = n * 2 + x.v.b }; n - 9 }
+$gen_main }"
+  _vps targ_generic_store both "$gen
+f := fn(U : type, in out s : U) -> u64 { s[1] = Q(P)(v = P(a = 1, b = 34), w = 8); 0 }
+$gen_main + a[1].v.b + a[1].w }"
+  _vps targ_option both "f := fn(U : type, s : U) -> u64 { z := s[1]; match z { Some(y) => { y + 1 }; None => { 5 } } }
+main := fn() -> u64 { mut a : [Option(u64); 2] = [Option(u64).Some(7), Option(u64).Some(41)]; mut t := a[0..2]; f([Option(u64)], t) }"
+  for form in 'bind;z := s[1]; deref(z).b' 'copy;y := s; z := y[1]; deref(z).b' 'sub;y := s[1..2]; z := y[0]; deref(z).b' \
+    'for;mut n : u64 = 0; for z in s { n = deref(z).b }; n'; do
+    _vps "targ_struct_pointer_${form%%;*}" both "$st
+f := fn(U : type, s : U) -> u64 { ${form#*;} }
+main := fn() -> u64 { mut x := P(a = 7, b = 1); mut y := P(a = 8, b = 42); mut a : [ptr(P); 2] = [ptr(x), ptr(y)]; mut t := a[0..2]; f([ptr(P)], t) }"
+  done
+  ## An element of a view of `str` is the pair: the store wrote its pointer and kept the old length.
+  _vps str_element both "f := fn(in out s : Slice(str)) { s[1] = \"abcd\" }
+main := fn() -> u64 { mut a : [str; 3] = [\"x\", \"y\", \"zz\"]; mut t := a[0..3]; f(t); u64(a[1].len * 10 + a[2].len) }"
+  _vps targ_str_element both "f := fn(U : type, in out s : U) { s[1] = \"abcd\" }
+main := fn() -> u64 { mut a : [str; 3] = [\"x\", \"y\", \"zz\"]; mut t := a[0..3]; f([str], t); u64(a[1].len * 10 + a[2].len) }"
+  ## A view of pointers to structs is passed as the address of its pair, as every other view is.
+  _vps pointer_struct_len both "$st
+f := fn(in out s : Slice(ptr(P))) { s.len = 1 }
+main := fn() -> u64 { mut x := P(a = 7, b = 0); mut y := P(a = 41, b = 0); mut a : [ptr(P); 2] = [ptr(x), ptr(y)]; mut t := a[0..2]; f(t); u64(t.len) + 41 }"
+  ## A literal of a generic type whose argument folds to one word (Types §6.3), through a pointer, in a function that
+  ## also holds a wide value; beside another payload value, first and second.
+  local fold='v : Option(ptr(u64)) = Option(ptr(u64)).Some(ptr(g))' wide='t9 := (u64(1), "abc"); if t9.0 == 3 { return }'
+  _vps folded_literal both "put := fn(T : type, p : ptr(mut Option(T)), v : T) { $wide; deref(p) = Option(T).Some(v) }
+main := fn() -> u64 { mut g : u64 = 42; $fold; mut x : Option(Option(ptr(u64))) = Option(Option(ptr(u64))).None; put(Option(ptr(u64)), ptr(mut x), v); match x { Some(y) => { match y { Some(q) => { deref(q) }; None => { 5 } } }; None => { 6 } } }"
+  for form in 'T, u64;v, 17;y, n' 'u64, T;17, v;n, y'; do
+    b=${form%%;*}; how=${form#*;}
+    _vps "folded_beside_${b%%,*}" both "E := fn(T : type) -> type { enum { A($b), B } }
+put := fn(T : type, p : ptr(mut E(T)), v : T) { $wide; deref(p) = E(T).A(${how%%;*}) }
+main := fn() -> u64 { mut g : u64 = 25; $fold; mut x : E(Option(ptr(u64))) = E(Option(ptr(u64))).B; put(Option(ptr(u64)), ptr(mut x), v); match x { A(${how#*;}) => { match y { Some(q) => { deref(q) + n }; None => { 5 } } }; B => { 6 } } }"
+  done
+  ## An element of a view of structs or enums is stored in the caller's array; the store was lost or refused.
   local arr='mut a : [P; 3] = [P(a = 1, b = 2), P(a = 1, b = 2), P(a = 1, b = 2)]; mut t : Slice(P) = a[0..3]'
   local seen='x := a[0]; y := a[1]; z := a[2]; if y.a + y.b == 42 and x.a + x.b == 3 and z.a + z.b == 3 { 42 } else { 4 }'
   for how in "" "in out "; do
