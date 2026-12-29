@@ -298,6 +298,10 @@ part that needs no control flow of its own (#1992):
   `ret`: its own instructions leave it, and the selector writes them after the label with no frame. A naked body
   with any other statement than instructions and `unchecked` blocks of them is refused.
 
+- **Callee-saved registers.** An instruction may name any register, so a framed function with a `raw` op saves the
+  registers its convention makes it preserve at entry and restores them at its return (ABI appendix §4.1). A naked
+  function saves none: its body is what is emitted.
+
 x86_64 selects `raw`; the other selectors refuse it, and with it the function. `jmp` and `@label` are not
 modelled (§4, last row).
 

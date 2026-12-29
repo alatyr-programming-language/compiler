@@ -3825,7 +3825,7 @@ st_plant := fn(p : IrProg, in out a : rt::Arena, which : usize) -> VRule {
   } else if which == 16 {
     ## V8 — a `raw` instruction apart from the run the first one began.
     mut ri := inst0(Op.OpRaw)
-    ox61 := o_imm(0)
+    ox61 := o_imm(1)
     set_a(ri, ox61)
     set_span(ri, 0)
     k0 := emit(f, a, ri)
@@ -3898,7 +3898,9 @@ pub self_test := fn(in out ca : rt::Arena) -> usize {
   while w2 < st_plants() {
     got : VRule = st_plant(p, a, w2)
     want : VRule = st_want(w2)
-    pgood := vrule_code(got) == vrule_code(want)
+    mut pgood := vrule_code(got) == vrule_code(want)
+    ## The second `raw` breaks the rule, not the first, which begins the run.
+    if w2 == 16 and V_AT != 2 { pgood = false }
     if pgood { put(sb, "ok   planted #") } else { put(sb, "FAIL planted #") }
     put_u(sb, w2)
     put(sb, " (a ")

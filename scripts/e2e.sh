@@ -18562,6 +18562,8 @@ run_x86 raw_asm_escape 42
 # #1992: raw instructions and naked functions through the shared IR.
 run_x86 ir_raw_runs 42
 check_ir_took ir_raw_runs forty two beside leave main
+run_x86 ir_raw_callee_saved 42
+check_ir_took ir_raw_callee_saved named text early probe main
 check_ir_took raw_asm_escape main
 check_ir_took raw_asm_shift shifty main
 run_x86 direct_jmp 42
