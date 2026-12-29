@@ -9518,7 +9518,7 @@ main := fn() -> u64 {
   if o[0] == 40 and o[1] == 40 and o[2] == 40 { 42 } else { 7 }
 }
 AL
-  ## A slice read out of an array and changed through a pointer: a legacy `in out` slice of words is a copy.
+  ## A slice read out of an array and changed through a pointer: left to the legacy emitter, which refuses the array.
   cat > "$d/ir_slice_elem_escapes.al" <<'AL'
 cut := fn(in out s : Slice(u64)) { s.len = 1 }
 szu := fn(s : Slice(u64)) -> u64 { u64(s.len) }
@@ -9556,6 +9556,102 @@ AL
   build_reject_has ir_slice_elem_escapes "an array or slice element of type Slice(T)"
   run_x86 ir_nested_tuple 42
   check_ir_took ir_nested_tuple main
+}
+
+## #2526's review, F1 and F2: a store to `len` / `ptr` of an `in out` view reaches the caller's place (Functions §2.1,
+## §2.3). The legacy emitter wrote the word beside the pair, and passed `deref(p)`, `t[i]`, `t[i].key` and a `str`
+## global as a copy, so each program answered 7. `both` programs are due 42 on the default route and `x86-legacy`;
+## the others only by default, because the legacy emitter refuses them or crashes reading `w.a[1]` (#2519).
+view_place_store_test() {
+  local d="$T/view_place_store" name route text n=0 bad=0 got verb
+  rm -rf "$d"; mkdir -p "$d" || { echo "FAIL view place store: scratch"; fail=1; return; }
+  local cut='cut := fn(in out s : str) { s.len = 1 }' len='len := fn(s : str) -> u64 { u64(s.len) }'
+  local cutp='cutp := fn(p : ptr(mut str)) { cut(deref(p)) }'
+  local cutu='cut := fn(in out s : Slice(u64)) { s.len = 1 }' szu='szu := fn(s : Slice(u64)) -> u64 { u64(s.len) }'
+  local rec='P := struct { n : u64, key : str }'
+  local go='main := fn() -> u64 { if go("abc") == 1 { 42 } else { 7 } }'
+  local gou='main := fn() -> u64 { a : [u64; 3] = [5, 7, 9]; if go(a[0..3]) == 1 { 42 } else { 7 } }'
+  _vps() { # name, both|default, program
+    n=$((n + 1))
+    printf '%s\n' "$3" > "$d/$1.al"
+    for verb in "" x86-legacy; do
+      if [ "$2" = default ] && [ -n "$verb" ]; then continue; fi
+      rm -f "$d/out"
+      if [ -z "$verb" ]; then "$CC" -o "$d/out" "$d/$1.al" >/dev/null 2>&1
+      else "$CC" "$verb" -o "$d/out" "$d/$1.al" >/dev/null 2>&1; fi
+      if [ ! -x "$d/out" ]; then echo "FAIL view place store $1: does not build (${verb:-default})"; bad=1; continue; fi
+      _e2e_exec "$d/out" >/dev/null 2>&1; got=$?
+      if _e2e_runtime_failure "view place store $1" "$got"; then bad=1; continue; fi
+      [ "$got" = 42 ] || { echo "FAIL view place store $1: answers $got, not 42 (${verb:-default})"; bad=1; }
+    done
+  }
+  _vps local both "$cut
+main := fn() -> u64 { mut t := \"abc\"; cut(t); if t.len == 1 { 42 } else { 7 } }"
+  _vps words both "$cutu
+$szu
+go := fn(x : Slice(u64)) -> u64 { mut t := x; cut(t); szu(t) }
+$gou"
+  _vps words_deref both "$cutu
+$szu
+cutp := fn(p : ptr(mut Slice(u64))) { cut(deref(p)) }
+go := fn(x : Slice(u64)) -> u64 { mut t := x; cutp(ptr(mut t)); szu(t) }
+$gou"
+  _vps data both "shift := fn(in out s : str) { s.ptr = unchecked (s.ptr + 1) }
+main := fn() -> u64 { mut t := \"a*c\"; shift(t); if bytes(t)[0] == 42 and t.len == 3 { 42 } else { 7 } }"
+  _vps field both "$cut
+S := struct { n : u64, k : str }
+main := fn() -> u64 { mut t := S(n = 5, k = \"abc\"); cut(t.k); p := ptr(mut t); if t.k.len == 1 and deref(p).n == 5 { 42 } else { 7 } }"
+  _vps field_deref both "$cut
+S := struct { n : u64, k : str }
+main := fn() -> u64 { mut t := S(n = 5, k = \"abc\"); p := ptr(mut t); cut(deref(p).k); if t.k.len == 1 and t.n == 5 { 42 } else { 7 } }"
+  _vps element both "$cut
+main := fn() -> u64 { mut t : [str; 2] = [\"abc\", \"def\"]; cut(t[1]); a := t[0]; b := t[1]; if a.len == 3 and b.len == 1 { 42 } else { 7 } }"
+  _vps element_param both "$cut
+mk := fn(in out xs : [str; 2]) { cut(xs[1]) }
+main := fn() -> u64 { mut t : [str; 2] = [\"abc\", \"def\"]; mk(t); a := t[0]; b := t[1]; if a.len == 3 and b.len == 1 { 42 } else { 7 } }"
+  _vps element_field both "$cut
+$len
+$rec
+main := fn() -> u64 { mut t : [P; 2] = [P(n = 1, key = \"abc\"), P(n = 2, key = \"def\")]; cut(t[1].key); if len(t[1].key) == 1 and len(t[0].key) == 3 { 42 } else { 7 } }"
+  _vps global both "$cut
+mut G : str = \"abc\"
+main := fn() -> u64 { cut(G); if G.len == 1 { 42 } else { 7 } }"
+  _vps deref both "$cut
+$len
+$cutp
+go := fn(x : str) -> u64 { mut t := x; cutp(ptr(mut t)); len(t) }
+$go"
+  _vps f1_if default "$cut
+$len
+$cutp
+go := fn(x : str) -> u64 { s : [str; 2] = [x, x]; mut t := if x.len == 3 { s[1] } else { s[0] }; cutp(ptr(mut t)); len(t) }
+$go"
+  _vps f1_option default "$cut
+$len
+$cutp
+go := fn(x : str) -> u64 { s : [str; 2] = [x, x]; o := Option(str).Some(s[1]); match o { Some(v) => { mut z := v; cutp(ptr(mut z)); len(z) }; None => { 9 } } }
+$go"
+  _vps f1_field default "$cut
+$len
+$cutp
+W := struct { a : [str; 2], k : u64 }
+go := fn(x : str) -> u64 { w := W(a = [x, x], k = 1); mut t := w.a[1]; cutp(ptr(mut t)); len(t) }
+$go"
+  _vps f2_result default "$cutu
+$szu
+el := fn(x : Slice(u64)) -> Slice(u64) { s : [Slice(u64); 2] = [x, x]; s[1] }
+go := fn(x : Slice(u64)) -> u64 { mut t := el(x); cut(t); szu(t) }
+$gou"
+  if [ "$bad" = 0 ]; then echo "ok   view place store: $n programs answer 42"; else fail=1; fi
+  ## Two places the emitter cannot write yet are refused, located: the first stored beside the pair, the second crashed.
+  printf '%s\n' "cut := fn(p : ptr(mut str)) { p.len = 1 }
+main := fn() -> u64 { mut t := \"abc\"; cut(ptr(mut t)); if t.len == 1 { 42 } else { 7 } }" > "$d/view_store_through_name.al"
+  printf '%s\n' "$cut
+mut G : [str; 2] = [\"abc\", \"def\"]
+main := fn() -> u64 { cut(G[1]); q := G[1]; if q.len == 1 { 42 } else { 7 } }" > "$d/view_store_global_element.al"
+  local E2E_TEST="$d"
+  build_reject_has view_store_through_name "names no field the x86_64 emitter can place"
+  build_reject_has view_store_global_element "an element of a module-global \`[str; N]\`"
 }
 
 ## #1992: a view's own words, whatever its element is (Types §7): `q.ptr`, `q.len`, stores to both, `ptr(q)`, an `in out`
@@ -9621,7 +9717,7 @@ main := fn() -> u64 {
   42
 }
 AL
-  ## A legacy callee binds an `in out` view of words as a copy (#1992), so the caller is not built either: refused, not lost.
+  ## The caller of an `in out` view of words read out of an array is left to the legacy emitter, which refuses the array.
   cat > "$d/ir_view_inout_copy.al" <<'AL'
 cut := fn(in out s : Slice(u64)) { s.len = 1 }
 sz := fn(s : Slice(u64)) -> u64 { u64(s.len) }
@@ -19179,6 +19275,7 @@ ir_union_test
 ir_run_result_test
 ir_untyped_literal_test
 ir_view_words_test
+view_place_store_test
 ir_deref_branch_store_test
 ## #2392: `<`, `<=`, `>`, `>=` over `str` (Stdlib appendix §2.6).
 run ir_str_order 42

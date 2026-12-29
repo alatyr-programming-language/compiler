@@ -6023,12 +6023,83 @@ emit_byte_array_lit_arg := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : pt
   push_str(sb, "  pushq %rax\n")
 }
 
+## Is parameter `pidx` (full param-list index) of the callee at `cidx` bound by PLACE (`out` / `in out`,
+## Functions §2.1)? false for an unknown callee or an index past the list.
+callee_param_by_place := fn(decls : ptr(rt::Vec), cidx : i64, pidx : usize) -> bool {
+  if cidx < 0 { return false }
+  d := deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), usize(cidx))))
+  mut pp := d.params_head
+  mut k : usize = 0
+  loop {
+    match pp {
+      Some(ppq) => {
+        pm := deref(param_p(ppq))
+        if k == pidx { return param_by_place(pm) }
+        k += 1
+        pp = pm.next
+      }
+      None => { break }
+    }
+  }
+  false
+}
+
+## Push the ADDRESS of the `{ptr, len}` pair the place `e` denotes, for an `out` / `in out` parameter
+## (Functions §2.3: the callee reads and writes the place itself). `emit_arg` answers the same places
+## with a COPY of the pair (`view_temp_arg`), which an `in` parameter cannot tell from the place, but
+## which loses every store a by-place callee makes: `cut(deref(p))` left `deref(p)` unchanged. Returns
+## false, with nothing emitted, for an argument `emit_arg` already passes in place.
+emit_view_place_arg := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) -> bool {
+  ## `xs[i].key`, a `str` field of an array-of-struct element.
+  sae := str_field_arr_elem(e, cx, a)
+  if sae.found {
+    emit_idx_field_addr(sae.arr, sae.idx, sae.woff * 8, sb, cx, nl)
+    push_str(sb, "  pushq %rax\n")
+    return true
+  }
+  match deref(e) {
+    Expr::Deref(inner) => {
+      ## the pointer's own value IS the address of the pair
+      if deref_view_span_cx(e, cx).n == 0 and not deref_addr_view_ptr_local(e, cx.slots, cx.src) { return false }
+      emit_gas(inner, sb, cx, a, nl)
+      return true
+    }
+    Expr::Index(base, idx) => {
+      if call_arg_is_str_elem(e, cx) {
+        emit_index_addr(base, idx, sb, cx, a, nl)
+        push_str(sb, "  pushq %rax\n")
+        return true
+      }
+      if global_str_elem(e, cx, a).is_s {
+        bvn := var_name_span(base)
+        lower_show_src_line(cx.src, bvn.s)
+        panic("selfhost: an out/in-out argument is an element of a module-global `[str; N]` (the source line above) — a module-global array element is not supported as an out/in-out place argument on x86_64 yet (#1684); copy it to a local, pass the local, and store it back")
+      }
+    }
+    Expr::Var(s, n) => {
+      if slot_of(cx.slots, cx.src, s, n) >= 0 { return false }
+      gmv := mut_global_value(cx.decls, cx.src, s, n)
+      if unchecked bitcast(usize, gmv) == 0 or not str_lit_info(gmv).is_s { return false }
+      push_str(sb, "  leaq ")
+      emit_global_label(sb, cx.decls, cx.src, s, n)
+      push_str(sb, "(%rip), %rax\n  pushq %rax\n")
+      return true
+    }
+    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::StrLit | Expr::ArrayLit | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
+      | Expr::Bitcast | Expr::Loop => {}
+  }
+  false
+}
+
 ## The ONE per-parameter argument dispatch of `emit_call_args`, for its stack-arg and register-arg
 ## loops alike: an out-scalar parameter takes the argument's address, a folded `Option(ptr(T))`
 ## parameter a staged word, a byte-packed array parameter a staged byte block (#795), and every other
 ## argument the shape-driven `emit_arg`.
 emit_param_arg := fn(e : ptr(Expr), cidx : i64, pidx : usize, tmp_off : i64, in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) {
   reject_scalar_str_elem_arg(e, cx, cidx, pidx)
+  if callee_param_by_place(cx.decls, cidx, pidx) and emit_view_place_arg(e, sb, cx, a, nl) { return }
   if callee_out_scalar(cx.decls, cx.src, a, cidx, pidx) {
     opts := callee_param_ty_span(cx.decls, cidx, pidx)
     emit_out_scalar_arg(e, byte_type_eek(cx.src, opts.s, opts.n) != 0, sb, cx, a, nl)
@@ -9218,6 +9289,21 @@ is_ecallee_call := fn(e : ptr(Expr)) -> bool {
       | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
       | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { false }
   }
+}
+
+## Where the `{ptr, len}` pair of a `str` / slice slot (`ek` 4 / 5) is: behind the pointer the slot holds
+## (true), or in the slot's own two words (false). One answer for the `.ptr` / `.len` read and for the store
+## (`assign::emit_view_field_store`), so a store lands where the next read looks.
+## A `str` or slice PARAMETER holds a pointer to the caller's pair. Three slice LOCALS hold the pair itself:
+## a scalar-element array slice (§4, `snl == 1` and `sns == 0`; a parameter has `sns == 1`), a slice of pointers
+## (`eek == 7`, whose `sns`/`snl` name the pointee struct), and a struct/enum-element slice (`eek` 2/3, whose
+## `sns`/`snl` name the element, so only `is_param` tells it from a parameter, #1182). Read through a pointer they do
+## not hold, their `.len` was a word of the data.
+pub view_slot_by_ref := fn(se : SlotEntry) -> bool {
+  if not se.is_ref { return false }
+  if se.ek != 5 { return true }
+  if (se.snl == 1 and se.sns == 0) or se.eek == 7 { return false }
+  not ((se.eek == 2 or se.eek == 3) and se.is_param == false)
 }
 
 ## Types §7 — is `e` a two-word `{ptr, len}` VIEW VALUE with no frame home, i.e. a view that
@@ -25445,25 +25531,7 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
           fnm := str_at((cx.src + fs), fl)
           if fnm == "ptr" { sf = 1 } else if fnm == "len" { sf = 2 }
           sfoff = se.off
-          sfref = se.is_ref
-          ## a TYPED ARRAY-SLICE local (§4, snl == 1, `sns == 0`) stores its {data ptr, len} DIRECTLY in
-          ## its two words — read them directly. A slice PARAM (`sns == 1`) instead holds a POINTER to the
-          ## caller's {ptr,len} block, so it KEEPS `sfref` (the double-deref below) — without the `sns == 0`
-          ## guard, `s.len` (field) on a slice param read the raw slot word (a garbage local), the field
-          ## dual of the working `s.len()` method. (A struct/enum-element slice has `snl` = a type span.)
-          ## A POINTER-element slice VIEW (`eek == 7`, a `[ptr(mut b0), …]` slice) ALSO stores {data ptr,
-          ## len} directly in its two words (`emit_array_slice_assign` is eek-agnostic), but carries the
-          ## POINTEE struct span in `sns`/`snl` (not the `snl == 1` marker) so `deref(s[i]).field` resolves
-          ## — so its `.len`/`.ptr` must ALSO take the direct two-word read, else the by-ref double-deref
-          ## below read `8(data_ptr)` (a frame word past the data) = garbage (a constant 48).
-          if se.ek == 5 and se.is_ref and ((se.snl == 1 and se.sns == 0) or se.eek == 7) { sfref = false }
-          ## A STRUCT/ENUM-element slice LOCAL (`s := arr[lo..hi]` over `[Pt; N]`, eek 2/3) ALSO stores
-          ## {data ptr, len} DIRECTLY in its two words — but it carries the element TYPE span in
-          ## `sns`/`snl` (so `s[i].field` resolves), so it matches neither marker above and fell to the
-          ## by-ref double-deref: `s.len` read `8(data_ptr)` = the first element's SECOND word (a silent
-          ## WRONG length — 2 for a `[Pt; 3]` slice of 3). A slice/array PARAM keeps the double-deref, and
-          ## is told apart by `is_param` (#1182), whether or not the local is annotated.
-          if se.ek == 5 and se.is_ref and (se.eek == 2 or se.eek == 3) and se.is_param == false { sfref = false }
+          sfref = view_slot_by_ref(se)
         }
       }
       ## `g.name.ptr` / `g.name.len` — `.ptr`/`.len` on a str FIELD of a struct (base is `g.name`, a

@@ -835,8 +835,7 @@ pub fn_set_place_scalar := fn(f : ptr(mut IrFn)) { deref(f).place_scalar = true 
 pub fn_byte_param := fn(f : ptr(mut IrFn)) -> bool { fv : IrFn = deref(f); fv.byte_param }
 pub fn_set_byte_param := fn(f : ptr(mut IrFn)) { deref(f).byte_param = true }
 ## #1992: whether a slice of scalars or of `str` that `f` reads out of an array or a view may be written through an
-## address `f` lets out. x86_64's legacy emitter binds an `in out` parameter of such a slice as a copy, so the store
-## would be lost; it refuses the array itself, and its selector leaves `f` to that refusal.
+## address `f` lets out. x86_64's legacy emitter refuses the array itself, and its selector leaves `f` to that refusal.
 pub fn_slice_escapes := fn(f : ptr(mut IrFn)) -> bool { fv : IrFn = deref(f); fv.slice_run and fv.place_out }
 pub fn_set_slice_run := fn(f : ptr(mut IrFn)) { deref(f).slice_run = true }
 pub fn_set_place_out := fn(f : ptr(mut IrFn)) { deref(f).place_out = true }

@@ -1030,6 +1030,36 @@ field_path_dest_ty := fn(pl : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> CSpan
   field_type_span(cx.decls, cx.src, bt.s, bt.n, fp.fs, fp.fl, deref(cx.mar))
 }
 
+## `s.len = v` / `s.ptr = v` on a `str` or slice local or parameter (`ek` 4 / 5, Types §7): one word of the pair,
+## stored where `view_slot_by_ref` says the pair is, so an `in out` parameter's store reaches the caller. A view is no
+## struct declaration, so the word-offset query answers -1 for its fields and the store missed the pair.
+emit_view_field_store := fn(bent : SlotEntry, fns : usize, fnl : usize, fv : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) -> bool {
+  if bent.ek != 4 and not (bent.ek == 5 and bent.is_ref) { return false }
+  fnm := str_at((cx.src + fns), fnl)
+  mut word : i64 = 0
+  if fnm == "len" { word = 1 } else if fnm != "ptr" { return false }
+  emit_store_value(fv, CSpan(s = 0, n = 0), sb, cx, a, nl)
+  if view_slot_by_ref(bent) {
+    push_str(sb, "  movq -")
+    push_int(sb, i64((bent.off + 1) * 8))
+    push_str(sb, "(%rbp), %rax\n  popq %rbx\n  movq %rbx, ")
+    push_int(sb, word * 8)
+    push_str(sb, "(%rax)\n")
+  } else {
+    push_str(sb, "  popq %rax\n  movq %rax, -")
+    push_int(sb, (i64(bent.off) + 1 - word) * 8)
+    push_str(sb, "(%rbp)\n")
+  }
+  true
+}
+
+## A field the word-offset query does not know (`-1`): the word it would write is the one next to the object.
+refuse_unplaced_field_store := fn(at : i64, fns : usize, cx : ptr(LCtx)) {
+  if at >= 0 { return }
+  lower_show_src_line(cx.src, fns)
+  panic("selfhost: this field WRITE (the source line above) names no field the x86_64 emitter can place; it would store beside the object")
+}
+
 ## The `Stmt::FieldAssign` arm of `emit_stmts`, moved out verbatim (Step 4.1). A `var.field = e`
 ## scalar/aggregate store into the field's reserved frame slot; the caller keeps `s = nx`.
 ## Touches no module global.
@@ -1072,13 +1102,15 @@ pub emit_st_field_assign := fn(bns : usize, bnl : usize, fns : usize, fnl : usiz
   bent := deref(svec_at(SlotEntry, cx.slots, entry_of(cx.slots, cx.src, bns, bnl)))
   ## #797 — the field's declared type, so a folded `Option(ptr(T))` field takes its one folded word.
   fdt := field_assign_dest_ty(bent, bns, bnl, fns, fnl, cx)
-  if bent.ek == 7 {
+  if emit_view_field_store(bent, fns, fnl, fv, sb, cx, a, nl) {
+  } else if bent.ek == 7 {
     ## POINTER-TO-STRUCT base `p.field = v` (p : ptr(S), ek 7 — the slot HOLDS the pointer):
     ## lower the value (on the stack), load p's pointer value into %rax, then store at
     ## `-(field_index*8)(%rax)` — the store through the pointer, the dual of the ek-7 Field
     ## READ (`deref(p).f`). The down-growing pointee layout (field k at a lower address).
     emit_store_value(fv, fdt, sb, cx, a, nl)
     fi := field_word_offset(cx.decls, cx.src, bent.sns, bent.snl, fns, fnl, deref(cx.mar))
+    refuse_unplaced_field_store(fi, fns, cx)
     push_str(sb, "  movq -")
     push_int(sb, i64((bent.off + 1) * 8))
     push_str(sb, "(%rbp), %rax\n  popq %rbx\n  movq %rbx, ")
@@ -1120,6 +1152,7 @@ pub emit_st_field_assign := fn(bns : usize, bnl : usize, fns : usize, fnl : usiz
     } else if wbstd {
       panic("selfhost: a standard-layout aggregate field write through a by-reference parameter needs a byte-aware aggregate value path; use indexed byte writes or a supported scalar field")
     } else {
+    refuse_unplaced_field_store(fi, fns, cx)
     push_str(sb, "  popq %rbx\n  movq %rbx, ")
     push_int(sb, fi * 8)
     push_str(sb, "(%rax)\n")
@@ -1207,6 +1240,7 @@ pub emit_st_field_assign := fn(bns : usize, bnl : usize, fns : usize, fnl : usiz
       }
     }
     if fw_handled == false {
+      refuse_unplaced_field_store(field_word_offset(cx.decls, cx.src, bent.sns, bent.snl, fns, fnl, deref(cx.mar)), fns, cx)
       emit_store_value(fv, fdt, sb, cx, a, nl)
       push_str(sb, "  popq %rax\n  movq %rax, -")
       push_int(sb, (fslot + 1) * 8)
