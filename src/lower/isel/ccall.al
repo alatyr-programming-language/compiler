@@ -27,19 +27,11 @@ pub sxc_idx := fn(x : SxX, d : Decl) -> Option(i64) {
 }
 ## Whether this selector places a struct at the type span `s`/`n` in an `@abi(c)` signature. The two-`u8`
 ## struct, whose bytes share one eightbyte, is asked apart (`sxc_pair`). A narrow field beside others keeps a
-## word of its own here (`struct_words`), so the classes below are asked only when every field is one
-## eightbyte. The words of a struct over sixteen bytes lie in memory whatever they hold.
+## word of its own here (`struct_words`), so a struct whose words have no class is left to `emit_fn`, which
+## refuses it with its source line. The words of a struct over sixteen bytes lie in memory whatever they hold.
 sxc_struct := fn(x : SxX, s : usize, n : usize, a : rt::Arena) -> bool {
   if struct_decl_of(x.decls, x.src, s, n) < 0 or sxc_pair(x, s, n) { return false }
-  w := struct_words(x.decls, x.src, s, n, a)
-  if w > 2 { return true }
-  mut e : usize = 0
-  while e < w {
-    ## It refuses a field that is no eightbyte with a diagnostic of its own.
-    sse := abi_c_eightbyte_is_sse(x.decls, x.src, a, s, n, e)
-    e = e + 1
-  }
-  true
+  abi_c_struct_classed(x.decls, x.src, a, s, n)
 }
 sxc_pair := fn(x : SxX, s : usize, n : usize) -> bool { lower_layout::std_struct_is_u8_pair(x.decls, x.src, s, n) }
 ## Whether this selector places every parameter and the result of `d`, an `@abi(c)` function with a body:

@@ -779,6 +779,98 @@ CSIDE
   E2E_TEST="$d" check_ir_took ffi/ir_extern_c mixes spills wides bools aligns rests exports al_swap
 }
 
+## Structs of one or two eightbytes whose words lie in a nested struct, an array or a generic instance, by value
+## between Alatyr and C in both directions (#1992): an `f64` crosses in an SSE register wherever it lies. Both
+## emitters, and the shared IR has to build each function whose struct is neither generic nor holds a brand.
+check_abi_c_nested_classes() {
+  local d="$T/e2e_abi_c_nested" m got
+  command -v cc >/dev/null 2>&1 || { echo "skip abi_c_nested: cc absent"; return; }
+  mkdir -p "$d/ffi"
+  cat > "$d/ffi/abi_c_nested.al" <<'ALATYR'
+In := struct { v : f64 }
+Nest := struct { i : In, k : i64 }
+Arr := struct { a : [f64; 2] }
+Ints := struct { a : [i64; 2] }
+Box := fn(T : type) -> type { struct { v : T, k : i64 } }
+Real := brand(f64)
+Br := struct { k : i64, r : Real }
+
+c_nest := @extern @abi(c) fn(n : Nest, x : i64) -> Nest
+c_arr := @extern @abi(c) fn(a : Arr, x : i64) -> Arr
+c_ints := @extern @abi(c) fn(a : Ints, x : f64) -> Ints
+c_box := @extern @abi(c) fn(b : Box(f64), x : i64) -> i64
+c_br := @extern @abi(c) fn(b : Br, x : i64) -> i64
+drive := @extern @abi(c) fn() -> i64
+
+@export("al_nest") al_nest := @abi(c) fn(n : Nest, x : i64) -> Nest {
+  v : f64 = f64(n.k)
+  w : f64 = n.i.v
+  Nest(i = In(v = v), k = i64(w) * 10 + x)
+}
+@export("al_arr") al_arr := @abi(c) fn(a : Arr, x : i64) -> i64 {
+  p : f64 = a.a[0]
+  q : f64 = a.a[1]
+  i64(p) * 100 + i64(q) * 10 + x
+}
+
+nests := fn() -> u64 {
+  r := c_nest(Nest(i = In(v = 3.0), k = 4), 5)
+  v : f64 = r.i.v
+  if i64(v) != 4 or r.k != 35 { return 0 }
+  1
+}
+arrs := fn() -> u64 {
+  r := c_arr(Arr(a = [3.0, 4.0]), 5)
+  p : f64 = r.a[0]
+  q : f64 = r.a[1]
+  if i64(p) != 9 or i64(q) != 8 { return 0 }
+  2
+}
+ints := fn() -> u64 {
+  r := c_ints(Ints(a = [3, 4]), 5.0)
+  if r.a[0] != 9 or r.a[1] != 8 { return 0 }
+  4
+}
+boxes := fn() -> u64 {
+  b : Box(f64) = Box(f64)(v = 3.0, k = 4)
+  if c_box(b, 5) != 345 { return 0 }
+  8
+}
+brands := fn() -> u64 { if c_br(Br(k = 3, r = Real(4.0)), 5) != 345 { return 0 }; 16 }
+exports := fn() -> u64 { if drive() == 345435 { return 32 }; 0 }
+
+main := fn() -> u64 { nests() + arrs() + ints() + boxes() + brands() + exports() }
+ALATYR
+  cat > "$d/ffi/abi_c_nested.c" <<'CSIDE'
+typedef struct { struct { double v; } i; long k; } Nest;
+typedef struct { double a[2]; } Arr;
+typedef struct { long a[2]; } Ints;
+typedef struct { double v; long k; } Box;
+typedef struct { long k; double r; } Br;
+Nest c_nest(Nest n, long x) { Nest r = { { (double)n.k }, (long)n.i.v * 10 + x }; return r; }
+Arr c_arr(Arr a, long x) { Arr r = { { a.a[1] + x, a.a[0] + x } }; return r; }
+Ints c_ints(Ints a, double x) { Ints r = { { a.a[1] + (long)x, a.a[0] + (long)x } }; return r; }
+long c_box(Box b, long x) { return (long)b.v * 100 + b.k * 10 + x; }
+long c_br(Br b, long x) { return b.k * 100 + (long)b.r * 10 + x; }
+extern Nest al_nest(Nest n, long x);
+extern long al_arr(Arr a, long x);
+long drive(void) {
+  Nest n = { { 3.0 }, 4 };
+  Arr a = { { 3.0, 4.0 } };
+  Nest r = al_nest(n, 5);
+  return al_arr(a, 5) * 1000 + (long)r.i.v * 100 + r.k;
+}
+CSIDE
+  E2E_TEST="$d" run_ffi abi_c_nested 63
+  E2E_TEST="$d" check_ir_took ffi/abi_c_nested nests arrs ints al_nest al_arr
+  m="$d/legacy"
+  "$CC" x86-legacy "$d/ffi/abi_c_nested.al" > "$m.s" 2>/dev/null && as "$m.s" -o "$m.o" >/dev/null 2>&1 \
+    && cc -fno-stack-protector -c -o "$m.c.o" "$d/ffi/abi_c_nested.c" >/dev/null 2>&1 && ld "$m.o" "$m.c.o" -o "$m.bin" >/dev/null 2>&1 \
+    || { echo "FAIL abi_c_nested(legacy): build"; fail=1; return; }
+  _e2e_exec "$m.bin" >/dev/null 2>&1; got=$?
+  if [ "$got" = 63 ]; then echo "ok   abi_c_nested(legacy): $got"; else echo "FAIL abi_c_nested(legacy): got $got want 63"; fail=1; fi
+}
+
 # MOD-9 (Modules §7.5 / Manifest appendix §3.5) — manifest-driven foreign-library LINKING via a
 # package's `libs`/`linker_flags`. `run_link`: a package that opts a library into DYNAMIC linking
 # (`Lib(name=…, link=LinkMode.dynamic)`) → the toolchain links it with `cc -nostartfiles <obj> -o
@@ -19962,6 +20054,7 @@ run_ffi variadic_int 42
 run_ffi variadic_mixed 42
 # #1992: extern calls and an exported definition through the shared IR; one bit for each placement.
 check_ir_extern_c
+check_abi_c_nested_classes
 check_ir_took ir_float_abi_c half three count wide main
 ## MOD-9 (Modules §7.5 / Manifest appendix §3.5) — manifest-driven foreign-library LINKING. `dynm`:
 ## a `libs = [Lib(name="m", link=LinkMode.dynamic)]` package links libm dynamically (`cc -nostartfiles
@@ -20672,6 +20765,19 @@ $abi_c_drive" 'struct S { unsigned a, b; }; extern void al_f(struct S *); long d
 check_abi_c_place struct_words "S := struct { mut a : u64, mut b : [i64; 2] }
 @export(\"al_f\") f := @abi(c) fn(in out p : S) { p.b[1] = 3 }
 $abi_c_drive" 'struct S { long a, b[2]; }; extern void al_f(struct S *); long drive(void) { struct S t[2] = {{1, {0, 0}}, {9, {9, 9}}}; al_f(t); return t[0].a == 1 && t[0].b[1] == 3 ? (t[1].a == 9 ? 42 : 100) : 1; }' 42
+## A struct by value whose words have no C class is refused where the function is written, not guessed at.
+check_abi_c_place value_f32 "S := struct { a : f32, b : i64 }
+@export(\"al_f\") f := @abi(c) fn(p : S) -> i64 { p.b }
+$abi_c_drive" 'struct S { float a; long b; }; extern long al_f(struct S); long drive(void) { struct S s = {1.0f, 42}; return al_f(s); }' 'aggregate with a non-eightbyte-aligned field, passed or returned by value'
+check_abi_c_place value_str_field "S := struct { s : str }
+@export(\"al_f\") f := @abi(c) fn(p : S) -> i64 { i64(p.s.len) }
+$abi_c_drive" 'struct S { char *p; long n; }; extern long al_f(struct S); long drive(void) { struct S s = {"a", 42}; return al_f(s); }' 'aggregate with a non-eightbyte-aligned field, passed or returned by value'
+check_abi_c_place value_narrow_array "S := struct { a : [u32; 2] }
+@export(\"al_f\") f := @abi(c) fn(p : S) -> i64 { i64(p.a[1]) }
+$abi_c_drive" 'struct S { unsigned a[2]; }; extern long al_f(struct S); long drive(void) { struct S s = {{1, 42}}; return al_f(s); }' 'aggregate with a non-eightbyte-aligned field, passed or returned by value'
+check_abi_c_place result_f32 "S := struct { a : f32, b : i64 }
+@export(\"al_f\") f := @abi(c) fn(x : i64) -> S { S(a = 1.0, b = x) }
+$abi_c_drive" 'struct S { float a; long b; }; extern struct S al_f(long); long drive(void) { return al_f(42).b; }' 'aggregate with a non-eightbyte-aligned field, passed or returned by value'
 ## #1992: a module constant with a computed initializer has no `.data` cell; the function that reads it
 ## evaluates it into a read-only one.
 run_x86 ir_const_word 42
