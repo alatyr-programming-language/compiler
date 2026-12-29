@@ -228,7 +228,7 @@ fc_returns := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> b
   false
 }
 ## Is `[s, s+n)` a floating-point type, by any spelling?
-fc_is_float := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
+pub fc_is_float := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
   t : VTy = sema::sema_vty_name(src, s, n, decls)
   c : VCls = t.cls
   match c {

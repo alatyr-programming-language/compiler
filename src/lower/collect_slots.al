@@ -1278,8 +1278,8 @@ pub collect_slots := fn(in out slots : SVec, head : Option(ptr(mut Stmt)), src :
               ## `t.len` then read the neighbouring slot (0) and, for a str PARAM source, the stored word
               ## was the caller's pair ADDRESS rather than the data pointer. Both SILENT.
               bind_str_slot(slots, src, ns, nl)
-            } else if view_var_kind(v, ptr(slots), src) == 5 and slot_name_is_annotated(src, ns, nl) == false {
-              ## §7.2 — `t := <Slice(T) var>`: reserve `t` as a slice VIEW local (2 words {ptr, len}),
+            } else if view_var_kind(v, ptr(slots), src) == 5 {
+              ## §7.2 — `t := <Slice(T) var>`, annotated or not: reserve `t` as a slice VIEW local (2 words {ptr, len}),
               ## carrying the SOURCE slot's element stride / kind / type span so `t.len`, `t[i]` and
               ## `for x in t` read it exactly like the source view. Same silent word-1 drop as above.
               ## (`Slice(u8)`/`Slice(u32)` PARAMS never had the bug: an element type outside the

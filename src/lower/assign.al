@@ -994,6 +994,50 @@ refuse_whole_array_store := fn(v : ptr(Expr), ts : usize, tl : usize, byte : boo
   panic("selfhost: a whole array field (declared on the source line above) has no store here; assign its elements")
 }
 
+## `s.len = v` / `s.ptr = v` on a `str` or slice local or parameter (`ek` 4 / 5, Types §7): one word of the pair,
+## stored where `view_slot_by_ref` says the pair is, so an `in out` parameter's store reaches the caller. A view is no
+## struct declaration, so the word-offset query answers -1 for its fields and the store missed the pair.
+## A `str` global is written at its own label; any other base with no slot is refused, because `entry_of` answers
+## the function's first slot for it.
+emit_view_field_store := fn(bent : SlotEntry, bns : usize, bnl : usize, fns : usize, fnl : usize, fv : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) -> bool {
+  local := lower_ctx::streq(cx.src, bent.ns, bent.nl, bns, bnl)
+  fnm := str_at((cx.src + fns), fnl)
+  mut word : i64 = 0
+  if fnm == "len" { word = 1 } else if fnm != "ptr" { word = -1 }
+  if not local {
+    if word < 0 or not is_mut_str_global(bns, bnl, cx) { refuse_unplaced_field_store(-1, fns, cx) }
+    emit_store_value(fv, CSpan(s = 0, n = 0), sb, cx, a, nl)
+    push_str(sb, "  popq %rax\n  movq %rax, ")
+    emit_global_label(sb, cx.decls, cx.src, bns, bnl)
+    push_str(sb, "+")
+    push_int(sb, word * 8)
+    push_str(sb, "(%rip)\n")
+    return true
+  }
+  if word < 0 { return false }
+  if bent.ek != 4 and not (bent.ek == 5 and bent.is_ref) { return false }
+  emit_store_value(fv, CSpan(s = 0, n = 0), sb, cx, a, nl)
+  if view_slot_by_ref(bent) {
+    push_str(sb, "  movq -")
+    push_int(sb, i64((bent.off + 1) * 8))
+    push_str(sb, "(%rbp), %rax\n  popq %rbx\n  movq %rbx, ")
+    push_int(sb, word * 8)
+    push_str(sb, "(%rax)\n")
+  } else {
+    push_str(sb, "  popq %rax\n  movq %rax, -")
+    push_int(sb, (i64(bent.off) + 1 - word) * 8)
+    push_str(sb, "(%rbp)\n")
+  }
+  true
+}
+
+## A field the word-offset query does not know (`-1`): the word it would write is the one next to the object.
+refuse_unplaced_field_store := fn(at : i64, fns : usize, cx : ptr(LCtx)) {
+  if at >= 0 { return }
+  lower_show_src_line(cx.src, fns)
+  panic("selfhost: this field WRITE (the source line above) names no field the x86_64 emitter can place; it would store beside the object")
+}
+
 ## The `Stmt::FieldAssign` arm of `emit_stmts`, moved out verbatim (Step 4.1). A `var.field = e`
 ## scalar/aggregate store into the field's reserved frame slot; the caller keeps `s = nx`.
 ## Touches no module global.
@@ -1049,7 +1093,8 @@ pub emit_st_field_assign := fn(bns : usize, bnl : usize, fns : usize, fnl : usiz
   p7t := if bent.ek == 7 or bent.is_ref { field_type_span(cx.decls, cx.src, bent.sns, bent.snl, fns, fnl, deref(cx.mar)) } else { CSpan(s = 0, n = 0) }
   ## #1992: `p.s = v` for a struct field: its own bytes at its place, never a whole word over the next field.
   p7p := lower_layout::path_hop(cx.decls, cx.src, bent.sns, bent.snl, false, fns, fnl, deref(cx.mar))
-  if p7t.n != 0 and p7p.ok and not is_packed(cx.decls, cx.src, bent.sns, bent.snl) and struct_decl_of(cx.decls, cx.src, p7t.s, p7t.n) >= 0 {
+  if emit_view_field_store(bent, bns, bnl, fns, fnl, fv, sb, cx, a, nl) {
+  } else if p7t.n != 0 and p7p.ok and not is_packed(cx.decls, cx.src, bent.sns, bent.snl) and struct_decl_of(cx.decls, cx.src, p7t.s, p7t.n) >= 0 {
     if p7p.byte { need_whole_image(p7t.s, p7t.n, cx, a) }
     emit_struct_through_slot(fv, p7t, bent, p7p.off, fns, sb, cx, a, nl)
   } else if bent.ek == 7 {
@@ -1078,6 +1123,7 @@ pub emit_st_field_assign := fn(bns : usize, bnl : usize, fns : usize, fnl : usiz
     } else {
       refuse_whole_array_store(fv, abt.s, abt.n, abp.addressable and layout_kind_is_byte(layout_kind(cx.decls, cx.src, bent.sns, bent.snl, deref(cx.mar))), cx)
       fi := field_word_offset(cx.decls, cx.src, bent.sns, bent.snl, fns, fnl, deref(cx.mar))
+      refuse_unplaced_field_store(fi, fns, cx)
       push_str(sb, "  popq %rbx\n  movq %rbx, ")
       push_int(sb, fi * 8)
       push_str(sb, "(%rax)\n")
@@ -1121,6 +1167,7 @@ pub emit_st_field_assign := fn(bns : usize, bnl : usize, fns : usize, fnl : usiz
       panic("selfhost: a standard-layout aggregate field write through a by-reference parameter needs a byte-aware aggregate value path; use indexed byte writes or a supported scalar field")
     } else {
     refuse_whole_array_store(fv, p7t.s, p7t.n, false, cx)
+    refuse_unplaced_field_store(fi, fns, cx)
     push_str(sb, "  popq %rbx\n  movq %rbx, ")
     push_int(sb, fi * 8)
     push_str(sb, "(%rax)\n")
@@ -1210,6 +1257,7 @@ pub emit_st_field_assign := fn(bns : usize, bnl : usize, fns : usize, fnl : usiz
       }
     }
     if fw_handled == false {
+      refuse_unplaced_field_store(field_word_offset(cx.decls, cx.src, bent.sns, bent.snl, fns, fnl, deref(cx.mar)), fns, cx)
       emit_store_value(fv, fdt, sb, cx, a, nl)
       push_str(sb, "  popq %rax\n  movq %rax, -")
       push_int(sb, (fslot + 1) * 8)
