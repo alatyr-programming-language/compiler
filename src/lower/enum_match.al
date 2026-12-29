@@ -56,7 +56,7 @@ pub scrut_enum_info := fn(scrut : ptr(Expr), cx : ptr(LCtx)) -> ScrutInfo {
   match deref(scrut) {
     Expr::Var(s, n) => {
       ent := deref(svec_at(SlotEntry, cx.slots, entry_of(cx.slots, cx.src, s, n)))
-      if ent.ek == 3 { return ScrutInfo(is_e = true, base = ent.off, es = ent.sns, el = ent.snl, is_ref = ent.is_ref, tmod_s = ent.tmod_s, tmod_l = ent.tmod_l) }
+      if lower_ctx::streq(cx.src, ent.ns, ent.nl, s, n) and ent.ek == 3 { return ScrutInfo(is_e = true, base = ent.off, es = ent.sns, el = ent.snl, is_ref = ent.is_ref, tmod_s = ent.tmod_s, tmod_l = ent.tmod_l) }
       return ScrutInfo(is_e = false, base = 0, es = 0, el = 0, is_ref = false, tmod_s = 0, tmod_l = 0)
     }
     ## `match deref(p)` over a `ptr(Enum)` local/param (`ek == 6`, the arena-AST shape): the
@@ -69,7 +69,7 @@ pub scrut_enum_info := fn(scrut : ptr(Expr), cx : ptr(LCtx)) -> ScrutInfo {
       dv := deref_var_info(p)
       if dv.is_v {
         ent := deref(svec_at(SlotEntry, cx.slots, entry_of(cx.slots, cx.src, dv.s, dv.n)))
-        if ent.ek == 6 { return ScrutInfo(is_e = true, base = ent.off, es = ent.sns, el = ent.snl, is_ref = true, tmod_s = ent.tmod_s, tmod_l = ent.tmod_l) }
+        if lower_ctx::streq(cx.src, ent.ns, ent.nl, dv.s, dv.n) and ent.ek == 6 { return ScrutInfo(is_e = true, base = ent.off, es = ent.sns, el = ent.snl, is_ref = true, tmod_s = ent.tmod_s, tmod_l = ent.tmod_l) }
         return ScrutInfo(is_e = false, base = 0, es = 0, el = 0, is_ref = false, tmod_s = 0, tmod_l = 0)
       }
       return ScrutInfo(is_e = false, base = 0, es = 0, el = 0, is_ref = false, tmod_s = 0, tmod_l = 0)

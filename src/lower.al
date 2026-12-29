@@ -6924,16 +6924,6 @@ expr_is_call := fn(e : ptr(Expr)) -> bool {
       | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { false }
   }
 }
-## True iff `v` is a struct literal `S(f0, …)` whose EVERY field is exactly ONE WORD (a scalar TYPE) —
-## checked by the struct's total word count equalling its field count, so word index k == field index k.
-## This is TYPE-based (not value-based): a `str` field (2 words) or a nested-struct field is caught even
-## when its value is a plain VAR, so the DerefAssign fast path never mis-stores a wide field (deferred).
-slit_scalar_fields := fn(v : ptr(Expr), cx : ptr(LCtx)) -> bool {
-  si := struct_lit_info(v)
-  if si.is_s == false { return false }
-  nw := struct_words(cx.decls, cx.src, si.ss, si.sl, deref(cx.mar))
-  nw == struct_lit_nf(v)
-}
 ## True iff `v` is an enum literal `E.V(p0, …)` whose EVERY payload is ONE plain word — the case the
 ## one-push-per-payload pointer-store and wide-return fast paths handle. Every other payload is stored by
 ## `emit_enum_assign` through an agg-temp block (`emit_agg_lit_temp`, #892): a struct / nested-enum /
@@ -11103,6 +11093,7 @@ pub struct_place_type := fn(e : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> Str
   p := field_path_type(e, cx, a)
   if not p.ok or p.tl == 0 or is_view_type(cx.src, p.ts, p.tl) or is_packed(cx.decls, cx.src, p.ts, p.tl) { return none }
   bn := base_type_name(cx.src, p.ts, p.tl)
+  if str_at((cx.src + bn.s), bn.n) == "Slice" { return none }
   if struct_decl_of(cx.decls, cx.src, bn.s, bn.n) < 0 { return none }
   StructPlace(ok = true, ts = p.ts, tl = p.tl, words = lower_layout::agg_words(cx.decls, cx.src, p.ts, p.tl, a))
 }
@@ -11392,8 +11383,8 @@ emit_global_agg_store := fn(fval : ptr(Expr), gs : usize, gn : usize, bo : i64, 
 ## call) — into an agg-temp block, and the block is then copied word by word. The per-component scalar
 ## pushes these stores used before stored the `$0` placeholder for every aggregate component and
 ## shifted every later word: `deref(p) = E.V(1, Option.Some(q))` stored `None`, and a wide
-## `W(…, p = P.V(…), …)` return read `PN`. The scalar fast paths remain only where every component is
-## provably one word (`slit_scalar_fields`, `elit_word_payloads`).
+## `W(…, p = P.V(…), …)` return read `PN`. A store through a pointer always takes the block: a component may read
+## the old pointee or leave the statement (#1992). A wide enum return keeps `elit_word_payloads`.
 ##
 ## `nw` words starting at the returned block base (word k at slot `base - k`): one `agg_alloc` block,
 ## or several adjacent blocks for a value wider than the scanned block width (`agg_alloc` hands them
@@ -18111,6 +18102,8 @@ place_type_in := fn(e : ptr(Expr), slots : ptr(SVec), decls : ptr(rt::Vec), src 
         }
         None => {}
       }
+      ## No array by that name here: a payload the arm binds later, a view, a module function.
+      if not names_global_arr(slots, decls, src, an.s, an.n) { return no_addr_place() }
       ali := array_lit_info(global_arr_value(slots, decls, src, an.s, an.n))
       if not ali.is_a or ali.nel == 0 or not is_module_mut_global(decls, src, an.s, an.n) { return no_addr_place() }
       ge := struct_lit_info(arg_expr_at(ali.ehead, 0, a))
@@ -18138,8 +18131,46 @@ struct_path_span := fn(v : ptr(Expr), slots : ptr(SVec), decls : ptr(rt::Vec), s
   p := place_type_in(v, slots, decls, src, a)
   if not p.ok or p.tl == 0 or is_view_type(src, p.ts, p.tl) or is_packed(decls, src, p.ts, p.tl) { return none }
   bn := base_type_name(src, p.ts, p.tl)
+  if str_at((src + bn.s), bn.n) == "Slice" { return none }
   if struct_decl_of(decls, src, bn.s, bn.n) < 0 { return none }
   CSpan(s = p.ts, n = p.tl)
+}
+## Does the first arm of the `match` value `v` bind the name its body `fb` starts from? Outside the arm that name is
+## unknown, or is another local or global of the same spelling, so its type cannot be asked there.
+first_arm_binds_root := fn(v : ptr(Expr), fb : ptr(Expr), src : ptr(u8), a : rt::Arena) -> bool {
+  mi := match_info(v)
+  if not mi.is_m { return false }
+  mut e := fb
+  loop {
+    ix := field_base_index(e)
+    fp := field_place_parts(e)
+    if ix.is_ix { e = ix.arr } else if fp.fl != 0 { e = fp.base } else { break }
+  }
+  dv := deref_var_span(e)
+  rn := if dv.n != 0 { dv } else { var_name_span(e) }
+  if rn.n == 0 { return false }
+  mut arm : Option(ptr(mut Arm)) = mi.head
+  loop {
+    match arm {
+      Some(armq) => {
+        am := deref(arm_p(armq))
+        mut b := am.binds_head
+        loop {
+          match b {
+            Some(bq) => {
+              if lower_ctx::streq(src, bnd_ns(bq), bnd_nl(bq), rn.s, rn.n) { return true }
+              b = bnd_next(bq)
+            }
+            None => { break }
+          }
+        }
+        if am.wild == 0 or am.wild == 4 { return false }
+        arm = am.next
+      }
+      None => { break }
+    }
+  }
+  false
 }
 ## The struct an `if` / `match` value holds when its first branch is a place of one (`if c { t } else { mk() }`),
 ## which `match_if_agg_kind` does not see; none for any other value.
@@ -18148,6 +18179,7 @@ struct_branch_span := fn(v : ptr(Expr), slots : ptr(SVec), decls : ptr(rt::Vec),
   fb := match_if_first_body(v, a)
   ## null-ok: match_if_first_body answers a null `Expr` for a value that is no `if` / `match`.
   if unchecked bitcast(usize, fb) == 0 { return none }
+  if first_arm_binds_root(v, fb, src, a) { return none }
   vn := var_name_span(fb)
   if vn.n == 0 { return struct_path_span(fb, slots, decls, src, a) }
   match local_entry(slots, src, vn.s, vn.n) {
@@ -18157,6 +18189,7 @@ struct_branch_span := fn(v : ptr(Expr), slots : ptr(SVec), decls : ptr(rt::Vec),
   p := place_type_in(fb, slots, decls, src, a)
   if not p.ok or p.tl == 0 or is_packed(decls, src, p.ts, p.tl) { return none }
   bn := base_type_name(src, p.ts, p.tl)
+  if str_at((src + bn.s), bn.n) == "Slice" { return none }
   if struct_decl_of(decls, src, bn.s, bn.n) < 0 { return none }
   CSpan(s = p.ts, n = p.tl)
 }
@@ -29192,6 +29225,8 @@ standard_byte_field := fn(base : ptr(Expr), cx : ptr(LCtx)) -> StandardByteField
   ## A pointer-derived root stores the pointee address in an ek-7 scalar slot. Its `sns`/`snl`
   ## still name the containing struct, so the byte-layout oracle is valid; all other non-struct
   ## roots remain outside this helper's domain.
+  ## A module global has no entry of its own (`entry_of` answers slot 0): its field is not this one's.
+  if not lower_ctx::streq(cx.src, ent.ns, ent.nl, bv.s, bv.n) { return res }
   if ent.snl == 0 or (ent.ek != 2 and ent.ek != 7) or is_packed(cx.decls, cx.src, ent.sns, ent.snl) { return res }
   if not std_struct_has_direct_byte_layout(cx.decls, cx.src, ent.sns, ent.snl, deref(cx.mar)) { return res }
   fts := field_type_span(cx.decls, cx.src, ent.sns, ent.snl, fp.fs, fp.fl, deref(cx.mar))
@@ -29210,6 +29245,7 @@ standard_byte_field_eek := fn(base : ptr(Expr), cx : ptr(LCtx)) -> u8 {
   bv := field_base_vp(fp.base)
   if not bv.ok { return 0 }
   ent := deref(svec_at(SlotEntry, cx.slots, entry_of(cx.slots, cx.src, bv.s, bv.n)))
+  if not lower_ctx::streq(cx.src, ent.ns, ent.nl, bv.s, bv.n) { return 0 }
   if ent.snl == 0 or (ent.ek != 2 and ent.ek != 7) or is_packed(cx.decls, cx.src, ent.sns, ent.snl) { return 0 }
   if not std_struct_has_direct_byte_layout(cx.decls, cx.src, ent.sns, ent.snl, deref(cx.mar)) { return 0 }
   fts := field_type_span(cx.decls, cx.src, ent.sns, ent.snl, fp.fs, fp.fl, deref(cx.mar))
@@ -30815,11 +30851,17 @@ emit_arm_val_store := fn(body : ptr(Expr), base : i64, in out sb : strbuf::StrBu
         ## { … } else { … }` family into a real store instead of a reject; a shape it declines still
         ## falls to the panic below. Nothing in the tree reached this panic (the gate is green), so
         ## this can only convert a reject into a correct store, never change a working emission.
-        if struct_place_type(body, cx, a).ok { emit_struct_place_at(body, base, sb, cx, a, nl) }
+        ## A view (`w.0` over a `Slice(T)`) is no struct here: the binding holds a view whose element type this
+        ## copy would not give it.
+        spt := struct_place_type(body, cx, a)
+        spv := lower_layout::view_elem_span(cx.src, spt.ts, spt.tl).n != 0
+        if spt.ok and not spv { emit_struct_place_at(body, base, sb, cx, a, nl) }
         else if emit_enum_place_words_at(body, base, sb, cx, a, nl) == false {
         ## An aggregate `if`/`match` branch VALUE of a shape this deliverer does not lower — a wide
         ## (>7-word SRET) struct-returning call, or a tuple-returning call. FAIL LOUD (never a
         ## silent word-0 store): bind such a branch to a local first, then read that local.
+        abo := index_base_blame_off(body)
+        if abo != 0 { lower_show_src_line(cx.src, abo) }
         panic("selfhost: an aggregate `if`/`match` branch value of an unsupported shape — only a struct/enum/array literal, a str value, a small-struct-returning call, or an enum place/call/field/element deliver into the binding's slots (a wide-struct / tuple-returning call branch is not yet lowered; bind it to a local first)")
         }
       }

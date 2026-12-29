@@ -9380,6 +9380,93 @@ main := fn() -> i32 {
   42
 }
 EOF
+  ## The repair of the #2498 review: a global's byte array is the global's, also beside a parameter whose
+  ## struct has a byte array of the same name; the store went through the first parameter.
+  cat > "$d/place_global_beside_param.al" <<'EOF'
+B := struct { n : usize, bytes : [u8; 4] }
+C := struct { n : usize, bytes : [u8; 4] }
+mut G := B(n = 1, bytes = [5, 6, 7, 8])
+get := fn() -> u8 { 9 }
+ptr_same := fn(p : ptr(mut B)) { G.bytes[1] = 9 }
+ptr_read := fn(p : ptr(B)) { G.bytes[G.n] = get() }
+ptr_other := fn(p : ptr(mut C)) { G.bytes[1] += 3 }
+held := fn(in out p : B) { G.bytes[1] = get() }
+reset := fn() { G.bytes[1] = 6 }
+global_ok := fn() -> bool { G.n == 1 and G.bytes[0] == 5 and G.bytes[1] == 9 and G.bytes[2] == 7 and G.bytes[3] == 8 }
+main := fn() -> i64 {
+  mut r := B(n = 0, bytes = [1, 2, 3, 4])
+  mut c := C(n = 0, bytes = [1, 2, 3, 4])
+  ptr_same(ptr(mut r))
+  if not global_ok() { return 1 }
+  reset()
+  ptr_read(ptr(r))
+  if not global_ok() { return 2 }
+  reset()
+  ptr_other(ptr(mut c))
+  if not global_ok() { return 3 }
+  reset()
+  held(r)
+  if not global_ok() { return 4 }
+  if r.n != 0 or r.bytes[0] != 1 or r.bytes[1] != 2 or r.bytes[2] != 3 or r.bytes[3] != 4 { return 5 }
+  if c.n != 0 or c.bytes[0] != 1 or c.bytes[1] != 2 or c.bytes[2] != 3 or c.bytes[3] != 4 { return 6 }
+  42
+}
+EOF
+  ## `deref(p) = S(...)`: every value is computed before the first byte of the pointee changes, so a value may
+  ## read the old pointee, and one that leaves the statement leaves the pointee and the stack as they were.
+  cat > "$d/place_literal_after_values.al" <<'EOF'
+N := struct { w : u32, u : u32 }
+S := struct { a : u8, b : u8 }
+W := struct { a : i64, b : i64 }
+E := enum { A(i64), B(i64, i64) }
+swap := fn(p : ptr(mut N)) { deref(p) = N(w = deref(p).u, u = deref(p).w) }
+swap_words := fn(p : ptr(mut W)) { deref(p) = W(a = deref(p).b, b = deref(p).a) }
+leave := fn(p : ptr(mut S), w : u64) -> u64 { deref(p) = S(a = 4, b = if w == 1 { return 6 } else { 7 }); 0 }
+none := fn() -> Option(u64) { Option(u64).None }
+try_leave := fn(p : ptr(mut N)) -> Option(u64) { deref(p) = N(w = 9, u = u32(none()?)); Option(u64).Some(1) }
+main := fn() -> i64 {
+  mut o := N(w = 20, u = 21)
+  swap(ptr(mut o))
+  if o.w != 21 or o.u != 20 { return 1 }
+  mut t := W(a = 1, b = 2)
+  swap_words(ptr(mut t))
+  if t.a != 2 or t.b != 1 { return 2 }
+  mut x := S(a = 2, b = 3)
+  if leave(ptr(mut x), 1) != 6 or x.a != 2 or x.b != 3 { return 3 }
+  if leave(ptr(mut x), 0) != 0 or x.a != 4 or x.b != 7 { return 4 }
+  r := try_leave(ptr(mut o))
+  match r { Some(v) => { return 5 }; None => {} }
+  if o.w != 21 or o.u != 20 { return 6 }
+  p := ptr(mut o)
+  mut e := E.B(7, 8)
+  q := ptr(mut e)
+  mut n : usize = 0
+  while n < 2000000 {
+    n += 1
+    if n % 2 == 0 { deref(p) = N(w = 9, u = if n == 0 { 4 } else { continue }) }
+    deref(q) = E.B(1, if n == 0 { 2 } else { continue })
+  }
+  if o.w != 21 or o.u != 20 { return 7 }
+  match e { E.A(v) => { return 8 }; E.B(a, b) => { if a != 7 or b != 8 { return 9 } } }
+  42
+}
+EOF
+  ## The value of a `match` whose first arm reads an element of the array it binds: the compiler asked the
+  ## type of the name outside the arm, where nothing binds it, and crashed.
+  cat > "$d/place_payload_array_element.al" <<'EOF'
+P := struct { a : u64 }
+Q := struct { a : u64, b : u64 }
+Y := enum { S([P; 2]), Z }
+V := enum { S([Q; 2]), Z }
+main := fn() -> u64 {
+  z := V.S([Q(a = 1, b = 2), Q(a = 3, b = 6)])
+  t : u64 = match z { V.S(v) => { v[1].b }; V.Z => { 90 } }
+  if t != 6 { return 1 }
+  y := Y.S([P(a = 1), P(a = 42)])
+  w : u64 = match y { Y.S(v) => { v[1].a }; Y.Z => { 90 } }
+  w
+}
+EOF
   local E2E_TEST="$d"
   run_x86 place_narrow_array_field 42
   run_x86 place_deep_payload 42
@@ -9405,6 +9492,9 @@ place_inner_check_first 132
 place_exit_stack 42
 place_nested_store 42
 place_mut_view 42
+place_global_beside_param 42
+place_literal_after_values 42
+place_payload_array_element 42
 EOF
 }
 ## #1992: a narrow struct in a module global, in the forms the legacy emitter keeps or answers wrongly (it
