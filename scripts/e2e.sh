@@ -9621,6 +9621,17 @@ $len
 $cutp
 go := fn(x : str) -> u64 { mut t := x; cutp(ptr(mut t)); len(t) }
 $go"
+  ## The pointer names a parameter's own pair, by inference and by annotation; the array beside it stays whole.
+  _vps deref_param both "$cutu
+via := fn(in out s : Slice(u64)) { q := ptr(mut s); cut(deref(q)) }
+main := fn() -> u64 { mut a : [u64; 4] = [10, 20, 30, 40]; mut g := 5; mut t := a[0..4]; via(t); if t.len == 1 and a[1] == 20 and g == 5 { 42 } else { 7 } }"
+  _vps deref_param_annotated both "$cutu
+via := fn(in out s : Slice(u64)) { q : ptr(mut Slice(u64)) = ptr(mut s); cut(deref(q)) }
+main := fn() -> u64 { mut a : [u64; 4] = [10, 20, 30, 40]; mut g := 5; mut t := a[0..4]; via(t); if t.len == 1 and a[1] == 20 and g == 5 { 42 } else { 7 } }"
+  ## A `str` global is written at its label, not in the first parameter's slot.
+  _vps global_len both "mut LAST : str = \"none\"
+note := fn(in out s : str) { LAST.len = 1 }
+main := fn() -> u64 { mut z := \"defg\"; note(z); if z.len == 4 and LAST.len == 1 { 42 } else { 7 } }"
   _vps f1_if default "$cut
 $len
 $cutp

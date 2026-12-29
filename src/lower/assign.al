@@ -1033,11 +1033,26 @@ field_path_dest_ty := fn(pl : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> CSpan
 ## `s.len = v` / `s.ptr = v` on a `str` or slice local or parameter (`ek` 4 / 5, Types §7): one word of the pair,
 ## stored where `view_slot_by_ref` says the pair is, so an `in out` parameter's store reaches the caller. A view is no
 ## struct declaration, so the word-offset query answers -1 for its fields and the store missed the pair.
-emit_view_field_store := fn(bent : SlotEntry, fns : usize, fnl : usize, fv : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) -> bool {
-  if bent.ek != 4 and not (bent.ek == 5 and bent.is_ref) { return false }
+## A `str` global is written at its own label; any other base with no slot is refused, because `entry_of` answers
+## the function's first slot for it.
+emit_view_field_store := fn(bent : SlotEntry, bns : usize, bnl : usize, fns : usize, fnl : usize, fv : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) -> bool {
+  local := lower_ctx::streq(cx.src, bent.ns, bent.nl, bns, bnl)
   fnm := str_at((cx.src + fns), fnl)
   mut word : i64 = 0
-  if fnm == "len" { word = 1 } else if fnm != "ptr" { return false }
+  if fnm == "len" { word = 1 } else if fnm != "ptr" { word = -1 }
+  if not local {
+    gmv := mut_global_value(cx.decls, cx.src, bns, bnl)
+    if word < 0 or unchecked bitcast(usize, gmv) == 0 or not str_lit_info(gmv).is_s { refuse_unplaced_field_store(-1, fns, cx) }
+    emit_store_value(fv, CSpan(s = 0, n = 0), sb, cx, a, nl)
+    push_str(sb, "  popq %rax\n  movq %rax, ")
+    emit_global_label(sb, cx.decls, cx.src, bns, bnl)
+    push_str(sb, "+")
+    push_int(sb, word * 8)
+    push_str(sb, "(%rip)\n")
+    return true
+  }
+  if word < 0 { return false }
+  if bent.ek != 4 and not (bent.ek == 5 and bent.is_ref) { return false }
   emit_store_value(fv, CSpan(s = 0, n = 0), sb, cx, a, nl)
   if view_slot_by_ref(bent) {
     push_str(sb, "  movq -")
@@ -1102,7 +1117,7 @@ pub emit_st_field_assign := fn(bns : usize, bnl : usize, fns : usize, fnl : usiz
   bent := deref(svec_at(SlotEntry, cx.slots, entry_of(cx.slots, cx.src, bns, bnl)))
   ## #797 — the field's declared type, so a folded `Option(ptr(T))` field takes its one folded word.
   fdt := field_assign_dest_ty(bent, bns, bnl, fns, fnl, cx)
-  if emit_view_field_store(bent, fns, fnl, fv, sb, cx, a, nl) {
+  if emit_view_field_store(bent, bns, bnl, fns, fnl, fv, sb, cx, a, nl) {
   } else if bent.ek == 7 {
     ## POINTER-TO-STRUCT base `p.field = v` (p : ptr(S), ek 7 — the slot HOLDS the pointer):
     ## lower the value (on the stack), load p's pointer value into %rax, then store at

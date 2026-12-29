@@ -6049,7 +6049,7 @@ callee_param_by_place := fn(decls : ptr(rt::Vec), cidx : i64, pidx : usize) -> b
 ## with a COPY of the pair (`view_temp_arg`), which an `in` parameter cannot tell from the place, but
 ## which loses every store a by-place callee makes: `cut(deref(p))` left `deref(p)` unchanged. Returns
 ## false, with nothing emitted, for an argument `emit_arg` already passes in place.
-emit_view_place_arg := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) -> bool {
+emit_view_place_arg := fn(e : ptr(Expr), view : bool, in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) -> bool {
   ## `xs[i].key`, a `str` field of an array-of-struct element.
   sae := str_field_arr_elem(e, cx, a)
   if sae.found {
@@ -6060,7 +6060,7 @@ emit_view_place_arg := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LC
   match deref(e) {
     Expr::Deref(inner) => {
       ## the pointer's own value IS the address of the pair
-      if deref_view_span_cx(e, cx).n == 0 and not deref_addr_view_ptr_local(e, cx.slots, cx.src) { return false }
+      if not view and deref_view_span_cx(e, cx).n == 0 and not deref_addr_view_ptr_local(e, cx.slots, cx.src) { return false }
       emit_gas(inner, sb, cx, a, nl)
       return true
     }
@@ -6099,7 +6099,12 @@ emit_view_place_arg := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LC
 ## argument the shape-driven `emit_arg`.
 emit_param_arg := fn(e : ptr(Expr), cidx : i64, pidx : usize, tmp_off : i64, in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) {
   reject_scalar_str_elem_arg(e, cx, cidx, pidx)
-  if callee_param_by_place(cx.decls, cidx, pidx) and emit_view_place_arg(e, sb, cx, a, nl) { return }
+  if callee_param_by_place(cx.decls, cidx, pidx) {
+    pts := callee_param_ty_span(cx.decls, cidx, pidx)
+    pbn := base_type_name(cx.src, pts.s, pts.n)
+    view := is_view_type(cx.src, pts.s, pts.n) or str_at((cx.src + pbn.s), pbn.n) == "Slice"
+    if emit_view_place_arg(e, view, sb, cx, a, nl) { return }
+  }
   if callee_out_scalar(cx.decls, cx.src, a, cidx, pidx) {
     opts := callee_param_ty_span(cx.decls, cidx, pidx)
     emit_out_scalar_arg(e, byte_type_eek(cx.src, opts.s, opts.n) != 0, sb, cx, a, nl)
