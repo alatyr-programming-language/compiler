@@ -29135,6 +29135,8 @@ field_index_base := fn(base : ptr(Expr), cx : ptr(LCtx)) -> FldIxBase {
       if bv.ok {
         ix := entry_of(cx.slots, cx.src, bv.s, bv.n)
         ent := deref(svec_at(SlotEntry, cx.slots, ix))
+        ## `entry_of` answers entry 0 for a name with no slot: a global root is not the first parameter.
+        if not lower_ctx::streq(cx.src, ent.ns, ent.nl, bv.s, bv.n) { return res }
         fts := field_type_span(cx.decls, cx.src, ent.sns, ent.snl, fs, fl, deref(cx.mar))
         ## POINTER-DERIVED ROOT — `deref(p).field[i]` is safe here only when the array element is
         ## one scalar word. The generic address path has no aggregate copy consumer; admitting a
@@ -29183,6 +29185,7 @@ packed_byte_field := fn(base : ptr(Expr), cx : ptr(LCtx)) -> PackedByteField {
   if not bv.ok { return res }
   ix := entry_of(cx.slots, cx.src, bv.s, bv.n)
   ent := deref(svec_at(SlotEntry, cx.slots, ix))
+  if not lower_ctx::streq(cx.src, ent.ns, ent.nl, bv.s, bv.n) { return res }
   if ent.ek != 2 or ent.snl == 0 { return res }
   if not is_packed(cx.decls, cx.src, ent.sns, ent.snl) { return res }
   fts := field_type_span(cx.decls, cx.src, ent.sns, ent.snl, fp.fs, fp.fl, deref(cx.mar))
@@ -29203,6 +29206,7 @@ packed_byte_field_eek := fn(base : ptr(Expr), cx : ptr(LCtx)) -> u8 {
   bv := field_base_var(fp.base)
   if not bv.ok { return 0 }
   ent := deref(svec_at(SlotEntry, cx.slots, entry_of(cx.slots, cx.src, bv.s, bv.n)))
+  if not lower_ctx::streq(cx.src, ent.ns, ent.nl, bv.s, bv.n) { return 0 }
   if ent.ek != 2 or ent.snl == 0 or not is_packed(cx.decls, cx.src, ent.sns, ent.snl) { return 0 }
   fts := field_type_span(cx.decls, cx.src, ent.sns, ent.snl, fp.fs, fp.fl, deref(cx.mar))
   aes := array_elem_span(cx.src, fts.s, fts.n)

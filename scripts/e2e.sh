@@ -9467,6 +9467,44 @@ main := fn() -> u64 {
   w
 }
 EOF
+  cat > "$d/place_packed_global_array_refused.al" <<'EOF'
+B := @packed struct { h : u8, bytes : [u8; 3], t : u8 }
+mut G : B = B(h = 1, bytes = [2, 3, 4], t = 5)
+main := fn() -> i32 {
+  G.bytes = [2, 9, 4]
+  if G.bytes[1] != 9 or G.t != 5 { return 1 }
+  42
+}
+EOF
+  ## An element through a global pointer is the pointee's, never the function's first parameter's.
+  cat > "$d/place_global_pointer_element.al" <<'EOF'
+B := struct { h : u8, bytes : [u8; 3], t : u8 }
+C := struct { bytes : [u8; 3], q : u8 }
+mut G : B = B(h = 1, bytes = [2, 3, 4], t = 5)
+mut GP : ptr(mut B) = ptr(mut G)
+f := fn(in out p : C) -> u64 {
+  u64(deref(GP).bytes[1])
+}
+main := fn() -> i32 {
+  mut c := C(bytes = [21, 22, 23], q = 24)
+  if f(c) != 3 { return 1 }
+  42
+}
+EOF
+  cat > "$d/place_global_pointer_beside_pointer.al" <<'EOF'
+B := struct { h : u8, bytes : [u8; 3], t : u8 }
+C := struct { bytes : [u8; 3], q : u8 }
+mut G : B = B(h = 1, bytes = [2, 3, 4], t = 5)
+mut GP : ptr(mut B) = ptr(mut G)
+f := fn(p : ptr(mut C)) -> u64 {
+  u64(deref(GP).bytes[1])
+}
+main := fn() -> i32 {
+  mut c := C(bytes = [21, 22, 23], q = 24)
+  if f(ptr(mut c)) != 3 { return 1 }
+  42
+}
+EOF
   local E2E_TEST="$d"
   run_x86 place_narrow_array_field 42
   run_x86 place_deep_payload 42
@@ -9478,6 +9516,9 @@ EOF
   build_reject_has place_whole_array_refused "a whole array field (declared on the source line above) has no store here"
   build_reject_has place_global_view_refused "this view of a module-global array (the source line above)"
   build_reject_has place_pointee_element_refused "this \`out\`/\`in out\` argument (the source line above"
+  build_reject_has place_packed_global_array_refused "a whole array field (declared on the source line above) has no store here"
+  build_reject_has place_global_pointer_element "through a non-local root"
+  build_reject_has place_global_pointer_beside_pointer "through a non-local root"
   local n want got
   while read -r n want; do
     run_x86 "$n" "$want"

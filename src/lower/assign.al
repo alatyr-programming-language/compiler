@@ -1030,6 +1030,7 @@ pub emit_st_field_assign := fn(bns : usize, bnl : usize, fns : usize, fnl : usiz
           push_str(sb, "(%rip), %rax\n")
           emit_place_store(sb, cx.src, gwft.s, gwft.n, true, gwp.off)
         } else if gw_multi == false {
+          refuse_whole_array_store(fv, gwft.s, gwft.n, is_packed(cx.decls, cx.src, gwsli.ss, gwsli.sl), cx)
           emit_store_value(fv, gwft, sb, cx, a, nl)
           push_str(sb, "  popq %rax\n  movq %rax, ")
           emit_global_label(sb, cx.decls, cx.src, bns, bnl)
