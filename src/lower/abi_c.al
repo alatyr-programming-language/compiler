@@ -29,7 +29,7 @@ param_p := ast::param_p
 (CSpan, LCtx, arg_expr_at, decl_at) := lower_ctx
 (decl_is_variadic, type_is_variadic_rest) := lower_attrs
 (lower_show_src_line) := lower::ctfold
-(arr_field_elem_span, enum_decl_of, enum_inst_words, is_packed, is_view_type, layout_kind, layout_kind_is_byte, param_place_scalar, std_struct_is_byte_writable, std_struct_is_u8_pair, std_struct_is_word_granular, struct_decl_of, struct_words, subst_field_ty) := lower_layout
+(arr_field_elem_span, base_type_name, eff_field_wsize, enum_decl_of, enum_inst_words, field_words, is_niche_folded, is_packed, is_view_type, layout_kind, layout_kind_is_byte, param_place_scalar, param_pos, std_struct_is_byte_writable, std_struct_is_u8_pair, std_struct_is_word_granular, struct_decl_of, struct_words, subst_field_ty, typearg_at) := lower_layout
 
 ## ============================================================================================
 ## C-ABI FOREIGN CALLS (x86_64 System V AMD64 — spec 150 §FN-9). FIRST FFI increment: the
@@ -146,42 +146,139 @@ pub abi_c_param_tyspan := fn(decls : ptr(rt::Vec), src : ptr(u8), cidx : i64, pi
   res
 }
 
-## Per-eightbyte SysV class of an `@abi(c)` struct type [s, s+n): eightbyte `ei` is SSE iff its field
-## is `f64`/`f32`, else INTEGER (spec 150 §FN-9 — an eightbyte is SSE only when every field in it is
-## float). Scoped to structs whose fields are each ONE eightbyte (`struct_words` == field count), with
-## one exact exception: `abi_c_is_u8_pair` already proves that the two standard-byte fields share one
-## INTEGER carrier word. Any other sub-8-byte-packed or multi-word field fails loud (deferred), so
-## eightbyte `ei` == field `ei` there. Used both for a struct ARG (which register each eightbyte rides)
-## and a struct RETURN (which result register each eightbyte arrives in).
-pub abi_c_eightbyte_is_sse := fn(decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, s : usize, n : usize, ei : usize) -> bool {
-  di := struct_decl_of(decls, src, s, n)
-  if di < 0 { return false }
+## The SysV class of one eightbyte of a struct (ABI appendix §4.1): SSE when the word is an `f64`, INTEGER when it
+## holds anything else a register carries as C does, and `AwOther` when this compiler does not place the
+## struct's words where C does, or does not know the class.
+AcWord := enum { AwInt, AwSse, AwOther }
+ac_is_sse := fn(w : AcWord) -> bool { match w { AwSse => { true }; AwInt | AwOther => { false } } }
+ac_is_other := fn(w : AcWord) -> bool { match w { AwOther => { true }; AwInt | AwSse => { false } } }
+
+## The type `[ts, ts + tl)` of a field of the struct instance `[s, s + n)` with the instance's own argument in
+## place of a type parameter. `subst_field_ty` leaves a scalar argument alone, which keeps the size; the class
+## of `T` in `Box(f64)` needs the `f64`.
+ac_field_ty := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, ts : usize, tl : usize, a : rt::Arena) -> CSpan {
+  eff := subst_field_ty(decls, src, s, n, ts, tl, a)
+  if eff.s != ts { return CSpan(s = eff.s, n = eff.n) }
+  b := base_type_name(src, s, n)
+  di := struct_decl_of(decls, src, b.s, b.n)
+  if di < 0 { return CSpan(s = ts, n = tl) }
+  pos := param_pos(decls, usize(di), src, ts, tl, a)
+  if pos < 0 { return CSpan(s = ts, n = tl) }
+  ta := typearg_at(src, b.s, b.n, usize(pos))
+  if ta.n == 0 { return CSpan(s = ts, n = tl) }
+  CSpan(s = ta.s, n = ta.n)
+}
+## The class of word `k` of a value of the type `[s, s + n)`, `w` words wide and no array. An `f32` is
+## `AwOther`: the legacy emitter keeps one in memory as an `f64` (`ir::f32cell`), C as a single.
+ac_value_word := fn(decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, s : usize, n : usize, w : usize, k : usize) -> AcWord {
+  b := base_type_name(src, s, n)
+  if struct_decl_of(decls, src, b.s, b.n) >= 0 { return ac_struct_word(decls, src, a, s, n, k, true) }
+  if w != 1 { return AcWord.AwOther }
+  if is_niche_folded(src, s, n) or enum_decl_of(decls, src, b.s, b.n) >= 0 { return AcWord.AwInt }
+  if n >= 3 and str_at((src + s), 3) == "fn(" { return AcWord.AwInt }
+  t : ir::VTy = sema::sema_vty_name(src, s, n, decls)
+  c : ir::VCls = t.cls
+  match c {
+    VcFloat => { if t.bytes == 8 { AcWord.AwSse } else { AcWord.AwOther } }
+    VcInt | VcBool | VcPtr => { AcWord.AwInt }
+    VcAbsent | VcUnknown | VcLit | VcAgg => { if n >= 3 and str_at((src + s), 3) == "ptr" { AcWord.AwInt } else { AcWord.AwOther } }
+  }
+}
+## The class of word `ei` of the struct `[s, s + n)`: the class of the field that lies there, through nested
+## structs and arrays. `nested` marks a struct that is itself a field: narrow integers that share one word
+## there are one INTEGER eightbyte, while by themselves they are not placed here (only the two-`u8` struct is).
+ac_struct_word := fn(decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, s : usize, n : usize, ei : usize, nested : bool) -> AcWord {
+  if abi_c_is_u8_pair(decls, src, s, n) { return AcWord.AwInt }
+  b := base_type_name(src, s, n)
+  di := struct_decl_of(decls, src, b.s, b.n)
+  if di < 0 { return AcWord.AwOther }
+  total := struct_words(decls, src, s, n, a)
   d : Decl = deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), usize(di))))
-  ## The exact two-u8 seam is already one standard-byte word and therefore one INTEGER eightbyte;
-  ## there is no per-field SSE decision to make on either caller or callee side.
-  if abi_c_is_u8_pair(decls, src, s, n) { return false }
   mut f := d.fields_head
-  mut nf : usize = 0
-  loop { match f { Some(fq) => { fd := deref(fld_p(fq)); nf = nf + 1; f = fd.next }; None => { break } } }
-  if struct_words(decls, src, s, n, a) != nf { panic("selfhost: @abi(c) aggregate with a non-eightbyte-aligned field (sub-8-byte float packing / a multi-word field) not yet supported — each field must occupy one eightbyte") }
-  mut g := d.fields_head
   mut k : usize = 0
-  mut res := false
+  mut sses := false
+  mut res := AcWord.AwOther
   loop {
-    match g {
-      Some(gq) => {
-        fd := deref(fld_p(gq))
-        if k == ei {
-          tn := str_at((src + fd.ts), fd.tl)
-          if tn == "f64" or tn == "f32" { res = true }
+    match f {
+      Some(fq) => {
+        fd := deref(fld_p(fq))
+        eff := ac_field_ty(decls, src, s, n, fd.ts, fd.tl, a)
+        ew := eff_field_wsize(decls, src, s, n, fd.ts, fd.tl, fd.wsize, a)
+        fw := field_words(decls, src, eff.s, eff.n, ew, a)
+        mut q : usize = 0
+        while q < fw {
+          c : AcWord = ac_field_word(decls, src, a, s, n, eff, ew, fw, q)
+          if not ac_is_int(c) { sses = true }
+          if k + q == ei { res = c }
+          q = q + 1
         }
-        k += 1
-        g = fd.next
+        k = k + fw
+        f = fd.next
       }
       None => { break }
     }
   }
-  res
+  if k == total { return res }
+  if nested and total == 1 and not sses { return AcWord.AwInt }
+  AcWord.AwOther
+}
+ac_is_int := fn(w : AcWord) -> bool { match w { AwInt => { true }; AwSse | AwOther => { false } } }
+## The class of word `q` of a field of type `eff`, `ew` elements and `fw` words, of the struct `[s, s + n)`.
+## An array of narrow elements keeps a word for each here and C does not, unless it holds a single one.
+ac_field_word := fn(decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, s : usize, n : usize, eff : CSpan, ew : usize, fw : usize, q : usize) -> AcWord {
+  if is_view_type(src, eff.s, eff.n) { return AcWord.AwOther }
+  es := arr_field_elem_span(src, eff.s, eff.n)
+  if es.n == 0 { return ac_value_word(decls, src, a, eff.s, eff.n, fw, q) }
+  if ew == 0 { return AcWord.AwOther }
+  el := ac_field_ty(decls, src, s, n, es.s, es.n, a)
+  one := fw / ew
+  if one == 0 { return AcWord.AwOther }
+  if ew > 1 and abi_c_known_width(src, el.s, el.n) != 8 and abi_c_struct_narrowest(decls, src, el.s, el.n, a) != 8 { return AcWord.AwOther }
+  ac_value_word(decls, src, a, el.s, el.n, one, q % one)
+}
+
+## Whether every eightbyte of the struct `[s, s + n)` has a class, so that it can cross `@abi(c)` in registers.
+## One wider than two words goes in memory, where no word needs a class.
+pub abi_c_struct_classed := fn(decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, s : usize, n : usize) -> bool {
+  w := struct_words(decls, src, s, n, a)
+  if w > 2 { return true }
+  mut e : usize = 0
+  while e < w {
+    c : AcWord = ac_struct_word(decls, src, a, s, n, e, false)
+    if ac_is_other(c) { return false }
+    e = e + 1
+  }
+  true
+}
+
+## Whether eightbyte `ei` of the `@abi(c)` struct `[s, s + n)` is of the SSE class. Asked for an argument (which
+## register the word rides in) and for a result (which one it arrives in), after `abi_c_refuse_unclassed` or
+## `abi_c_struct_classed` admitted the struct.
+pub abi_c_eightbyte_is_sse := fn(decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, s : usize, n : usize, ei : usize) -> bool {
+  if struct_decl_of(decls, src, s, n) < 0 { return false }
+  c : AcWord = ac_struct_word(decls, src, a, s, n, ei, false)
+  if ac_is_other(c) { panic("selfhost: @abi(c) aggregate with a non-eightbyte-aligned field: its class was asked before `abi_c_refuse_unclassed`") }
+  ac_is_sse(c)
+}
+## The located refusal of a by-value struct, a parameter or the result of the `@abi(c)` function `d`, whose words
+## have no class (`ac_struct_word`).
+abi_c_refuse_unclassed := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl, a : rt::Arena, at : usize) {
+  mut bad := false
+  if d.ret_tl != 0 and struct_decl_of(decls, src, d.ret_ts, d.ret_tl) >= 0 { bad = not abi_c_struct_classed(decls, src, a, d.ret_ts, d.ret_tl) }
+  mut pp := d.params_head
+  loop {
+    match pp {
+      Some(ppq) => {
+        pm := deref(param_p(ppq))
+        if not abi_c_by_place(pm) and struct_decl_of(decls, src, pm.ts, pm.tl) >= 0 and not abi_c_struct_classed(decls, src, a, pm.ts, pm.tl) { bad = true }
+        pp = pm.next
+      }
+      None => { break }
+    }
+  }
+  if not bad { return }
+  lower_show_src_line(src, at)
+  panic("selfhost: @abi(c) aggregate with a non-eightbyte-aligned field, passed or returned by value, is not supported on x86_64 yet: narrow fields that share an eightbyte, an `f32`, a view, an enum with a payload, or an array of narrow elements (#1992)")
 }
 
 ## The number of INTEGER-register eightbytes the `pidx`-th arg consumes: a float scalar → 0; an integer
@@ -331,10 +428,11 @@ pub abi_c_has_alien_place := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl, a
   }
   res
 }
-## The located refusal of such a place in the definition of the function at `cidx`, or at a call of it: `at` is
+## The located refusal of such a place, or of a by-value struct without classes, in the definition of the function at `cidx`, or at a call of it: `at` is
 ## the source position to show.
 pub abi_c_refuse_alien_place := fn(decls : ptr(rt::Vec), src : ptr(u8), cidx : i64, a : rt::Arena, at : usize) {
   d : Decl = deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), usize(cidx))))
+  abi_c_refuse_unclassed(decls, src, d, a, at)
   if not abi_c_has_alien_place(decls, src, d, a) { return }
   lower_show_src_line(src, at)
   panic("selfhost: x86_64 does not pass an `out` / `in out` struct through `@abi(c)` when its fields do not lie where C puts them (an enum or a brand field, a narrow field beside a 64-bit one, an array of 2- or 4-byte elements; #1992): refused rather than writing over the other side's memory")

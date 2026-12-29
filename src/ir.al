@@ -31,7 +31,7 @@
 ## A module value of a float type (`src/ir/fglobal.al`): its format, its constant's bits, its data cell.
 (FGlobal, fglobal_of, fglobal_is, fglobal_is_double, fglobal_bits, fglobal_cell) := fglobal
 ## Which types put an `f32` in memory (`src/ir/f32cell.al`); the selectors name that module themselves.
-(f32_cells_plan, f32_in_type) := f32cell
+(f32_cells_plan, f32_in_type, fc_is_float) := f32cell
 ## Functions that never return (`src/ir/build_never.al`), for the builder.
 (decl_never, fn_returns, never_end, never_named) := build_never
 ## Raw machine instructions (`src/ir/rawins.al`), for the verifier and the printer.
@@ -571,6 +571,9 @@ pub IrFn := struct {
   ## IR-39 (#1786): the builder reached a struct with an array or aggregate field through a pointer or
   ## as a parameter (`fn_agg_field`).
   agg_field : bool,
+  ## #1992: whether the function steps a run of struct, enum or view elements, and whether a view of such a
+  ## run enters or leaves it (`build::views`); both together make it `agg_field`.
+  view_step : bool, view_cross : bool,
   ## #1992: the builder laid out a type that holds an `f32` (`fn_has_float`).
   f32_cell : bool,
   ## #1962: the builder bound a scalar `out` / `in out` parameter to the caller's address
@@ -580,6 +583,9 @@ pub IrFn := struct {
   ## #2000: the builder received a BYTE-tier struct parameter by copying the caller's §6.1 image
   ## (`fn_byte_param`).
   byte_param : bool,
+  ## #1992: whether the function holds an array or a view of slices of scalars or of `str`, and whether an address
+  ## of something wider than a scalar leaves it (`fn_slice_escapes`).
+  slice_run : bool, place_out : bool,
 }
 
 ## A program: its functions, in order (an `OkFn` operand is an index into `fns`), and the symbols its
@@ -763,7 +769,7 @@ pub fn_new := fn(in out a : rt::Arena, name_p : ptr(u8), name_n : usize, has_ret
   pw := wb_new(a, 8)
   nf := IrFn(name_p = name_p, name_n = name_n, nparams = 0, has_ret = has_ret, ret_ty = ret_ty, ret_sg = ret_sg,
              ret_words = 0, vregs = vw, frames = fw, insts = iw, pool = pw, nlabels = 0, folded_comp = false,
-             deref_whole = false, agg_field = false, f32_cell = false, place_scalar = false, byte_param = false)
+             deref_whole = false, agg_field = false, view_step = false, view_cross = false, f32_cell = false, place_scalar = false, byte_param = false, slice_run = false, place_out = false)
   deref(f) = nf
   f
 }
@@ -817,6 +823,10 @@ pub fn_set_deref_whole := fn(f : ptr(mut IrFn)) { deref(f).deref_whole = true }
 ## word, #1727), so their selectors leave such a function to the legacy emitter.
 pub fn_agg_field := fn(f : ptr(mut IrFn)) -> bool { fv : IrFn = deref(f); fv.agg_field }
 pub fn_set_agg_field := fn(f : ptr(mut IrFn)) { deref(f).agg_field = true }
+## Puts the mark back to `on`: a layout query asks for a type's layout and builds no value of it.
+pub fn_put_agg_field := fn(f : ptr(mut IrFn), on : bool) { deref(f).agg_field = on }
+pub fn_set_view_step := fn(f : ptr(mut IrFn)) { deref(f).view_step = true; fv : IrFn = deref(f); if fv.view_cross { fn_set_agg_field(f) } }
+pub fn_set_view_cross := fn(f : ptr(mut IrFn)) { deref(f).view_cross = true; fv : IrFn = deref(f); if fv.view_step { fn_set_agg_field(f) } }
 pub fn_place_scalar := fn(f : ptr(mut IrFn)) -> bool { fv : IrFn = deref(f); fv.place_scalar }
 pub fn_set_place_scalar := fn(f : ptr(mut IrFn)) { deref(f).place_scalar = true }
 ## #2000: whether `f` receives a BYTE-tier struct parameter as the address of the caller's §6.1 image
@@ -826,6 +836,12 @@ pub fn_set_place_scalar := fn(f : ptr(mut IrFn)) { deref(f).place_scalar = true 
 ## callees fence with a trap (#169). Their selectors therefore leave such a function to the legacy emitter.
 pub fn_byte_param := fn(f : ptr(mut IrFn)) -> bool { fv : IrFn = deref(f); fv.byte_param }
 pub fn_set_byte_param := fn(f : ptr(mut IrFn)) { deref(f).byte_param = true }
+## #1992: whether a slice of scalars or of `str` that `f` reads out of an array or a view may be written through an
+## address `f` lets out. x86_64's legacy emitter refuses the array itself, and its selector leaves `f` to that refusal.
+pub fn_slice_escapes := fn(f : ptr(mut IrFn)) -> bool { fv : IrFn = deref(f); fv.slice_run and fv.place_out }
+pub fn_slice_run := fn(f : ptr(mut IrFn)) -> bool { fv : IrFn = deref(f); fv.slice_run }
+pub fn_set_slice_run := fn(f : ptr(mut IrFn)) { deref(f).slice_run = true }
+pub fn_set_place_out := fn(f : ptr(mut IrFn)) { deref(f).place_out = true }
 fn_nlabels := fn(f : ptr(mut IrFn)) -> usize { fv : IrFn = deref(f); fv.nlabels }
 fn_vregs := fn(f : ptr(mut IrFn)) -> ptr(mut WBuf) { fv : IrFn = deref(f); fv.vregs }
 fn_frames := fn(f : ptr(mut IrFn)) -> ptr(mut WBuf) { fv : IrFn = deref(f); fv.frames }
@@ -1358,6 +1374,17 @@ v1_conv := fn(f : ptr(mut IrFn), ip : ptr(mut IrInst)) -> bool {
       | OpSwitch | OpRet | OpTrap | OpTrapIf => { false }
   }
 }
+## `call_ind` goes through a code address: a `ptr` vreg. The other calls name their callee (V8).
+v1_call := fn(f : ptr(mut IrFn), ip : ptr(mut IrInst)) -> bool {
+  match i_op(ip) {
+    OpCallInd => { opndk_is_vreg(i_ak(ip)) and addr_ok(f, i_ak(ip), i_av(ip)) }
+    OpConst | OpFConst | OpAddrSym | OpAddrFrame | OpFnAddr | OpMov | OpAdd | OpSub | OpMul | OpDiv | OpRem | OpAnd
+      | OpOr | OpXor | OpNot | OpNeg | OpShl | OpShr | OpRotl | OpRotr | OpExt | OpFit | OpTrunc | OpCmp | OpFCmp
+      | OpFAdd | OpFSub | OpFMul | OpFDiv | OpFNeg | OpIToF | OpFToI | OpFExt | OpFDemote | OpBits | OpLoad | OpStore
+      | OpBSwap | OpCopy | OpZero | OpGep | OpBound | OpCall | OpCallC | OpSyscall | OpBlock | OpLoop | OpIf | OpElse
+      | OpUnch | OpEnd | OpBr | OpBrIf | OpSwitch | OpRet | OpTrap | OpTrapIf => { true }
+  }
+}
 v1_addr := fn(f : ptr(mut IrFn), ip : ptr(mut IrInst)) -> bool {
   if not dst_ok(f, ip, Kty.KPtr) { return false }
   match i_op(ip) {
@@ -1411,7 +1438,7 @@ v1_class := fn(f : ptr(mut IrFn), ip : ptr(mut IrInst), c : OpClass) -> bool {
     }
     ClGep => { dst_ok(f, ip, Kty.KPtr) and a_val(f, ip, Kty.KPtr) and b_val(f, ip, Kty.KI64) }
     ClBound => { no_dst(ip) and a_val(f, ip, Kty.KI64) and b_val(f, ip, Kty.KI64) }
-    ClCall => { true }
+    ClCall => { v1_call(f, ip) }
     ClOpen => {
       if not no_dst(ip) { return false }
       if region_is_if(op_region(i_op(ip))) { return a_val(f, ip, Kty.KBool) }
@@ -2043,7 +2070,7 @@ pub construct_name := fn(c : Construct) -> str {
     EDerefPointee => { "expr Deref: pointee type neither spelled by the operand's declaration nor recorded by sema" }
     EDerefUnlaid => { "expr Deref: pointee aggregate the builder does not lay out" }
     EDerefTier => { "expr Deref: struct pointee not laid out one word per field" }
-    EDerefLevered => { "expr Deref: @packed or byte-layout struct pointee" }
+    EDerefLevered => { "expr Deref: @packed struct pointee" }
     EDerefNested => { "expr Deref: struct pointee with an array or aggregate field" }
     EDerefNarrow => { "expr Deref: scalar narrower than a word through a pointer" }
     EDerefNestedNarrow => { "expr Deref: struct pointee with a sub-word scalar in a nested aggregate field" }
@@ -2754,15 +2781,14 @@ mut AP_MEMO : Option(ptr(mut WBuf)) = Option(ptr(mut WBuf)).None
 mut AP_TREE : Option(ptr(mut WBuf)) = Option(ptr(mut WBuf)).None
 mut AP_MOVED : bool = false
 
-## Whether `d` has a fixed-array parameter `xs : [T; N]` (`ast::Param.pmode` 1 with the literal `N` in
-## `pps`; a tuple parameter shares `pmode` 1 with `pps` 0).
+## Whether `d` has a fixed-array parameter `xs : [T; N]` or a tuple one (`ast::param_is_array`).
 pub sig_has_fixed_array := fn(d : Decl) -> bool {
   mut pp := d.params_head
   loop {
     match pp {
       Some(pq) => {
         pm := deref(ast::param_p(pq))
-        if ast::param_is_array(pm) and pm.pps != 0 { return true }
+        if ast::param_is_array(pm) { return true }
         pp = pm.next
       }
       None => { break }
@@ -5281,6 +5307,15 @@ vcls_known := fn(c : VCls) -> bool {
 }
 ## `v` in the canonical form of `t` (docs/ir.md §3.2), as the builder writes a literal (`build::vty_canon`).
 pub vty_word := fn(v : i64, t : VTy) -> Option(i64) { build::vty_canon(v, t) }
+## The words a tuple or fixed-array result `[s, s+n)` crosses a call in, else 0 (`build::tuples`).
+pub run_ret_words := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> usize {
+  build::tuples::ib_run_words(decls, src, s, n)
+}
+## Is `t` the type `bool`?
+pub vty_is_bool := fn(t : VTy) -> bool {
+  c : VCls = t.cls
+  match c { VcBool => { true }; VcAbsent | VcUnknown | VcLit | VcInt | VcPtr | VcFloat | VcAgg => { false } }
+}
 pub vty_known := fn(t : VTy) -> bool { c : VCls = t.cls; vcls_known(c) }
 pub vty_is_int := fn(t : VTy) -> bool { c : VCls = t.cls; vcls_is_int(c) }
 ## Is `t` a floating-point record?

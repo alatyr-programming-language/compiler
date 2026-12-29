@@ -53,6 +53,15 @@ folded_bind_span := fn(v : ptr(Expr), slots : ptr(SVec), decls : ptr(rt::Vec), s
   CSpan(s = 0, n = 0)
 }
 
+## Reserve the local `[ns, ns+nl)` as a typed view when `v` is one over a module-global array (`global_view_of`).
+bind_global_view := fn(v : ptr(Expr), in out slots : SVec, decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : usize, a : rt::Arena) -> bool {
+  go : Option(GView) = global_view_of(v, ptr(slots), decls, src, a)
+  match go {
+    None => { false }
+    Some(g) => { bind_slice_slot(slots, src, ns, nl, g.words, u8(g.eek), g.es, g.en); true }
+  }
+}
+
 ## #861 — what `scan_init_from` does at each `x := <b>` / `x := deref(<b>)` it finds for a payload
 ## binding `b`: report a `deref` copy (the arm must type `b` before its locals are sized), or retype a
 ## plain copy `x := b` as the typed pointer `b` is.
@@ -838,6 +847,8 @@ pub collect_slots := fn(in out slots : SVec, head : Option(ptr(mut Stmt)), src :
               ## (ek 5 is_ref + a runtime len word), NOT a str byte-view, so `s[i]` reads elements (§4).
               sesp := slice_arr_espan(v, ptr(slots), src)
               bind_slice_slot(slots, src, ns, nl, slice_arr_stride(v, ptr(slots), src), slice_arr_eek(v, ptr(slots), src), sesp.s, sesp.n)
+            } else if bind_global_view(v, slots, decls, src, ns, nl, a) {
+              ## a `s := G[lo..hi]` binding over a module-global array of structs or enums: the same typed view.
             } else if is_sub_call(v, decls, src, a) or is_strat_call(v, decls, src) or is_bytes_call(v, decls, src) or is_slice_expr(v) {
               ## a `name := sub(s, start, len)` / `str_at(base, len)` / `bytes(x)` / `base[lo..hi]`
               ## binding (a str VIEW) is a str value too — a str slot (ptr + len = 2 reserved words),
@@ -997,6 +1008,14 @@ pub collect_slots := fn(in out slots : SVec, head : Option(ptr(mut Stmt)), src :
               ## the pointee struct's type, so a later `s := deref(p)` copies the right words.
               asp := addr_struct_span(v, ptr(slots), src)
               bind_ptrstruct_slot(slots, src, ns, nl, asp.s, asp.n)
+            } else if addr_place_struct_span(v, ptr(slots), decls, src, a).n != 0 {
+              ## #1992: `p := ptr(g)`, `ptr(x.s)`, `ptr(xs[i])` — the same for a global, a field and an element.
+              plp := addr_place_struct_span(v, ptr(slots), decls, src, a)
+              bind_ptrstruct_slot(slots, src, ns, nl, plp.s, plp.n)
+            } else if struct_path_span(v, ptr(slots), decls, src, a).n != 0 {
+              ## #1992: `c := x.xs[1]`, `c := v.s` over a struct: `c` holds the whole struct, not its first word.
+              psp := struct_path_span(v, ptr(slots), decls, src, a)
+              bind_struct_slot(slots, decls, src, ns, nl, psp.s, psp.n, struct_words(decls, src, psp.s, psp.n, a))
             } else if addr_ptrptr_struct_span(v, ptr(slots), src).n != 0 {
               ## a `pp := ptr(mut p)` binding where `p` is a pointer-to-struct (ek 7) — a POINTER-TO-POINTER-
               ## to-struct. Bind `pp` as a 1-word scalar carrying the ULTIMATE pointee struct span (eek-1
@@ -1018,8 +1037,9 @@ pub collect_slots := fn(in out slots : SVec, head : Option(ptr(mut Stmt)), src :
               ## copies every element out of the pointee (`deref_arr_copy` is the one shape both read).
               ## #1828 — and `t := deref(p)` over `p : ptr([T; N])`, whose type is `p`'s pointee.
               match deref_arr_copy(v, src, ns, deref_arr_decl_type(v, src, ns, nl, CSpan(s = 0, n = 0), x86_deref_arr_pointee(v, ptr(slots), src))) {
-                Some(dac) => { bind_array_slot(slots, src, ns, nl, dac.nel, AElem(eek = dac.eek, ess = 0, esl = 0, stride = 1)) }
-                None => {}
+                DacBytes(dn, dk) => { bind_array_slot(slots, src, ns, nl, dn, AElem(eek = dk, ess = 0, esl = 0, stride = 1)) }
+                DacWords(dn) => { bind_array_slot(slots, src, ns, nl, dn, AElem(eek = 0, ess = 0, esl = 0, stride = 1)) }
+                DacNone => {}
               }
             } else if deref_ptrptr_pointee_span(v, ptr(slots), src).n != 0 {
               ## a `p2 := deref(pp)` binding where `pp` is a pointer-to-pointer-to-struct (eek-1 marker) —
@@ -1258,8 +1278,8 @@ pub collect_slots := fn(in out slots : SVec, head : Option(ptr(mut Stmt)), src :
               ## `t.len` then read the neighbouring slot (0) and, for a str PARAM source, the stored word
               ## was the caller's pair ADDRESS rather than the data pointer. Both SILENT.
               bind_str_slot(slots, src, ns, nl)
-            } else if view_var_kind(v, ptr(slots), src) == 5 and slot_name_is_annotated(src, ns, nl) == false {
-              ## §7.2 — `t := <Slice(T) var>`: reserve `t` as a slice VIEW local (2 words {ptr, len}),
+            } else if view_var_kind(v, ptr(slots), src) == 5 {
+              ## §7.2 — `t := <Slice(T) var>`, annotated or not: reserve `t` as a slice VIEW local (2 words {ptr, len}),
               ## carrying the SOURCE slot's element stride / kind / type span so `t.len`, `t[i]` and
               ## `for x in t` read it exactly like the source view. Same silent word-1 drop as above.
               ## (`Slice(u8)`/`Slice(u32)` PARAMS never had the bug: an element type outside the
@@ -1338,6 +1358,10 @@ pub collect_slots := fn(in out slots : SVec, head : Option(ptr(mut Stmt)), src :
                     }
                   }
                 }
+              } else if struct_branch_span(v, ptr(slots), decls, src, a).n != 0 {
+                ## #1992: `name := if c { t } else { mk() }`, the first branch a place of a struct.
+                bsp := struct_branch_span(v, ptr(slots), decls, src, a)
+                bind_struct_slot(slots, decls, src, ns, nl, bsp.s, bsp.n, struct_words(decls, src, bsp.s, bsp.n, a))
               } else if value_is_float(v, ptr(slots), src, decls, a) or float_ret_call(v, decls, src) {
                 ## a `name : f64 = …` / `name := f64(…)` / float-arithmetic / `name := floatfn(…)`
                 ## binding — one word, ek 9. (A float-RETURNING call delivers in %xmm0; the scalar store
