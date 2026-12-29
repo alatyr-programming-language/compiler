@@ -9999,6 +9999,79 @@ main := fn() -> u64 { mut a : [P; 3] = [P(t = 1, u = 2, h = 3), P(t = 1, u = 2, 
 gv := fn(p : P) -> u64 { match p { P.A(x) => { x }; P.N => { 7 } } }
 via := fn(s : Slice(P)) { mut z : Slice(P) = s; z[1] = P.A(42) }
 main := fn() -> u64 { mut a : [P; 3] = [P.A(1), P.A(1), P.A(1)]; mut t : Slice(P) = a[0..3]; via(t); x := a[0]; y := a[1]; z := a[2]; if gv(x) == 1 and gv(z) == 1 { gv(y) } else { 4 } }"
+  ## The review of eff7913f4: the pointee of a pointer PARAMETER ends at its own `)`, whatever parameter follows; the
+  ## literal's words come from it.
+  _vps pointee_then_option both "E := enum { A(u64, u64), B }
+put := fn(p : ptr(mut E), v : Option(u64)) { deref(p) = E.A(25, 17) }
+main := fn() -> u64 { mut x : E = E.B; put(ptr(mut x), Option(u64).None); match x { A(a, b) => { a + b }; B => { 6 } } }"
+  _vps pointee_then_generic both "$st
+G := fn(T : type) -> type { struct { g : T } }
+put := fn(p : ptr(mut P), v : G(u64)) { deref(p) = P(a = 25, b = 17) }
+main := fn() -> u64 { mut x := P(a = 1, b = 2); put(ptr(mut x), G(u64)(g = 3)); x.a + x.b }"
+  _vps pointee_then_wide both "W := struct { a : u64, b : u64, c : u64, d : u64 }
+E := enum { A(u64, u64), B }
+put := fn(p : ptr(mut E), v : Option(W)) { deref(p) = E.A(25, 17) }
+main := fn() -> u64 { mut xs : [E; 3] = [E.B, E.B, E.A(40, 2)]; put(ptr(mut xs[1]), Option(W).None); match xs[2] { A(a, b) => { a + b }; B => { 6 } } }"
+  _vps folded_alias_literal both "E := fn(T : type) -> type { enum { A(T, T), B } }
+EE := E(Option(ptr(u64)))
+put := fn(p : ptr(mut EE), v : Option(ptr(u64))) { deref(p) = EE.A(v, v) }
+main := fn() -> u64 { g : u64 = 25; mut x : EE = EE.B; put(ptr(mut x), Option(ptr(u64)).Some(ptr(g))); match x { A(o, u) => { match o { Some(q) => { deref(q) + 17 }; None => { 7 } } }; B => { 6 } } }"
+  ## A literal through a pointer to an alias of a generic instance is laid out for that instance, whichever of the two
+  ## the pointee and the literal name.
+  local bxp='Bx := fn(T : type) -> type { struct { v : T, z : u64 } }
+BB := Bx(P)'
+  _vps alias_app_literal both "$st
+$bxp
+put := fn(p : ptr(mut Bx(P)), v : P) { deref(p) = BB(v = v, z = 17) }
+main := fn() -> u64 { mut b : Bx(P) = Bx(P)(v = P(a = 1, b = 2), z = 3); put(ptr(mut b), P(a = 5, b = 20)); b.v.a + b.v.b + b.z }"
+  _vps alias_app_pointee both "$st
+$bxp
+put := fn(p : ptr(mut BB), v : P) { deref(p) = BB(v = v, z = 17) }
+main := fn() -> u64 { mut b : Bx(P) = Bx(P)(v = P(a = 1, b = 2), z = 3); put(ptr(mut b), P(a = 5, b = 20)); b.v.a + b.v.b + b.z }"
+  ## A view of structs named by a type argument (`Slice(P)`, an alias) or by an alias as the parameter's type is the
+  ## caller's pair: a store to its `len` reaches the caller. Its elements are refused below.
+  local pa='mut a : [P; 2] = [P(a = 1, b = 2), P(a = 10, b = 17)]; mut t := a[0..2]' form sig arg
+  for form in named alias direct; do
+    case $form in
+      named) sig='U : type, in out s : U' arg="Slice(P), t" ;;
+      alias) sig='U : type, in out s : U' arg="V, t" ;;
+      direct) sig='in out s : V' arg="t" ;;
+    esac
+    _vps "view_${form}_len" both "$st
+V := Slice(P)
+f := fn($sig) { s.len = 1 }
+main := fn() -> u64 { $pa; f($arg); t.len + 41 }"
+    printf '%s\n' "$st
+V := Slice(P)
+f := fn($sig) { s[1] = P(a = 20, b = 22) }
+main := fn() -> u64 { $pa; f($arg); a[1].a + a[1].b }" > "$d/view_${form}_store.al"
+    printf '%s\n' "$st
+V := Slice(P)
+f := fn($sig) -> u64 { mut k : u64 = 0; for e in s { k += e.a }; k + 31 }
+main := fn() -> u64 { $pa; f($arg) }" > "$d/view_${form}_for.al"
+    printf '%s\n' "$st
+V := Slice(P)
+g := fn(s : Slice(P)) -> u64 { s[0].a + s[0].b + 15 }
+f := fn($sig) -> u64 { g(s[1..2]) }
+main := fn() -> u64 { $pa; f($arg) }" > "$d/view_${form}_range.al"
+    printf '%s\n' "V := Slice(str)
+f := fn($sig) { s[1] = \"abcd\" }
+main := fn() -> u64 { mut a : [str; 2] = [\"x\", \"y\"]; mut t := a[0..2]; f(${arg/Slice(P)/Slice(str)}); u64(a[1].len) + 38 }" > "$d/view_${form}_str.al"
+    printf '%s\n' "P := struct { x : u8, y : u8 }
+V := Slice(P)
+f := fn($sig) -> u64 { x := s[1]; u64(x.x) }
+main := fn() -> u64 { mut a : [P; 2] = [P(x = 1, y = 2), P(x = 42, y = 2)]; mut t := a[0..2]; f($arg) }" > "$d/view_${form}_read.al"
+    printf '%s\n' "V := Slice(u32)
+f := fn($sig) -> u64 { u64(s[1]) + 1 }
+main := fn() -> u64 { mut a : [u32; 2] = [u32(7), u32(41)]; mut t := a[0..2]; f(${arg/Slice(P)/Slice(u32)}) }" > "$d/view_${form}_narrow.al"
+  done
+  ## So is an element of a wider view, whose caller the shared IR builds: `s[1].len` read a word of the pointer's array.
+  printf '%s\n' "f := fn(U : type, s : U) -> u64 { u64(s[1].len) + 39 }
+main := fn() -> u64 { mut i : [u64; 2] = [1, 2]; mut k : [u64; 3] = [4, 42, 6]; mut a : [Slice(u64); 2] = [i[0..2], k[0..3]]; mut t := a[0..2]; f(Slice(Slice(u64)), t) }" > "$d/view_named_wide.al"
+  ## A struct of the program's own named `Slice` is no view.
+  _vps own_slice both "Slice := fn(T : type) -> type { struct { v : T, n : u64 } }
+f := fn(U : type, in out s : U) -> u64 { s.n + 2 }
+main := fn() -> u64 { mut t : Slice(u32) = Slice(u32)(v = u32(5), n = 40); f(Slice(u32), t) }"
   ## A literal of a generic type is laid out for the instance's type argument: with a `T` of two words the store
   ## moved one word of the value and put the next field over the other.
   local ty v0 v1 ok bx='Bx := fn(T : type) -> type { struct { k : u64, v : T, z : u64 } }'
@@ -10038,7 +10111,23 @@ main := fn() -> u64 { mut x : E(str) = E(str).B; put(str, ptr(mut x), \"abc\"); 
   ## A type argument written `[u64]` passes the address of the elements: main wrote the word beside the array, `g` here.
   printf '%s\n' "f := fn(U : type, in out s : U) { s.len = 1 }
 main := fn() -> u64 { mut a : [u64; 4] = [10, 42, 30, 40]; mut g : u64 = 5; mut t := a[0..4]; f([u64], t); if g != 5 { 9 } else { 42 } }" > "$d/view_store_bracket_targ.al"
+  ## An annotated view local of `str` refuses a value the emitter cannot deliver as a pair, as an array does: the store
+  ## kept the element's old length.
+  printf '%s\n' "mut G := \"abcdef\"
+f := fn(in out s : Slice(str)) { mut z : Slice(str) = s; z[1] = G }
+main := fn() -> u64 { mut a : [str; 2] = [\"x\", \"y\"]; mut t := a[0..2]; f(t); u64(a[1].len) + 36 }" > "$d/view_local_str_global.al"
   local E2E_TEST="$d"
+  for form in named alias direct; do
+    build_reject_has "view_${form}_store" "a store into an element of a view whose type is an alias or a type argument"
+    build_reject_has "view_${form}_str" "a store into an element of a view whose type is an alias or a type argument"
+    build_reject_has "view_${form}_for" "\`for\` over a view whose type is an alias or a type argument"
+    ## The shared IR builds the range of a `Slice(P)` argument, and answers right.
+    [ "$form" = named ] || build_reject_has "view_${form}_range" "a range of a view whose type is an alias or a type argument"
+    build_reject_has "view_${form}_read" "an element of a view whose type is an alias or a type argument"
+    build_reject_has "view_${form}_narrow" "an \`in out\` view whose type is an alias or a type argument"
+  done
+  build_reject_has view_named_wide "element of type Slice(T) is supported on x86_64 only for Slice(u8)"
+  build_reject_has view_local_str_global "element is supported for a str literal, a range slice or a view local"
   build_reject_has view_store_bracket_targ "a write to \`len\` or \`ptr\` of a parameter whose type argument is written \`[T]\`"
   build_reject_has view_store_through_name "names no field the x86_64 emitter can place"
   build_reject_has view_store_global_element "an element of a module-global \`[str; N]\`"
