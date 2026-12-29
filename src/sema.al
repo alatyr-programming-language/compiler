@@ -10811,13 +10811,31 @@ ordering_rank := fn(o : str) -> i64 {
   if o == "seq_cst" { return 3 }
   -1
 }
+## The index of the first ordering argument of the built-in `nm`, or -1 when it takes none. Only a
+## compare-and-swap takes a second one, right after it.
+atomic_ordering_at := fn(nm : str) -> i64 {
+  if nm == "fence" { return 0 }
+  if nm == "atomic::load" { return 1 }
+  if nm == "atomic::store" or nm == "atomic::swap" { return 2 }
+  if nm == "atomic::fetch_add" or nm == "atomic::fetch_sub" { return 2 }
+  if nm == "atomic::fetch_and" or nm == "atomic::fetch_or" or nm == "atomic::fetch_xor" { return 2 }
+  if nm == "atomic::cas_strong" or nm == "atomic::cas_weak" { return 3 }
+  -1
+}
+## Whether argument `i` is an ordering literal whose name is no ordering of Concurrency §2.
+ordering_unknown := fn(ah : Option(ptr(mut Arg)), i : usize, src : ptr(u8), a : ptr(mut rt::Arena)) -> bool {
+  o := ordering_arg_name(ah, i, src, a)
+  o != "" and ordering_rank(o) < 0
+}
 ## True if the atomic call `[cs,cl)(…)` uses an ILLEGAL ordering for its operation (spec ch.110 §2/§3,
 ## same constraints as C11): `atomic::load` ∈ {relaxed,acquire,seq_cst}; `atomic::store` ∈
 ## {relaxed,release,seq_cst}; `fence` ∈ {acquire,release,acq_rel,seq_cst} (relaxed illegal); a CAS
-## FAILURE ordering ∈ {relaxed,acquire,seq_cst} and MUST NOT be stronger than success; RMW = any. An
-## unrecognized / non-literal ordering is left unchecked — only clear violations are rejected.
+## FAILURE ordering ∈ {relaxed,acquire,seq_cst} and MUST NOT be stronger than success; RMW = any. A literal
+## that names no ordering (`Ordering.bogus`) is rejected; an ordering that is no literal is left unchecked.
 atomic_ordering_bad := fn(cs : usize, cl : usize, ah : Option(ptr(mut Arg)), src : ptr(u8), a : ptr(mut rt::Arena)) -> bool {
   nm := str_at((src + cs), cl)
+  of := atomic_ordering_at(nm)
+  if of >= 0 and (ordering_unknown(ah, usize(of), src, a) or ordering_unknown(ah, usize(of) + 1, src, a)) { return true }
   if nm == "atomic::load" {
     o := ordering_arg_name(ah, 1, src, a)
     return o == "release" or o == "acq_rel"
