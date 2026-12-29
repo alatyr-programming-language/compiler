@@ -9695,6 +9695,67 @@ $szu
 el := fn(x : Slice(u64)) -> Slice(u64) { s : [Slice(u64); 2] = [x, x]; s[1] }
 go := fn(x : Slice(u64)) -> u64 { mut t := el(x); cut(t); szu(t) }
 $gou"
+  _vps type_arg_slice both "f := fn(U : type, in out s : U) { s.len = 1 }
+main := fn() -> u64 { mut a : [u64; 4] = [10, 42, 30, 40]; mut t := a[0..4]; f([u64], t); if t.len == 1 and a[1] == 42 { 42 } else { 7 } }"
+  ## An element of a view of structs or enums is stored in the caller's array; the store was lost or refused.
+  local st='P := struct { a : u64, b : u64 }' nw='P := struct { t : u8, u : u8, h : u16 }' form b how
+  local arr='mut a : [P; 3] = [P(a = 1, b = 2), P(a = 1, b = 2), P(a = 1, b = 2)]; mut t : Slice(P) = a[0..3]'
+  local seen='x := a[0]; y := a[1]; z := a[2]; if y.a + y.b == 42 and x.a + x.b == 3 and z.a + z.b == 3 { 42 } else { 4 }'
+  for how in "" "in out "; do
+    for form in ann infer direct call branch element name; do
+      case $form in
+        ann) b='mut z : Slice(P) = s; z[1] = P(a = 40, b = 2)' ;;
+        infer) b='mut z := s; z[1] = P(a = 40, b = 2)' ;;
+        direct) b='s[1] = P(a = 40, b = 2)' ;;
+        call) b='mut z : Slice(P) = s; z[1] = mk()' ;;
+        branch) b='mut z : Slice(P) = s; z[1] = if s.len == 3 { P(a = 40, b = 2) } else { P(a = 1, b = 2) }' ;;
+        element) b='mut z : Slice(P) = s; mut c : [P; 2] = [P(a = 1, b = 2), P(a = 40, b = 2)]; w : Slice(P) = c[0..2]; z[1] = w[1]' ;;
+        name) b='v := P(a = 40, b = 2); mut z : Slice(P) = s; z[1] = v' ;;
+      esac
+      _vps "elem_${how:+out_}$form" both "$st
+mk := fn() -> P { P(a = 40, b = 2) }
+via := fn(${how}s : Slice(P)) { $b }
+main := fn() -> u64 { $arr; via(t); $seen }"
+    done
+  done
+  _vps elem_local both "$st
+main := fn() -> u64 { $arr; t[1] = P(a = 40, b = 2); $seen }"
+  _vps elem_generic both "$st
+via := fn(T : type, s : Slice(T), v : T) { mut z : Slice(T) = s; z[1] = v }
+main := fn() -> u64 { $arr; v := P(a = 40, b = 2); via(P, t, v); $seen }"
+  _vps elem_bytes both "$nw
+via := fn(s : Slice(P)) { mut z : Slice(P) = s; z[1] = P(t = 30, u = 2, h = 10) }
+main := fn() -> u64 { mut a : [P; 3] = [P(t = 1, u = 2, h = 3), P(t = 1, u = 2, h = 3), P(t = 1, u = 2, h = 3)]; mut t : Slice(P) = a[0..3]; via(t); x := a[0]; y := a[1]; z := a[2]; if u64(y.t) + u64(y.u) + u64(y.h) == 42 and u64(x.h) == 3 and u64(z.t) == 1 { 42 } else { 4 } }"
+  _vps elem_enum both "P := enum { A(u64), N }
+gv := fn(p : P) -> u64 { match p { P.A(x) => { x }; P.N => { 7 } } }
+via := fn(s : Slice(P)) { mut z : Slice(P) = s; z[1] = P.A(42) }
+main := fn() -> u64 { mut a : [P; 3] = [P.A(1), P.A(1), P.A(1)]; mut t : Slice(P) = a[0..3]; via(t); x := a[0]; y := a[1]; z := a[2]; if gv(x) == 1 and gv(z) == 1 { gv(y) } else { 4 } }"
+  ## A literal of a generic type is laid out for the instance's type argument: with a `T` of two words the store
+  ## moved one word of the value and put the next field over the other.
+  local ty v0 v1 ok bx='Bx := fn(T : type) -> type { struct { k : u64, v : T, z : u64 } }'
+  local op='Ev := fn(T : type) -> type { enum { A(T), B } }'
+  for form in str struct view option; do
+    case $form in
+      str) ty=str v0='"ab"' v1='"cdefg"' ok='y.len == 5' ;;
+      struct) ty=P v0='P(a = 1, b = 2)' v1='P(a = 30, b = 7)' ok='y.a == 30 and y.b == 7' ;;
+      view) ty='Slice(u64)' v0='a[0..1]' v1='a[1..4]' ok='y.len == 3 and y[0] == 6' ;;
+      option) ty='Option(u64)' v0='Option(u64).Some(1)' v1='Option(u64).Some(9)' ok='gq(y) == 9' ;;
+    esac
+    b="$st
+gq := fn(o : Option(u64)) -> u64 { match o { Some(q) => { q }; None => { 0 } } }"
+    _vps "generic_struct_$form" both "$b
+$bx
+put := fn(T : type, p : ptr(mut Bx(T)), v : T) { deref(p) = Bx(T)(k = 41, v = v, z = 1) }
+main := fn() -> u64 { mut a : [u64; 4] = [5, 6, 7, 8]; i0 : $ty = $v0; i1 : $ty = $v1; mut g : u64 = a[2]; mut x : Bx($ty) = Bx($ty)(k = 40, v = i0, z = 0); mut h : u64 = a[3]; put($ty, ptr(mut x), i1); y := x.v; if $ok and x.k + x.z == 42 and g == 7 and h == 8 { 42 } else { 5 } }"
+    _vps "generic_nested_$form" both "$b
+$bx
+put := fn(T : type, p : ptr(mut Bx(Bx(T))), v : T) { i := Bx(T)(k = 41, v = v, z = 1); deref(p) = Bx(Bx(T))(k = 3, v = i, z = 4) }
+main := fn() -> u64 { mut a : [u64; 4] = [5, 6, 7, 8]; if a[0] != 5 { return 3 }; i0 : $ty = $v0; i1 : $ty = $v1; mut o : Bx(Bx($ty)) = Bx(Bx($ty))(k = 1, v = Bx($ty)(k = 40, v = i0, z = 0), z = 2); put($ty, ptr(mut o), i1); x := o.v; y := x.v; if $ok and x.k + x.z == 42 and o.k + o.z == 7 { 42 } else { 5 } }"
+    _vps "generic_enum_$form" both "$b
+$op
+put := fn(T : type, p : ptr(mut Ev(T)), v : T) { deref(p) = Ev(T).A(v) }
+main := fn() -> u64 { mut a : [u64; 4] = [5, 6, 7, 8]; i1 : $ty = $v1; mut g : u64 = a[2]; mut x : Ev($ty) = Ev($ty).B; mut h : u64 = a[3]; put($ty, ptr(mut x), i1); if g != 7 or h != 8 { return 4 }; match x { A(y) => { if $ok { 42 } else { 5 } }; B => { 9 } } }"
+  done
   if [ "$bad" = 0 ]; then echo "ok   view place store: $n programs answer 42"; else fail=1; fi
   ## Two places the emitter cannot write yet are refused, located: the first stored beside the pair, the second crashed.
   printf '%s\n' "cut := fn(p : ptr(mut str)) { p.len = 1 }
@@ -9702,9 +9763,13 @@ main := fn() -> u64 { mut t := \"abc\"; cut(ptr(mut t)); if t.len == 1 { 42 } el
   printf '%s\n' "$cut
 mut G : [str; 2] = [\"abc\", \"def\"]
 main := fn() -> u64 { cut(G[1]); q := G[1]; if q.len == 1 { 42 } else { 7 } }" > "$d/view_store_global_element.al"
+  printf '%s\n' "E := fn(T : type) -> type { enum { A(u64, T), B } }
+put := fn(T : type, p : ptr(mut E(T)), v : T) { deref(p) = E(T).A(41, v) }
+main := fn() -> u64 { mut x : E(str) = E(str).B; put(str, ptr(mut x), \"abc\"); match x { A(k, y) => { if y.len == 3 { k + 1 } else { 5 } }; B => { 9 } } }" > "$d/variant_wide_beside.al"
   local E2E_TEST="$d"
   build_reject_has view_store_through_name "names no field the x86_64 emitter can place"
   build_reject_has view_store_global_element "an element of a module-global \`[str; N]\`"
+  build_reject_has variant_wide_beside "a value of more than one word beside another payload value of a variant"
 }
 
 ## #1992: a view's own words, whatever its element is (Types §7): `q.ptr`, `q.len`, stores to both, `ptr(q)`, an `in out`

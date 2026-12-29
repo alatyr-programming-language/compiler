@@ -6639,11 +6639,11 @@ emit_view_place_arg := fn(e : ptr(Expr), view : bool, in out sb : strbuf::StrBuf
 ## `skip3` and which may itself be written over the enclosing instance's parameters.
 callee_param_is_view := fn(cidx : i64, pidx : usize, args_head : Option(ptr(mut Arg)), skip : i64, skip2 : i64, skip3 : i64, cx : ptr(LCtx), a : rt::Arena) -> bool {
   mut t := callee_param_ty_span(cx.decls, cidx, pidx)
-  mut at : i64 = -1
-  if callee_param_named(cidx, skip, t, cx) { at = skip }
-  else if callee_param_named(cidx, skip2, t, cx) { at = skip2 }
-  else if callee_param_named(cidx, skip3, t, cx) { at = skip3 }
-  if at >= 0 {
+  if cidx < 0 or t.n == 0 { return false }
+  at := lower_layout::param_pos(cx.decls, usize(cidx), cx.src, t.s, t.n, a)
+  if at >= 0 and (at == skip or at == skip2 or at == skip3) {
+    e := arg_expr_at(args_head, usize(at), a)
+    if array_lit_info(e).is_a { return slice_type_expr(e, t.s, cx, a) }
     w := type_arg_full_at(args_head, usize(at), cx.decls, cx.src, a)
     t = call_targ_span(cx, w.s, w.n)
   }
@@ -6653,22 +6653,21 @@ callee_param_is_view := fn(cidx : i64, pidx : usize, args_head : Option(ptr(mut 
   str_at((cx.src + h.s), h.n) == "Slice"
 }
 
-## Does parameter `pidx` of the callee at `cidx` carry the name spelled `t`? False for `pidx` -1.
-callee_param_named := fn(cidx : i64, pidx : i64, t : CSpan, cx : ptr(LCtx)) -> bool {
-  if cidx < 0 or pidx < 0 or t.n == 0 { return false }
-  d := deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(cx.decls), usize(cidx))))
-  mut pp := d.params_head
-  mut k : i64 = 0
+## Is the type argument `e`, written in brackets, a slice `[T]` and not an array `[T; N]`? Both parse as an array
+## literal, so the source after the element type tells them apart. `at` is the parameter a refusal names.
+slice_type_expr := fn(e : ptr(Expr), at : usize, cx : ptr(LCtx), a : rt::Arena) -> bool {
+  al := array_lit_info(e)
+  if al.nel != 1 { return false }
+  w := type_arg_full_at(al.ehead, 0, cx.decls, cx.src, a)
+  if w.n == 0 {
+    lower_show_src_line(cx.src, at)
+    panic("selfhost: the type argument given for this parameter (the source line above) is a bracketed type whose element the x86_64 emitter cannot read; name the type first")
+  }
+  mut i := w.s + w.n
   loop {
-    match pp {
-      Some(ppq) => {
-        pm := deref(param_p(ppq))
-        if k == pidx { return lower_ctx::streq(cx.src, pm.ns, pm.nl, t.s, t.n) }
-        k += 1
-        pp = pm.next
-      }
-      None => { break }
-    }
+    c := str_at((cx.src + i), 1)
+    if c != " " and c != "\n" and c != "\t" and c != "\r" { return c == "]" }
+    i += 1
   }
   false
 }
@@ -11548,21 +11547,29 @@ emit_frame_words_to_r11 := fn(base : i64, nw : usize, in out sb : strbuf::StrBuf
 ## The word count of the aggregate literal `v` as stored into a destination of type `dt` (`{0,0}` when
 ## the destination type is not known): the destination's instance width when it names the aggregate,
 ## so a generic literal (`Option.Some(S(…))` into an `Option(S)`) takes its substituted width; else the
-## literal's own declared width. 0 when neither resolves.
+## literal's own declared width. 0 when neither resolves. Inside a generic instance either type may still
+## name the function's own type parameter (`Bx(T)`); its argument is put in first, as the literal's writer
+## does, or a `T` of several words would be counted as one and the block built past its end.
 agg_lit_store_words := fn(v : ptr(Expr), dt : CSpan, cx : ptr(LCtx), a : rt::Arena) -> usize {
   sli := struct_lit_info(v)
   if sli.is_s {
     if dt.n != 0 and struct_decl_of(cx.decls, cx.src, base_type_name(cx.src, dt.s, dt.n).s, base_type_name(cx.src, dt.s, dt.n).n) >= 0 {
-      return struct_words(cx.decls, cx.src, dt.s, dt.n, a)
+      di := inst_struct_span_cx(dt.s, dt.n, cx)
+      return struct_words(cx.decls, cx.src, di.s, di.n, a)
     }
-    return struct_words(cx.decls, cx.src, sli.ss, sli.sl, a)
+    si := inst_struct_span_cx(sli.ss, sli.sl, cx)
+    return struct_words(cx.decls, cx.src, si.s, si.n, a)
   }
   eli := enum_lit_info(v)
   if eli.is_e {
     if dt.n != 0 and enum_decl_of(cx.decls, cx.src, base_type_name(cx.src, dt.s, dt.n).s, base_type_name(cx.src, dt.s, dt.n).n) >= 0 {
-      return 1 + enum_inst_words(cx.decls, cx.src, dt.s, dt.n, a)
+      di := inst_enum_span_cx(dt.s, dt.n, cx)
+      return 1 + enum_inst_words(cx.decls, cx.src, di.s, di.n, a)
     }
-    if enum_decl_of(cx.decls, cx.src, eli.es, eli.el) >= 0 { return 1 + enum_inst_words(cx.decls, cx.src, eli.es, eli.el, a) }
+    if enum_decl_of(cx.decls, cx.src, eli.es, eli.el) >= 0 {
+      ei := inst_enum_span_cx(eli.es, eli.el, cx)
+      return 1 + enum_inst_words(cx.decls, cx.src, ei.s, ei.n, a)
+    }
   }
   0
 }
@@ -13434,7 +13441,7 @@ subst_inst_struct_span := fn(s : usize, n : usize, decls : ptr(rt::Vec), src : p
     ta := typearg_at(src, bn.s, bn.n, k)
     if ta.n == 0 { go = false }
     else {
-      r := subst3_ty(src, ta.s, ta.n, sub.gps, sub.gpl, sub.its, sub.itl, sub.gps2, sub.gpl2, sub.its2, sub.itl2, sub.gps3, sub.gpl3, sub.its3, sub.itl3)
+      r := subst_targ_span(src, ta.s, ta.n, synth, sub.gps, sub.gpl, sub.its, sub.itl, sub.gps2, sub.gpl2, sub.its2, sub.itl2, sub.gps3, sub.gpl3, sub.its3, sub.itl3)
       if r.s != ta.s and ty_is_agg_span(decls, src, r.s, r.n) { anyp = true }
       k += 1
     }
@@ -13452,7 +13459,7 @@ subst_inst_struct_span := fn(s : usize, n : usize, decls : ptr(rt::Vec), src : p
     if ta.n == 0 { go2 = false }
     else {
       if k2 > 0 { push_str(msb, ", ") }
-      r := subst3_ty(src, ta.s, ta.n, sub.gps, sub.gpl, sub.its, sub.itl, sub.gps2, sub.gpl2, sub.its2, sub.itl2, sub.gps3, sub.gpl3, sub.its3, sub.itl3)
+      r := subst_targ_span(src, ta.s, ta.n, synth, sub.gps, sub.gpl, sub.its, sub.itl, sub.gps2, sub.gpl2, sub.its2, sub.itl2, sub.gps3, sub.gpl3, sub.its3, sub.itl3)
       fa := full_app_span(src, r.s, r.n)
       push_str(msb, str_at((src + fa.s), fa.n))
       k2 += 1
@@ -13667,6 +13674,15 @@ inst_struct_span_cx := fn(s : usize, n : usize, cx : ptr(LCtx)) -> CSpan {
   r := subst_inst_struct_span(s, n, cx.decls, cx.src, cx.mar, ptr(sub))
   if r.n != 0 { return r }
   CSpan(s = s, n = n)
+}
+
+## The enum counterpart: the application `[s, s+n)` (`E(T)`) with the enclosing instance's arguments in place of
+## its type parameters. A bare enum name, and one that names no parameter, comes back unchanged.
+inst_enum_span_cx := fn(s : usize, n : usize, cx : ptr(LCtx)) -> CSpan {
+  bn := base_type_name(cx.src, s, n)
+  if typearg_at(cx.src, bn.s, bn.n, 0).n == 0 { return CSpan(s = s, n = n) }
+  full := full_app_span(cx.src, bn.s, bn.n)
+  call_targ_span(cx, full.s, full.n)
 }
 
 ## The PARAM dual of `subst_enum_ret_span`: given a PARAM's type span `[pts, pts+ptl)` and the 3-way
@@ -30168,6 +30184,30 @@ emit_struct_call_words_at := fn(e : ptr(Expr), fb : i64, in out sb : strbuf::Str
   csw
 }
 
+## True iff the payload value `e`, not a folded `Option(ptr(T))`, is more than one word: what a variant of
+## several values has no place for.
+wide_component := fn(e : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> bool {
+  sli := struct_lit_info(e)
+  if sli.is_s {
+    ls := inst_struct_span_cx(sli.ss, sli.sl, cx)
+    return struct_words(cx.decls, cx.src, ls.s, ls.n, a) > 1
+  }
+  ## A variant without a value stores its discriminant alone (`P(A(30), 12, Option(u64).None)`).
+  elf := enum_lit_full(e)
+  if elf.is_e { return elf.np != 0 }
+  if str_lit_info(e).is_s or pair_value_expr(e, cx) { return true }
+  va := var_agg_info(e, cx.slots, cx.src)
+  if va.ek == 3 and is_niche_folded(cx.src, va.s, va.n) { return false }
+  if payload_agg_words(e, cx, a) > 1 or payload_enum_words(e, cx, a) > 1 { return true }
+  if payload_deref_struct_words(e, cx, a) > 1 or struct_call_words(e, cx, a) > 1 { return true }
+  if struct_place_type(e, cx, a).words > 1 { return true }
+  if enum_ret_call_d(e, cx.decls, cx.src, a) {
+    es := call_ret_enum_span_d(e, cx.decls, cx.src, a)
+    return es.n != 0 and enum_inst_words(cx.decls, cx.src, es.s, es.n, a) != 0
+  }
+  false
+}
+
 emit_enum_assign := fn(v : ptr(Expr), base : i64, in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) {
   match deref(v) {
     Expr::EnumLit(es, el, vs, vl, np, phead) => {
@@ -30216,6 +30256,11 @@ emit_enum_assign := fn(v : ptr(Expr), base : i64, in out sb : strbuf::StrBuf, cx
               push_str(sb, "  popq %rax\n  movq %rax, -")
               push_int(sb, (base - i) * 8)
               push_str(sb, "(%rbp)\n")
+            } else if np > 1 and wide_component(ga.e, cx, a) {
+              ## Each of several values owns ONE word (`enum_payload_own_words`): a longer one would run over
+              ## the next value and past the block (#1344, #2334).
+              lower_show_src_line(cx.src, vs)
+              panic("selfhost: a value of more than one word beside another payload value of a variant (the source line above) has no place here; give the variant one payload, a struct of all its values")
             } else if psi.is_s {
               ## a STRUCT-literal payload (`V(P(a=…, …))`) — store ALL its words at the payload slots
               ## `base+1+i …` via `emit_struct_assign` (its base slot is `base+1+i`), then advance `i`
