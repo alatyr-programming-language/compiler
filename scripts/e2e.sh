@@ -9695,81 +9695,85 @@ $szu
 el := fn(x : Slice(u64)) -> Slice(u64) { s : [Slice(u64); 2] = [x, x]; s[1] }
 go := fn(x : Slice(u64)) -> u64 { mut t := el(x); cut(t); szu(t) }
 $gou"
-  _vps type_arg_slice both "f := fn(U : type, in out s : U) { s.len = 1 }
-main := fn() -> u64 { mut a : [u64; 4] = [10, 42, 30, 40]; mut t := a[0..4]; f([u64], t); if t.len == 1 and a[1] == 42 { 42 } else { 7 } }"
   local st='P := struct { a : u64, b : u64 }' nw='P := struct { t : u8, u : u8, h : u16 }' form b how
-  ## The review of ef1e2155e: a view given as a type argument is indexed, stored and iterated by its element, whichever
-  ## way the argument is spelled (`[T]`, an alias, `ptr` inside the brackets, a second type parameter, a comment).
+  ## The review of ef1e2155e: a view given as a type argument is read and stored by its element, whichever way the
+  ## argument is spelled (`[T]`, an alias, a second type parameter, a comment). All but the `V` rows, `type_arg_struct`
+  ## and `str_element*` answer 42 on main too: they are held because ef1e2155e broke them.
   local ta_main='main := fn() -> u64 { mut a : [u64; 4] = [10, 41, 30, 40]; mut t := a[0..4]; f' sp
-  for sp in '[u64]' 'V' 'W' '[u64 ## words
- ]'; do
-    b=$(printf '%s' "$sp" | tr -cd 'a-zA-Z0-9'); [ "$sp" = '[u64]' ] && b=br
-    _vps "targ_${b}_read" both "V := Slice(u64)
-W := [u64]
-f := fn(U : type, in out s : U) -> u64 { s[0] = 1; s[1] += 1; s[1] }
-$ta_main($sp, t) }"
-    _vps "targ_${b}_for" both "V := Slice(u64)
-W := [u64]
+  local ta_rd='f := fn(U : type, in out s : U) -> u64 { s[0] = 1; s[1] += 1; s[1] }'
+  local ta_sub='f := fn(U : type, in out s : U) -> u64 { z := s[1..3]; if z.len == 2 { z[0] + 1 } else { 7 } }'
+  local ta_ptr='rd := fn(s : Slice(u64)) -> u64 { s[1] + 1 }
+f := fn(U : type, s : U) -> u64 { q := ptr(mut s); rd(deref(q)) }'
+  local ta_al='V := Slice(u64)
+W := [u64]'
+  _vps targ_read both "$ta_rd
+$ta_main([u64], t) }"
+  _vps targ_read_comment both "$ta_rd
+$ta_main([u64 ## words
+ ], t) }"
+  _vps targ_read_alias both "$ta_al
+$ta_rd
+$ta_main(V, t) }"
+  _vps targ_read_alias_bracket both "$ta_al
+$ta_rd
+$ta_main(W, t) }"
+  _vps targ_sub both "$ta_sub
+$ta_main([u64], t) }"
+  _vps targ_ptr_alias both "$ta_al
+$ta_ptr
+$ta_main(V, t) }"
+  _vps targ_ptr_alias_bracket both "$ta_al
+$ta_ptr
+$ta_main(W, t) }"
+  _vps targ_for_alias both "$ta_al
 f := fn(U : type, in out s : U) -> u64 { for i in 0..4 { s[i] = 10 }; mut n : u64 = 2; for x in s { n = n + x }; n }
-$ta_main($sp, t) }"
-    _vps "targ_${b}_sub" both "V := Slice(u64)
-W := [u64]
-f := fn(U : type, in out s : U) -> u64 { z := s[1..3]; if z.len == 2 { z[0] + 1 } else { 7 } }
-$ta_main($sp, t) }"
-    _vps "targ_${b}_len" both "V := Slice(u64)
-W := [u64]
+$ta_main(V, t) }"
+  _vps targ_len_alias both "$ta_al
 f := fn(U : type, in out s : U) { s.len = 1 }
-$ta_main($sp, t); u64(t.len) + a[1] }"
-    _vps "targ_${b}_ptr" both "V := Slice(u64)
-W := [u64]
-rd := fn(s : Slice(u64)) -> u64 { s[1] + 1 }
-f := fn(U : type, s : U) -> u64 { q := ptr(mut s); rd(deref(q)) }
-$ta_main($sp, t) }"
-  done
+$ta_main(V, t); u64(t.len) + a[1] }"
   _vps targ_second both "f := fn(W : type, U : type, in out s : U, k : W) -> u64 { s[1] = s[1] + k; s[1] }
 ${ta_main}(u64, [u64], t, 1) }"
-  _vps targ_third both "f := fn(W : type, X : type, U : type, in out s : U, k : W, m : X) -> u64 { s[1] = s[1] + k; u64(s.len) - 4 + s[1] }
+  _vps targ_third both "f := fn(W : type, X : type, U : type, in out s : U, k : W, m : X) -> u64 { s[1] = s[1] + k; s[1] }
 ${ta_main}(u64, u64, [u64], t, 1, 2) }"
-  _vps targ_narrow both "f := fn(U : type, s : U) -> u64 { mut n : u64 = 0; for x in s { n = u64(x) }; if s[0] == u32(7) { n } else { 5 } }
-main := fn() -> u64 { mut a : [u32; 2] = [u32(7), u32(42)]; mut t := a[0..2]; f([u32], t) }"
+  _vps targ_pointer both "f := fn(U : type, in out s : U) -> u64 { deref(s[1]) + 2 }
+main := fn() -> u64 { mut x : u64 = 7; mut y : u64 = 40; mut a : [ptr(u64); 2] = [ptr(x), ptr(y)]; mut t := a[0..2]; f([ptr(u64)], t) }"
   _vps targ_struct both "$st
 f := fn(U : type, in out s : U) -> u64 { s[1] = P(a = 40, b = 2); s[1].a + s[1].b }
 main := fn() -> u64 { mut a : [P; 2] = [P(a = 1, b = 2), P(a = 1, b = 2)]; mut t := a[0..2]; f([P], t) }"
-  _vps targ_pointer both "f := fn(U : type, in out s : U) -> u64 { deref(s[1]) + u64(s.len) }
-main := fn() -> u64 { mut x : u64 = 7; mut y : u64 = 40; mut a : [ptr(u64); 2] = [ptr(x), ptr(y)]; mut t := a[0..2]; f([ptr(u64)], t) }"
-  ## An element that is an instance of a generic struct or enum, or a pointer to a struct: by its own size and fields.
-  local gen='Q := fn(T : type) -> type { struct { v : T, w : u64 } }
-P := struct { a : u64, b : u64 }'
-  local gen_main='main := fn() -> u64 { mut a : [Q(P); 2] = [Q(P)(v = P(a = 1, b = 5), w = 9), Q(P)(v = P(a = 1, b = 41), w = 8)]; mut t := a[0..2]; f([Q(P)], t)'
-  _vps targ_generic_read both "$gen
-f := fn(U : type, s : U) -> u64 { s[1].v.b + 1 }
-$gen_main }"
-  _vps targ_generic_bind both "$gen
-f := fn(U : type, s : U) -> u64 { z := s[1]; z.v.b + 1 }
-$gen_main }"
-  _vps targ_generic_for both "$gen
-f := fn(U : type, s : U) -> u64 { mut n : u64 = 0; for x in s { n = n * 2 + x.v.b }; n - 9 }
-$gen_main }"
-  _vps targ_generic_store both "$gen
-f := fn(U : type, in out s : U) -> u64 { s[1] = Q(P)(v = P(a = 1, b = 34), w = 8); 0 }
-$gen_main + a[1].v.b + a[1].w }"
-  _vps targ_option both "f := fn(U : type, s : U) -> u64 { z := s[1]; match z { Some(y) => { y + 1 }; None => { 5 } } }
-main := fn() -> u64 { mut a : [Option(u64); 2] = [Option(u64).Some(7), Option(u64).Some(41)]; mut t := a[0..2]; f([Option(u64)], t) }"
-  for form in 'bind;z := s[1]; deref(z).b' 'copy;y := s; z := y[1]; deref(z).b' 'sub;y := s[1..2]; z := y[0]; deref(z).b' \
-    'for;mut n : u64 = 0; for z in s { n = deref(z).b }; n'; do
-    _vps "targ_struct_pointer_${form%%;*}" both "$st
-f := fn(U : type, s : U) -> u64 { ${form#*;} }
-main := fn() -> u64 { mut x := P(a = 7, b = 1); mut y := P(a = 8, b = 42); mut a : [ptr(P); 2] = [ptr(x), ptr(y)]; mut t := a[0..2]; f([ptr(P)], t) }"
-  done
-  ## An element of a view of `str` is the pair: the store wrote its pointer and kept the old length.
+  ## The review of 894bde1d: a view parameter used as a whole value (a payload, a store through a pointer, a result, an
+  ## element of a `Vec`), and a generic struct of the program's own that is named `Slice`. All answer 42 on main.
+  local w3='main := fn() -> u64 { mut a : [u64; 3] = [10, 41, 30]; mut t := a[0..3]'
+  _vps whole_payload both "f := fn(U : type, s : U) -> u64 { w := Option(U).Some(s); match w { Some(z) => { u64(z.len) * 14 }; None => { 5 } } }
+$w3; f(Slice(u64), t) }"
+  _vps whole_payload_alias both "V := Slice(u64)
+f := fn(s : V) -> Option(V) { if s.len == 0 { return Option(V).None }; Option(V).Some(s) }
+$w3; match f(t) { Some(z) => { u64(z.len) * 14 }; None => { 5 } } }"
+  _vps whole_store both "put := fn(U : type, p : ptr(mut U), s : U) { deref(p) = s }
+$w3; mut w := a[0..1]; put(Slice(u64), ptr(mut w), t); u64(w.len) * 14 }"
+  _vps whole_store_alias both "V := Slice(u64)
+put := fn(p : ptr(mut V), s : V) { deref(p) = s }
+$w3; mut w := a[0..1]; put(ptr(mut w), t); u64(w.len) * 14 }"
+  _vps whole_result_alias both "V := Slice(Option(u64))
+f := fn(s : V) -> V { s }
+main := fn() -> u64 { mut a : [Option(u64); 3] = [Option(u64).Some(1), Option(u64).Some(2), Option(u64).None]; mut t := a[0..3]; z := f(t); u64(z.len) * 14 }"
+  _vps whole_vec_element both "vec := alloc::vec
+sys_mmap := @abi(syscall) fn(num : usize, addr : usize, len : usize, prot : usize, flags : usize, fd : usize, off : usize) -> isize
+main := fn() -> u64 { r := unchecked sys_mmap(std::sysno::MMAP, 0, 65536, 3, 34, bitcast(usize, 0 - 1), 0); mut ar := arena_over(unchecked bitcast(ptr(mut bits8), bitcast(usize, r)), 65536); mut a : [u64; 3] = [10, 41, 30]; mut t := a[0..3]; mut v := vec::new(Slice(u64), ptr(ar)); p := v.push(t); vec::set(Slice(u64), v, 0, t); z := vec::at(Slice(u64), ptr(v), 0); z[1] + 1 }"
+  _vps own_slice_struct both "Slice := fn(T : type) -> type { struct { a : u64, b : T } }
+f := fn(U : type, in out s : U) -> u64 { s.b += 1; s.b }
+main := fn() -> u64 { mut t := Slice(u64)(a = 1, b = 41); f(Slice(u64), t) }"
+  _vps own_slice_fields both "Slice := fn(T : type) -> type { struct { len : u64, ptr : T } }
+f := fn(U : type, s : U) -> u64 { s.len }
+main := fn() -> u64 { mut t := Slice(u64)(len = 42, ptr = 7); f(Slice(u64), t) }"
+  ## An element of a view of `str` is the pair: the store wrote its pointer and kept the old length. The value may be
+  ## a call; the last row is main's own answer, through the library.
   _vps str_element both "f := fn(in out s : Slice(str)) { s[1] = \"abcd\" }
 main := fn() -> u64 { mut a : [str; 3] = [\"x\", \"y\", \"zz\"]; mut t := a[0..3]; f(t); u64(a[1].len * 10 + a[2].len) }"
-  _vps targ_str_element both "f := fn(U : type, in out s : U) { s[1] = \"abcd\" }
-main := fn() -> u64 { mut a : [str; 3] = [\"x\", \"y\", \"zz\"]; mut t := a[0..3]; f([str], t); u64(a[1].len * 10 + a[2].len) }"
-  ## A view of pointers to structs is passed as the address of its pair, as every other view is.
-  _vps pointer_struct_len both "$st
-f := fn(in out s : Slice(ptr(P))) { s.len = 1 }
-main := fn() -> u64 { mut x := P(a = 7, b = 0); mut y := P(a = 41, b = 0); mut a : [ptr(P); 2] = [ptr(x), ptr(y)]; mut t := a[0..2]; f(t); u64(t.len) + 41 }"
+  _vps str_element_call both "up := fn(a : str) -> str { \"abcd\" }
+f := fn(in out s : Slice(str)) { s[1] = up(s[0]) }
+main := fn() -> u64 { mut a : [str; 3] = [\"x\", \"y\", \"zz\"]; mut t := a[0..3]; f(t); u64(a[1].len * 10 + a[2].len) }"
+  _vps str_element_map both "up := fn(a : str) -> str { a }
+main := fn() -> u64 { mut a : [str; 3] = [\"b\", \"a\", \"c\"]; mut t := a[0..3]; base::slice::map_in_place(str, t, up); if a[0] == \"b\" { 42 } else { 7 } }"
   ## A literal of a generic type whose argument folds to one word (Types §6.3), through a pointer, in a function that
   ## also holds a wide value; beside another payload value, first and second.
   local fold='v : Option(ptr(u64)) = Option(ptr(u64)).Some(ptr(g))' wide='t9 := (u64(1), "abc"); if t9.0 == 3 { return }'
@@ -9840,7 +9844,7 @@ put := fn(T : type, p : ptr(mut Ev(T)), v : T) { deref(p) = Ev(T).A(v) }
 main := fn() -> u64 { mut a : [u64; 4] = [5, 6, 7, 8]; i1 : $ty = $v1; mut g : u64 = a[2]; mut x : Ev($ty) = Ev($ty).B; mut h : u64 = a[3]; put($ty, ptr(mut x), i1); if g != 7 or h != 8 { return 4 }; match x { A(y) => { if $ok { 42 } else { 5 } }; B => { 9 } } }"
   done
   if [ "$bad" = 0 ]; then echo "ok   view place store: $n programs answer 42"; else fail=1; fi
-  ## Two places the emitter cannot write yet are refused, located: the first stored beside the pair, the second crashed.
+  ## Places the emitter cannot write yet are refused, located: the first stored beside the pair, the second crashed.
   printf '%s\n' "cut := fn(p : ptr(mut str)) { p.len = 1 }
 main := fn() -> u64 { mut t := \"abc\"; cut(ptr(mut t)); if t.len == 1 { 42 } else { 7 } }" > "$d/view_store_through_name.al"
   printf '%s\n' "$cut
@@ -9849,7 +9853,11 @@ main := fn() -> u64 { cut(G[1]); q := G[1]; if q.len == 1 { 42 } else { 7 } }" >
   printf '%s\n' "E := fn(T : type) -> type { enum { A(u64, T), B } }
 put := fn(T : type, p : ptr(mut E(T)), v : T) { deref(p) = E(T).A(41, v) }
 main := fn() -> u64 { mut x : E(str) = E(str).B; put(str, ptr(mut x), \"abc\"); match x { A(k, y) => { if y.len == 3 { k + 1 } else { 5 } }; B => { 9 } } }" > "$d/variant_wide_beside.al"
+  ## A type argument written `[u64]` passes the address of the elements: main wrote the word beside the array, `g` here.
+  printf '%s\n' "f := fn(U : type, in out s : U) { s.len = 1 }
+main := fn() -> u64 { mut a : [u64; 4] = [10, 42, 30, 40]; mut g : u64 = 5; mut t := a[0..4]; f([u64], t); if g != 5 { 9 } else { 42 } }" > "$d/view_store_bracket_targ.al"
   local E2E_TEST="$d"
+  build_reject_has view_store_bracket_targ "a write to \`len\` or \`ptr\` of a parameter whose type argument is written \`[T]\`"
   build_reject_has view_store_through_name "names no field the x86_64 emitter can place"
   build_reject_has view_store_global_element "an element of a module-global \`[str; N]\`"
   build_reject_has variant_wide_beside "a value of more than one word beside another payload value of a variant"

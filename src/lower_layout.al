@@ -2746,11 +2746,8 @@ pub layout_tuple_first_start := fn(e : ptr(Expr)) -> usize {
   match deref(e) {
     Expr::Var(s, n) => { s }
     Expr::Call(cs, cl, na, ah) => { cs }
-    ## `ptr(T)` parses as the address of `T`: the leftmost name it holds is inside its own parentheses.
-    ## null-ok: a type position the parser could not type carries a null node, as the test at the caller's head.
-    Expr::AddrOf(p) => { if unchecked bitcast(usize, p) == 0 { 0 } else { layout_tuple_first_start(p) } }
     Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::StructLit | Expr::Field
-      | Expr::EnumLit | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index
       | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda
       | Expr::FnRef | Expr::Bitcast | Expr::Loop => { 0 }
   }
@@ -2773,8 +2770,7 @@ pub tuple_typearg_span := fn(e : ptr(Expr), src : ptr(u8)) -> LSpan {
       while back and op > 0 {
         op -= 1
         c := str_at((src + op), 1)
-        ## A `(` right after a name opens that name's own arguments (`ptr(u64)`), not the tuple.
-        if c == "(" and (op == 0 or not ll_ident_byte(src, op - 1)) { back = false }
+        if c == "(" { back = false }
         else if c == "[" { return LSpan(s = 0, n = 0) }
       }
       if back { return LSpan(s = 0, n = 0) }
@@ -8167,43 +8163,6 @@ pub targ_unalias := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize
     k = k + 1
   }
   cur
-}
-
-## `targ_unalias`, and also through an alias of a bracketed type (`V := [u64]`), whose declaration records no
-## alias span because its right-hand side parses as an array literal: the answer is then the brackets' text.
-pub targ_unalias_brackets := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> LSpan {
-  u := targ_unalias(decls, src, s, n)
-  if not targ_named_shape(src, u.s, u.n) or not spelled_in_file(src, u.s) { return u }
-  ki := targ_kind0_decl(decls, src, u.s, u.n)
-  if ki < 0 or targ_is_tparam(decls, src, u.s, u.n) { return u }
-  d := deref(decl_get(decls, usize(ki)))
-  ## null-ok: `Decl.value` spells "no initializer" as a null ptr(Expr); guarded, never dereferenced.
-  if d.is_fn or d.arity != 0 or d.ret_tl != 0 or d.alias_tl != 0 or unchecked bitcast(usize, d.value) == 0 { return u }
-  match deref(d.value) {
-    Expr::ArrayLit(nel, ehead) => {}
-    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
-      | Expr::StructLit | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit
-      | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
-      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { return u }
-  }
-  mut p := d.name_start + d.name_len
-  while str_at((src + p), 1) != "[" {
-    if str_at((src + p), 1) == "\n" { return u }
-    p += 1
-  }
-  open := p
-  mut depth : usize = 0
-  while true {
-    c := str_at((src + p), 1)
-    if c == "#" { return u }
-    if c == "[" { depth += 1 }
-    if c == "]" {
-      depth -= 1
-      if depth == 0 { return LSpan(s = open, n = p + 1 - open) }
-    }
-    p += 1
-  }
-  u
 }
 
 ## The ONE struct or enum declaration whose name is the tail of the synthesized head `[s, s+n)`, else -1.

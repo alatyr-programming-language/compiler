@@ -1016,6 +1016,10 @@ emit_view_field_store := fn(bent : SlotEntry, bns : usize, bnl : usize, fns : us
   }
   if word < 0 { return false }
   if bent.ek != 4 and not (bent.ek == 5 and bent.is_ref) { return false }
+  if bent.ek == 5 and bent.ppl != 0 {
+    lower_show_src_line(cx.src, fns)
+    panic("selfhost: a write to `len` or `ptr` of a parameter whose type argument is written `[T]` (the source line above): the x86_64 emitter passes the address of the elements there, not of the pair; write the argument as `Slice(T)`")
+  }
   emit_store_value(fv, CSpan(s = 0, n = 0), sb, cx, a, nl)
   if view_slot_by_ref(bent) {
     push_str(sb, "  movq -")
@@ -1580,7 +1584,7 @@ pub emit_st_field_path_assign := fn(pl : ptr(Expr), v : ptr(Expr), in out sb : s
     ## `[ptr(mut b0), …]` slice). The store dual of the `dix` inline READ: `deref_inner_expr(fp.base)`
     ## = the Index `s[i]`, whose scalar read yields the element POINTER, so the shared `else` branch
     ## below (`emit_gas(deref_inner_expr(fp.base))` → pointer) stores at `wfi*8(ptr)` correctly.
-    wdix := deref_index_ptrstruct_span(fp.base, cx.slots, cx.decls, cx.src)
+    wdix := deref_index_ptrstruct_span(fp.base, cx.slots, cx.src)
     ## `deref(deref(pp)).field = v` — a WRITE through a POINTER-TO-POINTER-to-struct (depth-2). The
     ## store dual of the `dddx` READ: `deref_inner_expr(fp.base)` = the inner `deref(pp)`, whose value
     ## is the `&Struct` pointer, so the shared `else` branch stores at `wfi*8(ptr)`.
@@ -2461,14 +2465,16 @@ pub emit_st_index_assign := fn(ib : ptr(Expr), ii : ptr(Expr), iv : ptr(Expr), i
   }
   ## #1181 — `t[i] = v` into an array, or a view of one, whose element is a two-word view (`[str; N]`,
   ## `[Slice(u8); N]`: eek 4, stride 2). Types §7: the element holds the `{ptr, len}` pair itself, so
-  ## the store writes both words. The word-sized tail below wrote the pointer only, and the element
-  ## kept its old length: a silent wrong value. A value `emit_str_pair` cannot deliver is refused.
+  ## the store writes both words. The word-sized tail below writes the pointer only, and the element
+  ## keeps its old length. A value `emit_str_pair` cannot deliver is refused for a local array; for a view it
+  ## still takes that tail, which is right when the lengths agree (#2519).
   if iga_done == false and var_name_span(ib).n != 0 {
     vwent := deref(svec_at(SlotEntry, cx.slots, index_base_entry(ib, cx.slots, cx.src)))
-    if vwent.ek == 5 and vwent.eek == 4 {
-      if not pair_value_expr(iv, cx) {
+    vwpair := pair_value_expr(iv, cx) or (vwent.is_ref and (is_str_operand(iv, cx) or generic_inferred_str_ret(iv, cx, a)))
+    if vwent.ek == 5 and vwent.eek == 4 and (vwpair or not vwent.is_ref) {
+      if not vwpair {
         lower_show_src_line(cx.src, var_name_span(ib).s)
-        panic("selfhost: `t[i] = <view>` into a `[str; N]` / `[Slice(u8); N]` element, or one of a view of them, is supported for a str literal, a range slice or a view local; bind any other value to a local first (`v := <rhs>; t[i] = v`)")
+        panic("selfhost: `t[i] = <view>` into a `[str; N]` / `[Slice(u8); N]` element is supported for a str literal, a range slice or a view local; bind any other value to a local first (`v := <rhs>; t[i] = v`)")
       }
       vwsave := cx.agg_next
       vwh := emit_store_place_begin(Option(ptr(Expr)).Some(ii), sb, cx)
