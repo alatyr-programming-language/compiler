@@ -81,7 +81,7 @@ lq_local := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : usize, q 
   match b {
     BdArr(af, ts, tn) => { ro = ib_arr_of(bp, a, ts, tn, false) }
     BdArrI(xf, xn, xes, xen) => { ro = ib_arr_inf_of(bp, a, xn, xes, xen) }
-    BdNone | BdVal | BdAgg | BdMem | BdRef | BdView | BdArrRef | BdStr | BdMemRef => {}
+    BdNone | BdVal | BdAgg | BdMem | BdRef | BdView | BdArrRef | BdStr | BdStrs | BdMemRef => {}
   }
   r : IbArr = ro?
   if not ib_stride_agreed(r.stride) { return none }
