@@ -67,7 +67,7 @@ ecallee_is := ast::ecallee_is
 (emit_packed_load, emit_packed_load_rax, emit_packed_store_rax, emit_image_f32_widen, emit_place_load, emit_place_store, emit_packed_assign, struct_const_lit, emit_struct_var_addr, emit_struct_assign, emit_standard_value, emit_standard_copy, emit_st_field_assign, emit_st_deref_assign, emit_st_field_path_assign, emit_st_index_field_assign, emit_st_index_assign, emit_st_assign, aggregate_bitcast_width_bytes) := assign
 ## FN-6 CALLS THROUGH A FUNCTION VALUE (`src/lower/fnval.al`) — a CHILD module under MOD-12; the seven
 ## `FNVR_*` memo globals travelled WITH it (nothing outside the band named them). Imported by BARE NAME.
-(fnty_skip_ws, fnty_ret_span, fnval_ty_pos, ind_call_ret_span, ind_call_ret_tuple, ind_call_ret_enum, ind_call_ret_struct_words, fnfield_call_ret_span, fnfield_call_ret_enum, fnval_call_ret_float, fnval_param_fmask, emit_ecallee_call, call_has_float_param, call_param_is_float, fn_field_call_ret_float, dyn_user_arg_is_float, lam_cap_is_float, fn_field_param_fmask) := fnval
+(fnty_skip_ws, fnty_ret_span, fnval_ty_pos, ind_call_ret_span, ind_call_ret_tuple, ind_call_ret_enum, ind_call_ret_struct_words, fnfield_call_ret_span, fnfield_call_ret_enum, fnval_call_ret_float, emit_ecallee_call, call_has_float_param, call_param_is_float, fn_field_call_ret_float, dyn_user_arg_is_float, lam_cap_is_float, set_value_call_sig, set_field_call_sig, ind_view_param, known_scalar) := fnval
 ## The FRAME-SLOT COLLECTOR (`src/lower/collect_slots.al`) — a CHILD module under MOD-12, imported by
 ## BARE NAME so its 43 call sites are unchanged and the boundary stays `@inline`-transparent.
 (collect_loop_body, collect_slots, collect_value_slots) := collect_slots
@@ -122,7 +122,7 @@ ecallee_is := ast::ecallee_is
 
 ## Shared foundation extracted to `lower_ctx` (§6 decomposition): the SlotEntry vector type + the generic
 ## arena node-pointer helper. Imported by name so the ~hundreds of `node_ptr(...)` call sites are unchanged.
-(SVec, node_ptr, LCtx, CSpan, var_name_span, asm_str_span, asm_digit, num_lit_value, arg_expr_at) := lower_ctx
+(SVec, node_ptr, LCtx, CSpan, IndSig, ViewParam, var_name_span, asm_str_span, asm_digit, num_lit_value, arg_expr_at) := lower_ctx
 (x86_gpreg, is_raw_instr_call, emit_raw_instr, emit_code_label_name, fn_is_naked) := lower_asm
 (fn_is_inline, decl_is_pub, param_is_comptime, type_is_variadic_rest, decl_is_variadic, decl_is_slice_variadic) := lower_attrs
 
@@ -6963,14 +6963,17 @@ emit_view_value_arg := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LC
     if not parser::expr_is_deref(e) { return false }
     ## `deref(mk(t))`: the call answers the address of the pair.
     if parser::expr_is_call(deref_inner_expr(e)) { emit_view_pair_addr(e, sb, cx, a, nl); return true }
-    if deref_addr_view_ptr_local(e, cx.slots, cx.src) or not gives_view_pair(e, cx, a) { return false }
+    if deref_addr_view_ptr_local(e, cx.slots, cx.src) { return false }
     emit_view_pair_addr(e, sb, cx, a, nl)
     return true
   }
   if not gives_view_pair(e, cx, a) { return false }
   off := agg_alloc_words(cx, 2)
+  outer := cx.pair_base
+  cx.pair_base = off
   if mi.is_m { emit_val_match_to_local(mi.scrut, mi.head, off, sb, cx, a, nl) }
   else { emit_val_if_to_local(ii.cond, ii.then_e, ii.else_e, off, sb, cx, a, nl) }
+  cx.pair_base = outer
   emit_agg_base_addr(SlotEntry(ns = 0, nl = 0, off = usize(off), sns = 0, snl = 0, ek = 2, estride = 1, eek = 0, is_ref = false), sb)
   push_str(sb, "  pushq %rax\n")
   true
@@ -7125,20 +7128,15 @@ any_view_arm := fn(sc : ptr(Expr), head : Option(ptr(mut Arm)), unproven : bool,
   }
   found
 }
-## The source offset a refused view argument is shown at; an `if` and a `match` keep none of their own, so
-## the first branch or the scrutinee that has one stands for them.
-view_arg_blame := fn(e : ptr(Expr)) -> usize {
-  own := index_base_blame_off(e)
-  if own != 0 { return own }
-  c := if_info(e)
-  if c.is_if {
-    t := view_arg_blame(c.then_e)
-    if t != 0 { return t }
-    return view_arg_blame(c.else_e)
+## The source offset a refused view argument is shown at: a `loop` and a block keep none, so their first value does.
+view_arg_blame := fn(e : ptr(Expr)) -> Option(u64) {
+  match deref(e) {
+    Expr::Loop(b) => { break_value_at(b) }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
+      | Expr::StructLit | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit
+      | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField
+      | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast => { ir::expr_span(e) }
   }
-  m := match_info(e)
-  if m.is_m { return index_base_blame_off(m.scrut) }
-  0
 }
 ## Is the view `e`, passed to a parameter of a view type, not known to be a pair here? An element of an array of
 ## views, a component of a tuple, a local bound from either, from an `if` / `match` or from `unchecked`, is one
@@ -7165,24 +7163,99 @@ view_unproven := fn(e : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> bool {
   }
 }
 
+## Is every branch of the `if` / `match` `e` a call or a slice? The scalar path places those as the pair.
+makes_views := fn(e : ptr(Expr)) -> bool {
+  match deref(e) {
+    Expr::Call | Expr::Slice => { true }
+    Expr::Unchecked(inner) => { makes_views(inner) }
+    Expr::If(_c, t, f) => { makes_views(t) and makes_views(f) }
+    Expr::Match(_sc, head) => {
+      mut p := head
+      loop {
+        match p {
+          Some(h) => {
+            am := deref(arm_p(h))
+            if not makes_views(am.body) { return false }
+            p = am.next
+          }
+          None => { break }
+        }
+      }
+      true
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::StructLit | Expr::Field | Expr::EnumLit
+      | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { false }
+  }
+}
+## Refuse `e` as the argument of a view parameter, at its line, or at the line of another argument of the call
+## when `e` keeps no offset.
+refuse_view_arg := fn(e : ptr(Expr), args_head : Option(ptr(mut Arg)), cx : ptr(LCtx)) {
+  at : Option(u64) = view_arg_blame(e)
+  match at {
+    Some(s) => { lower_show_src_line(cx.src, usize(s)) }
+    None => {
+      mut p := args_head
+      loop {
+        match p {
+          Some(h) => {
+            ag := deref(arg_p(h))
+            o : Option(u64) = view_arg_blame(ag.e)
+            match o { Some(s) => { lower_show_src_line(cx.src, usize(s)); break }; None => {} }
+            p = ag.next
+          }
+          None => { break }
+        }
+      }
+    }
+  }
+  panic("selfhost: this argument of a view parameter (the source line above) is held on x86_64 as the address of its elements with no length, or cannot be told from one that is — an element of an array or of a view of views, a component of a tuple, a local bound from one or from an `if`, `match`, `loop` or `unchecked`, a branch that is a block, a `return` or a `loop`, an arm of a `match` on a call, or what a pointer bound other than by `q := ptr(name)` points at; pass the slice `a[lo..hi]` or the local bound from it")
+}
+## Is `e` a `loop`, or a component `x.0` of a tuple?
+loop_or_component := fn(e : ptr(Expr), cx : ptr(LCtx)) -> bool {
+  match deref(e) {
+    Expr::Loop => { true }
+    Expr::Field => { not names_struct_field(e, cx) }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
+      | Expr::Bitcast => { false }
+  }
+}
+## Can `e`, passed to a view parameter, be anything but a call, a slice or a field, which the scalar path places
+## as the pair?
+may_need_pair := fn(e : ptr(Expr)) -> bool {
+  match deref(e) {
+    Expr::Var | Expr::Index | Expr::Unchecked | Expr::Deref | Expr::If | Expr::Match | Expr::Loop | Expr::Field => { true }
+    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::Call | Expr::StructLit | Expr::EnumLit | Expr::AddrOf
+      | Expr::StrLit | Expr::ArrayLit | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField
+      | Expr::Lambda | Expr::FnRef | Expr::Bitcast => { false }
+  }
+}
+
 ## The ONE per-parameter argument dispatch of `emit_call_args`, for its stack-arg and register-arg
 ## loops alike: an out-scalar parameter takes the argument's address, a folded `Option(ptr(T))`
 ## parameter a staged word, a byte-packed array parameter a staged byte block (#795), and every other
 ## argument the shape-driven `emit_arg`.
-emit_param_arg := fn(e : ptr(Expr), cidx : i64, pidx : usize, args_head : Option(ptr(mut Arg)), skip : i64, skip2 : i64, skip3 : i64, tmp_off : i64, in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) {
+emit_param_arg := fn(e : ptr(Expr), cidx : i64, pidx : usize, iv : ViewParam, args_head : Option(ptr(mut Arg)), skip : i64, skip2 : i64, skip3 : i64, tmp_off : i64, in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) {
   reject_scalar_str_elem_arg(e, cx, cidx, pidx)
-  if field_base_index(e).is_ix or is_unchecked_expr(e) or var_name_span(e).n != 0 or parser::expr_is_deref(e) or if_info(e).is_if or match_info(e).is_m {
+  if may_need_pair(e) {
     vt := callee_param_view(cidx, pidx, args_head, skip, skip2, skip3, cx, a)
-    if vt.n != 0 and not is_view_type(cx.src, vt.s, vt.n) {
-      if view_unproven(e, cx, a) {
-        lower_show_src_line(cx.src, view_arg_blame(e))
-        panic("selfhost: this argument of a view parameter (the source line above) is held on x86_64 as the address of its elements with no length, or cannot be told from one that is — an element of an array or of a view of views, a component of a tuple, a local bound from one or from an `if`, `match`, `loop` or `unchecked`, an arm of a `match` on a call, or what a pointer bound other than by `q := ptr(name)` points at; pass the slice `a[lo..hi]` or the local bound from it")
-      }
+    declared := vt.n != 0 and not is_view_type(cx.src, vt.s, vt.n)
+    view := match iv {
+      ViewParam::Yes => { true }
+      ViewParam::Maybe => { gives_view_pair(e, cx, a) or not known_scalar(e, cx, 0) }
+      ViewParam::No => { declared }
+    }
+    if view {
+      if view_unproven(e, cx, a) { refuse_view_arg(e, args_head, cx) }
       match same_value(e) {
-        Some(x) => { emit_param_arg(x, cidx, pidx, args_head, skip, skip2, skip3, tmp_off, sb, cx, a, nl); return }
+        Some(x) => { emit_param_arg(x, cidx, pidx, iv, args_head, skip, skip2, skip3, tmp_off, sb, cx, a, nl); return }
         None => {}
       }
       if emit_local_pair_arg(e, sb, cx) or emit_view_value_arg(e, sb, cx, a, nl) { return }
+      ## A value the two above do not place would go on as the address of its elements.
+      if (if_info(e).is_if or match_info(e).is_m) and not makes_views(e) or loop_or_component(e, cx) { refuse_view_arg(e, args_head, cx) }
     }
   }
   if callee_param_by_place(cx.decls, cidx, pidx) and emit_view_place_arg(e, callee_param_is_view(cidx, pidx, cx), sb, cx, a, nl) { return }
@@ -7402,6 +7475,8 @@ emit_call_args := fn(args_head : Option(ptr(mut Arg)), skip : i64, skip2 : i64, 
   ## GPR while the callee read %xmm (a silent wrong value whenever %xmm0 did not happen to hold it).
   ift := cx.ind_fn_fmask
   cx.ind_fn_fmask = 0
+  sig := cx.ind_sig
+  cx.ind_sig = IndSig.Direct
   ## SRET: this call returns a struct > 7 words. `sc` = the caller's destination slot base (its ADDRESS
   ## goes in the hidden %rdi arg), captured into a LOCAL then CLEARED so a nested argument-call is not
   ## itself treated as sret. `sc_shift` = 1 shifts every real reg-arg to %rsi.. (leaving %rdi for the
@@ -7419,13 +7494,13 @@ emit_call_args := fn(args_head : Option(ptr(mut Arg)), skip : i64, skip2 : i64, 
   while k > reg_cap {
     k = k - 1
     ea := arg_expr_at(args_head, arg_src_idx(k, skip, skip2, skip3), a)
-    emit_param_arg(ea, cidx, arg_src_idx(k, skip, skip2, skip3), args_head, skip, skip2, skip3, str_arg_tmp_off(args_head, skip, skip2, skip3, k, cx, a), sb, cx, a, nl)
+    emit_param_arg(ea, cidx, arg_src_idx(k, skip, skip2, skip3), ind_view_param(sig, k, nvals, cx), args_head, skip, skip2, skip3, str_arg_tmp_off(args_head, skip, skip2, skip3, k, cx, a), sb, cx, a, nl)
   }
   ## register args (indices 0..min(nvals,6)-1): lower onto the stack, then pop in reverse
   nreg := if nvals > reg_cap { reg_cap } else { nvals }
   for i in 0..nreg {
     ra := arg_expr_at(args_head, arg_src_idx(i, skip, skip2, skip3), a)
-    emit_param_arg(ra, cidx, arg_src_idx(i, skip, skip2, skip3), args_head, skip, skip2, skip3, str_arg_tmp_off(args_head, skip, skip2, skip3, i, cx, a), sb, cx, a, nl)
+    emit_param_arg(ra, cidx, arg_src_idx(i, skip, skip2, skip3), ind_view_param(sig, i, nvals, cx), args_head, skip, skip2, skip3, str_arg_tmp_off(args_head, skip, skip2, skip3, i, cx, a), sb, cx, a, nl)
   }
   ## Pop the register args (in reverse — top of stack = the last arg) into their SysV registers.
   ## INTEGER-ONLY callees (the entire self-host source + any all-int call) take the byte-identical
@@ -15588,7 +15663,7 @@ emit_enum_value := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx),
       ffcv := if nargs >= 1 { fn_field_call_slot(arg_expr_at(args_head, 0, a), cs, cl, cx) } else { 0 - 1 }
       if ffcv >= 0 {
         cx.call_cidx = -1   ## the negation, as at every other call_cidx reset: sema leaves this store untyped (#1154)
-        cx.ind_fn_fmask = fn_field_param_fmask(arg_expr_at(args_head, 0, a), cs, cl, cx)
+        set_field_call_sig(arg_expr_at(args_head, 0, a), cs, cl, cx)
         emit_call_args(args_head, 0, 0 - 1, 0 - 1, nargs - 1, sb, cx, nl)
         push_str(sb, "  movq -")
         push_int(sb, (ffcv + 1) * 8)
@@ -15598,7 +15673,7 @@ emit_enum_value := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx),
         cx.call_cidx = -1
         ## FLOAT ARGUMENT CLASS (FN-6 / SysV) — the same fn VALUE, so the same mask as the scalar
         ## indirect-call site; only the RESULT convention differs here (disc/%rax + payload/%rdx).
-        cx.ind_fn_fmask = fnval_param_fmask(cs, cl, cx)
+        set_value_call_sig(cs, cl, cx)
         emit_call_args(args_head, -1, -1, -1, nargs, sb, cx, nl)
         push_str(sb, "  movq -")
         push_int(sb, (fvcs + 1) * 8)
@@ -16756,7 +16831,7 @@ emit_struct_value := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx
       if fvsv >= 0 {
         cx.call_cidx = -1   ## the negation: sema leaves this store untyped, so `0 - 1` would borrow (#1154)
         sc_sv := if cx.sret_call >= 0 { 1 } else { 0 }
-        cx.ind_fn_fmask = fnval_param_fmask(cs, cl, cx)
+        set_value_call_sig(cs, cl, cx)
         emit_call_args(args_head, 0 - 1, 0 - 1, 0 - 1, nargs, sb, cx, nl)
         push_str(sb, "  movq -")
         push_int(sb, (fvsv + 1) * 8)
@@ -26799,7 +26874,7 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
           cx.call_cidx = -1
           ## FLOAT ARGUMENT CLASS (FN-6 / SysV) — the field's own fn type says which arguments ride
           ## %xmm. The receiver is erased (`skip = 0`), so VALUE argument k is fn-type parameter k.
-          cx.ind_fn_fmask = fn_field_param_fmask(arg_expr_at(args_head, 0, a), cs, cl, cx)
+          set_field_call_sig(arg_expr_at(args_head, 0, a), cs, cl, cx)
           emit_call_args(args_head, 0, -1, -1, nargs - 1, sb, cx, nl)
           push_str(sb, "  movq -")
           push_int(sb, (ffcs + 1) * 8)
@@ -26825,7 +26900,7 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
         cx.sret_call = 0
         ## FLOAT ARGUMENT CLASS (FN-6 / SysV): the `dyn` type's own signature says which user arguments
         ## are `f64`/`f32` and so must ride %xmm rather than a GPR.
-        cx.ind_fn_fmask = fnval_param_fmask(cs, cl, cx)
+        set_value_call_sig(cs, cl, cx)
         emit_call_args(args_head, -1, -1, -1, nargs, sb, cx, nl)
         push_str(sb, "  movq -")
         push_int(sb, dynslot * 8)
@@ -26852,7 +26927,7 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
         ## register. Without the mask every argument rode a GPR while the callee (a real fn with real
         ## float params) read %xmm — right only by accident, when %xmm0 still held the value from the
         ## argument's own load. The mask is 0 for an all-integer / unresolvable fn value → unchanged.
-        cx.ind_fn_fmask = fnval_param_fmask(cs, cl, cx)
+        set_value_call_sig(cs, cl, cx)
         fv_sh := if cx.sret_call >= 0 { 1 } else { 0 }
         emit_call_args(args_head, -1, -1, -1, nargs, sb, cx, nl)
         push_str(sb, "  movq -")
@@ -31880,7 +31955,9 @@ emit_arm_val_store := fn(body : ptr(Expr), base : i64, in out sb : strbuf::StrBu
         ## this can only convert a reject into a correct store, never change a working emission.
         ## A view (`w.0` over a `Slice(T)`) is no struct here: the binding holds a view whose element type this
         ## copy would not give it.
-        if in_agg_pool(base, cx) and gives_view_pair(body, cx, a) {
+        ## In a block kept for a view, what a pointer points at is a pair however the pointer was reached: a
+        ## payload of this arm, a call, a field.
+        if in_agg_pool(base, cx) and (gives_view_pair(body, cx, a) or base == cx.pair_base and parser::expr_is_deref(value_of(body))) {
           ni := if_info(body)
           nm := match_info(body)
           if ni.is_if { emit_val_if_to_local(ni.cond, ni.then_e, ni.else_e, base, sb, cx, a, nl); return }
@@ -31941,6 +32018,8 @@ emit_val_match_to_local := fn(scrut : ptr(Expr), head : Option(ptr(mut Arm)), ba
   }
   if sise {
     ehead := expand_variant_arms(head, ses, sel, cx, a)
+    ## An `Option(ptr(T))` is one word (Memory §4.2): null is `None`, any other the pointer `Some` binds.
+    efolded := is_niche_folded(cx.src, ses, sel)
     elend := nl
     nl += 1
     ## disc load at the `@repr(T)` tag WIDTH (spec §8) if pinned, else word-sized (byte-identical).
@@ -31962,6 +32041,11 @@ emit_val_match_to_local := fn(scrut : ptr(Expr), head : Option(ptr(mut Arm)), ba
             emit_label(sb, elbody)
             push_str(sb, "\n")
             ehadwild = true
+          } else if efolded {
+            if folded_arm_is_null(eam, cx.decls, cx.src, ses, sel, deref(cx.mar)) { push_str(sb, "  cmpq $0, %r12\n  je ") }
+            else { push_str(sb, "  cmpq $0, %r12\n  jne ") }
+            emit_label(sb, elbody)
+            push_str(sb, "\n")
           } else {
             edisc := variant_index(cx.decls, cx.src, ses, sel, eam.vs, eam.vl, deref(cx.mar))
             push_str(sb, "  movq $")
@@ -31993,7 +32077,7 @@ emit_val_match_to_local := fn(scrut : ptr(Expr), head : Option(ptr(mut Arm)), ba
             match ebnd {
               Some(ebndq) => {
                 ebk := match_bind_kind(ses, sel, eam2.vs, eam2.vl, bind_count(eam2.binds_head), ebi, cx, a)
-                svec_push(deref(cx.slots), SlotEntry(ns = bnd_ns(ebndq), nl = bnd_nl(ebndq), off = sbase - 1 - ebi * lower_layout::enum_payload_own_words(bind_count(eam2.binds_head), 1), sns = ebk.s, snl = ebk.n, ek = ebk.ek, estride = 1, eek = 0, is_ref = false))
+                svec_push(deref(cx.slots), SlotEntry(ns = bnd_ns(ebndq), nl = bnd_nl(ebndq), off = if efolded { sbase } else { sbase - 1 - ebi * lower_layout::enum_payload_own_words(bind_count(eam2.binds_head), 1) }, sns = ebk.s, snl = ebk.n, ek = ebk.ek, estride = 1, eek = 0, is_ref = false))
                 ebi += 1
                 ebnd = bnd_next(ebndq)
               }
@@ -35486,7 +35570,7 @@ emit_fn_ir := fn(d : Decl, di : usize, in out sb : strbuf::StrBuf, p : ptr(PCtx)
       ir_inl_tmp = i64(ib) + i64(inl_reserve) - 1
     }
   }
-  mut cxv := LCtx(src = p.src, slots = ptr(slots), decls = p.decls, mar = p.mar, epi = 0, ret_enum = false, ret_struct = false, ret_tuple = false, ret_str = false, ret_float = false, ret_ss = 0, ret_sl = 0, tslot = ir_tslot, str_tmp = ir_str_tmp, agg_tmp = ir_agg_tmp, late_idx = 0, late_slot = 0, inl_tmp = ir_inl_tmp, mod_s = d.mod_start, mod_l = d.mod_len, brk = -1, cont = -1, gp_s = 0, gp_l = 0, it_s = 0, it_l = 0, gp2_s = 0, gp2_l = 0, it2_s = 0, it2_l = 0, gp3_s = 0, gp3_l = 0, it3_s = 0, it3_l = 0, cf_var_s = 0, cf_var_l = 0, cf_fld_s = 0, cf_fld_l = 0, cf_ty_s = 0, cf_ty_l = 0, cf_pay_s = 0, cf_pay_l = 0, cf_pay_ty_s = 0, cf_pay_ty_l = 0, cf_curvar_s = 0, cf_curvar_l = 0, cf_vloop_s = 0, cf_vloop_l = 0, pack_args = Option.None, agg_next = ir_agg_next, agg_peak = ir_agg_next, agg_w = ir_agg_w, tcomps = ptr(tup_layout), tail = false, call_cidx = -1, mdepth = 0, swidth = ir_swidth, ret_sret = false, sret_slot = 0, sret_call = -1, vchk = true, vinst = p.vinst, defer_active = false, defer_n = 0, defer_sp = 0, defer_inner = [0; 128], defer_blk = [0; 128], defer_blk_head = [Option.None; 128], defer_map = [0; 128], defer_map_len = [0; 128], defer_frame = [0; 64], loop_sp = 0, loop_tab = rt::WTab(0), loop_cap = rt::Words(0), ir_stop = Option.None, ind_fn_fmask = 0, fn_id = di, ctslots = ptr(ir_cts))
+  mut cxv := LCtx(src = p.src, slots = ptr(slots), decls = p.decls, mar = p.mar, epi = 0, ret_enum = false, ret_struct = false, ret_tuple = false, ret_str = false, ret_float = false, ret_ss = 0, ret_sl = 0, tslot = ir_tslot, str_tmp = ir_str_tmp, agg_tmp = ir_agg_tmp, late_idx = 0, late_slot = 0, inl_tmp = ir_inl_tmp, mod_s = d.mod_start, mod_l = d.mod_len, brk = -1, cont = -1, gp_s = 0, gp_l = 0, it_s = 0, it_l = 0, gp2_s = 0, gp2_l = 0, it2_s = 0, it2_l = 0, gp3_s = 0, gp3_l = 0, it3_s = 0, it3_l = 0, cf_var_s = 0, cf_var_l = 0, cf_fld_s = 0, cf_fld_l = 0, cf_ty_s = 0, cf_ty_l = 0, cf_pay_s = 0, cf_pay_l = 0, cf_pay_ty_s = 0, cf_pay_ty_l = 0, cf_curvar_s = 0, cf_curvar_l = 0, cf_vloop_s = 0, cf_vloop_l = 0, pack_args = Option.None, agg_next = ir_agg_next, agg_peak = ir_agg_next, agg_w = ir_agg_w, tcomps = ptr(tup_layout), tail = false, call_cidx = -1, mdepth = 0, swidth = ir_swidth, ret_sret = false, sret_slot = 0, sret_call = -1, vchk = true, vinst = p.vinst, defer_active = false, defer_n = 0, defer_sp = 0, defer_inner = [0; 128], defer_blk = [0; 128], defer_blk_head = [Option.None; 128], defer_map = [0; 128], defer_map_len = [0; 128], defer_frame = [0; 64], loop_sp = 0, loop_tab = rt::WTab(0), loop_cap = rt::Words(0), ir_stop = Option.None, ind_fn_fmask = 0, ind_sig = IndSig.Direct, pair_base = -1, fn_id = di, ctslots = ptr(ir_cts))
   cx : ptr(mut LCtx) = ptr(cxv)
   IRV_N = 0
   IRV_NEXT = 0
@@ -36538,7 +36622,7 @@ emit_fn_pool := fn(d : Decl, di : usize, in out sb : strbuf::StrBuf, p : ptr(PCt
   ## push/drain ops are skipped and the emitted tree gas stays byte-identical (the TOOL-1 fixpoint is
   ## neutral). `defer_sp` starts at 0: the fn body has NO frame, only nested blocks push.
   d_has_defer := stmts_have_defer(d.body_stmts, p.src, deref(p.mar))
-  mut cx := LCtx(src = p.src, slots = ptr(slots), decls = p.decls, mar = p.mar, epi = lepi, ret_enum = renum, ret_struct = rstruct, ret_tuple = rtuple, ret_str = rstr, ret_float = rfloat, ret_ss = ers, ret_sl = erl, tslot = i64(lt), str_tmp = str_tmp_top, agg_tmp = agg_tmp_top, late_idx = 0, late_slot = 0, inl_tmp = inl_tmp_base, mod_s = d.mod_start, mod_l = d.mod_len, brk = -1, cont = -1, gp_s = gps, gp_l = gpl, it_s = its, it_l = itl, gp2_s = gps2, gp2_l = gpl2, it2_s = its2, it2_l = itl2, gp3_s = gps3, gp3_l = gpl3, it3_s = its3, it3_l = itl3, cf_var_s = 0, cf_var_l = 0, cf_fld_s = 0, cf_fld_l = 0, cf_ty_s = 0, cf_ty_l = 0, cf_pay_s = 0, cf_pay_l = 0, cf_pay_ty_s = 0, cf_pay_ty_l = 0, cf_curvar_s = 0, cf_curvar_l = 0, cf_vloop_s = 0, cf_vloop_l = 0, pack_args = Option.None, agg_next = agg_tmp_base, agg_peak = agg_tmp_base, agg_w = i64(aggw), tcomps = ptr(tup_layout), tail = tailmode, call_cidx = -1, mdepth = 0, swidth = scr_w, ret_sret = d_is_sret, sret_slot = sret_slot, sret_call = -1, vchk = true, vinst = p.vinst, defer_active = d_has_defer, defer_n = 0, defer_sp = 0, defer_inner = [0; 128], defer_blk = [0; 128], defer_blk_head = [Option.None; 128], defer_map = [0; 128], defer_map_len = [0; 128], defer_frame = [0; 64], loop_sp = 0, loop_tab = rt::WTab(0), loop_cap = rt::Words(0), ir_stop = Option.None, ind_fn_fmask = 0, fn_id = di, ctslots = ptr(ct_slots))
+  mut cx := LCtx(src = p.src, slots = ptr(slots), decls = p.decls, mar = p.mar, epi = lepi, ret_enum = renum, ret_struct = rstruct, ret_tuple = rtuple, ret_str = rstr, ret_float = rfloat, ret_ss = ers, ret_sl = erl, tslot = i64(lt), str_tmp = str_tmp_top, agg_tmp = agg_tmp_top, late_idx = 0, late_slot = 0, inl_tmp = inl_tmp_base, mod_s = d.mod_start, mod_l = d.mod_len, brk = -1, cont = -1, gp_s = gps, gp_l = gpl, it_s = its, it_l = itl, gp2_s = gps2, gp2_l = gpl2, it2_s = its2, it2_l = itl2, gp3_s = gps3, gp3_l = gpl3, it3_s = its3, it3_l = itl3, cf_var_s = 0, cf_var_l = 0, cf_fld_s = 0, cf_fld_l = 0, cf_ty_s = 0, cf_ty_l = 0, cf_pay_s = 0, cf_pay_l = 0, cf_pay_ty_s = 0, cf_pay_ty_l = 0, cf_curvar_s = 0, cf_curvar_l = 0, cf_vloop_s = 0, cf_vloop_l = 0, pack_args = Option.None, agg_next = agg_tmp_base, agg_peak = agg_tmp_base, agg_w = i64(aggw), tcomps = ptr(tup_layout), tail = tailmode, call_cidx = -1, mdepth = 0, swidth = scr_w, ret_sret = d_is_sret, sret_slot = sret_slot, sret_call = -1, vchk = true, vinst = p.vinst, defer_active = d_has_defer, defer_n = 0, defer_sp = 0, defer_inner = [0; 128], defer_blk = [0; 128], defer_blk_head = [Option.None; 128], defer_map = [0; 128], defer_map_len = [0; 128], defer_frame = [0; 64], loop_sp = 0, loop_tab = rt::WTab(0), loop_cap = rt::Words(0), ir_stop = Option.None, ind_fn_fmask = 0, ind_sig = IndSig.Direct, pair_base = -1, fn_id = di, ctslots = ptr(ct_slots))
   emit_stmts(d.body_stmts, sb, ptr(cx), nl)
   ## Trailing return: an enum- or 2-word-struct-returning fn materializes the value into
   ## %rax/%rdx (no stack push); a scalar fn lowers the value onto the stack and pops it into %rax.
@@ -38664,7 +38748,7 @@ pub x86_ir_select_on := fn() -> bool { X86_IR_SELECT }
 bare_lctx := fn(d : Decl, src : ptr(u8), decls : ptr(rt::Vec), mar : ptr(mut rt::Arena), slots : ptr(SVec), comps : ptr(SVec)) -> ptr(mut LCtx) {
   ## unchecked-ok: a fresh arena block of `size(LCtx)` bytes is exactly one `LCtx` record.
   cx : ptr(mut LCtx) = unchecked bitcast(ptr(mut LCtx), rt::bump(deref(mar), size(LCtx)))
-  v := LCtx(src = src, slots = slots, decls = decls, mar = mar, epi = 0, ret_enum = false, ret_struct = false, ret_tuple = false, ret_str = false, ret_float = false, ret_ss = 0, ret_sl = 0, tslot = -1, str_tmp = -1, agg_tmp = -1, late_idx = 0, late_slot = 0, inl_tmp = -1, mod_s = d.mod_start, mod_l = d.mod_len, brk = -1, cont = -1, gp_s = 0, gp_l = 0, it_s = 0, it_l = 0, gp2_s = 0, gp2_l = 0, it2_s = 0, it2_l = 0, gp3_s = 0, gp3_l = 0, it3_s = 0, it3_l = 0, cf_var_s = 0, cf_var_l = 0, cf_fld_s = 0, cf_fld_l = 0, cf_ty_s = 0, cf_ty_l = 0, cf_pay_s = 0, cf_pay_l = 0, cf_pay_ty_s = 0, cf_pay_ty_l = 0, cf_curvar_s = 0, cf_curvar_l = 0, cf_vloop_s = 0, cf_vloop_l = 0, pack_args = Option.None, agg_next = -1, agg_peak = -1, agg_w = 0, tcomps = comps, tail = false, call_cidx = -1, mdepth = 0, swidth = 0, ret_sret = false, sret_slot = 0, sret_call = -1, vchk = true, vinst = false, defer_active = false, defer_n = 0, defer_sp = 0, defer_inner = [0; 128], defer_blk = [0; 128], defer_blk_head = [Option.None; 128], defer_map = [0; 128], defer_map_len = [0; 128], defer_frame = [0; 64], loop_sp = 0, loop_tab = rt::WTab(0), loop_cap = rt::Words(0), ir_stop = Option.None, ind_fn_fmask = 0, fn_id = 0, ctslots = comps)
+  v := LCtx(src = src, slots = slots, decls = decls, mar = mar, epi = 0, ret_enum = false, ret_struct = false, ret_tuple = false, ret_str = false, ret_float = false, ret_ss = 0, ret_sl = 0, tslot = -1, str_tmp = -1, agg_tmp = -1, late_idx = 0, late_slot = 0, inl_tmp = -1, mod_s = d.mod_start, mod_l = d.mod_len, brk = -1, cont = -1, gp_s = 0, gp_l = 0, it_s = 0, it_l = 0, gp2_s = 0, gp2_l = 0, it2_s = 0, it2_l = 0, gp3_s = 0, gp3_l = 0, it3_s = 0, it3_l = 0, cf_var_s = 0, cf_var_l = 0, cf_fld_s = 0, cf_fld_l = 0, cf_ty_s = 0, cf_ty_l = 0, cf_pay_s = 0, cf_pay_l = 0, cf_pay_ty_s = 0, cf_pay_ty_l = 0, cf_curvar_s = 0, cf_curvar_l = 0, cf_vloop_s = 0, cf_vloop_l = 0, pack_args = Option.None, agg_next = -1, agg_peak = -1, agg_w = 0, tcomps = comps, tail = false, call_cidx = -1, mdepth = 0, swidth = 0, ret_sret = false, sret_slot = 0, sret_call = -1, vchk = true, vinst = false, defer_active = false, defer_n = 0, defer_sp = 0, defer_inner = [0; 128], defer_blk = [0; 128], defer_blk_head = [Option.None; 128], defer_map = [0; 128], defer_map_len = [0; 128], defer_frame = [0; 64], loop_sp = 0, loop_tab = rt::WTab(0), loop_cap = rt::Words(0), ir_stop = Option.None, ind_fn_fmask = 0, ind_sig = IndSig.Direct, pair_base = -1, fn_id = 0, ctslots = comps)
   deref(cx) = v
   cx
 }

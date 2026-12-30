@@ -779,6 +779,13 @@ pub arg_expr_at := fn(head : Option(ptr(mut Arg)), i : usize, a : rt::Arena) -> 
   unchecked bitcast(ptr(Expr), res)
 }
 
+## What the lowering knows of the signature of a call through a function value: the `fn` keyword of its declared
+## type, the function it is bound to, or neither. `Direct` is a named call, whose callee is `call_cidx`.
+pub IndSig := enum { Direct, Type(usize), Fn(usize), Unknown }
+## Is a parameter of a call through a function value a view held as a pair, `Slice(T)`? `Maybe` when the
+## signature is unknown and a function the value could hold has one there.
+pub ViewParam := enum { No, Yes, Maybe }
+
 ## The per-function lowering context (frame slots, return convention, control-flow targets, generic
 ## type-params, scratch bases). Shared by every emit fn (93 take `ptr(LCtx)`); lives in the base module so
 ## cluster submodules (lower_asm, …) can take a `ptr(LCtx)` param without importing lower.al (§6).
@@ -1030,6 +1037,10 @@ pub LCtx := struct {
   ## use, and for the same reason: an extra `emit_call_args` parameter would push the threaded
   ## `in out nl` counter past the argument registers. Was the module global `IND_FN_FMASK`.
   ind_fn_fmask : usize,
+  ## The signature of that same call, handed over and cleared the same way: `Direct` for a named call.
+  ind_sig : IndSig,
+  ## The base of the frame block being filled with the pair of a view argument, -1 outside one.
+  pair_base : i64,
   ## CODE-POINT LABELS: declaration emission index of the enclosing function, used to make named
   ## local GAS labels unique across generic instances without changing the direct x86_64 surface.
   fn_id : usize,

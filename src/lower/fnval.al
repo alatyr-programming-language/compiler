@@ -32,7 +32,7 @@ stmt_next := ast::stmt_next
 local_type_span := ast::local_type_span
 (Arg, Expr, Param, Stmt) := ast
 (push_str, push_int) := strbuf
-(CSpan, LCtx, arg_expr_at, var_name_span) := lower_ctx
+(CSpan, IndSig, LCtx, ViewParam, arg_expr_at, var_name_span) := lower_ctx
 (enum_decl_of, struct_decl_of, struct_words) := lower_layout
 
 ## ── FN-6 — the FLOAT RETURN CLASS of an INDIRECT call (through a function VALUE) ─────────────────
@@ -432,7 +432,7 @@ fnty_slot_ty := fn(src : ptr(u8), s : usize, n : usize) -> CSpan {
 ## (`fnty_param_span` re-reads the signature the parser dropped), else from the parameter list of the
 ## named fn / lifted lambda it is bound to. 0 = all-integer or unresolvable — which keeps the
 ## byte-identical all-GPR argument routing, exactly as before this classification existed.
-pub fnval_param_fmask := fn(cs : usize, cl : usize, cx : ptr(LCtx)) -> usize {
+fnval_param_fmask := fn(cs : usize, cl : usize, cx : ptr(LCtx)) -> usize {
   a := arena_of(cx)
   tp := fnval_ty_pos(cs, cl, cx.src, a)
   mut m : usize = 0
@@ -651,6 +651,7 @@ pub emit_ecallee_call := fn(nargs : usize, args_head : Option(ptr(mut Arg)), in 
   emit_gas(ce, sb, cx, a, nl)                              ## the code pointer, on the value stack
   push_str(sb, "  subq $8, %rsp\n")                        ## 16-byte alignment pad (see the note above)
   cx.ind_fn_fmask = ecallee_fmask(tp, cx)
+  cx.ind_sig = IndSig.Type(tp)
   emit_call_args(args_head, 0, -1, -1, nv, sb, cx, nl)
   push_str(sb, "  movq ")
   push_int(sb, i64((nstack_args(nv) + align_pad(nv) + 1) * 8))
@@ -742,7 +743,7 @@ pub lam_cap_is_float := fn(decls : ptr(rt::Vec), src : ptr(u8), lidx : usize, la
 
 ## FN-10 dual of `fnval_param_fmask` — the float-ARGUMENT mask of a fn-VALUE STRUCT FIELD. The FN-10
 ## call erases the receiver (`skip = 0`), so VALUE argument k is the fn type's parameter k.
-pub fn_field_param_fmask := fn(base : ptr(Expr), fs : usize, fl : usize, cx : ptr(LCtx)) -> usize {
+fn_field_param_fmask := fn(base : ptr(Expr), fs : usize, fl : usize, cx : ptr(LCtx)) -> usize {
   fts := fn_field_ty_span(base, fs, fl, cx)
   if fts.n < 3 { return 0 }
   mut m : usize = 0
@@ -757,3 +758,107 @@ pub fn_field_param_fmask := fn(base : ptr(Expr), fs : usize, fl : usize, cx : pt
   m
 }
 
+## Hand the next `emit_call_args` the signature of the fn VALUE named `<cs,cl>`: which arguments are floats, and
+## where to read whether one is a view.
+pub set_value_call_sig := fn(cs : usize, cl : usize, cx : ptr(LCtx)) {
+  a := arena_of(cx)
+  cx.ind_fn_fmask = fnval_param_fmask(cs, cl, cx)
+  tp := fnval_ty_pos(cs, cl, cx.src, a)
+  if tp != 0 { cx.ind_sig = IndSig.Type(tp); return }
+  di := fnval_target_decl(cs, cl, cx.decls, cx.src, a)
+  cx.ind_sig = if di >= 0 and sole_fn_of_name(usize(di), cx) { IndSig.Fn(usize(di)) } else { IndSig.Unknown }
+}
+## The same for a call through the fn-value field `<fs,fl>` of the struct `base`.
+pub set_field_call_sig := fn(base : ptr(Expr), fs : usize, fl : usize, cx : ptr(LCtx)) {
+  cx.ind_fn_fmask = fn_field_param_fmask(base, fs, fl, cx)
+  t := fn_field_ty_span(base, fs, fl, cx)
+  cx.ind_sig = if t.n >= 3 { IndSig.Type(t.s) } else { IndSig.Unknown }
+}
+## Is the function at `di` the only one of its name? `h := f` is resolved by the bare name alone.
+sole_fn_of_name := fn(di : usize, cx : ptr(LCtx)) -> bool {
+  d := deref(lower_ctx::decl_get(cx.decls, di))
+  for i in 0..rt::vec_len(deref(cx.decls)) {
+    o := deref(lower_ctx::decl_get(cx.decls, i))
+    if i != di and o.kind == lower_layout::DECL_KIND_FN and lower_ctx::streq(cx.src, o.name_start, o.name_len, d.name_start, d.name_len) { return false }
+  }
+  true
+}
+## Is the type `<s,n>`, in this instance, a view held as a pair (`Slice(T)`, or an alias of one)?
+ty_is_view_pair := fn(s : usize, n : usize, cx : ptr(LCtx)) -> bool {
+  if n == 0 { return false }
+  w := call_targ_span(cx, s, n)
+  t := lower_layout::targ_unalias(cx.decls, cx.src, w.s, w.n)
+  if t.n == 0 or lower_layout::is_view_type(cx.src, t.s, t.n) { return false }
+  h := lower_layout::base_type_name(cx.src, t.s, t.n)
+  str_at((cx.src + h.s), h.n) == "Slice"
+}
+## Is parameter `k` of the call `sig` stands for, of `nvals` arguments, a view held as a pair?
+pub ind_view_param := fn(sig : IndSig, k : usize, nvals : usize, cx : ptr(LCtx)) -> ViewParam {
+  match sig {
+    IndSig::Direct => { ViewParam.No }
+    IndSig::Type(p) => {
+      t := fnty_param_span(cx.src, p, k)
+      if ty_is_view_pair(t.s, t.n, cx) { ViewParam.Yes } else { ViewParam.No }
+    }
+    IndSig::Fn(di) => {
+      t := callee_param_ty_span(cx.decls, i64(di), k)
+      if ty_is_view_pair(t.s, t.n, cx) { ViewParam.Yes } else { ViewParam.No }
+    }
+    IndSig::Unknown => {
+      if some_fn_has_view_param(k, nvals, cx) { ViewParam.Maybe } else { ViewParam.No }
+    }
+  }
+}
+## Does a function that takes `nvals` arguments or more have a view behind an alias as its parameter `k`?
+some_fn_has_view_param := fn(k : usize, nvals : usize, cx : ptr(LCtx)) -> bool {
+  for i in 0..rt::vec_len(deref(cx.decls)) {
+    d := deref(lower_ctx::decl_get(cx.decls, i))
+    if d.kind == lower_layout::DECL_KIND_FN and callee_param_ty_span(cx.decls, i64(i), nvals - 1).n != 0 {
+      t := callee_param_ty_span(cx.decls, i64(i), k)
+      h := lower_layout::base_type_name(cx.src, t.s, t.n)
+      u := lower_layout::targ_unalias(cx.decls, cx.src, t.s, t.n)
+      if str_at((cx.src + h.s), h.n) != "Slice" and u.n != 0 {
+        b := lower_layout::base_type_name(cx.src, u.s, u.n)
+        if str_at((cx.src + b.s), b.n) == "Slice" { return true }
+      }
+    }
+  }
+  false
+}
+## Is the type written `<s,n>` a number, `bool` or `char`?
+scalar_ty_text := fn(s : usize, n : usize, cx : ptr(LCtx)) -> bool {
+  if n == 0 { return false }
+  nm := str_at((cx.src + s), n)
+  nm != "ptr" and (nm == "f64" or nm == "f32" or ecallee_ret_scalar(cx.src, s, n))
+}
+## Is `e` known to be a single number, so that no parameter that takes it is a view?
+pub known_scalar := fn(e : ptr(Expr), cx : ptr(LCtx), depth : usize) -> bool {
+  if depth > 8 { return false }
+  t := expr_type_span(e, cx)
+  if scalar_ty_text(t.s, t.n, cx) { return true }
+  match deref(e) {
+    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::FloatLit => { true }
+    Expr::Var(s, n) => { named_scalar(s, n, false, cx, depth) }
+    Expr::Index(b, _i) => {
+      v := var_name_span(b)
+      v.n != 0 and named_scalar(v.s, v.n, true, cx, depth)
+    }
+    Expr::Unchecked(x) => { known_scalar(x, cx, depth + 1) }
+    Expr::If(_c, x, y) => { known_scalar(x, cx, depth + 1) or known_scalar(y, cx, depth + 1) }
+    Expr::Match | Expr::Call | Expr::StructLit | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref
+      | Expr::StrLit | Expr::ArrayLit | Expr::Try | Expr::Slice | Expr::CompField | Expr::Lambda
+      | Expr::FnRef | Expr::Bitcast | Expr::Loop => { false }
+  }
+}
+## The same for the local or parameter `<s,n>`, or with `elem` for its elements.
+named_scalar := fn(s : usize, n : usize, elem : bool, cx : ptr(LCtx), depth : usize) -> bool {
+  t := ecallee_localty(s, n, cx.src, arena_of(cx))
+  if t.n != 0 {
+    if not elem { return scalar_ty_text(t.s, t.n, cx) }
+    x := array_elem_span(cx.src, t.s, t.n)
+    return scalar_ty_text(x.s, x.n, cx)
+  }
+  if elem or not stmt_any(EMIT_BODY) { return false }
+  b := body_binding(EMIT_BODY, s, n, cx.src, arena_of(cx))
+  b.nl != 0 and known_scalar(b.rhs, cx, depth + 1)
+}

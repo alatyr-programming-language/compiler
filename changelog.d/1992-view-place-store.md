@@ -15,13 +15,19 @@
   (`El := str`, `V := Slice(El)`); before, only `s[0]` was right.
 - **A view held as one word is refused as an argument (#1992).** x86_64 keeps some views as the address of their
   elements, with no length: an element of an array or of a view of views, a component of a tuple, a loop variable
-  over an array of views, and a local bound from one of those or from an `if`, `match`, `loop` or `unchecked`. Given to
-  a view parameter, also as a branch of an `if` or `match`, it is refused with its source line; before, the callee read
-  right elements and a wrong length, or crashed. So is an arm of a `match` on a call, and `deref(q)` of a pointer
-  the emitter cannot trace to a whole view: an element of an array of pointers, a component of a tuple, a pointer
-  chosen by an `if`. An `if` or a `match` whose branches are whole views, a payload `v` in `Some(v) => { v }` among
-  them, `unchecked v`, and `deref(q)` of `q := ptr(t)`, of a copy of `q`, of a pointer parameter, a pointer field and the
-  result of a call pass the pair.
+  over an array of views, and a local bound from one of those or from an `if`, `match`, `loop` or `unchecked`. Before,
+  the callee of a view parameter read right elements and a wrong length, or crashed. An argument of a view parameter,
+  of a named or generic function or of a function value (`f := g; f(t)`), now passes the pair when it is a whole view
+  by name, a field, a payload, a call, a slice, `unchecked` of one of these, `deref(q)`, or an `if` or `match` whose
+  every branch is one of these alone. Any other argument is refused with its source line: one of the views above, a
+  `loop`, an `if` or `match` with one of them, a block of statements or a `return` as a branch, an arm of a `match`
+  whose scrutinee is a call, an array element or a tuple component, and a field of a call's result as a branch. In
+  `deref(q)`, `q` may be a pointer parameter, a pointer field, a payload of the argument's own `match`, a call, a local
+  bound by `q := ptr(t)`, or a copy of such a local. A `q` bound in another way, such as from an array of pointers, a
+  tuple, an `if` or a block, is refused. So is `q := ptr(t)` with a line break or a comment inside the parentheses, a
+  space before them, a comment before `:=` or a tab after `unchecked`.
+- **A `match` on an `Option(ptr(T))` whose arms give a struct or a view takes the right arm (#1992).** Its one word was
+  read as a tag, so `z := match o { Some(q) => { S(x = 0, y = deref(q)) }; ... }` gave zeros on x86_64.
 - **A view given as a type argument, and a view of pointers, are passed as the pair they are (#1992).** `f := fn(U :
   type, in out s : U)` called `f(Slice(P), t)` with a view local `t` crashed or lost the store on x86_64; its
   elements are now read, stored and addressed (`ptr(mut s[1])`) in the caller's array. A store into its `str`
