@@ -264,18 +264,19 @@ Names := struct { decls : rt::Vec, src : ptr(u8), na : ptr(mut rt::Arena), deflt
 nc_names_of := fn(at : Names, ms : usize, ml : usize) -> Names {
   Names(decls = at.decls, src = at.src, na = at.na, deflt = true, ms = ms, ml = ml, raw = false, apart = false)
 }
-## A name's value, for as long as the call lasts: `fixed` when nothing can change it. Its type is `[ts, ts+tn)`, or
+## A name's value, for as long as the call lasts: `fixed` when nothing can change it; `own` for a `mut` local whose
+## address the function does not take. Its type is `[ts, ts+tn)`, or
 ## that of `init`, whose own names are those of the module `[ms, ms+ml)` when the name is a `global`. A type not
 ## known is 0/0 without an `init`.
-Named := struct { fixed : bool, ts : usize, tn : usize, init : Option(ptr(Expr)), global : bool, ms : usize, ml : usize }
-nc_unknown := fn(fixed : bool) -> Named { Named(fixed = fixed, ts = 0, tn = 0, init = Option(ptr(Expr)).None, global = false, ms = 0, ml = 0) }
+Named := struct { fixed : bool, own : bool, ts : usize, tn : usize, init : Option(ptr(Expr)), global : bool, ms : usize, ml : usize }
+nc_unknown := fn(fixed : bool) -> Named { Named(fixed = fixed, own = false, ts = 0, tn = 0, init = Option(ptr(Expr)).None, global = false, ms = 0, ml = 0) }
 nc_name := fn(vs : usize, vl : usize, at : Names) -> Named {
   mut z : Named = nc_unknown(false)
   if not at.deflt {
     f := deref(decl_at(Decl, rt::vec_get(at.decls, NC_AT)))
     l := lower::local_name(f.body_stmts, f.value, vs, vl, at.src)
     if not l.seen { return z }
-    if l.bound { return Named(fixed = l.fixed or at.apart and not lower_layout::var_addr_taken(at.src, vs, vl), ts = l.ts, tn = l.tn, init = l.init, global = false, ms = 0, ml = 0) }
+    if l.bound { return Named(fixed = l.fixed, own = not l.fixed and not lower_layout::var_addr_taken(at.src, vs, vl), ts = l.ts, tn = l.tn, init = l.init, global = false, ms = 0, ml = 0) }
     mut ph := f.params_head
     loop {
       match ph {
@@ -609,6 +610,32 @@ nc_fixed := fn(e : ptr(Expr), at : Names) -> bool {
       | Expr::ArrayLit | Expr::Call | Expr::Match | Expr::Try | Expr::Loop => { false }
   }
 }
+## Beside a default (`Names.apart`): is `e` a scalar or a view that a `mut` local holds, itself or in a field? An array
+## is not such, nor an element of one or a whole struct, which may hold one: the pointer of a slice reaches those.
+nc_own := fn(e : ptr(Expr), at : Names) -> bool {
+  if not at.apart or not nc_own_place(e, at) { return false }
+  k : Kind = nc_kind(e, at, 0)
+  match k {
+    Kind::KView => { true }
+    Kind::KNone | Kind::KLit | Kind::KInt | Kind::KBool | Kind::KFloat | Kind::KWord | Kind::KType | Kind::KElems => { nc_is_scalar(k) }
+  }
+}
+nc_own_place := fn(e : ptr(Expr), at : Names) -> bool {
+  match deref(e) {
+    Expr::Var(vs, vl) => { n : Named = nc_name(vs, vl, at) ; n.fixed or n.own }
+    Expr::Field(b, _fs, _fl) => {
+      if not nc_own_place(b, at) { return false }
+      k : Kind = nc_kind(b, at, 0)
+      match k {
+        Kind::KView | Kind::KType => { true }
+        Kind::KNone | Kind::KLit | Kind::KInt | Kind::KBool | Kind::KFloat | Kind::KWord | Kind::KElems => { false }
+      }
+    }
+    Expr::Num | Expr::BoolLit | Expr::StrLit | Expr::FloatLit | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Bin
+      | Expr::If | Expr::Unchecked | Expr::Bitcast | Expr::Deref | Expr::Index | Expr::Slice | Expr::AddrOf | Expr::StructLit
+      | Expr::EnumLit | Expr::ArrayLit | Expr::Call | Expr::Match | Expr::Try | Expr::Loop => { false }
+  }
+}
 ## Is the value of `e` an array or a tuple?
 nc_holds_elems := fn(e : ptr(Expr), at : Names) -> bool {
   k : Kind = nc_kind(e, at, 0)
@@ -772,7 +799,7 @@ nc_shows := fn(e : ptr(Expr), at : Names) -> usize {
   if unchecked bitcast(usize, e) == 0 { return QUIET }
   match deref(e) {
     Expr::Num | Expr::BoolLit | Expr::StrLit | Expr::FloatLit | Expr::CompField | Expr::Lambda | Expr::FnRef => { QUIET }
-    Expr::Var(vs, vl) => { if nc_name(vs, vl, at).fixed { QUIET } else { READS } }
+    Expr::Var(vs, vl) => { if nc_name(vs, vl, at).fixed or nc_own(e, at) { QUIET } else { READS } }
     Expr::Bin(op, l, r) => {
       s := nc_wider(nc_shows(l, at), nc_shows(r, at))
       if at.deflt or nc_is_number(l) and nc_is_number(r) { return s }
@@ -783,7 +810,7 @@ nc_shows := fn(e : ptr(Expr), at : Names) -> usize {
       nc_shows(inner, Names(decls = at.decls, src = at.src, na = at.na, deflt = at.deflt, ms = at.ms, ml = at.ml, raw = true, apart = at.apart))
     }
     Expr::Bitcast(inner, _ts, _tl) => { nc_shows(inner, at) }
-    Expr::Field(b, _fs, _fl) => { if nc_fixed(e, at) { QUIET } else { nc_wider(READS, nc_shows(b, at)) } }
+    Expr::Field(b, _fs, _fl) => { if nc_fixed(e, at) or nc_own(e, at) { QUIET } else { nc_wider(READS, nc_shows(b, at)) } }
     Expr::Deref(p) => { nc_wider(READS, nc_shows(p, at)) }
     Expr::Index(b, ix) => { if nc_fixed(e, at) { QUIET } else { nc_wider(READS, nc_wider(nc_shows(b, at), nc_shows(ix, at))) } }
     Expr::Slice(b, lo, hi) => { nc_wider(READS, nc_wider(nc_shows(b, at), nc_wider(nc_shows(lo, at), nc_shows(hi, at)))) }

@@ -31,6 +31,9 @@ main := fn() -> u64 {
   mut v : u64 = 2
   v = v + 1
   if num(b = v) != 73 { return 14 }
+  mut q : Pt = Pt(x = 1, y = 3)
+  q.x = 2
+  if num(b = q.x) != 72 { return 16 }
   mut s : u64 = 0
   for i in 0..n { s = s + num(b = u64(i)) }
   if s != 141 { return 15 }

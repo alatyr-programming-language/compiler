@@ -12,6 +12,6 @@
   so another module's defaults, parameter order or body could get into the call without a diagnostic.
 - **A named call may be written over several lines, with comments and with any string in an argument (#2584).** The
   argument names were found by a scan of the text, which refused the first two and could crash the compiler.
-- **A named call is a call wherever it stands (#2584).** Inside an array, tuple or enum literal, `two(b = 1, a = 2)`
-  could compile to a wrong value; in an assignment to a field or an element, an index, a `break` or a default it was
-  refused.
+- **A named call is a call wherever it stands in a function (#2584).** Inside an array, tuple or enum literal,
+  `two(b = 1, a = 2)` could compile to a wrong value; in an assignment to a field or an element, an index, a `break` or
+  a default it was refused.
