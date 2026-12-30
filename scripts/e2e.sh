@@ -2222,9 +2222,19 @@ held_program() { # label, want, target...  (sources on stdin)
     if [ "$got" = "$want" ]; then echo "ok   $label($t): $got"; else echo "FAIL $label($t): got $got want $want"; fail=1; fi
   done
 }
+## The same for a program (on stdin) whose build must stop with the diagnostic `needle` at `line`.
+held_refusal() { # label, line, needle
+  local label="$1" d="$T/held_refusal_$1" msg got
+  rm -rf "$d"; mkdir -p "$d" && cat > "$d/prog.al" || { echo "FAIL $label: scratch"; fail=1; return; }
+  msg="$( cd "$d" && "$CC" -o prog prog.al 2>&1 >/dev/null )"; got=$?
+  if [ "$got" = 1 ] && [ ! -e "$d/prog" ] && case "$msg" in *"$3"*"at line $2,"*) true ;; *) false ;; esac; then
+    echo "ok   $label: refused at line $2"
+  else echo "FAIL $label: rc=$got want a refusal [$3] at line $2, got: $msg"; fail=1; fi
+}
 ## #2598 / Memory §6.1: these programs still contain legacy functions, so they are held here rather than in
-## test/, where the shared-IR corpus ceiling would rise. The basic shape runs on every backend; the other
-## three retain x86_64 coverage and explicitly assert their known twin traps under #1195.
+## test/, where the shared-IR corpus ceiling would rise. The basic shape runs on every backend; copy, agg and
+## positions retain x86_64 coverage and explicitly assert their known twin traps under #1195. The rows on scopes
+## name the backends that build their program.
 issue2598_capture_held_test() {
   local d="$T/issue2598_capture_sources"
   rm -rf "$d"
@@ -2408,6 +2418,276 @@ EOF
   held_program issue2598_capture_call_positions 42 x86_64 < "$d/positions.al"
   held_program issue2598_capture_call_positions_twins 133 aarch64 riscv64 < "$d/positions.al"
   held_program issue2598_capture_call_positions_wasm 134 wasm < "$d/positions.al"
+  ## A name means what its scope says (Declarations §5, §6.1). Another variable called `f` is no use of the
+  ## closure: the payload of a `match` arm, a local of an earlier block, a `for` variable.
+  held_program issue2598_other_f_match_binder 11 x86_64 aarch64 riscv64 wasm <<'EOF'
+O := enum { A(u64), B }
+add := fn(o : O) -> u64 {
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  if c == 9 { return f(1) }
+  match o { O::A(f) => f + 1; O::B => f(2) }
+}
+main := fn() -> u64 { return add(O.A(10)) }
+EOF
+  held_program issue2598_other_f_earlier_block 10 x86_64 <<'EOF'
+W := struct { x : u64, y : u64 }
+main := fn() -> u64 {
+  c : u64 = 1
+  mut t : u64 = 0
+  if c == 1 {
+    f : u64 = 5
+    s := W(x = f, y = f)
+    t = s.x + s.y
+  }
+  f := fn(n : u64) -> u64 { return n + c }
+  return t + f(0) - 1
+}
+EOF
+  held_program issue2598_other_f_for_variable 14 x86_64 <<'EOF'
+main := fn() -> u64 {
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  lo : u64 = 0
+  mut r : u64 = 0
+  for f in lo..3 { r = r + f }
+  return r + f(10)
+}
+EOF
+  held_program issue2598_other_f_block_then_call 19 x86_64 <<'EOF'
+main := fn() -> u64 {
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  mut r : u64 = 0
+  if c == 1 {
+    f : u64 = 4
+    r = f + f
+  }
+  return r + f(10)
+}
+EOF
+  ## The closure keeps its `c` where an inner scope binds the name: in a value `match`, `loop` and `if`.
+  held_program issue2598_shadow_value_match 11 x86_64 wasm <<'EOF'
+O := enum { A(u64), B }
+main := fn() -> u64 {
+  c : u64 = 1
+  o := O.B
+  f := fn(n : u64) -> u64 { return n + c }
+  r : u64 = match o { O::A(v) => { v }; O::B => {
+    c : u64 = 7
+    f(10) + c - 7
+  } }
+  return r
+}
+EOF
+  held_program issue2598_shadow_match_binder 11 x86_64 aarch64 riscv64 wasm <<'EOF'
+O := enum { A(u64), B }
+main := fn() -> u64 {
+  c : u64 = 1
+  o := O.A(7)
+  f := fn(n : u64) -> u64 { return n + c }
+  r : u64 = match o { O::A(c) => f(10) + c - 7; O::B => 0 }
+  return r
+}
+EOF
+  held_program issue2598_shadow_value_loop 11 x86_64 wasm <<'EOF'
+main := fn() -> u64 {
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  r : u64 = loop {
+    c : u64 = 7
+    break f(10) + c - 7
+  }
+  return r
+}
+EOF
+  held_program issue2598_shadow_value_if 11 x86_64 wasm <<'EOF'
+main := fn() -> u64 {
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  r : u64 = if c == 1 {
+    c : u64 = 7
+    f(10) + c - 7
+  } else { 0 }
+  return r
+}
+EOF
+  ## The same inside the function the closure is handed to, where its parameter `g` may be hidden as well.
+  held_program issue2598_shadow_callee_value_loop 11 x86_64 <<'EOF'
+ap := fn(g : fn(u64) -> u64, x : u64) -> u64 {
+  r : u64 = loop {
+    c : u64 = 7
+    break g(x) + c - 7
+  }
+  return r
+}
+main := fn() -> u64 {
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  return ap(f, 10)
+}
+EOF
+  held_program issue2598_shadow_callee_value_if 11 x86_64 <<'EOF'
+ap := fn(g : fn(u64) -> u64, x : u64) -> u64 {
+  r : u64 = if x == 10 {
+    c : u64 = 7
+    g(x) + c - 7
+  } else { 0 }
+  return r
+}
+main := fn() -> u64 {
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  return ap(f, 10)
+}
+EOF
+  held_program issue2598_shadow_callee_parameter 19 x86_64 <<'EOF'
+ap := fn(g : fn(u64) -> u64, x : u64) -> u64 {
+  mut r : u64 = 0
+  if x == 10 {
+    g : u64 = 4
+    r = g + g
+  }
+  return r + g(x)
+}
+main := fn() -> u64 {
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  return ap(f, 10)
+}
+EOF
+  ## Scopes in scopes: a value `if` in a value `loop`, each with its own `d`, and then the closure again.
+  held_program issue2598_shadow_nested_values 33 x86_64 <<'EOF'
+main := fn() -> u64 {
+  c : u64 = 1
+  mut d : u64 = 2
+  h := fn(n : u64) -> u64 { return n + d + c }
+  d = 50
+  r : u64 = loop {
+    d : u64 = 3
+    q : u64 = if d == 3 {
+      d : u64 = 4
+      c : u64 = 100
+      h(10) + d + c - 100
+    } else { 0 }
+    break q + d
+  }
+  return r + h(10)
+}
+EOF
+  ## The hiding variable has another type than the captured one.
+  held_program issue2598_shadow_other_type 36 x86_64 aarch64 riscv64 wasm <<'EOF'
+main := fn() -> u64 {
+  one : u64 = 1
+  c : i8 = -3
+  h := fn(n : u64) -> u64 { if c < 0 { return n + 21 }; return n }
+  mut r : u64 = 0
+  if one == 1 {
+    c : u64 = 5
+    r = h(10) + c
+  }
+  return r
+}
+EOF
+  ## A variable that hides the closure may be hidden in turn by a payload, which has a slot of its own ...
+  held_program issue2598_other_f_payload_in_payload 22 x86_64 aarch64 riscv64 wasm <<'EOF'
+O := enum { A(u64), B }
+main := fn() -> u64 {
+  c : u64 = 1
+  o : O = O.A(4)
+  p : O = O.A(7)
+  f := fn(n : u64) -> u64 { return n + c }
+  mut r : u64 = 0
+  match o { O::A(f) => {
+    match p { O::A(f) => { r = f }; O::B => {} }
+    r = r + f
+  }; O::B => {} }
+  return r + f(10)
+}
+EOF
+  ## ... but a declaration takes the outer one's slot (#432), so the outer one could not be read behind it.
+  held_refusal issue2598_other_f_hidden_twice 8 "a variable with the name of a capturing closure is hidden by another one" <<'EOF'
+main := fn() -> u64 {
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  mut r : u64 = 0
+  if c == 1 {
+    f : u64 = 3
+    if f == 3 {
+      f : u64 = 5
+      r = f
+    }
+    r = r + f
+  }
+  return r + f(10)
+}
+EOF
+  held_refusal issue2598_other_f_hidden_in_value_loop 7 "a variable with the name of a capturing closure is hidden by another one" <<'EOF'
+O := enum { A(u64), B }
+main := fn() -> u64 {
+  c : u64 = 1
+  o : O = O.A(4)
+  f := fn(n : u64) -> u64 { return n + c }
+  z : u64 = match o { O::A(f) => { q : u64 = loop {
+      f : u64 = f + 7
+      break f
+    }
+    q + f }; O::B => { 0 } }
+  return z + f(10)
+}
+EOF
+  ## The same for the parameter the closure arrives in, refused where the closure is handed over.
+  held_refusal issue2598_shadow_callee_parameter_twice 16 "a capturing lambda used as a VALUE" <<'EOF'
+ap := fn(g : fn(u64) -> u64, x : u64) -> u64 {
+  mut r : u64 = 0
+  if x == 10 {
+    g : u64 = 3
+    if g == 3 {
+      g : u64 = 5
+      r = g
+    }
+    r = r + g
+  }
+  return r + g(x)
+}
+main := fn() -> u64 {
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  return ap(f, 10)
+}
+EOF
+  ## Inside the closure too: what it captures in such a `loop`, `match` and `if`, and behind a scope that hides it.
+  held_program issue2598_body_value_forms 42 x86_64 <<'EOF'
+O := enum { A(u64), B }
+main := fn() -> u64 {
+  c : u64 = 1
+  o := O.A(3)
+  l := fn(n : u64) -> u64 { r : u64 = loop { break n + c }; return r }
+  if l(10) != 11 { return 1 }
+  m := fn(n : u64) -> u64 { r : u64 = match o { O::A(v) => v + c; O::B => 0 }; return n + r }
+  if m(10) != 14 { return 2 }
+  i := fn(n : u64) -> u64 {
+    r : u64 = if n == 10 {
+      z : u64 = c
+      z + n
+    } else { 0 }
+    return r
+  }
+  if i(10) != 11 { return 3 }
+  a := fn(n : u64) -> u64 { xs := [c, n + c]; return xs[0] + xs[1] }
+  if a(10) != 12 { return 4 }
+  s := fn(n : u64) -> u64 {
+    mut r : u64 = 0
+    if n == 10 {
+      c : u64 = 7
+      r = c
+    }
+    return r + n + c
+  }
+  if s(10) != 18 { return 5 }
+  return 42
+}
+EOF
 }
 ## #2070: which library functions a program reaches is read from its text. A string runs over newlines to its
 ## closing quote, so a `#` inside one starts no comment, and a quote written as a character opens no string.

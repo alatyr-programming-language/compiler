@@ -696,31 +696,6 @@ d_nalloc := fn(a : ptr(mut rt::Arena), sz : usize) -> usize {
   deref(a).off = aligned + sz
   aligned
 }
-d_cap_has := fn(caps : ptr(rt::Vec), s : usize, n : usize, src : ptr(u8)) -> bool {
-  mut i : usize = 0
-  mut r := false
-  while i < rt::vec_len(deref(caps)) {
-    pk := rt::vec_get(deref(caps), i)
-    if str_at((src + pk / 1024), pk % 1024) == str_at((src + s), n) { r = true }
-    i = i + 1
-  }
-  r
-}
-d_is_param := fn(s : usize, n : usize, ph : Option(ptr(mut Param)), na : ptr(mut rt::Arena), src : ptr(u8)) -> bool {
-  mut p := ph
-  mut r := false
-  loop {
-    match p {
-      Some(pq) => {
-        pm := deref(param_p(pq))
-        if str_at((src + pm.ns), pm.nl) == str_at((src + s), n) { r = true }
-        p = pm.next
-      }
-      None => { break }
-    }
-  }
-  r
-}
 ## `decls` BY VALUE (3-word Vec) — `ptr()` of the in-out param destabilizes through this recursion.
 d_is_topdecl := fn(s : usize, n : usize, decls : rt::Vec, src : ptr(u8)) -> bool {
   mut i : usize = 0
@@ -734,9 +709,6 @@ d_is_topdecl := fn(s : usize, n : usize, decls : rt::Vec, src : ptr(u8)) -> bool
   }
   r
 }
-## Collect the FREE VARS of expr `e` into `caps`: every `Expr::Var` whose name is NOT a lambda param
-## (`ph`), NOT a lambda-body inner LOCAL (`locals` — inner `:=`/for-var names), and NOT a top-level
-## decl. Recurses the scalar-expr forms + `If`.
 ## The struct/enum TYPE name span of a local `[cs,cl)` bound by `cap := StructLit(T,…)` / `EnumLit(T,…)`
 ## somewhere in the ENCLOSING fn body `head` (recurses if/while/for/loop bodies) — used to TYPE an
 ## aggregate capture param. 0/0 if not found / not an aggregate-literal binding (then the capture is
@@ -811,6 +783,25 @@ d_param_type_span := fn(eph : Option(ptr(mut Param)), cs : usize, cl : usize, de
   }
   r
 }
+## The type the assignment or declaration `h` shows its variable to have: an aggregate literal's, an
+## aggregate-returning call's, or the one written on it (`arr : [u64; 3]`). Empty when it shows none.
+d_assign_type_span := fn(h : ptr(mut Stmt), decls : rt::Vec, src : ptr(u8)) -> CSpan {
+  match deref(stmt_p(Stmt, h)) {
+    Stmt::Assign(ns, nl, v, nx) => {
+      lt := d_lit_type_span(v, src)
+      if lt.n != 0 { return lt }
+      ct := d_call_ret_type_span(v, decls, src)
+      if ct.n != 0 { return ct }
+      at := local_type_span(src, ns, nl)
+      return CSpan(s = at.s, n = at.n)
+    }
+    Stmt::While | Stmt::FieldAssign | Stmt::Return | Stmt::If | Stmt::Match | Stmt::For
+      | Stmt::DerefAssign | Stmt::IndexAssign | Stmt::IndexFieldAssign | Stmt::FieldPathAssign
+      | Stmt::Loop | Stmt::Break | Stmt::Continue | Stmt::ExprStmt | Stmt::CompIf | Stmt::CompFor
+      | Stmt::CompMatch | Stmt::CompForRange | Stmt::Unchecked | Stmt::AllocWith => {}
+  }
+  CSpan(s = 0, n = 0)
+}
 d_local_type_span := fn(head : Option(ptr(mut Stmt)), cs : usize, cl : usize, decls : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8)) -> CSpan {
   mut r := CSpan(s = 0, n = 0)
   mut st : Option(ptr(mut Stmt)) = head
@@ -821,20 +812,8 @@ d_local_type_span := fn(head : Option(ptr(mut Stmt)), cs : usize, cl : usize, de
         match x {
           Stmt::Assign(ns, nl, v, nx) => {
             if str_at((src + ns), nl) == str_at((src + cs), cl) {
-              lt := d_lit_type_span(v, src)
-              if lt.n != 0 { r = lt }
-              else {
-                ct := d_call_ret_type_span(v, decls, src)
-                if ct.n != 0 { r = ct }
-                else {
-                  ## The RHS is not a directly-bound struct/enum LITERAL or aggregate-returning call — fall
-                  ## back to the local's EXPLICIT `: T` annotation (an array `arr : [u64;3]`, or any typed local).
-                  ## Lets `d_capture_pass` type + inject a by-ref capture of an annotated non-scalar local instead
-                  ## of the fail-loud. `local_type_span` reads the `: T` span in source after the name.
-                  at := local_type_span(src, ns, nl)
-                  if at.n != 0 { r = CSpan(s = at.s, n = at.n) }
-                }
-              }
+              at := d_assign_type_span(stq, decls, src)
+              if at.n != 0 { r = at }
             }
           }
           Stmt::If(c, th, el, nx) => { rt := d_local_type_span(th, cs, cl, decls, na, src); if rt.n != 0 { r = rt } else { re := d_local_type_span(el, cs, cl, decls, na, src); if re.n != 0 { r = re } } }
@@ -853,39 +832,6 @@ d_local_type_span := fn(head : Option(ptr(mut Stmt)), cs : usize, cl : usize, de
     }
   }
   r
-}
-## Is `[s,n)` a CAPTURE name (a free var: not a lambda param, not a body local, not a top-level decl,
-## and not a PRELUDE namespace identifier `target`/`Arch`/`verify`/`Ordering` — those are comptime
-## built-ins reached via `.` (`target.arch`, `Arch.x86_64`), NOT captured enclosing values).
-d_is_cap_name := fn(s : usize, n : usize, ph : Option(ptr(mut Param)), na : ptr(mut rt::Arena), decls : rt::Vec, src : ptr(u8), locals : ptr(rt::Vec)) -> bool {
-  mut r := true
-  if d_is_param(s, n, ph, na, src) { r = false }
-  if d_cap_has(locals, s, n, src) { r = false }
-  if d_is_topdecl(s, n, decls, src) { r = false }
-  nm := str_at((src + s), n)
-  if nm == "target" { r = false }
-  if nm == "Arch" { r = false }
-  if nm == "verify" { r = false }
-  if nm == "Ordering" { r = false }
-  r
-}
-## A `.field`/`[index]` access on a captured var proves the capture is a NON-SCALAR (struct/enum). If
-## its type resolves (`cap := StructLit/EnumLit` in the enclosing body) it will be given a TYPED by-ref
-## capture param — fine. If it does NOT resolve, an untyped-word capture param would be field-accessed
-## → a silent miscompile, so set `hardreject` (the caller then rejects fail-loud).
-d_flag_nonscalar_base := fn(b : ptr(Expr), ph : Option(ptr(mut Param)), na : ptr(mut rt::Arena), decls : rt::Vec, src : ptr(u8), locals : ptr(rt::Vec), body : Option(ptr(mut Stmt)), hardreject : ptr(mut bool)) {
-  match deref(b) {
-    Expr::Var(vs, vn) => {
-      if d_is_cap_name(vs, vn, ph, na, decls, src, locals) {
-        ts := d_local_type_span(body, vs, vn, decls, na, src)
-        if ts.n == 0 { deref(hardreject) = true }
-      }
-    }
-    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
-      | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
-      | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
-      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
-  }
 }
 ## Is parameter `i` of the function `d` declared `: type`?
 d_param_is_type := fn(d : Decl, i : usize, src : ptr(u8)) -> bool {
@@ -906,18 +852,16 @@ d_param_is_type := fn(d : Decl, i : usize, src : ptr(u8)) -> bool {
 }
 ## #2570 — is argument `i` of a call to `[cs,cl)` a primitive TYPE's name passed where a type is
 ## expected (`pick(u64, x)`, `size(u8)`)? Such a name is not a capture. The name is not a keyword
-## (Grammar §2.3), so one the enclosing function binds (`body`, `eph`) stays a capture. So does one at a
+## (Grammar §2.3), so one the enclosing function binds stays a capture. So does one at a
 ## position some function of the callee's name does not declare `: type`: unbound there, it is refused,
 ## because the call could still be resolved to that function (#1376).
-d_is_type_arg := fn(cs : usize, cl : usize, i : usize, e : ptr(Expr), decls : rt::Vec, na : ptr(mut rt::Arena), body : Option(ptr(mut Stmt)), eph : Option(ptr(mut Param)), src : ptr(u8)) -> bool {
+d_is_type_arg := fn(cs : usize, cl : usize, i : usize, e : ptr(Expr), site : ptr(capt::Site)) -> bool {
+  src := deref(site).src
+  decls := deref(site).decls
   match deref(e) {
     Expr::Var(s, n) => {
       if str_at((src + s), n) != "str" and not sema::sema_prim_name(src, s, n) { return false }
-      if d_is_param(s, n, eph, na, src) { return false }
-      mut bound := rt::vec_cap(deref(na), 32)
-      mut unhandled := false
-      d_cap_locals(body, na, ptr(bound), ptr(unhandled))
-      if d_cap_has(ptr(bound), s, n, src) { return false }
+      if capt::site_binds(site, s, n) { return false }
       ## the callee by its last path segment
       mut t := cs
       mut k : usize = 0
@@ -942,143 +886,6 @@ d_is_type_arg := fn(cs : usize, cl : usize, i : usize, e : ptr(Expr), decls : rt
       | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
       | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
       | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { false }
-  }
-}
-d_cap_free := fn(e : ptr(Expr), ph : Option(ptr(mut Param)), na : ptr(mut rt::Arena), decls : rt::Vec, src : ptr(u8), locals : ptr(rt::Vec), caps : ptr(rt::Vec), body : Option(ptr(mut Stmt)), eph : Option(ptr(mut Param)), hardreject : ptr(mut bool)) {
-  match deref(e) {
-    Expr::Var(s, n) => {
-      mut skip := false
-      if d_is_cap_name(s, n, ph, na, decls, src, locals) == false { skip = true }
-      if d_cap_has(caps, s, n, src) { skip = true }
-      if skip == false { rt::vec_push(deref(caps), s * 1024 + n) }
-    }
-    Expr::Bin(op, l, r) => { d_cap_free(l, ph, na, decls, src, locals, caps, body, eph, hardreject); d_cap_free(r, ph, na, decls, src, locals, caps, body, eph, hardreject) }
-    Expr::Unchecked(inner) => { d_cap_free(inner, ph, na, decls, src, locals, caps, body, eph, hardreject) }
-    Expr::AddrOf(inner) => { d_cap_free(inner, ph, na, decls, src, locals, caps, body, eph, hardreject) }
-    Expr::Deref(inner) => { d_cap_free(inner, ph, na, decls, src, locals, caps, body, eph, hardreject) }
-    Expr::Try(inner) => { d_cap_free(inner, ph, na, decls, src, locals, caps, body, eph, hardreject) }
-    Expr::Field(b, fs, fl) => { d_flag_nonscalar_base(b, ph, na, decls, src, locals, body, hardreject); d_cap_free(b, ph, na, decls, src, locals, caps, body, eph, hardreject) }
-    Expr::Index(b, ix) => { d_flag_nonscalar_base(b, ph, na, decls, src, locals, body, hardreject); d_cap_free(b, ph, na, decls, src, locals, caps, body, eph, hardreject); d_cap_free(ix, ph, na, decls, src, locals, caps, body, eph, hardreject) }
-    Expr::If(c, th, el) => { d_cap_free(c, ph, na, decls, src, locals, caps, body, eph, hardreject); d_cap_free(th, ph, na, decls, src, locals, caps, body, eph, hardreject); d_cap_free(el, ph, na, decls, src, locals, caps, body, eph, hardreject) }
-    Expr::Call(cs, cl, nargs, ah) => {
-      mut g : Option(ptr(mut Arg)) = ah
-      mut i : usize = 0
-      loop {
-        match g {
-          Some(gq) => {
-            ga := deref(arg_p(gq))
-            if not d_is_type_arg(cs, cl, i, ga.e, decls, na, body, eph, src) {
-              d_cap_free(ga.e, ph, na, decls, src, locals, caps, body, eph, hardreject)
-            }
-            i += 1
-            g = ga.next
-          }
-          None => { break }
-        }
-      }
-    }
-    Expr::Num | Expr::BoolLit | Expr::Match | Expr::StructLit | Expr::EnumLit | Expr::StrLit
-      | Expr::ArrayLit | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Lambda | Expr::FnRef
-      | Expr::Bitcast | Expr::Loop => {}
-  }
-}
-## Collect the lambda body's INNER LOCAL names (`:=` binding LHS + `for` loop vars) into `locals`, so
-## `d_cap_free` does not mistake them for captures. Sets `unhandled` on a binding construct this first
-## slice does not fully analyze (a `match` arm's payload binds) — the caller then declines capture
-## handling for that lambda (it falls back to the normal lift → sema rejects if it truly captures).
-d_cap_locals := fn(head : Option(ptr(mut Stmt)), na : ptr(mut rt::Arena), locals : ptr(rt::Vec), unhandled : ptr(mut bool)) {
-  mut st : Option(ptr(mut Stmt)) = head
-  loop {
-    match st {
-      Some(stq) => {
-        x := deref(stmt_p(Stmt, stq))
-        match x {
-          ## a synthesized name (`driver::captures::copies`) is no name of the author's, and its span does not fit the packing
-          Stmt::Assign(ns, nl, v, nx) => { if not ast::span_is_synthetic(ns) { capt::push_grow(deref(locals), na, ns * 1024 + nl) } }
-          Stmt::For(fns, fnl, lo, hi, b, nx) => { capt::push_grow(deref(locals), na, fns * 1024 + fnl); d_cap_locals(b, na, locals, unhandled) }
-          Stmt::If(c, th, el, nx) => { d_cap_locals(th, na, locals, unhandled); d_cap_locals(el, na, locals, unhandled) }
-          Stmt::While(c, b, nx) => { d_cap_locals(b, na, locals, unhandled) }
-          Stmt::Loop(b, nx) => { d_cap_locals(b, na, locals, unhandled) }
-          Stmt::Unchecked(b, nx) => { d_cap_locals(b, na, locals, unhandled) }
-          Stmt::AllocWith(ae, b, nx) => { d_cap_locals(b, na, locals, unhandled) }
-          Stmt::Match(sc, ah, nx) => {
-            ## each arm's payload binds (`E::A(x)` → x) are arm-scoped LOCALS; collect them + recurse arm bodies.
-            mut arm : Option(ptr(mut Arm)) = ah
-            loop {
-              match arm {
-                Some(armq) => {
-                  am := deref(arm_p(armq))
-                  mut bd := am.binds_head
-                  loop { match bd { Some(bdq) => { capt::push_grow(deref(locals), na, bnd_ns(bdq) * 1024 + bnd_nl(bdq)); bd = bnd_next(bdq) }; None => { break } } }
-                  d_cap_locals(am.body_stmts, na, locals, unhandled)
-                  arm = am.next
-                }
-                None => { break }
-              }
-            }
-          }
-          Stmt::CompIf(c, th, el, nx) => { d_cap_locals(th, na, locals, unhandled); d_cap_locals(el, na, locals, unhandled) }
-          Stmt::CompMatch(sc, ah, nx) => { deref(unhandled) = true }
-          Stmt::CompFor(vs, vl, iv, b, nx) => { deref(unhandled) = true }
-          Stmt::CompForRange(vs, vl, lo, hi, b, nx) => { deref(unhandled) = true }
-          Stmt::FieldAssign | Stmt::Return | Stmt::DerefAssign | Stmt::IndexAssign
-            | Stmt::IndexFieldAssign | Stmt::FieldPathAssign | Stmt::Break | Stmt::Continue | Stmt::ExprStmt => {}
-        }
-        st = stmt_next(stq)
-      }
-      None => { break }
-    }
-  }
-}
-## Collect the free vars over a lambda body's STATEMENTS (calls `d_cap_free` on each stmt's exprs).
-d_cap_free_stmts := fn(head : Option(ptr(mut Stmt)), ph : Option(ptr(mut Param)), na : ptr(mut rt::Arena), decls : rt::Vec, src : ptr(u8), locals : ptr(rt::Vec), caps : ptr(rt::Vec), body : Option(ptr(mut Stmt)), eph : Option(ptr(mut Param)), hardreject : ptr(mut bool)) {
-  mut st : Option(ptr(mut Stmt)) = head
-  loop {
-    match st {
-      Some(stq) => {
-        x := deref(stmt_p(Stmt, stq))
-        match x {
-          Stmt::Assign(ns, nl, v, nx) => { d_cap_free(v, ph, na, decls, src, locals, caps, body, eph, hardreject) }
-          Stmt::Return(rv, nx) => { if unchecked bitcast(usize, rv) != 0 { d_cap_free(rv, ph, na, decls, src, locals, caps, body, eph, hardreject) } }
-          Stmt::ExprStmt(e, nx) => { d_cap_free(e, ph, na, decls, src, locals, caps, body, eph, hardreject) }
-          Stmt::If(c, th, el, nx) => { d_cap_free(c, ph, na, decls, src, locals, caps, body, eph, hardreject); d_cap_free_stmts(th, ph, na, decls, src, locals, caps, body, eph, hardreject); d_cap_free_stmts(el, ph, na, decls, src, locals, caps, body, eph, hardreject) }
-          Stmt::While(c, b, nx) => { d_cap_free(c, ph, na, decls, src, locals, caps, body, eph, hardreject); d_cap_free_stmts(b, ph, na, decls, src, locals, caps, body, eph, hardreject) }
-          Stmt::For(fns, fnl, lo, hi, b, nx) => { if unchecked bitcast(usize, lo) != 0 { d_cap_free(lo, ph, na, decls, src, locals, caps, body, eph, hardreject) }; if unchecked bitcast(usize, hi) != 0 { d_cap_free(hi, ph, na, decls, src, locals, caps, body, eph, hardreject) }; d_cap_free_stmts(b, ph, na, decls, src, locals, caps, body, eph, hardreject) }
-          Stmt::Loop(b, nx) => { d_cap_free_stmts(b, ph, na, decls, src, locals, caps, body, eph, hardreject) }
-          Stmt::Unchecked(b, nx) => { d_cap_free_stmts(b, ph, na, decls, src, locals, caps, body, eph, hardreject) }
-          Stmt::AllocWith(ae, b, nx) => { d_cap_free_stmts(b, ph, na, decls, src, locals, caps, body, eph, hardreject) }
-          Stmt::DerefAssign(p, v, nx) => { d_cap_free(p, ph, na, decls, src, locals, caps, body, eph, hardreject); d_cap_free(v, ph, na, decls, src, locals, caps, body, eph, hardreject) }
-          Stmt::IndexAssign(b, ix, v, nx) => { d_cap_free(b, ph, na, decls, src, locals, caps, body, eph, hardreject); d_cap_free(ix, ph, na, decls, src, locals, caps, body, eph, hardreject); d_cap_free(v, ph, na, decls, src, locals, caps, body, eph, hardreject) }
-          Stmt::FieldAssign(bns, bnl, fns, fnl, fv, nx) => { d_cap_free(fv, ph, na, decls, src, locals, caps, body, eph, hardreject) }
-          Stmt::Match(sc, ah, nx) => {
-            d_cap_free(sc, ph, na, decls, src, locals, caps, body, eph, hardreject)
-            mut arm : Option(ptr(mut Arm)) = ah
-            loop {
-              match arm {
-                Some(armq) => {
-                  am := deref(arm_p(armq))
-                  d_cap_free_stmts(am.body_stmts, ph, na, decls, src, locals, caps, body, eph, hardreject)
-                  if unchecked bitcast(usize, am.body) != 0 { d_cap_free(am.body, ph, na, decls, src, locals, caps, body, eph, hardreject) }
-                  arm = am.next
-                }
-                None => { break }
-              }
-            }
-          }
-          ## comptime constructs: CompIf is FOLDED (handled like `if` — a capture in the kept branch resolves
-          ## against its injected param). CompFor/CompForRange/CompMatch stay `unhandled` (set in d_cap_locals)
-          ## but their free vars are still collected here, so a CAPTURING one has caps > 0 → d_try_capture
-          ## rejects it fail-loud (never a silent miscompile from an un-injected capture in a comptime body).
-          Stmt::CompIf(c, th, el, nx) => { d_cap_free(c, ph, na, decls, src, locals, caps, body, eph, hardreject); d_cap_free_stmts(th, ph, na, decls, src, locals, caps, body, eph, hardreject); d_cap_free_stmts(el, ph, na, decls, src, locals, caps, body, eph, hardreject) }
-          Stmt::CompForRange(vs, vl, lo, hi, b, nx) => { if unchecked bitcast(usize, lo) != 0 { d_cap_free(lo, ph, na, decls, src, locals, caps, body, eph, hardreject) }; if unchecked bitcast(usize, hi) != 0 { d_cap_free(hi, ph, na, decls, src, locals, caps, body, eph, hardreject) }; d_cap_free_stmts(b, ph, na, decls, src, locals, caps, body, eph, hardreject) }
-          Stmt::CompFor(vs, vl, iv, b, nx) => { d_cap_free_stmts(b, ph, na, decls, src, locals, caps, body, eph, hardreject) }
-          Stmt::CompMatch(sc, ah, nx) => { d_cap_free(sc, ph, na, decls, src, locals, caps, body, eph, hardreject) }
-          Stmt::IndexFieldAssign | Stmt::FieldPathAssign | Stmt::Break | Stmt::Continue => {}
-        }
-        st = stmt_next(stq)
-      }
-      None => { break }
-    }
   }
 }
 ## ---- FN-6 §6.2 — capturing closure through a LOOP / NON-FORWARDING higher-order fn (HOF) ----
@@ -1219,24 +1026,26 @@ d_find_fn_decl := fn(cs : usize, cl : usize, decls : rt::Vec, src : ptr(u8)) -> 
 ## GENERIC clone keeps `is_generic` + its leading `T : type` params, so the lowerer still MONOMORPHIZES
 ## it over the concrete type-args (the appended captures are ordinary trailing VALUE params after the
 ## value params; the type-args stay positional at the widened call site, arities aligned).
-d_hof_specialize := fn(nf : usize, nt : usize, hs : usize, hl : usize, ap : usize, fs : usize, fl : usize, fnpos : usize, body : Option(ptr(mut Stmt)), fn_val : ptr(Expr), caps : ptr(rt::Vec), names : ptr(rt::Vec), in out decls : rt::Vec, na : ptr(mut rt::Arena), eph : Option(ptr(mut Param)), src : ptr(u8)) -> bool {
+d_hof_specialize := fn(u : capt::CaptWalk, site : ptr(capt::Site), fnpos : usize, caps : rt::Vec, names : rt::Vec, in out decls : rt::Vec) -> bool {
+  na := u.na
+  src := u.src
   mut ok := true
-  if nf != 1 { ok = false }        ## exactly one HOF call carries f
-  if nt != 1 { ok = false }        ## f is used ONLY as that one argument
+  if u.args != 1 { ok = false }    ## exactly one HOF call carries f
+  if u.values != 1 { ok = false }  ## f is used ONLY as that one argument
   mut di1 := 0
-  if ok { di1 = d_find_fn_decl(hs, hl, decls, src) }
+  if ok { di1 = d_find_fn_decl(u.hs, u.hl, decls, src) }
   if di1 == 0 { ok = false }
   mut gs := 0
   mut gl := 0
   if ok {
-    gsp := d_param_name_at(decls, di1 - 1, ap, na)
+    gsp := d_param_name_at(decls, di1 - 1, u.ap, na)
     gs = gsp.s
     gl = gsp.n
   }
   if gl == 0 { ok = false }
   if ok {
     hd := deref(decl_at(Decl, rt::vec_get(decls, di1 - 1)))
-    ncaps := rt::vec_len(deref(caps))
+    ncaps := rt::vec_len(caps) / 2
     ## deep-clone H's params + body + trailing value into FRESH nodes (the shared H decl is untouched).
     mut cok := true
     cph := parser::clone_params(na, hd.params_head, ptr(cok))
@@ -1244,6 +1053,14 @@ d_hof_specialize := fn(nf : usize, nt : usize, hs : usize, hl : usize, ap : usiz
     mut cval := unchecked bitcast(ptr(Expr), 0)
     if unchecked bitcast(usize, hd.value) != 0 { cval = parser::clone_expr(na, hd.value, ptr(cok)) }
     if cok == false { ok = false }
+    ## the uses of `g` in the clone; one that is no call would hand the closure on without its captures
+    if ok {
+      d_rewrite_fwd_stmts(cbody, decls, na, src)
+      if unchecked bitcast(usize, cval) != 0 { d_rewrite_fwd_expr(cval, decls, na, src) }   ## null-ok: a function with no trailing value
+    }
+    gu : capt::CaptWalk = capt::closure_uses(cbody, cval, gs, gl, na, src)
+    if gu.values != 0 or gu.nested { ok = false }
+    match capt::rebound(gu) { Some(at2) => { ok = false }; None => {} }
     if ok {
       ## 0) RENUMBER the clone body's string-literal labels by a large per-clone base (unique, far
       ## above any real label) — the deep clone copied each `StrLit`'s label VERBATIM, so without this
@@ -1253,10 +1070,11 @@ d_hof_specialize := fn(nf : usize, nt : usize, hs : usize, hl : usize, ap : usiz
       slbase := (fnpos + 1) * 1000000
       parser::renum_str_stmts(na, cbody, slbase)
       if unchecked bitcast(usize, cval) != 0 { parser::renum_str_expr(na, cval, slbase) }
+      ga := capt::param_name(cph, u.ap, gu, fnpos)
       ## 1) append f's captures as trailing params of the CLONE; `g` keeps its slot.
-      newph := d_append_cap_params(cph, caps, names, decls, na, body, eph, src)
+      newph := d_append_cap_params(cph, caps, names, site)
       ## 2) thread the caps into every `g(cargs)` call inside the CLONE body/value → `g(cargs, <caps>)`.
-      capt::pass_at_calls(cbody, cval, gs, gl, names, na, src)
+      capt::pass_at_calls(gu, ga, names)
       ## 3) a unique clone name shared by the new decl AND the rewritten call site.
       mut clen := 0
       cns := parser::synth_hof_name(na, unchecked bitcast(usize, src), fnpos, ptr(clen))
@@ -1265,7 +1083,7 @@ d_hof_specialize := fn(nf : usize, nt : usize, hs : usize, hl : usize, ap : usiz
       deref(unchecked bitcast(ptr(mut Decl), s)) = nd
       rt::vec_push(decls, s)
       ## 4) rewrite ONLY the capturing call site `H(…, f, …)` → `__hoflam<fnpos>(…, f, …, <caps>)`.
-      capt::pass_at_hof(body, fn_val, hs, hl, fs, fl, cns, clen, names, na, src)
+      capt::pass_at_hof(u, cns, clen, names)
     }
   }
   ok
@@ -1282,8 +1100,9 @@ d_set_param_next := fn(na : ptr(mut rt::Arena), h : ptr(mut Param), nx : Option(
 ## Append the captured vars as trailing PARAMS (untyped word) to the lambda's param chain. Each cap
 ## Param is CREATED with `next = 0` (a LITERAL — the working form), then linked by `d_set_param_next`
 ## (the next handle threaded as a PARAMETER) — so no ctor ever sets `.next` from a local var.
-d_append_cap_params := fn(ph : Option(ptr(mut Param)), caps : ptr(rt::Vec), names : ptr(rt::Vec), decls : rt::Vec, na : ptr(mut rt::Arena), body : Option(ptr(mut Stmt)), eph : Option(ptr(mut Param)), src : ptr(u8)) -> Option(ptr(mut Param)) {
-  ncaps := rt::vec_len(deref(caps))
+d_append_cap_params := fn(ph : Option(ptr(mut Param)), caps : rt::Vec, names : rt::Vec, site : ptr(capt::Site)) -> Option(ptr(mut Param)) {
+  na := deref(site).na
+  ncaps := rt::vec_len(caps) / 2
   if ncaps == 0 { return ph }
   mut head := ph
   mut tail : Option(ptr(mut Param)) = Option.None
@@ -1300,15 +1119,11 @@ d_append_cap_params := fn(ph : Option(ptr(mut Param)), caps : ptr(rt::Vec), name
   mut pm8 : u8 = 0
   mut k : usize = 0
   while k < ncaps {
-    pk := rt::vec_get(deref(caps), k)
-    ## TYPE the capture param: a scalar capture stays untyped (ts/tl = 0 → word slot); a struct/enum
-    ## capture bound by `cap := StructLit/EnumLit` resolves to that type span, so the lifted fn binds it
-    ## as a by-reference aggregate param and `cap.field` resolves (the injected by-ref arg passes the local).
-    mut ct := d_local_type_span(body, pk / 1024, pk % 1024, decls, na, src)
-    ## Fall back to the ENCLOSING PARAM's declared aggregate type (a captured `s : Rec` param is not a
-    ## body `:=` binding, so the body scan returns 0/0 → an untyped word → silent miscompile; see
-    ## d_param_type_span). A resolved aggregate type gives the capture a TYPED by-ref param.
-    if ct.n == 0 { ct = d_param_type_span(eph, pk / 1024, pk % 1024, decls, src) }
+    c := capt::name_at(caps, k)
+    ## TYPE the capture param: a scalar capture may stay untyped (ts/tl = 0 → word slot); a struct/enum
+    ## capture has its type, so the lifted fn binds it as a by-reference aggregate param and `cap.field`
+    ## resolves (the injected by-ref arg passes the local).
+    ct := capt::capture_type(site, c.s, c.n)
     nm := capt::name_at(names, k)
     nph := d_mk_param(na, Param(ns = nm.s, nl = nm.n, next = Option.None, ts = ct.s, tl = ct.n, pmode = pm8, pps = 0, ppl = 0))
     match tail { Some(tq) => { d_set_param_next(na, tq, Option.Some(nph)) }; None => { head = Option.Some(nph) } }
@@ -1334,57 +1149,59 @@ d_single_return := fn(bh : Option(ptr(mut Stmt)), na : ptr(mut rt::Arena)) -> pt
   }
   r
 }
+## Refuse the closure `[fs, fs+fl)` that escapes, located at its last use as a value, or at its name when a
+## nested lambda calls it.
+d_escape_reject := fn(u : capt::CaptWalk, fs : usize, fl : usize) {
+  mut at := CSpan(s = fs, n = fl)
+  if u.values != 0 { at = CSpan(s = u.vs, n = fl) }
+  d_named_call_reject(u.src, at, "selfhost: FN-6 — a capturing lambda used as a VALUE (escaping its defining scope) is unsupported; call it directly: `", at, "`", u.na)
+}
 d_try_capture := fn(at : ptr(mut Stmt), fs : usize, fl : usize, v : ptr(Expr), body : Option(ptr(mut Stmt)), fn_val : ptr(Expr), in out decls : rt::Vec, na : ptr(mut rt::Arena), eph : Option(ptr(mut Param)), src : ptr(u8)) {
   match deref(v) {
     Expr::Lambda(fnpos, lph, rts, rtl, bh, lval) => {
-      ## Collect the lambda body's inner LOCALS (so they aren't mistaken for captures), then its FREE
-      ## VARS over ALL its statements + the trailing value. `unhandled` is set for a body construct not
-      ## fully analyzed here (a `match` arm's binds); if so we DECLINE capture handling (the lambda
-      ## lifts normally → sema rejects it if it truly captures — sound, just not-yet-supported).
-      mut caps := rt::vec_cap(deref(na), 32)
-      mut locals := rt::vec_cap(deref(na), 32)
-      mut unhandled := false
-      mut hardreject := false
-      d_cap_locals(bh, na, ptr(locals), ptr(unhandled))
-      d_cap_free_stmts(bh, lph, na, decls, src, ptr(locals), ptr(caps), body, eph, ptr(hardreject))
-      d_cap_free(lval, lph, na, decls, src, ptr(locals), ptr(caps), body, eph, ptr(hardreject))
-      ## `hardreject` = a NON-SCALAR capture (field/index-accessed) whose type could NOT be resolved from
-      ## its enclosing binding — it would get an untyped-word param + a field access → silent miscompile.
-      ## Reject fail-loud. (A non-scalar capture whose type DID resolve is given a typed by-ref param and
-      ## works — see d_append_cap_params.)
-      if hardreject {
-        if rt::vec_len(caps) > 0 { panic("selfhost: FN-6 — capturing a non-scalar local whose type is not a directly-bound struct/enum literal is unsupported") }
-      }
-      ## A comptime-for / comptime-match body (`unhandled`) that CAPTURES is not injected (captures are
-      ## only added at direct calls, and a comptime-for body is unrolled) → reject fail-loud rather than
-      ## lift with an un-injected capture (a silent miscompile — sema does not catch the unbound var).
-      if unhandled {
-        if rt::vec_len(caps) > 0 { panic("selfhost: FN-6 — a capturing lambda with a comptime-for/comptime-match body is unsupported") }
-      }
-      if unhandled == false {
-        if rt::vec_len(caps) > 0 {
-          uses := capt::scan(body, fn_val, fs, fl, na, src)
-          ## what the lifted body calls each capture, and what the uses of `f` pass for it
-          own := capt::own_names(ptr(caps), na)
-          passed := capt::copies(at, ptr(caps), uses, fnpos, body, decls, na, eph, src)
-          ## FN-11: if the closure's escaping value-use is `dyn_over(ptr(mut store))`, it is a type-erased
-          ## `dyn` closure over EXPLICIT storage (not a HOF/escape to reject). Append the captures as
-          ## trailing params (so the lifted body resolves them) — the lowerer builds the {code, env} fat
-          ## pair + adapter — and SKIP the escape reject. `dyn_over` never appears in src/lib → dormant.
-          if uses.values != 0 and uses.erased == 0 {
-            ## The closure escapes as a VALUE. §6.2: if it flows into a specializable HOF call, MONOMORPHIZE
-            ## that HOF over this concrete closure (append + thread the captures) instead of rejecting; only
-            ## a shape outside the first increment falls through to the fail-loud reject.
-            if d_hof_specialize(uses.args, uses.values, uses.hs, uses.hl, uses.ap, fs, fl, fnpos, body, fn_val, ptr(caps), ptr(passed), decls, na, eph, src) == false { panic("selfhost: FN-6 — a capturing lambda used as a VALUE (escaping its defining scope) is unsupported; call it directly") }
-          }
-          newph := d_append_cap_params(lph, ptr(caps), ptr(own), decls, na, body, eph, src)
-          if not param_same(newph, lph) {
-            nlam := Expr.Lambda(fnpos, newph, rts, rtl, bh, lval)
-            deref(unchecked bitcast(ptr(mut Expr), v)) = nlam
-          }
-          capt::pass_at_calls(body, fn_val, fs, fl, ptr(passed), na, src)
+      site := capt::Site(at = at, body = body, eph = eph, decls = decls, na = na, src = src)
+      c : capt::Captures = capt::lambda_captures(ptr(site), lph, bh, lval)
+      if rt::vec_len(c.names) == 0 { return }
+      ## A NON-SCALAR capture (field/index-accessed) whose type could NOT be resolved from its enclosing
+      ## binding would get an untyped-word param + a field access → silent miscompile. Reject fail-loud. (A
+      ## non-scalar capture whose type DID resolve is given a typed by-ref param and works — see
+      ## d_append_cap_params.)
+      if c.untyped { panic("selfhost: FN-6 — capturing a non-scalar local whose type is not a directly-bound struct/enum literal is unsupported") }
+      ## A comptime-for / comptime-match body that CAPTURES is unrolled → reject fail-loud rather than lift
+      ## with a capture the unrolled copies do not all resolve.
+      if c.unrolled { panic("selfhost: FN-6 — a capturing lambda with a comptime-for/comptime-match body is unsupported") }
+      if rt::vec_len(c.names) > 64 { panic("selfhost: FN-6 — a lambda that captures more than 32 variables is unsupported") }
+      u : capt::CaptWalk = capt::closure_uses(stmt_next(at), fn_val, fs, fl, na, src)
+      ## a use inside another lambda: that one would have to capture this closure, environment and all
+      if u.nested { d_escape_reject(u, fs, fl) }
+      match capt::rebound(u) {
+        Some(at2) => {
+          d_named_call_reject(src, CSpan(s = at2, n = fl), "selfhost: FN-6 — a variable with the name of a capturing closure is hidden by another one of that name, which is unsupported; rename the inner one: `", CSpan(s = at2, n = fl), "`", na)
         }
+        None => {}
       }
+      ## What the uses of `f` pass for each capture, and what the lifted body calls it. `dyn_over` finds what to
+      ## put in its environment by the author's name.
+      passed := capt::closure_copies(ptr(site), c.names, u, fnpos)
+      ## FN-11: if the closure's escaping value-use is `dyn_over(ptr(mut store))`, it is a type-erased
+      ## `dyn` closure over EXPLICIT storage (not a HOF/escape to reject). Append the captures as
+      ## trailing params (so the lifted body resolves them) — the lowerer builds the {code, env} fat
+      ## pair + adapter — and SKIP the escape reject. `dyn_over` never appears in src/lib → dormant.
+      if u.values != 0 and not u.erased {
+        ## The closure escapes as a VALUE. §6.2: if it flows into a specializable HOF call, MONOMORPHIZE
+        ## that HOF over this concrete closure (append + thread the captures) instead of rejecting; only
+        ## a shape outside the first increment falls through to the fail-loud reject.
+        if not d_hof_specialize(u, ptr(site), fnpos, c.names, passed, decls) { d_escape_reject(u, fs, fl) }
+      }
+      mut own := c.names
+      if not u.erased { own = capt::own_names(c, fnpos, na, src) }
+      f := capt::closure_name(ptr(site), u, fnpos)
+      newph := d_append_cap_params(lph, c.names, own, ptr(site))
+      if not param_same(newph, lph) {
+        nlam := Expr.Lambda(fnpos, newph, rts, rtl, bh, lval)
+        deref(unchecked bitcast(ptr(mut Expr), v)) = nlam
+      }
+      capt::pass_at_calls(u, f, passed)
     }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
       | Expr::StructLit | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit
