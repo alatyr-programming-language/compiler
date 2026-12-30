@@ -4308,7 +4308,7 @@ expr_is_field := fn(e : ptr(Expr)) -> bool {
       | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { false }
   }
 }
-expr_is_deref := fn(e : ptr(Expr)) -> bool {
+pub expr_is_deref := fn(e : ptr(Expr)) -> bool {
   match deref(e) {
     Expr::Deref(dp) => { true }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call

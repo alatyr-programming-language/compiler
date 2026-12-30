@@ -5,19 +5,22 @@
   argument written `[u64]`, which passes the address of the elements, a store to `s.len` or `s.ptr` wrote over the
   caller's data and is now refused with its source line. A field store the emitter cannot place is refused with its
   source line too, and so is an element of a module-global `[str; N]` given to an `in out` parameter. A call through
-  a function value (`f := cut; f(t[1])`) still loses the store, and a view whose type is an alias (`V :=
-  Slice(P)`, `in out s : V`) is mostly still wrong there (#2519).
+  a function value (`f := cut; f(t[1])`) still loses the store (#2519).
+- **A parameter typed by an alias of a view is the view the alias names (#1992).** With `V := Slice(T)`, `s : V` read
+  its elements through the address of the elements and its length through the address of the pair, so one of the two
+  was wrong on x86_64. It is bound as `s : Slice(T)` is, for `in`, `in out` and a type argument, and for a view of
+  pointers. A view of `u16`, `u32`, `char`, `f32` or `bool` is bound as `Slice(mut T)` is, which steps as a local
+  array does. An `if` or a `match` of views, and `deref(q)` with `q := ptr(s)` of a view parameter, pass the whole
+  pair to a view parameter. An element `h[i]` of an array `[V; N]` given to a view parameter is refused with its
+  source line: the array keeps no length, and only the elements were right before.
 - **A view given as a type argument, and a view of pointers, are passed as the pair they are (#1992).** `f := fn(U :
   type, in out s : U)` called `f(Slice(P), t)` with a view local `t` crashed or lost the store on x86_64; its
   elements are now read, stored and addressed (`ptr(mut s[1])`) in the caller's array. A store into its `str`
   element is refused with its source line. A copy of a `Slice(ptr(P))`, a field read through an element of it
   (`s[1].a`, also of an array or a tuple of pointers), and an array element, a field or a place behind a pointer
   given to an `in out e : ptr(P)` parameter reach the pointer; they read or wrote the word beside it.
-- **A view of pointers under an alias, and a type-argument view through a function value, are refused (#1992).** With
-  `V := Slice(ptr(P))` on x86_64, a local view stored in a field or payload of type `V`, and a field of type
-  `Slice(ptr(P))` passed to a parameter of type `V`, are refused with their source line; `main` kept a pair
-  nothing read right. `k(s)` through a function value, for `in out s : U` with `U = Slice(T)`, is refused in a package that
-  names an alias of `Slice`: it answered right only where `k` takes the alias.
+- **A view of pointers stored in a place typed by an alias is refused (#1992).** With `V := Slice(ptr(P))` on
+  x86_64, a local view stored in a field or payload of type `V` is refused with its source line.
 - **An element of a view of structs or enums is stored in the caller's array (#1992).** `z : Slice(P) = s; z[1]
   = v` and `s[1] = v` for a parameter written `s : Slice(P)` were refused or lost on x86_64. So is a `str` literal, a
   slice of a `str`, a view local or the `str` a named call or a field of a local or a parameter gives, stored into an

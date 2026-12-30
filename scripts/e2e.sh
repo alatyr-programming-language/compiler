@@ -11112,6 +11112,18 @@ f := fn(U : type, in out s : U) { s[1] = s[0] }
 main := fn() -> u64 { mut r : [W1; 2] = [W1(v = 42), W1(v = 2)]; mut t := r[0..2]; f(Slice(W1), t); r[1].v }"
   _vps annotated_copy_char both "V := Slice(char)
 main := fn() -> u64 { mut a : [char; 2] = ['a', 'b']; mut s : V = a[0..2]; mut z : Slice(char) = s; z[1] = '*'; if a[1] == '*' { 42 } else { 9 } }"
+  _vps alias_param_narrow_read both "V := Slice(u32)
+f := fn(s : V) -> u64 { u64(s[2]) + s.len }
+main := fn() -> u64 { mut a : [u32; 4] = [3, 5, 39, 7]; mut t := a[0..3]; f(t) }"
+  _vps alias_param_narrow_loop both "V := Slice(u16)
+f := fn(s : V) -> u64 { mut r : u64 = 0; for x in s { r = r + u64(x) }; r }
+main := fn() -> u64 { mut a : [u16; 4] = [3, 5, 34, 7]; mut t := a[0..3]; f(t) }"
+  _vps alias_param_narrow_store both "V := Slice(i32)
+f := fn(in out s : V) { s[1] = -42 }
+main := fn() -> i32 { mut a : [i32; 3] = [3, 5, 7]; mut t := a[0..3]; f(t); if a[0] == 3 and a[2] == 7 { 0 - a[1] } else { 1 } }"
+  _vps alias_param_char both "V := Slice(char)
+f := fn(s : V) -> u64 { if s[1] == '*' { s.len + 39 } else { 9 } }
+main := fn() -> u64 { mut a : [char; 3] = ['a', '*', 'b']; mut t := a[0..3]; f(t) }"
   _vps annotated_copy_narrow both "V := Slice(u32)
 main := fn() -> u64 { mut a : [u32; 2] = [1, 2]; mut s : V = a[0..2]; mut z : Slice(u32) = s; z[1] = 42; u64(a[1]) }"
   ## The review of a070e943. A struct of the program's own named `Slice` is a view only with exactly `ptr` and `len`.
@@ -11241,12 +11253,12 @@ f := fn(U : type, s : U) -> u64 { kl(s) }
 $fwm"
   _vps targ_forward_array both "V := Slice(u64)
 f := fn(U : type, in out s : U) -> u64 { s[1] }
-ha := fn(a : [u64; 2]) -> u64 { x := f(V, a); x }
+ha := fn(a : [u64; 2]) -> u64 { mut t := a[0..2]; x := f(V, t); x }
 main := fn() -> u64 { mut a : [u64; 2] = [1, 42]; x := ha(a); x }"
   _vps ptr_elems_forward both "V := Slice(ptr(u64))
 g := fn(in out s : V) { s[0] = s[1] }
 f := fn(in out s : Slice(ptr(u64))) { g(s) }
-main := fn() -> u64 { mut k : u64 = 1; mut j : u64 = 42; mut a : [ptr(u64); 2] = [ptr(k), ptr(j)]; f(a); e : ptr(u64) = a[0]; deref(e) }"
+main := fn() -> u64 { mut k : u64 = 1; mut j : u64 = 42; mut a : [ptr(u64); 2] = [ptr(k), ptr(j)]; mut t := a[0..2]; f(t); e : ptr(u64) = a[0]; deref(e) }"
   _vps targ_two_views both "V := Slice(u64)
 f := fn(U : type, W : type, in out s : U, in out r : W) -> u64 { s[1] = s[1] + r[0]; s[1] }
 main := fn() -> u64 { mut a : [u64; 4] = [1, 40, 30, 40]; mut t := a[0..4]; x := f(V, Slice(u64), t, t); y := f(Slice(u64), V, t, t); y }"
@@ -11282,6 +11294,63 @@ main := fn() -> u64 { mut a : [u64; 4] = [10, 42, 30, 40]; mut g : u64 = 5; mut 
   printf '%s\n' "mut G := \"abcdef\"
 f := fn(in out s : Slice(str)) { mut z : Slice(str) = s; z[1] = G }
 main := fn() -> u64 { mut a : [str; 2] = [\"x\", \"y\"]; mut t := a[0..2]; f(t); u64(a[1].len) + 36 }" > "$d/view_local_str_global.al"
+  _vps ptr_view_field_alias both "$ptrs
+H := struct { s : Slice(ptr(P)) }
+g := fn(s : V) -> u64 { e : ptr(P) = s[1]; e.a + e.b }
+main := fn() -> u64 { $arr; h := H(s = t); g(h.s) }"
+  _vps targ_fn_value both "$fwd
+f := fn(U : type, in out s : U) -> u64 { k := kv; y := k(s); y.v }
+$fwm"
+  ## `s : V` with `V := Slice(T)` is bound as the view it names, so every form of argument passes the pair.
+  local ua='V := Slice(u64)'
+  local um='mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]'
+  _vps alias_param_copy both "$ua
+g := fn(in out s : V) -> u64 { s[2] }
+main := fn() -> u64 { $um; mut h : V = t; g(h) }"
+  _vps alias_param_deref both "$ua
+g := fn(in out s : V) -> u64 { s[2] }
+f := fn(in out s : Slice(u64)) -> u64 { q := ptr(mut s); g(deref(q)) }
+main := fn() -> u64 { $um; f(t) }"
+  _vps alias_param_field_store both "$ua
+H := struct { n : u64, s : Slice(u64) }
+g := fn(U : type, in out s : U) { s[1] = 42 }
+main := fn() -> u64 { $um; mut h := H(n = 1, s = t); g(V, h.s); a[1] }"
+  _vps alias_param_nested_field both "$ua
+H := struct { n : u64, s : Slice(u64) }
+g := fn(s : V) -> u64 { s[2] }
+main := fn() -> u64 { $um; mut h : [H; 2] = [H(n = 1, s = t), H(n = 1, s = t)]; g(h[1].s) }"
+  _vps alias_param_len both "$ua
+g := fn(s : V) -> u64 { u64(s.len) + 38 }
+main := fn() -> u64 { $um; g(t) }"
+  _vps alias_param_if both "$ua
+g := fn(s : V) -> u64 { s[2] + u64(s.len) - 4 }
+main := fn() -> u64 { $um; mut w := a[0..1]; g(if t.len == 4 { t } else { w }) }"
+  _vps alias_param_match both "$ua
+g := fn(s : V) -> u64 { s[2] + u64(s.len) - 4 }
+main := fn() -> u64 { $um; mut w := a[0..1]; k : u64 = 1; g(match k { 1 => { t }; _ => { w } }) }"
+  _vps view_param_if both "$ua
+g := fn(s : Slice(u64)) -> u64 { s[2] + u64(s.len) - 4 }
+main := fn() -> u64 { $um; mut w := a[0..1]; g(if t.len == 4 { t } else { w }) }"
+  _vps ptr_view_param_forms both "$ptrs
+g := fn(in out s : Slice(ptr(P))) -> u64 { mut r : u64 = 0; for i in 0..s.len { e : ptr(P) = s[i]; r = e.a + e.b }; r }
+f := fn(s : V) -> u64 { mut z := s; g(z) }
+main := fn() -> u64 { $arr; f(t) }"
+  ## A struct of the program's own named `Slice` is no view, under an alias either.
+  _vps own_slice_alias both "Slice := fn(T : type) -> type { struct { a : T, b : T, c : T } }
+V := Slice(u64)
+kv := fn(s : V) -> u64 { s.b }
+f := fn(in out s : Slice(u64)) -> u64 { kv(s) }
+main := fn() -> u64 { mut t := Slice(u64)(a = 1, b = 42, c = 3); f(t) }"
+  _vps own_slice_ptr_field both "P := struct { x : u64, y : u64 }
+Slice := fn(T : type) -> type { struct { ptr : T, n : u64, m : u64 } }
+V := Slice(ptr(P))
+H := struct { n : u64, s : Slice(ptr(P)) }
+g := fn(s : V) -> u64 { s.m }
+main := fn() -> u64 { mut p := P(x = 1, y = 2); mut h := H(n = 1, s = Slice(ptr(P))(ptr = ptr(p), n = 3, m = 42)); g(h.s) }"
+  _vps fn_value_byte_view both "Names := Slice(str)
+sum := fn(s : Slice(u8)) -> u64 { u64(s[0]) + u64(s[1]) }
+each := fn(in out s : Slice(u8), g : fn(Slice(u8)) -> u64) -> u64 { g(s) }
+main := fn() -> u64 { mut a : [u8; 2] = [40, 2]; mut t := a[0..2]; each(t, sum) }"
   ## A store into a `str` element of a view given as a type argument wrote the pointer and left the old length.
   printf '%s\n' "f := fn(U : type, in out s : U) { s[1] = \"abc\" }
 main := fn() -> u64 { mut a : [str; 2] = [\"x\", \"y\"]; mut t := a[0..2]; f(Slice(str), t); u64(a[1].len) + 39 }" > "$d/view_held_store.al"
@@ -11292,19 +11361,14 @@ main := fn() -> u64 { $arr; h := H(s = t); s := h.s; e : ptr(P) = s[1]; e.a + e.
   printf '%s\n' "$ptrs
 E := enum { A(V), B }
 main := fn() -> u64 { $arr; x := E.A(t); match x { A(s) => { e : ptr(P) = s[1]; e.a + e.b }; B => { 0 } } }" > "$d/view_ptr_alias_payload.al"
-  printf '%s\n' "$ptrs
-H := struct { s : Slice(ptr(P)) }
-g := fn(s : V) -> u64 { e : ptr(P) = s[1]; e.a + e.b }
-main := fn() -> u64 { $arr; h := H(s = t); g(h.s) }" > "$d/view_ptr_field_alias_param.al"
-  echo "$fwd
-f := fn(U : type, in out s : U) -> u64 { k := kv; y := k(s); y.v }
-$fwm" > "$d/view_targ_fn_value.al"
+  printf '%s\n' "$ua
+g := fn(s : V) -> u64 { s[2] }
+main := fn() -> u64 { $um; mut h : [V; 2] = [t, t]; g(h[1]) }" > "$d/view_word_elem_arg.al"
   local E2E_TEST="$d"
-  build_reject_has view_targ_fn_value "passed through a function value is not lowered on x86_64"
+  build_reject_has view_word_elem_arg "an element of an array of views"
   build_reject_has view_word_if_field "is off a local the x86_64 emitter holds as one plain word"
   build_reject_has view_ptr_alias_field "stored in a field or payload whose type is an alias of"
   build_reject_has view_ptr_alias_payload "stored in a field or payload whose type is an alias of"
-  build_reject_has view_ptr_field_alias_param "passed to a parameter whose type is an alias of"
   build_reject_has view_held_store "a store into an element of a view whose type is a type argument"
   build_reject_has view_named_wide "element of type Slice(T) is supported on x86_64 only for Slice(u8)"
   build_reject_has view_local_str_global "element is supported for a str literal, a range slice or a view local"
