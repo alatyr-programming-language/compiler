@@ -768,6 +768,8 @@ nc_top := fn(e : ptr(Expr), at : Names, depth : usize) -> Option(usize) {
       ## one past the type of the operands traps
       if nc_operands_hold(t, nc_kind(l, at, depth), nc_kind(r, at, depth)) { t } else { Option(usize).None }
     }
+    ## the length of an array is in its type
+    Expr::Field(b, fs, fl) => { if str_at((at.src + fs), fl) == "len" { nc_length(b, at) } else { Option(usize).None } }
     Expr::Call(cs, cl, n, ah) => {
       if nc_is_layout_query(cs, cl, at) { return Option(usize).Some(NC_WIDE) }
       if n != 1 or not nc_is_conversion(e, cs, cl, at) { return Option(usize).None }
@@ -776,7 +778,7 @@ nc_top := fn(e : ptr(Expr), at : Names, depth : usize) -> Option(usize) {
       nc_top(v, at, depth + 1)
     }
     Expr::Num | Expr::BoolLit | Expr::StrLit | Expr::FloatLit | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::If
-      | Expr::Unchecked | Expr::Bitcast | Expr::Field | Expr::Deref | Expr::Index | Expr::Slice | Expr::AddrOf
+      | Expr::Unchecked | Expr::Bitcast | Expr::Deref | Expr::Index | Expr::Slice | Expr::AddrOf
       | Expr::StructLit | Expr::EnumLit | Expr::ArrayLit | Expr::Match | Expr::Try | Expr::Loop => { nc_number(e) }
   }
 }
@@ -794,6 +796,20 @@ nc_operands_hold := fn(t : Option(usize), l : Kind, r : Kind) -> bool {
     }
     Kind::KNone | Kind::KBool | Kind::KFloat | Kind::KWord | Kind::KView | Kind::KType | Kind::KElems => { false }
   }
+}
+## The length of the array `b`, where its type writes it in digits or its literal shows it.
+nc_length := fn(b : ptr(Expr), at : Names) -> Option(usize) {
+  mut n : usize = 0
+  k : Kind = nc_kind(b, at, 0)
+  match k {
+    Kind::KElems(lit, _gl, _ms, _ml) => { n = d_arg_count(d_expr_elems(lit), at.na) }
+    Kind::KType(ts, tn) => {
+      a := nc_array_type(ts, tn, at)
+      if a.n != 0 { n = nc_array_length(at.src, a.s, a.n) }
+    }
+    Kind::KNone | Kind::KLit | Kind::KInt | Kind::KBool | Kind::KFloat | Kind::KWord | Kind::KView => {}
+  }
+  if n == 0 { Option(usize).None } else { Option(usize).Some(n) }
 }
 ## The number before `t`. Before 0 there is none, and a loop up to it does not run.
 nc_before := fn(t : Option(usize)) -> Option(usize) {
