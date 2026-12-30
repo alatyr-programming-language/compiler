@@ -9615,6 +9615,14 @@ slot_is_slice_param := fn(ent : SlotEntry, src : ptr(u8)) -> bool {
   ent.sns == 1 or (ent.is_param and (ent.eek == 2 or ent.eek == 3) and slice_ann_elem_span(src, ent.ns, ent.nl).n != 0)
 }
 
+## Whether the `Slice` spelled at `s` is a struct the program declares itself, not the prelude's view.
+own_slice_struct := fn(src : ptr(u8), s : usize) -> bool {
+  match MONO_DECLS {
+    Some(dp) => { struct_decl_of(dp, src, s, 5) >= 0 and not lower_layout::is_view_struct(dp, src, s, 5) }
+    None => { false }
+  }
+}
+
 ## Recover the element type from a PARAMETER written `name : Slice(T)` without widening
 ## `SlotEntry`/`LCtx`. The parser stores generic parameter types as the bare head (`Slice`), so this
 ## source scan supplies the erased `T` where the lower needs aggregate stride/field metadata.
@@ -9643,6 +9651,7 @@ slice_ann_elem_span := fn(src : ptr(u8), s : usize, n : usize) -> CSpan {
     }
     return CSpan(s = 0, n = 0)
   }
+  if own_slice_struct(src, p) { return CSpan(s = 0, n = 0) }
   mut es := p + 6
   mut ee := es
   while ee < end {
@@ -13682,7 +13691,31 @@ alias_app_span := fn(s : usize, n : usize, cx : ptr(LCtx)) -> CSpan {
   al := lower_layout::targ_unalias(cx.decls, cx.src, bn.s, bn.n)
   ab := base_type_name(cx.src, al.s, al.n)
   if ab.s == bn.s or typearg_at(cx.src, ab.s, ab.n, 0).n == 0 { return CSpan(s = 0, n = 0) }
-  CSpan(s = al.s, n = al.n)
+  app_args_unaliased(al.s, al.n, cx)
+}
+
+## The application `[s, s+n)` with every alias among its arguments spelled as the type it names (`Bx(BP)` with
+## `BP := Bx(P)` is `Bx(Bx(P))`), or the same span where there is none.
+app_args_unaliased := fn(s : usize, n : usize, cx : ptr(LCtx)) -> CSpan {
+  mut any := false
+  mut i : usize = 0
+  while i < n and not any {
+    w := type_text_word(cx.src, s + i, n - i)
+    if lower_layout::ll_ident_byte(cx.src, s + i) {
+      ua := mono_targ_unalias(cx.src, s + i, w)
+      any = ua.s != s + i or ua.n != w
+    }
+    i = i + w
+  }
+  if not any { return CSpan(s = s, n = n) }
+  mut sb := rt::strbuf(deref(cx.mar), targ_spell_cap() + 10)
+  ## Two leading blanks, as in `subst_targ_span`.
+  push_str(sb, "  ")
+  push_targ_spelled(sb, cx.src, s, n, 0, s)
+  ## unchecked-ok: the synthesized text's address read as an integer to rebase it on `src`
+  base_abs := unchecked bitcast(usize, rt::strbuf_base(sb))
+  ## unchecked-ok: INTENTIONAL modular underflow, the rebase seam
+  CSpan(s = unchecked (base_abs + 2 - bitcast(usize, cx.src)), n = sb.len - 2)
 }
 
 ## The enum counterpart: the application `[s, s+n)` (`E(T)`) with the enclosing instance's arguments in place of
@@ -17092,16 +17125,28 @@ ptr_ann_pointee := fn(src : ptr(u8), ts : usize, tn : usize) -> CSpan {
   mut ps := ts + 4
   mut pl := tn - 5
   if pl > 4 and str_at((src + ps), 4) == "mut " { ps = ps + 4 ; pl = pl - 4 }
-  ## The pointee ends at the `)` that closes `ptr(`: the span of a PARAMETER runs on over the parameters after it.
+  CSpan(s = ps, n = pl)
+}
+
+## The pointee `[s, s+n)` cut at the `)` that closes its `ptr(`: the type span of a PARAMETER runs on over
+## what follows it. A span with no such `)` comes back whole.
+ptr_pointee_cut := fn(src : ptr(u8), s : usize, n : usize) -> CSpan {
   mut depth := 0
-  for k in 0..pl {
-    c := str_at((src + ps + k), 1)
+  for k in 0..n {
+    c := str_at((src + s + k), 1)
     if c == ")" {
-      if depth == 0 { return CSpan(s = ps, n = k) }
+      if depth == 0 { return CSpan(s = s, n = k) }
       depth -= 1
     } else if c == "(" { depth += 1 }
   }
-  CSpan(s = ps, n = pl)
+  CSpan(s = s, n = n)
+}
+
+## Whether the cut above must not be used, its resolved pointee `r` being a scalar narrower than a word: this
+## emitter keeps such a parameter's cell as a whole word (an `f32` as a double), and reads it as one through
+## the pointer.
+ptr_cut_narrow := fn(src : ptr(u8), whole : usize, cut : usize, r : CSpan) -> bool {
+  cut != whole and scalar_byte_size(src, r.s, r.n) != 8
 }
 
 ## Recover the pointee name of a pointer local. An annotated local is covered by `local_type_span`;
@@ -17209,7 +17254,10 @@ deref_dest_pointee_span := fn(p : ptr(Expr), cx : ptr(LCtx)) -> CSpan {
   }
   pt := local_ptr_pointee_span(cx, vn.s, vn.n)
   if pt.n == 0 { return CSpan(s = 0, n = 0) }
-  inst_tparam_cx(pt.s, pt.n, cx)
+  ct := ptr_pointee_cut(cx.src, pt.s, pt.n)
+  r := inst_tparam_cx(ct.s, ct.n, cx)
+  if ptr_cut_narrow(cx.src, pt.n, ct.n, r) { return pt }
+  r
 }
 
 ## A type span written inside the current monomorphization instance, with a bare type PARAMETER
@@ -18812,10 +18860,13 @@ ptr_expr_pointee_span := fn(pe : ptr(Expr), slots : ptr(SVec), decls : ptr(rt::V
   }
   pt := slot_ptr_pointee_span(slots, src, vn.s, vn.n)
   if pt.n == 0 { return CSpan(s = 0, n = 0) }
-  if sub.gpl != 0 and lower_ctx::streq(src, pt.s, pt.n, sub.gps, sub.gpl) { return CSpan(s = sub.its, n = sub.itl) }
-  if sub.gpl2 != 0 and lower_ctx::streq(src, pt.s, pt.n, sub.gps2, sub.gpl2) { return CSpan(s = sub.its2, n = sub.itl2) }
-  if sub.gpl3 != 0 and lower_ctx::streq(src, pt.s, pt.n, sub.gps3, sub.gpl3) { return CSpan(s = sub.its3, n = sub.itl3) }
-  return pt
+  ct := ptr_pointee_cut(src, pt.s, pt.n)
+  mut r := ct
+  if sub.gpl != 0 and lower_ctx::streq(src, ct.s, ct.n, sub.gps, sub.gpl) { r = CSpan(s = sub.its, n = sub.itl) }
+  else if sub.gpl2 != 0 and lower_ctx::streq(src, ct.s, ct.n, sub.gps2, sub.gpl2) { r = CSpan(s = sub.its2, n = sub.itl2) }
+  else if sub.gpl3 != 0 and lower_ctx::streq(src, ct.s, ct.n, sub.gps3, sub.gpl3) { r = CSpan(s = sub.its3, n = sub.itl3) }
+  if ptr_cut_narrow(src, pt.n, ct.n, r) { return pt }
+  r
 }
 
 ## I11 loud boundary — `deref(f(…))` (or `deref(f(…)) = v`) where `f` is declared `-> ptr(<its own
@@ -27581,6 +27632,7 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
             emit_packed_load(sb, scalar_byte_size(cx.src, fbs.ts, fbs.tl), lower_layout::scalar_name_is_signed(cx.src, fbs.ts, fbs.tl), fbs.disp, false)
             emit_image_f32_widen(sb, cx.src, fbs.ts, fbs.tl)
           } else if not p7 {
+            refuse_word_local_field(pv7, fs, fl, cx)
             slot := field_slot(base, fs, fl, cx)
             if slot >= 0 {
               push_str(sb, "  movq -")
@@ -27901,7 +27953,7 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
       ## pointer to the struct, whose word 0 is `ptr`. `Slice(str)` is a two-word value and is
       ## intentionally rejected here: its pair-valued consumers go through `emit_str_pair`, while
       ## silently loading only word 0 would turn a valid element read into a wrong scalar.
-      refuse_named_view_elem(base, false, "selfhost: an element of a view whose type is an alias or a type argument naming a `Slice` of structs or enums is not read whole; declare it `Slice(T)`", cx)
+      refuse_named_view_elem(base, ViewUse.Read, "selfhost: an element of a view whose type is an alias or a type argument naming a `Slice` of structs or enums is not read whole; declare it `Slice(T)`", cx)
       slr := slice_var_ref(base, cx)
       if slr.ok {
         if slr.is_ref {
@@ -29520,19 +29572,80 @@ slice_elem_w_known := fn(src : ptr(u8), s : usize, n : usize) -> bool {
   false
 }
 
+## A field read off a local held as one plain word (`x := s[1]` over a view of one-word structs held as a struct, or
+## the `y` of `A(n, y)` where the variant holds a struct or `str` beside another value): no layout is known for it,
+## and `field_slot` names the slot beside it (#2519).
+refuse_word_local_field := fn(vn : CSpan, fs : usize, fl : usize, cx : ptr(LCtx)) {
+  if vn.n == 0 { return }
+  ent := deref(svec_at(SlotEntry, cx.slots, entry_of(cx.slots, cx.src, vn.s, vn.n)))
+  if ent.ek != 0 or not lower_ctx::streq(cx.src, ent.ns, ent.nl, vn.s, vn.n) { return }
+  if field_word_offset(cx.decls, cx.src, ent.sns, ent.snl, fs, fl, deref(cx.mar)) >= 0 { return }
+  lower_show_src_line(cx.src, vn.s)
+  panic("selfhost: this field READ (the source line above) is off a local the x86_64 emitter holds as one plain word; write the struct type of the local, or give the value of a match arm a variant of its own")
+}
+
+## What an element of a named view is used for (`refuse_named_view_elem`).
+ViewUse := enum { Read, Store(ptr(Expr)), Each }
+
 ## A PARAMETER whose type is an alias or a type argument that names a view (`s : V`, `s : U` with `Slice(P)` for
 ## `U`), and a local copied from one (`z := s`), is held as a struct, and the element emitters below step it by
-## the word. Where the element is a struct, an enum or a `str`, they would write or read other bytes: `what` is
-## refused with its source line (#2519).
-refuse_named_view_elem := fn(base : ptr(Expr), strs : bool, what : str, cx : ptr(LCtx)) {
+## the word. An element of exactly one word is read and stored right, except from a literal, which has no word
+## value; `for` does not type its variable. Every other use of a struct, an enum or a `str` element would write or
+## read other bytes: `what` is refused with its source line (#2519).
+refuse_named_view_elem := fn(base : ptr(Expr), use : ViewUse, what : str, cx : ptr(LCtx)) {
   et := named_view_elem(base, cx)
   if et.n == 0 { return }
   eb := base_type_name(cx.src, et.s, et.n)
-  mut wide := strs and str_at((cx.src + et.s), et.n) == "str"
-  if struct_decl_of(cx.decls, cx.src, eb.s, eb.n) >= 0 or enum_decl_of(cx.decls, cx.src, eb.s, eb.n) >= 0 { wide = true }
-  if not wide { return }
+  a := deref(cx.mar)
+  is_str := str_at((cx.src + et.s), et.n) == "str"
+  mut word := false
+  if struct_decl_of(cx.decls, cx.src, eb.s, eb.n) >= 0 {
+    st := inst_struct_span_cx(et.s, et.n, cx)
+    sh := base_type_name(cx.src, st.s, st.n)
+    word = struct_words(cx.decls, cx.src, st.s, st.n, a) == 1 and standard_struct_bytes(cx.decls, cx.src, sh.s, sh.n, a) == 8
+  } else if enum_decl_of(cx.decls, cx.src, eb.s, eb.n) >= 0 {
+    en := inst_enum_span_cx(et.s, et.n, cx)
+    word = is_niche_folded(cx.src, en.s, en.n) or enum_inst_words(cx.decls, cx.src, en.s, en.n, a) == 0
+  } else if not is_str { return }
+  match use {
+    Read => { if word or is_str { return } }
+    Store(v) => { if word and not gives_payload_literal(v, cx) { return } }
+    Each => {}
+  }
   lower_show_src_line(cx.src, var_name_span(base).s)
   panic(what)
+}
+## Whether the value `e` is, or an `if` / `match` arm of it is, a struct literal or a variant literal with a payload.
+gives_payload_literal := fn(e : ptr(Expr), cx : ptr(LCtx)) -> bool {
+  match deref(e) {
+    Expr::StructLit => { true }
+    Expr::EnumLit(es, el, _vs, _vl, _np, phead) => {
+      match phead {
+        Some(_p) => { enum_decl_of(cx.decls, cx.src, es, el) >= 0 }
+        None => { false }
+      }
+    }
+    Expr::Unchecked(x) => { gives_payload_literal(x, cx) }
+    Expr::If(_c, t, x) => { gives_payload_literal(t, cx) or gives_payload_literal(x, cx) }
+    Expr::Match(_scr, arms) => {
+      mut cur : Option(ptr(mut Arm)) = arms
+      loop {
+        match cur {
+          Some(aq) => {
+            arm := deref(arm_p(aq))
+            ## null-ok: an arm with a statement body has no value expression
+            if unchecked bitcast(usize, arm.body) == 0 or gives_payload_literal(arm.body, cx) { return true }
+            cur = arm.next
+          }
+          None => { break }
+        }
+      }
+      false
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::Call | Expr::Field | Expr::AddrOf | Expr::Deref
+      | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField
+      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { false }
+  }
 }
 ## The element type of the view the VAR `base` holds in that struct shape, {0,0} for any other base.
 named_view_elem := fn(base : ptr(Expr), cx : ptr(LCtx)) -> CSpan {
@@ -33367,7 +33480,7 @@ emit_stmts := fn(head : Option(ptr(mut Stmt)), in out sb : strbuf::StrBuf, cx : 
               }
             } else {
               bent := deref(svec_at(SlotEntry, cx.slots, entry_of(cx.slots, cx.src, fv.s, fv.n)))
-              refuse_named_view_elem(flo, true, "selfhost: `for` over a view whose type is an alias or a type argument naming a `Slice` of structs, enums or `str` is not lowered; declare it `Slice(T)`", cx)
+              refuse_named_view_elem(flo, ViewUse.Each, "selfhost: `for` over a view whose type is an alias or a type argument naming a `Slice` of structs, enums or `str` is not lowered; declare it `Slice(T)`", cx)
               ## an INLINE scalar/float array is `ek==5` NOT by-ref; a `s := arr[lo..hi]` slice VIEW is also
               ## `ek==5` but `is_ref` (a runtime {ptr,len}) → it must take the by-value slice path below (read
               ## its runtime len + deref its ptr), not the inline-array path (which reads the ptr/len slots as
