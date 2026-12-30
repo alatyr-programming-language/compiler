@@ -7183,7 +7183,8 @@ mut D_EML : usize = 0
 ## names the declaration its path names, so the call is that declaration's. x86_64 answers it with
 ## `lower::binding_callee_idx` (`callee_decl_idx`'s fallback); this asks the same resolver, so the twins
 ## and x86_64 cannot disagree on the target. Only a name the calling module does not itself declare as
-## a function is an alias call: its own function is the ordinary bare call, left as it is.
+## a function is an alias call: its own function is the ordinary bare call, left as it is. An enclosing
+## module's alias under another name is followed too (#2382): the twins find a callee by its name alone.
 d_alias_callee := fn(cs : usize, cl : usize, ms : usize, ml : usize, decls : rt::Vec, src : ptr(u8)) -> usize {
   if cl == 0 or d_colon_pos(src, cs, cl) >= 0 { return 0 }
   cnt := rt::vec_len(decls)
@@ -7196,7 +7197,8 @@ d_alias_callee := fn(cs : usize, cl : usize, ms : usize, ml : usize, decls : rt:
     i += 1
   }
   mut dv := decls
-  bi := lower::binding_callee_idx(ptr(dv), src, cs, cl, ms, ml)
+  mut bi := lower::binding_callee_idx(ptr(dv), src, cs, cl, ms, ml)
+  if bi < 0 { bi = lower::outer_alias_callee(ptr(dv), src, cs, cl, ms, ml) }
   if bi < 0 { return 0 }
   td := deref(decl_at(Decl, rt::vec_get(decls, usize(bi))))
   if not td.is_fn or td.is_generic or td.name_len == 0 { return 0 }

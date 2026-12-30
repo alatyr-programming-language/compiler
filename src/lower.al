@@ -1031,16 +1031,70 @@ callee_bind_rank := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usi
 }
 ## #2292 — whether the bare name `[cs, cl)`, written in module `[ms, ms+ml)`, is bound to something other
 ## than the function `ri`, which a module on the chain binds it to: a nearer module gives it to a type, a
-## brand, a value or another alias. `false` also when nothing on the chain binds it to `ri`. A listed
-## projection of a type or a value is not seen (`callee_name_shadowed` reads names, and it has none).
+## brand, a value or another alias. When nothing on the chain binds it to `ri` (#2382), any other meaning the
+## chain gives it shadows `ri`; `false` when it gives none that can be told.
 pub callee_shadowed := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, ms : usize, ml : usize, ri : i64) -> bool {
   if ri < 0 { return false }
   d := deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), usize(ri))))
   at := callee_bind_rank(decls, src, cs, cl, ms, ml, ri, d)
-  at >= 0 and callee_name_shadowed(decls, src, cs, cl, ms, ml, at)
+  if at >= 0 { return callee_name_shadowed(decls, src, cs, cl, ms, ml, at) }
+  recv_import_callee(decls, src, cs, cl, ms, ml) >= 0 or lower_layout::name_means_decl_in(decls, src, ms, ml, cs, cl)
+    or outer_alias_hides(decls, src, cs, cl, ms, ml)
+}
+## Whether the bare callee `[cs, cs+cl)` means, in the module whose text spells it, a type, a brand, a value or
+## another function, and not the function some module declares under that name (#2382). The aarch64, riscv64
+## and wasm emitters look a callee up by its name alone, so they ask here before they take that function.
+pub callee_is_no_fn := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize) -> bool {
+  if cl == 0 or driver::d_colon_pos(src, cs, cl) >= 0 { return false }
+  if cs > 1 and str_at((src + cs - 1), 1) == "." and str_at((src + cs - 2), 1) != "." { return false }
+  match lower_layout::spelling_module_at(src, cs) {
+    Some(m) => {
+      ri := resolve_callee_idx(decls, src, cs, cl, m.s, m.l)
+      if ri < 0 { return lower_layout::name_means_decl_in(decls, src, m.s, m.l, cs, cl) }
+      callee_shadowed(decls, src, cs, cl, m.s, m.l, ri) or outer_alias_hides(decls, src, cs, cl, m.s, m.l)
+    }
+    None => { false }
+  }
+}
+## Whether an enclosing module of `[ms, ms+ml)` gives the bare name `[cs, cl)` to a function of another name
+## (`f := h::h7`), and a function declared under the name stands farther than that alias. The three emitters
+## read an alias of the calling module only.
+outer_alias_hides := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, ms : usize, ml : usize) -> bool {
+  by := callee_decl_idx(decls, src, cs, cl, ms, ml)
+  if by < 0 { return false }
+  d := deref(lower_ctx::decl_get(decls, usize(by)))
+  if not lower_ctx::streq(src, d.name_start, d.name_len, cs, cl) { return false }
+  b : Option(CSpan) = shadowing_binding_mod(decls, src, cs, cl, ms, ml, mod_anc_rank_from(src, d.mod_start, d.mod_len, ms, ml))
+  match b {
+    Some(bm) => { not lower_ctx::streq(src, bm.s, bm.n, ms, ml) and alias_names_another(decls, src, cs, cl, bm, by) }
+    None => { false }
+  }
+}
+## Whether the alias of `[cs, cl)` in the module `at` names a function other than `by`. The function may be gone
+## from `decls` (the twins drop what no call reaches); then a name of its own that no other alias takes on tells.
+alias_names_another := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, at : CSpan, by : i64) -> bool {
+  t := binding_callee_idx(decls, src, cs, cl, at.s, at.n)
+  if t >= 0 { return t != by }
+  h := binding_head_span(decls, src, cs, cl, at.s, at.n)
+  if h.n == 0 or lower_ctx::streq(src, h.ts, h.tn, cs, cl) { return false }
+  for i in 0..rt::vec_len(deref(decls)) {
+    d := deref(lower_ctx::decl_get(decls, i))
+    if lower_ctx::streq(src, d.name_start, d.name_len, h.ts, h.tn) { return false }
+  }
+  true
+}
+## The function of another name that the nearest alias of an enclosing module gives the bare name `[cs, cl)`
+## (`f := h::h7`), where nothing nearer has the name; -1 when there is none (#2382).
+pub outer_alias_callee := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, ms : usize, ml : usize) -> i64 {
+  ri := callee_decl_idx(decls, src, cs, cl, ms, ml)
+  if ri < 0 { return ri }
+  d := deref(lower_ctx::decl_get(decls, usize(ri)))
+  if lower_ctx::streq(src, d.name_start, d.name_len, cs, cl) or not bare_callee_own(decls, src, cs, cl, ms, ml, ri) { return 0 - 1 }
+  ri
 }
 ## Whether a module on the chain nearer than rank `at` binds `[cs, cl)` to anything but a function. That
-## binding shadows a function bound at rank `at` (Declarations §6.1).
+## binding shadows a function bound at rank `at` (Declarations §6.1). A listed projection has no name of its
+## own and sits in the empty name's bucket (#2382).
 callee_name_shadowed := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, ms : usize, ml : usize, at : i64) -> bool {
   cnt := rt::vec_len(deref(decls))
   th := name_hash(src, cs, cl)
@@ -1053,6 +1107,20 @@ callee_name_shadowed := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl :
       d := deref(lower_ctx::decl_get(decls, i))
       if d.kind != lower_layout::DECL_KIND_FN and d.kind != lower_layout::DECL_KIND_SYSCALL and lower_ctx::streq(src, d.name_start, d.name_len, cs, cl)
          and mod_anc_rank_from(src, d.mod_start, d.mod_len, ms, ml) > at { return true }
+    }
+  }
+  ph := name_hash(src, cs, 0)
+  j = dni_lo(cnt, ph)
+  pe := dni_hi(cnt, ph)
+  while j < pe {
+    i := dni_at(cnt, j)
+    j += 1
+    if dnh_skip(cnt, i, ph) == false {
+      d := deref(lower_ctx::decl_get(decls, i))
+      if d.is_fn == false and d.kind == lower_layout::DECL_KIND_VALUE and d.arity == 0 and d.ret_tl != 0 and d.name_len == 0
+         and mod_anc_rank_from(src, d.mod_start, d.mod_len, ms, ml) > at
+         and projection_head_for(src, d.ret_ts, d.ret_tl, cs, cl).n != 0
+         and lower_layout::name_means_decl_in(decls, src, d.mod_start, d.mod_len, cs, cl) { return true }
     }
   }
   false
@@ -17830,6 +17898,8 @@ ufcs_scope_stmts := fn(head : Option(ptr(mut Stmt)), ts : usize, tn : usize, cur
         mut r : Option(UfcsBind) = Option(UfcsBind).None
         match st {
           Stmt::Assign(ans, anl, v, _nx) => {
+            ## the name of the statement itself: a declaration's sees what it hides (#2297)
+            if ans == ts and anl == tn { return Option(UfcsBind).Some(cur) }
             r = ufcs_scope_expr(v, ts, tn, cur, src)
             cur = ufcs_scope_decl(ans, anl, v, ts, tn, cur, src)
           }
@@ -17842,6 +17912,7 @@ ufcs_scope_stmts := fn(head : Option(ptr(mut Stmt)), ts : usize, tn : usize, cur
             if not ufcs_found(r) { r = ufcs_scope_arms(mah, ts, tn, cur, src) }
           }
           Stmt::For(fns, fnl, lo, hi, fb, _nx) => {
+            if fns == ts and fnl == tn { return Option(UfcsBind).Some(cur) }
             r = ufcs_scope_expr(lo, ts, tn, cur, src)
             if not ufcs_found(r) { r = ufcs_scope_expr(hi, ts, tn, cur, src) }
             if not ufcs_found(r) { r = ufcs_scope_stmts(fb, ts, tn, ufcs_scope_hide(fns, fnl, ts, tn, cur, src), src) }

@@ -1911,7 +1911,7 @@ ib_call := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs : usize
   ## (`conv_kind`), so only a brand that sema also reads as a scalar name can be routed. Every other
   ## brand is asked the same question by the same helper, so it is asked once, here.
   bu := lower_layout::brand_underlying(ib_b_decls(bp), src, cs, cl)
-  if bu.n != 0 and na == 1 and not ib_fn_named(bp, cs, cl) {
+  if bu.n != 0 and na == 1 and not ib_fn_meant(bp, cs, cl) {
     cvs : Option(CallOut) = ib_call_brand_convert(bp, a, e, cs, cl, na, ah)
     match cvs { Some(co) => { return co }; None => {} }
   }
@@ -1922,7 +1922,7 @@ ib_call := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs : usize
   }
   ## Slice 5a: `B(v)` of a brand or a required type — the contract construction of Types §8.1 (no
   ## conversion matched above: `ib_call_brand_convert`).
-  if bu.n != 0 and na == 1 and not ib_fn_named(bp, cs, cl) {
+  if bu.n != 0 and na == 1 and not ib_fn_meant(bp, cs, cl) {
     bcv : Option(VRegId) = ib_bx_brand_ctor(bp, a, e, cs, cl, bu.s, bu.n, ah)
     return ib_call_out(bcv)
   }
@@ -2729,7 +2729,7 @@ ib_omitted := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : usize
   if na == 0 { return none }
   decls := ib_b_decls(bp)
   src := ib_b_src(bp)
-  if ib_name_local(bp, cs, cl) and (cs == 0 or str_at((src + cs - 1), 1) != ".") { return none }
+  if ib_name_local(bp, cs, cl) and not ib_after_dot(src, cs) { return none }
   bn : IbSpan = ib_last_segment(src, cs, cl)
   cnt := rt::vec_len(deref(decls))
   th := lower_layout::lni_hash(src, bn.s, bn.n)
@@ -4110,7 +4110,7 @@ ib_recv_ref := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pm : P
 ## names its type arguments keeps its name where the source has it, after the `.`; sema gives a call that
 ## omits them a name of its own, so there the receiver's own end is followed by the `.`.
 ib_reads_as_receiver := fn(src : ptr(u8), cs : usize, ae : ptr(Expr)) -> bool {
-  if cs != 0 and str_at((src + cs - 1), 1) == "." { return true }
+  if ib_after_dot(src, cs) { return true }
   match deref(ae) {
     Expr::Var(s, n) => { str_at((src + s + n), 1) == "." }
     Expr::Field(fb, fs, fl) => { str_at((src + fs + fl), 1) == "." }
@@ -4159,7 +4159,7 @@ ib_recv_ref_at := fn(bp : ptr(mut IbB), in out a : rt::Arena, po : Option(IbSpan
 ib_is_receiver := fn(src : ptr(u8), e : ptr(Expr), ae : ptr(Expr)) -> bool {
   match deref(e) {
     Expr::Call(cs, cl, na, ah) => {
-      if cs == 0 or str_at((src + cs - 1), 1) != "." { return false }
+      if not ib_after_dot(src, cs) { return false }
       match ah {
         Some(hq) => { hd := deref(arg_p(hq)); hd.e == ae }
         None => { false }
@@ -4407,6 +4407,12 @@ ib_callee := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : usize)
   qo : Option(IbCallee) = ib_callee_qual(bp, a, cs, cl)
   match qo { Some(q) => { return q }; None => {} }
   IbCallee.CeNo(ib_callee_none_why(bp, cs, cl))
+}
+## Whether the name at `cs` is written after a `.`, as a method is (`x.f()`); the end of a range is not
+## (`0..f(x)`, #2382).
+ib_after_dot := fn(src : ptr(u8), cs : usize) -> bool {
+  if cs == 0 or str_at((src + cs - 1), 1) != "." { return false }
+  cs == 1 or str_at((src + cs - 2), 1) != "."
 }
 ## Whether the callee span `[cs, cs+cl)` is a module path (`m::f`, `a::b::f`).
 ib_span_is_qualified := fn(src : ptr(u8), cs : usize, cl : usize) -> bool {
@@ -12880,6 +12886,14 @@ ib_fn_named := fn(bp : ptr(mut IbB), cs : usize, cl : usize) -> bool {
     jc = jc + 1
   }
   false
+}
+## Does the callee name of a brand mean a function where it is written? One is named so, the name resolves to
+## it, and no nearer binding gives the name to the brand (Declarations §6.1, #2382).
+ib_fn_meant := fn(bp : ptr(mut IbB), cs : usize, cl : usize) -> bool {
+  if not ib_fn_named(bp, cs, cl) { return false }
+  bv : IbB = deref(bp)
+  ri : i64 = lower::resolve_callee_idx(bv.decls, bv.src, cs, cl, bv.mod_s, bv.mod_n)
+  ib_after_dot(bv.src, cs) or ri >= 0 and not lower::callee_shadowed(bv.decls, bv.src, cs, cl, bv.mod_s, bv.mod_n, ri)
 }
 ## `size(T)` / `align(T)` of a type NAME: a kernel scalar by the target-independent scalar table
 ## (`lower_layout::type_byte_size` / `type_byte_align`, the answer x86_64's fold gives), or a struct
