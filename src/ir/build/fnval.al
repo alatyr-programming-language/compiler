@@ -180,7 +180,7 @@ fv_decl_ok := fn(bp : ptr(mut IbB), d : Decl, pos : usize) -> bool {
   src := ib_b_src(bp)
   if pos == 0 or not d.is_fn or d.is_generic or d.kind != lower_layout::DECL_KIND_FN { return false }
   if d.name_len != 0 and lower::extern_symbol(src, d.name_start, d.name_len).n != 0 { return false }
-  if ir::sig_has_fixed_array(d) or ir::sig_has_narrow_view(ib_b_decls(bp), src, d) { return false }
+  if ir::sig_has_fixed_array(src, d) or ir::sig_has_narrow_view(ib_b_decls(bp), src, d) { return false }
   if ir::f32cell::sig_f32_cell(ib_b_decls(bp), src, d) { return false }
   ## an array result crosses only between functions built here, and a call through a value shows no callee (`lower::isel::SX_AR`)
   if lower::fixed_array_return_span(src, d.ret_ts, d.ret_tl).n != 0 { return false }

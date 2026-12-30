@@ -3908,8 +3908,9 @@ ib_call_result_is := fn(bp : ptr(mut IbB), e : ptr(Expr), kr : IbKS) -> Option(I
   ib_refuse_expr(bp, e, NyWhy.NwDisagree)
   Option(IbKS).None
 }
-## One argument `ae` of the call `e`, at its parameter `pm`'s declared kernel type.
-ib_arg := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cd : Decl, pm : Param, ae : ptr(Expr)) -> Option(VRegId) {
+## One argument `ae` of the call `e`, at its parameter `pm0`'s declared kernel type.
+ib_arg := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cd : Decl, pm0 : Param, ae : ptr(Expr)) -> Option(VRegId) {
+  pm := lower_layout::param_slice_spelled(ib_b_src(bp), pm0)
   pk : Option(IbKS) = ib_type_ks(ib_b_decls(bp), ib_b_src(bp), pm.ts, pm.tl)
   match pk {
     Some(want) => {
@@ -4607,8 +4608,7 @@ ib_struct_named := fn(bp : ptr(mut IbB), in out a : rt::Arena, s0 : usize, n0 : 
               Some(r) => { if fd.wsize != r.n { return Option(IbSt).None } }
               None => {
                 ## Slice 3n: a field of a struct or enum type the builder lays out is a sub-object at the
-                ## field's place (`ib_field_agg`); not inside a `@packed` struct.
-                if packed { return Option(IbSt).None }
+                ## field's place (`ib_field_agg`).
                 fsp : IbSpan = ib_type_span_full(bv.src, fd.ts, fd.tl)
                 ## An array of structs or enums, in a WORD-tier struct (`ib_agarr_field_ty`).
                 mut agf := false
@@ -4626,16 +4626,21 @@ ib_struct_named := fn(bp : ptr(mut IbB), in out a : rt::Arena, s0 : usize, n0 : 
                   so : Option(IbSt) = ib_agg_named(bp, a, fsp.s, fsp.n)
                   match so { Some(sub) => {}; None => { return Option(IbSt).None } }
                 }
-                ## #1758: inside a BYTE-tier struct the field's slot is the child's §6.1 size, while the
-                ## builder lays a WORD-tier child out a word per field: the two coincide only for a
-                ## WORD-GRANULAR struct child (`lower_layout::std_struct_is_word_granular`, CLAYOUT S3),
-                ## so any other child (an enum, a narrower field) keeps the refusal.
-                if lev and not lower_layout::std_struct_is_word_granular(bv.decls, bv.src, fsp.s, fsp.n, a) { return Option(IbSt).None }
+                ## #1758: inside a levered struct the field's slot is the child's own size, while the
+                ## builder lays a WORD-tier child out a word per field: the two coincide for a
+                ## WORD-GRANULAR struct child (`lower_layout::std_struct_is_word_granular`, CLAYOUT S3).
+                ## #1992: a child of the parent's own tier is laid out byte-exactly by both. Any other
+                ## child (an enum, a narrower WORD-tier field) keeps the refusal.
+                if lev and not lower_layout::std_struct_is_word_granular(bv.decls, bv.src, fsp.s, fsp.n, a) {
+                  clk := lower_layout::layout_kind(bv.decls, bv.src, fsp.s, fsp.n, a)
+                  same := if packed { lower_layout::layout_kind_is_packed(clk) } else { lower_layout::layout_kind_is_byte(clk) }
+                  if not same { return Option(IbSt).None }
+                }
               }
             }
           }
         }
-        if lower_layout::field_align_attr(bv.src, fd.ns) >= 0 { return Option(IbSt).None }
+        if not packed and lower_layout::field_align_attr(bv.src, fd.ns) >= 0 { return Option(IbSt).None }
         if not packed and (lower_layout::field_offset_attr(bv.src, fd.ns) >= 0 or lower_layout::field_endian_attr(bv.src, fd.ns) >= 0) { return Option(IbSt).None }
         nf = nf + 1
         f = fd.next
@@ -4650,7 +4655,7 @@ ib_struct_named := fn(bp : ptr(mut IbB), in out a : rt::Arena, s0 : usize, n0 : 
   ## word in the WORD tier.
   mut al : usize = 8
   if lower_layout::layout_kind_is_byte(lk) { al = lower_layout::standard_struct_align(bv.decls, bv.src, s, n, a) }
-  if packed { al = 1 }
+  if packed { al = lower_layout::packed_struct_align(bv.decls, bv.src, s, n) }
   Option(IbSt).Some(IbSt(di = usize(sdi), s = s, n = n, size = sz, align = al))
 }
 ## #1798: the size of instance `[s, s+n)` (spelled whole) of the generic struct declared at `di` (`Box(S)`,
@@ -6517,7 +6522,9 @@ ib_enum_named_in := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Arena
   d : Decl = deref(ib_decl_ptr(decls, usize(edi)))
   if d.kind != lower_layout::DECL_KIND_ENUM { return Option(IbSt).None }
   if lower_layout::is_union_decl(decls, src, bn.s, bn.n) { return Option(IbSt).None }
-  if lower_layout::is_bool_niche_pending(src, s, n) { return Option(IbSt).None }
+  ## `Option(bool)` is laid out here as every emitter lays it out today, a tag word and a payload word. Types
+  ## §6.2 folds it into one byte; until the `@niche` producer exists (CLAYOUT S6) a question about its size is
+  ## refused (`ib_bx_layout_q`), so no program is told the unfolded one.
   ## #1576 (IR-19): a NICHE-FOLDED `Option(ptr(T))` is exactly ONE pointer word (Types §6.2/§8,
   ## Memory §4.2) — no discriminant: `None` is the payload's null pattern (0), `Some(p)` is the
   ## pointer itself, so the tag test is `word == 0` and the payload IS that word. The builder models
@@ -12598,7 +12605,10 @@ ib_bx_layout_q := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), q :
           ## Slice 20: a `str` is a pair of two words (Types §7).
           if ib_targ_str(ib_b_decls(bp), src, w.s, w.n) { sto = Option(IbSt).Some(ib_view_st()) } else { sto = ib_agg_named(bp, a, s, n) }
           match sto {
-            Some(st) => { match q { LqSize => { bytes = st.size }; LqAlign => { bytes = st.align } } }
+            Some(st) => {
+              if lower_layout::is_bool_niche_pending(src, st.s, st.n) { return ib_no_call(bp, e, Construct.ECallLayoutQ) }
+              match q { LqSize => { bytes = st.size }; LqAlign => { bytes = st.align } }
+            }
             None => { return ib_no_call(bp, e, Construct.ECallLayoutQ) }
           }
         }
@@ -14733,7 +14743,7 @@ ib_build_one := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), di : usize, 
   loop {
     match pp {
       Some(pq) => {
-        pm := deref(param_p(pq))
+        pm := lower_layout::param_slice_spelled(src, deref(param_p(pq)))
         mut pk : Option(IbKS) = ib_type_ks(decls, src, pm.ts, pm.tl)
         if pm.pmode == 3 { pk = Option(IbKS).None }
         match pk {

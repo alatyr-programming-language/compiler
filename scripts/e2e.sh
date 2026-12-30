@@ -19562,6 +19562,15 @@ run_x86_trap ir_agg_arr_bound 132
 run_a64 ir_agg_arr_bound 133
 run_rv64 ir_agg_arr_bound 133
 run_wat ir_agg_arr_bound 134
+# #1992: `Option(bool)` across results, parameters, fields and `match`; a parameter spelled `[T]`; packed
+# and byte-tier structs inside others. The legacy emitter answers 2 for the first (#2519).
+run_x86 ir_option_bool 42
+check_ir_took ir_option_bool parse code held put both main
+run_x86 ir_packed_nested 42
+check_ir_took ir_packed_nested part1 part2 sum part3 f part4 main
+run_x86 ir_byte_nested 42
+check_ir_took ir_byte_nested main
+run ir_slice_spelled_param 42
 ## IR-35 (#980): the pointer<->integer `bitcast`; `check_ir_bitcast_ptr` (HELPERS region) says what it pins.
 check_ir_bitcast_ptr
 run ir_bitcast_ptr_usize 42
