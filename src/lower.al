@@ -5753,12 +5753,12 @@ emit_arg := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt
         Some(vei) => { ent = deref(svec_at(SlotEntry, cx.slots, usize(vei))) }
         None => {}
       }
-      ## A struct/enum-element slice view LOCAL holds its {ptr, len} pair in its own two words, so its
+      ## A struct/enum/pointer-element slice view LOCAL holds its {ptr, len} pair in its own two words, so its
       ## ADDRESS is the pair's address: `leaq` it. A `Slice(P)` PARAMETER (`is_param`,
       ## #1182) holds a POINTER to the caller's block and forwards that pointer through
       ## `emit_agg_base_addr` below; `leaq` there passed the address of the pointer slot, so the callee
       ## read the pointer as the data word and a stale frame word as the length (#1405).
-      if ent.ek == 5 and ent.is_ref and (ent.eek == 2 or ent.eek == 3) and ent.is_param == false {
+      if ent.ek == 5 and ent.is_ref and (ent.eek == 2 or ent.eek == 3 or ent.eek == 7) and ent.is_param == false {
         push_str(sb, "  leaq -")
         push_int(sb, (i64(ent.off) + 1) * 8)
         push_str(sb, "(%rbp), %rax\n  pushq %rax\n")
@@ -6296,7 +6296,8 @@ emit_place_addr := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx),
             ent := deref(svec_at(SlotEntry, cx.slots, usize(i)))
             if ent.ek == 5 or slice_var_ref(arr, cx).ok {
               if index_base_is_byte(arr, cx, a) { return no_addr_place() }
-              es := place_elem_span(ent, idx, cx)
+              mut es := place_elem_span(ent, idx, cx)
+              if es.n == 0 { es = named_view_agg_elem(arr, cx) }
               ## A `Slice(T)` value of structs or enums steps by the element, not by the word its scalars take.
               if slice_var_ref(arr, cx).ok and es.n != 0 {
                 eb := base_type_name(cx.src, es.s, es.n)
@@ -6597,8 +6598,9 @@ callee_param_by_place := fn(decls : ptr(rt::Vec), cidx : i64, pidx : usize) -> b
 ## (Functions §2.3: the callee reads and writes the place itself). `emit_arg` answers the same places
 ## with a COPY of the pair (`view_temp_arg`), which an `in` parameter cannot tell from the place, but
 ## which loses every store a by-place callee makes: `cut(deref(p))` left `deref(p)` unchanged. Returns
-## false, with nothing emitted, for an argument `emit_arg` already passes in place.
-emit_view_place_arg := fn(e : ptr(Expr), view : bool, in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) -> bool {
+## false, with nothing emitted, for an argument `emit_arg` already passes in place. `view` is the parameter's view
+## type (`callee_param_view`), {0,0} when it is none.
+emit_view_place_arg := fn(e : ptr(Expr), view : CSpan, in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) -> bool {
   ## `xs[i].key`, a `str` field of an array-of-struct element.
   sae := str_field_arr_elem(e, cx, a)
   if sae.found {
@@ -6609,7 +6611,7 @@ emit_view_place_arg := fn(e : ptr(Expr), view : bool, in out sb : strbuf::StrBuf
   match deref(e) {
     Expr::Deref(inner) => {
       ## the pointer's own value IS the address of the pair
-      if not view and deref_view_span_cx(e, cx).n == 0 and not deref_addr_view_ptr_local(e, cx.slots, cx.src) { return false }
+      if view.n == 0 and deref_view_span_cx(e, cx).n == 0 and not deref_addr_view_ptr_local(e, cx.slots, cx.src) { return false }
       emit_gas(inner, sb, cx, a, nl)
       return true
     }
@@ -6626,7 +6628,16 @@ emit_view_place_arg := fn(e : ptr(Expr), view : bool, in out sb : strbuf::StrBuf
       }
     }
     Expr::Var(s, n) => {
-      if slot_of(cx.slots, cx.src, s, n) >= 0 { return false }
+      if slot_of(cx.slots, cx.src, s, n) >= 0 {
+        if view.n == 0 { return false }
+        ent := deref(svec_at(SlotEntry, cx.slots, entry_of(cx.slots, cx.src, s, n)))
+        ## A whole array is no pair.
+        if ent.ek == 5 and not ent.is_ref {
+          lower_show_src_line(cx.src, s)
+          panic("selfhost: this parameter takes a view, and its argument (the source line above) is a whole array — bind `mut t := a[0..n]` and pass `t`")
+        }
+        return false
+      }
       if not is_mut_str_global(s, n, cx) { return false }
       push_str(sb, "  leaq ")
       emit_global_label(sb, cx.decls, cx.src, s, n)
@@ -6641,23 +6652,43 @@ emit_view_place_arg := fn(e : ptr(Expr), view : bool, in out sb : strbuf::StrBuf
   false
 }
 
-## Is parameter `pidx` of the callee at `cidx` a view held as a pair (`str`, `Slice(T)`) in this call? The declared
-## type may be an alias of one, or a type parameter whose argument the call writes at `skip`, `skip2` or
+## The type of parameter `pidx` of the callee at `cidx` when it is a view held as a pair (`str`, `Slice(T)`) in
+## this call, else {0,0}. The declared type may be an alias of one, or a type parameter whose argument the call writes at `skip`, `skip2` or
 ## `skip3` and which may itself be written over the enclosing instance's parameters.
-callee_param_is_view := fn(cidx : i64, pidx : usize, args_head : Option(ptr(mut Arg)), skip : i64, skip2 : i64, skip3 : i64, cx : ptr(LCtx), a : rt::Arena) -> bool {
+callee_param_view := fn(cidx : i64, pidx : usize, args_head : Option(ptr(mut Arg)), skip : i64, skip2 : i64, skip3 : i64, cx : ptr(LCtx), a : rt::Arena) -> CSpan {
   mut t := callee_param_ty_span(cx.decls, cidx, pidx)
-  if cidx < 0 or t.n == 0 { return false }
+  if cidx < 0 or t.n == 0 { return CSpan(s = 0, n = 0) }
   at := lower_layout::param_pos(cx.decls, usize(cidx), cx.src, t.s, t.n, a)
   if at >= 0 and (at == skip or at == skip2 or at == skip3) {
     ## A type argument in brackets, `[T]` or `[T; N]`, binds the parameter by the address of its data: no pair.
-    if array_lit_info(arg_expr_at(args_head, usize(at), a)).is_a { return false }
+    if array_lit_info(arg_expr_at(args_head, usize(at), a)).is_a { return CSpan(s = 0, n = 0) }
     w := type_arg_full_at(args_head, usize(at), cx.decls, cx.src, a)
     t = call_targ_span(cx, w.s, w.n)
   }
   u := lower_layout::targ_unalias(cx.decls, cx.src, t.s, t.n)
-  if is_view_type(cx.src, u.s, u.n) { return true }
+  if is_view_type(cx.src, u.s, u.n) { return CSpan(s = u.s, n = u.n) }
   h := base_type_name(cx.src, u.s, u.n)
-  str_at((cx.src + h.s), h.n) == "Slice"
+  if str_at((cx.src + h.s), h.n) == "Slice" { return CSpan(s = u.s, n = u.n) }
+  CSpan(s = 0, n = 0)
+}
+
+## Is view type `v` (unaliased) a `Slice` of pointers?
+view_over_ptr := fn(decls : ptr(rt::Vec), src : ptr(u8), v : CSpan) -> bool {
+  if v.n == 0 { return false }
+  h := base_type_name(src, v.s, v.n)
+  if str_at((src + h.s), h.n) != "Slice" { return false }
+  e := typearg_at(src, h.s, h.n, 0)
+  u := lower_layout::targ_unalias(decls, src, e.s, e.n)
+  eh := base_type_name(src, u.s, u.n)
+  str_at((src + eh.s), eh.n) == "ptr"
+}
+
+## Does `e` name a local fixed array (its slot holds the elements, not a pair)?
+names_whole_array := fn(e : ptr(Expr), cx : ptr(LCtx)) -> bool {
+  v := var_name_span(e)
+  if v.n == 0 or slot_of(cx.slots, cx.src, v.s, v.n) < 0 { return false }
+  ent := deref(svec_at(SlotEntry, cx.slots, entry_of(cx.slots, cx.src, v.s, v.n)))
+  ent.ek == 5 and not ent.is_ref
 }
 
 ## Is `[s, n)` a `mut` module global whose initial value is a `str` literal?
@@ -6672,14 +6703,23 @@ is_mut_str_global := fn(s : usize, n : usize, cx : ptr(LCtx)) -> bool {
 ## argument the shape-driven `emit_arg`.
 emit_param_arg := fn(e : ptr(Expr), cidx : i64, pidx : usize, args_head : Option(ptr(mut Arg)), skip : i64, skip2 : i64, skip3 : i64, tmp_off : i64, in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) {
   reject_scalar_str_elem_arg(e, cx, cidx, pidx)
-  mut view := false
+  mut view := CSpan(s = 0, n = 0)
   if callee_param_by_place(cx.decls, cidx, pidx) {
-    view = callee_param_is_view(cidx, pidx, args_head, skip, skip2, skip3, cx, a)
+    view = callee_param_view(cidx, pidx, args_head, skip, skip2, skip3, cx, a)
     if emit_view_place_arg(e, view, sb, cx, a, nl) { return }
+  } else if names_whole_array(e, cx) {
+    ## `s : V` over pointers is bound to the pair (`bind_param_shape`), and a whole array is none.
+    pv := callee_param_view(cidx, pidx, args_head, skip, skip2, skip3, cx, a)
+    pt := callee_param_ty_span(cx.decls, cidx, pidx)
+    ph := base_type_name(cx.src, pt.s, pt.n)
+    if view_over_ptr(cx.decls, cx.src, pv) and str_at((cx.src + ph.s), ph.n) != "Slice" {
+      lower_show_src_line(cx.src, var_name_span(e).s)
+      panic("selfhost: this parameter takes a view, and its argument (the source line above) is a whole array — bind `t := a[0..n]` and pass `t`")
+    }
   }
   if callee_param_is_fixed_array(cx.decls, cidx, pidx) { refuse_array_arg_stride(e, cx, a) }
   ## `callee_out_scalar` reads the type as written, so `in out s : U` with `U = Slice(T)` is a scalar to it.
-  if not view and callee_out_scalar(cx.decls, cx.src, a, cidx, pidx) {
+  if view.n == 0 and callee_out_scalar(cx.decls, cx.src, a, cidx, pidx) {
     opts := callee_param_ty_span(cx.decls, cidx, pidx)
     emit_out_scalar_arg(e, byte_type_eek(cx.src, opts.s, opts.n) != 0, sb, cx, a, nl)
   } else if callee_folded_arg(e, cidx, pidx, cx, a) {
@@ -6859,6 +6899,8 @@ emit_out_scalar_arg := fn(e : ptr(Expr), byte_param : bool, in out sb : strbuf::
         if blm != 0 { lower_show_src_line(cx.src, blm) }
         panic("selfhost: an out/in-out argument is a one-byte array element (the source line above) — a byte-packed array element is not supported as an out/in-out place argument on x86_64 yet (#1684): the callee writes its place a whole word wide and would overwrite the neighbouring bytes")
       }
+      ## `out e : T` at a struct or an enum `T`: the element's own step (`emit_place_addr`), not the word's.
+      if named_view_agg_elem(base, cx).n != 0 { emit_out_place_arg(e, sb, cx, a, nl); return }
       emit_index_addr(base, idx, sb, cx, a, nl)   ## the element's address → %rax
       push_str(sb, "  pushq %rax\n")
     }
@@ -10192,14 +10234,14 @@ emit_str_pair := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a
         }
         return
       }
-      ## A STRUCT/ENUM-element slice LOCAL (`s := arr[lo..hi]` over `[Pt; N]`, eek 2/3) stores its
+      ## A STRUCT/ENUM/POINTER-element slice LOCAL (`s := arr[lo..hi]` over `[Pt; N]`, eek 2/3/7) stores its
       ## {data ptr, len} in its two words exactly like a scalar-element slice view, but carries the
       ## element TYPE span in `sns`/`snl` instead of the `snl == 1` runtime-len marker — so it must take
       ## the DIRECT two-word read too. Without it `s.len()` double-deref'd and returned `8(data_ptr)` =
       ## the first element's SECOND word (a silent WRONG length). A slice/array PARAM (whose slot holds a
       ## POINTER to the caller's {ptr,len} block) is told apart by `is_param` (#1182; an annotated
       ## `s : Slice(P) = …` local is a local) and keeps the by-ref branch below.
-      slice_view_local := ent.ek == 5 and ent.is_ref and (ent.eek == 2 or ent.eek == 3) and ent.is_param == false
+      slice_view_local := ent.ek == 5 and ent.is_ref and (ent.eek == 2 or ent.eek == 3 or ent.eek == 7) and ent.is_param == false
       if (ent.ek == 5 and ent.is_ref and ent.snl == 1 and ent.sns == 0) or slice_view_local {
         ## a TYPED ARRAY-SLICE local VIEW (§4, `sns == 0`): word 0 = the data pointer, word 1 = the runtime
         ## len — both stored directly in frame slots (the slice's len is materialized, not derived). Emit
@@ -29626,10 +29668,16 @@ agg_is_one_word := fn(et : CSpan, cx : ptr(LCtx)) -> bool {
   is_niche_folded(cx.src, en.s, en.n) or enum_inst_words(cx.decls, cx.src, en.s, en.n, a) == 0
 }
 ## An element of a view held as a struct, as the value a function returns: one word goes back in %rax, and an
-## element of any other size is refused by the read. False, with nothing emitted, for any other expression.
+## element of any other size is refused by the read. False, with nothing emitted, for any other expression, and for
+## a wider element of a view whose own declaration writes `Slice(T)`: the callers find its layout there.
 emit_named_view_elem_value := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) -> bool {
   ix := field_base_index(e)
-  if not ix.is_ix or named_view_elem(ix.arr, cx).n == 0 { return false }
+  if not ix.is_ix { return false }
+  et := named_view_elem(ix.arr, cx)
+  if et.n == 0 { return false }
+  vn := var_name_span(ix.arr)
+  ent := deref(svec_at(SlotEntry, cx.slots, entry_of(cx.slots, cx.src, vn.s, vn.n)))
+  if not agg_is_one_word(et, cx) and slice_ann_elem_span(cx.src, ent.ns, ent.nl).n != 0 { return false }
   emit_gas(e, sb, cx, a, nl)
   push_str(sb, "  popq %rax\n")
   true
@@ -29689,6 +29737,15 @@ named_view_elem := fn(base : ptr(Expr), cx : ptr(LCtx)) -> CSpan {
   if str_at((cx.src + bn.s), bn.n) != "Slice" { return CSpan(s = 0, n = 0) }
   et := typearg_at(cx.src, bn.s, bn.n, 0)
   CSpan(s = et.s, n = et.n)
+}
+
+## `named_view_elem` when that element is a struct or an enum, {0,0} for a scalar, a pointer or a `str`.
+named_view_agg_elem := fn(base : ptr(Expr), cx : ptr(LCtx)) -> CSpan {
+  et := named_view_elem(base, cx)
+  if et.n == 0 { return et }
+  eb := base_type_name(cx.src, et.s, et.n)
+  if struct_decl_of(cx.decls, cx.src, eb.s, eb.n) >= 0 or enum_decl_of(cx.decls, cx.src, eb.s, eb.n) >= 0 { return et }
+  CSpan(s = 0, n = 0)
 }
 
 SlRef := struct { ok : bool, off : usize, is_ref : bool, is_byte : bool, ew : usize, sg : bool }
@@ -34180,7 +34237,8 @@ bind_param_shape := fn(in out slots : SVec, pm : Param, src : ptr(u8), decls : p
   if slice_ann_elem_span(src, pm.ns, pm.nl).n == 0 and lower_layout::is_view_struct(decls, src, ah.s, ah.n) {
     ae := typearg_at(src, ah.s, ah.n, 0)
     reject_wide_slice_elem(src, ae.s, ae.n, pm.ns)
-    if pm.pmode == 2 {
+    ## A view of pointers is bound to the pair in every mode: every caller passes the pair's address.
+    if pm.pmode == 2 or view_over_ptr(decls, src, CSpan(s = av.s, n = av.n)) {
       pts = av.s
       ptl = av.n
       ## The caller's array of narrower scalars or floats is not laid out as this view steps it, so a view named by
