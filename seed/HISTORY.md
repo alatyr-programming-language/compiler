@@ -3018,6 +3018,32 @@ The original reading note, verbatim:
 #
 # VERSION 0.8.29 -> 0.8.30, PATCH: code generation through the shared IR, and corrections; no surface of its own.
 # The specification pin (spec 1.15.0 (a target revision, not conformance; known deviations: https://github.com/alatyr-programming-language/compiler/blob/main/scripts/known-deviations.issues.tsv)) did not move.
+
+# ---------------------------------------------------------------------------------------------
+# 0.8.30 -> 0.9.0   promoted 2026-12-30   seed/alatyr := Stage2
+#
+# WHY: emission. A bare call means the nearest binding of its name (#2382), and a function whose inner
+# local hides one of another type is refused on the other targets instead of answering wrong (#2297).
+#
+# THE DELTA (normalized .L<N> / .Lra<N>_<k> / .Lxir<N>_<k> / .Lxir<N>_s<k>): 84 hunks, 578 added, 521 removed. One sentence:
+# Read in full, 84 hunks: exactly four functions, `lower::alias_names_another`,
+# `lower::emit_convert_callee_label`, `lower::shadow::fn_of_body` and `lower::shadow::fn_text_end`, selected
+# from the shared IR instead of the legacy emitter. Nothing else moved.
+#
+# CONVERGENCE (bump first; scripts/promote.sh on native x86_64):
+# Stage1 == Stage2 == Stage3 GAS byte-identical (normalized) at 3123227 lines.
+# GAS SHA-256 (Stage2): 6c654ac14eae7d3fdfc4916ef475ac7b58378bf639661d76309f074b6ad4e4ae.
+# Stage2 == Stage3 BINARY SHA-256:
+# 3c91c60a4c9d2c529ebd63e500d5c7dad2e8aa0c389d9064fb992105205dc67b (15661048 B).
+# All three answer `alatyr 0.9.0, spec 1.15.0 (a target revision, not conformance; known deviations: https://github.com/alatyr-programming-language/compiler/blob/main/scripts/known-deviations.issues.tsv)`. smoke = 42.
+# Superseded seed (0.8.30) SHA-256:
+# 38f81817c67efc5eb6d8216645318d64d1e8703ed3079fd1fc1ce9b28e29dac9.
+#
+# scripts/fixpoint.sh was re-run on the promoted tree: *** TOOL-1 FIXPOINT: seed == Stage1 == Stage2 (3123227 lines); self-built compiler builds standalone ***
+# The full gate is `scripts/promote.sh gate` on the committed promotion; its run is named in the PR.
+#
+# VERSION 0.8.30 -> 0.9.0, MINOR: a verb appears, `alatyr aarch64-ir` (#2188 to #2210), with the corrections listed in CHANGELOG.md.
+# The specification pin (spec 1.15.0 (a target revision, not conformance; known deviations: https://github.com/alatyr-programming-language/compiler/blob/main/scripts/known-deviations.issues.tsv)) did not move.
 ```
 
 # ---------------------------------------------------------------------------------------------
