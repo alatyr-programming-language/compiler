@@ -3337,6 +3337,9 @@ ib_call_generic := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs
                   pao : Option(IbSpan) = ib_inst_agg_arg(decls, src, g, d.mod_start, d.mod_len, pm.ts, pm.tl, a)
                   match pao {
                     Some(pa) => {
+                      ## #2519: the instance may be bound to an alias of the view, whose legacy body holds the
+                      ## address of the elements, not of the pair: its caller is a legacy one too.
+                      if pm.pmode != 0 and ib_inst_binds_view_alias(decls, src, d, g, pm) { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallArgMode); return CallOut.CoRefused }
                       mut ps : Param = pm
                       ps.ts = pa.s
                       ps.tl = pa.n
@@ -3698,6 +3701,23 @@ ib_gen_names := fn(src : ptr(u8), d : Decl, i1 : usize, i2 : usize, i3 : usize, 
     }
   }
   g
+}
+## Is parameter `pm` of generic `d` a type parameter that the emitted instance `g` binds to an alias of a view?
+## `f(V, x)` and `f(Slice(u64), x)` share one instance, bound to the spelling mono met first
+## (`lower::mono_inst_targs`), so the call's own spelling does not tell.
+ib_inst_binds_view_alias := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl, g : IbGenSub, pm : Param) -> bool {
+  mut b : IbGenSub = g
+  b.t = lower::mono_inst_targs(src, d.name_start, g.t)
+  wo : Option(IbSpan) = ib_tparam_arg(src, b, pm.ts, pm.tl)
+  match wo {
+    Some(w) => {
+      wh := lower_layout::base_type_name(src, w.s, w.n)
+      u := lower_layout::targ_unalias(decls, src, w.s, w.n)
+      uh := lower_layout::base_type_name(src, u.s, u.n)
+      str_at((src + uh.s), uh.n) == "Slice" and str_at((src + wh.s), wh.n) != "Slice"
+    }
+    None => { false }
+  }
 }
 ## Does the type of parameter `pm` of generic `d` mean the same declaration from the caller's module?
 ib_gen_ty_alike := fn(bp : ptr(mut IbB), d : Decl, pm : Param) -> bool {

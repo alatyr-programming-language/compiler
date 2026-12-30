@@ -13,6 +13,11 @@
   element is refused with its source line. A copy of a `Slice(ptr(P))`, a field read through an element of it
   (`s[1].a`, also of an array or a tuple of pointers), and an array element, a field or a place behind a pointer
   given to an `in out e : ptr(P)` parameter reach the pointer; they read or wrote the word beside it.
+- **A view of pointers under an alias, and a type-argument view through a function value, are refused (#1992).** With
+  `V := Slice(ptr(P))` on x86_64, a local view stored in a field or payload of type `V`, and a field of type
+  `Slice(ptr(P))` passed to a parameter of type `V`, are refused with their source line; `main` kept a pair
+  nothing read right. `k(s)` through a function value, for `in out s : U` with `U = Slice(T)`, is refused in a package that
+  names an alias of `Slice`: it answered right only where `k` takes the alias.
 - **An element of a view of structs or enums is stored in the caller's array (#1992).** `z : Slice(P) = s; z[1]
   = v` and `s[1] = v` for a parameter written `s : Slice(P)` were refused or lost on x86_64. So is a `str` literal, a
   slice of a `str`, a view local or the `str` a named call or a field of a local or a parameter gives, stored into an

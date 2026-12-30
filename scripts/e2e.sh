@@ -10014,6 +10014,48 @@ main := fn() -> u64 { mut j := P(a = 1, b = 1); mut k := P(a = 40, b = 2); mut a
 main := fn() -> u64 { mut j := P(a = 1, b = 1); mut k := P(a = 40, b = 2); mut a : [ptr(P); 3] = [ptr(j), ptr(k), ptr(j)]; mut t := a[0..3]; a[1].a + a[1].b }"
   _vps ptr_elem_field_tuple both "P := struct { a : u64, b : u64 }
 main := fn() -> u64 { mut k := P(a = 40, b = 2); t := (ptr(k), u64(5)); t.0.a + t.0.b }"
+  ## `f(V, t)` and `f(Slice(u64), t)` share one instance, bound to the spelling met first: every caller follows it.
+  local bump='V := Slice(u64)
+f := fn(U : type, in out s : U) -> u64 { s[1] = s[1] + 1; s[1] }'
+  _vps targ_alias_first both "$bump
+main := fn() -> u64 { mut a : [u64; 4] = [10, 40, 30, 40]; mut t := a[0..4]; x := f(V, t); y := f(Slice(u64), t); y }"
+  _vps targ_view_first both "$bump
+main := fn() -> u64 { mut a : [u64; 4] = [10, 40, 30, 40]; mut t := a[0..4]; x := f(Slice(u64), t); y := f(V, t); y }"
+  _vps targ_param_to_alias both "$bump
+g := fn(in out s : Slice(u64)) -> u64 { f(V, s) }
+main := fn() -> u64 { mut a : [u64; 4] = [10, 40, 30, 40]; mut t := a[0..4]; x := g(t); y := g(t); y }"
+  _vps targ_generic_to_alias both "$bump
+g := fn(U : type, in out s : U) -> u64 { f(U, s) }
+main := fn() -> u64 { mut a : [u64; 4] = [10, 40, 30, 40]; mut t := a[0..4]; x := f(V, t); y := g(Slice(u64), t); y }"
+  local fwd='W := struct { v : u64 }
+V := Slice(W)
+kv := fn(s : V) -> W { x := s[2]; x }
+kg := fn(X : type, s : X) -> W { x := s[2]; x }
+'
+  local fwm='main := fn() -> u64 { mut a : [W; 3] = [W(v = 3), W(v = 5), W(v = 42)]; mut t := a[0..3]; f(Slice(W), t) }'
+  _vps targ_forward_alias both "$fwd
+f := fn(U : type, in out s : U) -> u64 { y := kv(s); y.v }
+$fwm"
+  _vps targ_forward_alias_targ both "$fwd
+f := fn(U : type, in out s : U) -> u64 { y := kg(V, s); y.v }
+$fwm"
+  _vps targ_forward_value_len both "$fwd
+kl := fn(s : V) -> u64 { u64(s.len) + 39 }
+f := fn(U : type, s : U) -> u64 { kl(s) }
+$fwm"
+  _vps targ_forward_array both "V := Slice(u64)
+f := fn(U : type, in out s : U) -> u64 { s[1] }
+ha := fn(a : [u64; 2]) -> u64 { x := f(V, a); x }
+main := fn() -> u64 { mut a : [u64; 2] = [1, 42]; x := ha(a); x }"
+  _vps targ_two_views both "V := Slice(u64)
+f := fn(U : type, W : type, in out s : U, in out r : W) -> u64 { s[1] = s[1] + r[0]; s[1] }
+main := fn() -> u64 { mut a : [u64; 4] = [1, 40, 30, 40]; mut t := a[0..4]; x := f(V, Slice(u64), t, t); y := f(Slice(u64), V, t, t); y }"
+  local ptrs='P := struct { a : u64, b : u64 }
+V := Slice(ptr(P))'
+  local arr='mut k := P(a = 40, b = 2); mut j := P(a = 1, b = 1); mut a : [ptr(P); 2] = [ptr(j), ptr(k)]; mut t := a[0..2]'
+  _vps ptr_view_field both "$ptrs
+H := struct { s : Slice(ptr(P)) }
+main := fn() -> u64 { $arr; h := H(s = t); s := h.s; e : ptr(P) = s[1]; e.a + e.b }"
   if [ "$bad" = 0 ]; then echo "ok   view place store: $n programs answer 42"; else fail=1; fi
   ## A field of an element the emitter holds as one plain word has no place: it read the slot beside the local.
   printf '%s\n' "N := struct { a : u64 }
@@ -10043,8 +10085,26 @@ main := fn() -> u64 { mut a : [str; 2] = [\"x\", \"y\"]; mut t := a[0..2]; f(t);
   ## A store into a `str` element of a view given as a type argument wrote the pointer and left the old length.
   printf '%s\n' "f := fn(U : type, in out s : U) { s[1] = \"abc\" }
 main := fn() -> u64 { mut a : [str; 2] = [\"x\", \"y\"]; mut t := a[0..2]; f(Slice(str), t); u64(a[1].len) + 39 }" > "$d/view_held_store.al"
+  ## A view of pointers in a place typed by an alias is refused: the elements were read out of the pair itself.
+  printf '%s\n' "$ptrs
+H := struct { s : V }
+main := fn() -> u64 { $arr; h := H(s = t); s := h.s; e : ptr(P) = s[1]; e.a + e.b }" > "$d/view_ptr_alias_field.al"
+  printf '%s\n' "$ptrs
+E := enum { A(V), B }
+main := fn() -> u64 { $arr; x := E.A(t); match x { A(s) => { e : ptr(P) = s[1]; e.a + e.b }; B => { 0 } } }" > "$d/view_ptr_alias_payload.al"
+  printf '%s\n' "$ptrs
+H := struct { s : Slice(ptr(P)) }
+g := fn(s : V) -> u64 { e : ptr(P) = s[1]; e.a + e.b }
+main := fn() -> u64 { $arr; h := H(s = t); g(h.s) }" > "$d/view_ptr_field_alias_param.al"
+  echo "$fwd
+f := fn(U : type, in out s : U) -> u64 { k := kv; y := k(s); y.v }
+$fwm" > "$d/view_targ_fn_value.al"
   local E2E_TEST="$d"
+  build_reject_has view_targ_fn_value "passed through a function value is not lowered on x86_64"
   build_reject_has view_word_if_field "is off a local the x86_64 emitter holds as one plain word"
+  build_reject_has view_ptr_alias_field "stored in a field or payload whose type is an alias of"
+  build_reject_has view_ptr_alias_payload "stored in a field or payload whose type is an alias of"
+  build_reject_has view_ptr_field_alias_param "passed to a parameter whose type is an alias of"
   build_reject_has view_held_store "a store into an element of a view whose type is a type argument"
   build_reject_has view_named_wide "element of type Slice(T) is supported on x86_64 only for Slice(u8)"
   build_reject_has view_local_str_global "element is supported for a str literal, a range slice or a view local"

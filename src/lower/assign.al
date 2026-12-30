@@ -753,6 +753,8 @@ pub emit_struct_assign := fn(v : ptr(Expr), base : i64, in out sb : strbuf::StrB
             ## reason `emit_enum_place_words_at` excludes them: their width is not `1 + arity` and each
             ## already has its own writer (`emit_folded_option_assign` / `emit_union_assign`).
             mut is_enum_fld := false
+            mut fvts := 0
+            mut fvtl := 0
             match fd {
               Some(fdq) => {
                 fdn := deref(fld_p(fdq))
@@ -768,6 +770,8 @@ pub emit_struct_assign := fn(v : ptr(Expr), base : i64, in out sb : strbuf::StrB
                 efw := eff_field_wsize(cx.decls, cx.src, irs.s, irs.n, fdn.ts, fdn.tl, fdn.wsize, deref(cx.mar))
                 wsz = field_words(cx.decls, cx.src, effc.s, effc.n, efw, deref(cx.mar))
                 fdnext = fdn.next
+                fvts = effc.s
+                fvtl = effc.n
                 ## Types §9.4 — read the SUBSTITUTED type (`effc`), not the raw declared one: a type-PARAM
                 ## field of a `str`-instantiated generic (`v : T` in `Box(str)`) is a 2-word `{ptr, len}`
                 ## value, but the RAW span is `T`, so the str probe missed and the field fell to the
@@ -889,6 +893,7 @@ pub emit_struct_assign := fn(v : ptr(Expr), base : i64, in out sb : strbuf::StrB
               ## whose `_ => {}` stored NOTHING — `b.v.len` read 0, a SILENT MISCOMPILE. Store the pair
               ## exactly like a slice LOCAL binding (ptr at word 0, len at word 1), which is what
               ## `field_word_offset` + the `.len` field read expect.
+              refuse_ptr_view_in_alias(ga.e, fvts, fvtl, cx)
               emit_pair_field_store(ga.e, base - off, sb, cx, a, nl)
             } else if wsz > 1 and struct_call_words(ga.e, cx, a) > 1 {
               ## a multi-word STRUCT field fed by a struct-returning CALL (`W(s = mk())`): it walked past
