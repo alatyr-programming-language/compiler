@@ -331,15 +331,15 @@ nc_addr_taken := fn(at : Names, vs : usize, vl : usize) -> bool {
   }
   while p < end {
     mut hit := false
-    if lower_ctx::slice_scan_has(src, end, p, "ptr") and not nc_ident_byte(src, p + 3) {
+    if lower_ctx::slice_scan_has(src, end, p, "ptr") and not lower_layout::ll_ident_byte(src, p + 3) {
       mut q := nc_skip_blank(src, p + 3, end)
       if lower_ctx::slice_scan_has(src, end, q, "(") {
         loop {
           if lower_ctx::slice_scan_has(src, end, q, "(") { q = nc_skip_blank(src, q + 1, end) }
-          else if lower_ctx::slice_scan_has(src, end, q, "mut") and not nc_ident_byte(src, q + 3) { q = nc_skip_blank(src, q + 3, end) }
+          else if lower_ctx::slice_scan_has(src, end, q, "mut") and not lower_layout::ll_ident_byte(src, q + 3) { q = nc_skip_blank(src, q + 3, end) }
           else { break }
         }
-        hit = lower_ctx::slice_scan_has(src, end, q, str_at((src + vs), vl)) and not nc_ident_byte(src, q + vl)
+        hit = lower_ctx::slice_scan_has(src, end, q, str_at((src + vs), vl)) and not lower_layout::ll_ident_byte(src, q + vl)
       }
     }
     if hit { return true }
@@ -355,10 +355,6 @@ nc_skip_blank := fn(src : ptr(u8), from : usize, end : usize) -> usize {
     else { break }
   }
   q
-}
-nc_ident_byte := fn(src : ptr(u8), p : usize) -> bool {
-  c := str_at((src + p), 1)
-  c == "_" or c >= "a" and c <= "z" or c >= "A" and c <= "Z" or c >= "0" and c <= "9"
 }
 ## The whole type of the parameter `pm`. An array's or a tuple's is recorded by its element, so it is read from
 ## the source, from the bracket that opens it.
