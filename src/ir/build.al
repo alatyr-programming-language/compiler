@@ -4423,12 +4423,6 @@ ib_span_is_qualified := fn(src : ptr(u8), cs : usize, cl : usize) -> bool {
   }
   false
 }
-## Does a member dot stand right before `cs` (`x.f(…)`, a method form)? The second dot of a range
-## (`0..f(x)`, Grammar §3.4) is not one.
-ib_after_dot := fn(src : ptr(u8), cs : usize) -> bool {
-  if cs == 0 or str_at((src + cs - 1), 1) != "." { return false }
-  cs < 2 or str_at((src + cs - 2), 1) != "."
-}
 ## A qualified callee `m::f` that the front half did not rewrite to a declaration's name span (x86, the
 ## self-build, `alatyr ir --modules`, and a twin build whose declaration set `driver::d_resolve_and_prune`
 ## cut down to the entry module) (#1744, `docs/ir.md` §3.7 "one mangling"). The function is the one
