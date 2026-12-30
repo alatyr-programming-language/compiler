@@ -319,10 +319,20 @@ pub emit_a64_ir_program := fn(decls : ptr(rt::Vec), in out sb : rt::StrBuf, src 
 ## One reachable function: its code and what it references, or its refusal. Its IR lives in a copy of `a`,
 ## given back when it is done.
 ap64_fn := fn(w : Ap64Reach, decls : ptr(rt::Vec), e : usize, d : Decl, in out sb : rt::StrBuf, in out eb : rt::StrBuf, src : ptr(u8), a : rt::Arena) {
+  inst : Option(usize) = ap64_inst(w, e)
+  od : Option(usize) = driver::named_call::nc_open_default(deref(decls), ap64_decl(w, e), src)
+  match od {
+    Some(at) => {
+      ap64_refuse_head(eb, src, d, inst)
+      ap64_put(eb, "this call takes a default that names what the calling function may name otherwise, which is not supported yet (#2422); pass the argument")
+      ap64_refuse_tail(eb, src, at)
+      return
+    }
+    None => {}
+  }
   mut fa := a
   p := ir::prog_new(fa)
   mut why := ir::build::BuildWhy(c = ir::Construct.CEmpty, w = ir::build::NyWhy.NwOutside, span = u64(d.name_start))
-  inst : Option(usize) = ap64_inst(w, e)
   vf := ir::verify_failures()
   r : A64Sel = a64_isel_ir(p, decls, ap64_decl(w, e), inst, sb, src, fa, why)
   match r {

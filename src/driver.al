@@ -2131,7 +2131,7 @@ d_rewrite_named_call := fn(e : ptr(Expr), ss : usize, sl : usize, nf : usize, fh
       if amb == 0 { d_named_call_reject(src, callee, "selfhost: the named call leaves the allocator parameter `", pn, "` unbound: no `alloc::with` encloses it and the calling function has no allocator parameter; pass it explicitly (Functions §5.5, step 4)", na) }
       vo = Option(ptr(Expr)).Some(d_amb_arg(amb, na))
     } else if ast::param_has_default(pm, src) {
-      vo = Option(ptr(Expr)).Some(d_param_default_at(dd, p, src))
+      vo = Option(ptr(Expr)).Some(nmc::nc_take_default(decls, d_param_default_at(dd, p, src), ss))
     } else {
       d_named_call_reject(src, callee, "selfhost: the named call leaves parameter `", pn, "` unbound: it has no default, so it needs an argument (Functions §2.3, §5.1)", na)
     }
@@ -2489,7 +2489,7 @@ d_elide_call := fn(e : ptr(Expr), cs : usize, cl : usize, nargs : usize, ah : Op
       mut h : Option(ptr(mut Arg)) = ah
       mut n : usize = nargs
       while n < usize(k) {
-        h = d_insert_arg(h, n, d_param_default_at(d, n, src), na)
+        h = d_insert_arg(h, n, nmc::nc_take_default(decls, d_param_default_at(d, n, src), cs), na)
         n += 1
       }
       h = d_insert_arg(h, usize(k), d_amb_arg(amb, na), na)
@@ -2498,7 +2498,7 @@ d_elide_call := fn(e : ptr(Expr), cs : usize, cl : usize, nargs : usize, ah : Op
       ## written, a call short of defaults would be FN-16 ambiguous)
       p := d_param_count(decls, di1 - 1, na)
       while n < p {
-        h = d_insert_arg(h, n, d_param_default_at(d, n, src), na)
+        h = d_insert_arg(h, n, nmc::nc_take_default(decls, d_param_default_at(d, n, src), cs), na)
         n += 1
       }
       nc := Expr.Call(cs, cl, n, h)
@@ -7971,7 +7971,8 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
   ## address, so the types must be recorded over THESE nodes, not over the separate parse
   ## `check_file_emit` checks. That separate check stays the verdict; this run only records, and its
   ## answer is deliberately unused, so no accept/refuse decision moves.
-  ## It runs HERE, on the freshly parsed tree and before any desugar or prune, for the same reason the
+  ## It runs HERE, on the freshly parsed tree and before any prune (and, but for `aarch64-ir`, before any
+  ## desugar: see the `D_A64_IR` branch below), for the same reason the
   ## x86 build runs sema before lowering: sema folds the capability queries (`compiles(…)`,
   ## `resolves(…)`) in place, and it must see the program the user wrote. Run after the prune, it folded
   ## them against the pruned vector and two of them answered a different value than x86 (measured:

@@ -2073,6 +2073,73 @@ EOF
   run_a64_ir package 42
 }
 
+# #2576 — a call that omits its allocator, on `aarch64-ir`, takes the parameters and defaults of the function its
+# name means in the calling module, not those of another module's namesake. And a default that reads a constant of
+# its own module is refused in a module that has a constant of the same name (#2422). Each is refused or wrong
+# without its half of the change.
+ir_a64_call_module_held_test() {
+  local d="$T/ir_a64_call_module_held_test" p rc
+  rm -rf "$d"
+  mkdir -p "$d/elided/src" "$d/held/src" || { echo "FAIL ir_a64_call_module: scratch"; fail=1; return; }
+  for p in elided held; do
+    cat > "$d/$p/package.al" <<'EOF'
+app := Package(
+  version = "0.1.0",
+  source_dir = "src",
+  target_dir = "target",
+  targets = [
+    Target(arch = Arch.x86_64, os = Os.linux, env = Env.gnu, container = Container.elf, kind = Kind.executable, output = "issue2576"),
+  ],
+)
+EOF
+  done
+  cat > "$d/elided/src/other.al" <<'EOF'
+take := fn(ar : ptr(mut Arena), x : u64, y : u64 = 12) -> u64 { x + y }
+pub run := fn(ar : ptr(mut Arena)) -> u64 { take(30) }
+EOF
+  cat > "$d/elided/src/main.al" <<'EOF'
+take := fn(ar : ptr(mut Arena), x : u64, y : u64 = 2) -> u64 { x + y }
+outer := fn(ar : ptr(mut Arena)) -> u64 { take(40) }
+main := fn() -> u64 {
+  mut ar := Arena(base = unchecked bitcast(ptr(mut bits8), usize(4096)), cap = 0, off = 0)
+  if other::run(ptr(mut ar)) != 42 { return 1 }
+  outer(ptr(mut ar))
+}
+EOF
+  cat > "$d/held/src/m.al" <<'EOF'
+W : u64 = 40
+pub show := fn(on : bool, width : u64 = W) -> u64 { if on { width + 2 } else { 0 } }
+EOF
+  cat > "$d/held/src/main.al" <<'EOF'
+(show) := m
+W : u64 = 5
+main := fn() -> u64 {
+  if W != 5 { return 1 }
+  show(on = true)
+}
+EOF
+  "$CC" aarch64-ir "$d/held/package.al" > "$d/held.s" 2> "$d/held.err"; rc=$?
+  if [ "$rc" = 1 ] && [ ! -s "$d/held.s" ] && grep -q '^alatyr: aarch64-ir: main::main cannot be emitted: this call takes a default .*(#2422).* at .*main\.al:5:3$' "$d/held.err"; then
+    echo "ok   a64_ir_refusal(default_module)"
+  else
+    echo "FAIL a64_ir_refusal(default_module): rc=$rc, stdout $(wc -c < "$d/held.s") bytes"; sed 's/^/     /' "$d/held.err" | head -4; fail=1
+  fi
+  # the `at` and `index_set` of the program's own type, which a rewrite makes calls as well
+  cat > "$d/index_ops.al" <<'EOF'
+B := struct { x : u64, y : u64 }
+at := fn(self : B, i : usize) -> u64 { if i == 0 { self.x } else { self.y } }
+index_set := fn(in out self : B, i : usize, v : u64) { if i == 0 { self.x = v } else { self.y = v } }
+main := fn() -> u64 {
+  mut b := B(x = 1, y = 2)
+  b[0] = 40
+  b[0] + b[1]
+}
+EOF
+  local E2E_TEST="$d"
+  run_a64_ir elided/package 42
+  run_a64_ir index_ops 42
+}
+
 # Issue #41 / Modules §6.1–§7.2 — a qualified AArch64 call must execute and its named, non-generic
 # definitions must carry their module-qualified labels. The symbol arguments are deliberately not
 # searched in the fixture comments: this assertion reads the linked ELF produced from the emitted GAS.
@@ -22785,6 +22852,16 @@ run_a64_ir ir_a64_own_start 42
 check_a64_ir_refusal short_float 'the aarch64 selector does not select it' 'half := fn(x : f64) -> f64 { return x / 2.0 }\ng := fn() -> u64 { x := half(4.0)\n  7 }\nmain := fn() -> u64 {\n  mut s : u64 = g()\n  s = s * 2 + 1\n  s = s * 2 + 1\n  s\n}\n'
 ## calls by argument names, rewritten before the instances are collected
 run_a64_ir ir_a64_named_calls 42
+## arguments run in the order written, and a namesake in another module lends neither its parameters nor its defaults
+run_a64_ir issue2584_named_arg_order 42
+run_a64_ir package/issue2584_named_callee_module/package 42
+ir_a64_call_module_held_test
+## a default whose names the calling function may read otherwise (#2422): beside a named call, an omitted allocator, and
+## a positional call that shares the default with a named one; and a default that names a parameter
+check_a64_ir_refusal default_named 'this call takes a default .*(#2422).*' 'K : u64 = 2\nf := fn(a : u64, b : u64 = K) -> u64 { a * 10 + b }\nmain := fn() -> u64 {\n  K : u64 = 9\n  if K != 9 { return 1 }\n  f(a = 4)\n}\n'
+check_a64_ir_refusal default_allocator 'this call takes a default .*(#2422).*' 'K : u64 = 2\ntake := fn(ar : ptr(mut Arena), x : u64, y : u64 = K) -> u64 { x + y }\nouter := fn(ar : ptr(mut Arena), K : u64) -> u64 { take(40) + K - K }\nmain := fn() -> u64 {\n  mut ar := Arena(base = unchecked bitcast(ptr(mut bits8), usize(4096)), cap = 0, off = 0)\n  outer(ptr(mut ar), 7)\n}\n'
+check_a64_ir_refusal default_shared 'this call takes a default .*(#2422).*' 'K : u64 = 2\nf := fn(a : u64, b : u64 = K) -> u64 { a * 10 + b }\ng := fn() -> u64 { f(a = 1) }\nmain := fn() -> u64 {\n  K : u64 = 9\n  if K != 9 or g() != 12 { return 1 }\n  f(4)\n}\n'
+check_a64_ir_refusal default_param 'this call takes a default .*(#2422).*' 'f := fn(a : u64, b : u64 = a + 1) -> u64 { a * 10 + b }\nmain := fn() -> u64 { a : u64 = 9\n  if a != 9 { return 1 }\n  f(a = 4) }\n'
 check_a64_ir_refusal label 'another symbol of the program has the same name' 'pick := fn(T : type, v : T) -> T { v }\npick__u64 := fn(v : u64) -> u64 { v + 1 }\nmain := fn() -> u64 { pick(u64, 20) + pick__u64(21) }\n'
 ## #2194 — a result of more than eight words is written through x8.
 run_a64_ir ir_a64_wide_result 42

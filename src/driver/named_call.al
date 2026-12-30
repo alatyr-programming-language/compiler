@@ -44,11 +44,60 @@ mut NC_DONE : usize = 0
 pub nc_begin := fn() {
   NC_N = 0
   NC_DONE = 0
+  NC_TOOK_N = 0
 }
 pub nc_enter := fn(at : usize, ms : usize, ml : usize) {
   NC_AT = at
   NC_MS = ms
   NC_ML = ml
+}
+## The defaults written into calls, three words each: the calling declaration's handle, the default's expression
+## and where the call stands. A call that takes a default gets the expression ITSELF, one node for the callee and
+## every caller, so its names are read, and its type is recorded, in the caller's scope, not in the callee's as
+## Functions §5.1 says (#2422).
+mut NC_TOOK : rt::WTab = rt::WTab(0)
+mut NC_TOOK_CAP : rt::Words = rt::Words(0)
+mut NC_TOOK_N : usize = 0
+## The default `e`, as it is written into the call at `cs` of the declaration `nc_enter` named. A literal reads no
+## name and is not kept; a default written into another default is judged with the one that holds it.
+pub nc_take_default := fn(decls : rt::Vec, e : ptr(Expr), cs : usize) -> ptr(Expr) {
+  if NC_IN_DEFAULT { return e }
+  match deref(e) {
+    Expr::Num | Expr::BoolLit | Expr::StrLit | Expr::FloatLit => { return e }
+    Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field | Expr::EnumLit | Expr::AddrOf
+      | Expr::Deref | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::Slice | Expr::CompField | Expr::Unchecked
+      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
+  }
+  mut b := NC_TOOK
+  mut c := NC_TOOK_CAP
+  rt::wtab_reserve(b, c, rt::wtab_words(NC_TOOK_N, 3), rt::wtab_words(NC_TOOK_N + 1, 3))
+  NC_TOOK = b
+  NC_TOOK_CAP = c
+  rt::wtab_set(NC_TOOK, rt::wtab_at(NC_TOOK_N, 3, 0), rt::vec_get(decls, NC_AT))
+  ## unchecked-ok: the node's address, compared with others and read back below
+  rt::wtab_set(NC_TOOK, rt::wtab_at(NC_TOOK_N, 3, 1), unchecked bitcast(usize, e))
+  rt::wtab_set(NC_TOOK, rt::wtab_at(NC_TOOK_N, 3, 2), cs)
+  NC_TOOK_N = NC_TOOK_N + 1
+  e
+}
+## Where the declaration `at` calls with a default that may mean something else there than in its callee, or, being
+## one node, may have been typed by another caller where it does.
+pub nc_open_default := fn(decls : rt::Vec, at : usize, src : ptr(u8)) -> Option(usize) {
+  h := rt::vec_get(decls, at)
+  for k in 0..NC_TOOK_N {
+    if rt::wtab_get(NC_TOOK, rt::wtab_at(k, 3, 0)) == h {
+      e := rt::wtab_get(NC_TOOK, rt::wtab_at(k, 3, 1))
+      for j in 0..NC_TOOK_N {
+        if rt::wtab_get(NC_TOOK, rt::wtab_at(j, 3, 1)) == e {
+          d := deref(decl_at(Decl, rt::wtab_get(NC_TOOK, rt::wtab_at(j, 3, 0))))
+          mut dv := decls
+          ## unchecked-ok: the address `nc_take_default` kept
+          if not lower::default_same_in(unchecked bitcast(ptr(Expr), e), ptr(dv), src, d) { return Option(usize).Some(rt::wtab_get(NC_TOOK, rt::wtab_at(k, 3, 2))) }
+        }
+      }
+    }
+  }
+  Option(usize).None
 }
 ## Hand the functions made since the last call over to the program.
 pub nc_drain := fn(in out decls : rt::Vec) {
