@@ -12,13 +12,18 @@
   = v` and `s[1] = v` for a view parameter `s` were refused or lost on x86_64. So is a `str` literal, a slice of
   a `str`, a view local or the `str` a named call or a field of a local or a parameter gives, stored into an
   element of a `Slice(str)`: it wrote the pointer and kept the old length; any other `str` value still does
-  through a parameter (#2519), and is refused through a local declared `z : Slice(str)`. Through a parameter
-  whose view is named by an alias or a type argument (`V := Slice(P)`, `f(Slice(P), t)`) the pair itself is the
-  caller's, but a store into an element, `for`, an element read whole and a range of it are refused with their
-  line, where they answered wrong or crashed; so is such an `in out` view of floats or of scalars narrower than
-  a word, which answered right in part (#2519). An element of a view written `Slice(Bx(T))`, an instance of a
-  generic struct, still is not stored right (#2519). A literal of a generic struct or enum stored through a
-  pointer (`deref(p) = Bx(T)(k = 1, v = v)`) moves the whole of a `T` of two words or more; it moved one word. A
+  through a parameter (#2519), and is refused through a local declared `z : Slice(str)`. Through an
+  `in out` parameter whose view is named by an alias (`V := Slice(P)`), or a parameter given one as a type argument
+  (`f(Slice(P), t)`), the pair itself is the caller's. An element of exactly one word is read, copied and stored
+  there; a stored literal, `for`, and every use of another struct or enum element as a whole are refused with
+  their line, and so are a store and `for` over `str` elements, a range of anything wider than a byte, an `in
+  out` view of floats or of scalars narrower than a word, and a field read off a local bound to an element (`x :=
+  s[1]; x.v`). Most answered wrong or crashed; some uses of the float and narrow views answered right. A plain
+  `in` parameter named by an alias (`s : V`) still answers wrong for its elements (#2519). An element of a view
+  written `Slice(Bx(T))`, an instance of a generic struct, still is not stored right (#2519). A literal of a
+  generic struct or enum stored through a pointer (`deref(p) = Bx(T)(k = 1, v = v)`) moves the whole of a `T` of
+  two words or more; it moved one word. A
   variant that holds such a value beside another payload value (`E(T).A(1, v)`) is refused with its source line.
   That includes programs that never read the wide value and answered right before (`E.Bad(42, "message")` read
-  by `Bad(n, _)`).
+  by `Bad(n, _)`). A field of that wide value read in a `match` arm (`A(n, y) => { y.a }`) is refused too, also
+  where the arm is never taken.
