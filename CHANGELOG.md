@@ -134,6 +134,48 @@ under `## Unreleased`. The entries already there stay until the next release.
 
 ## Unreleased
 
+## 0.9.0 — 2026-12-30
+
+- **`alatyr aarch64-ir <file.al | package.al>` emits an AArch64 program from the shared IR alone (#2188).**
+  Two modules of a package may each have a function of the same name: the `aarch64` verb drops every
+  module but the entry one of such a package, and its program traps at the first call into another module.
+  A function the IR path does not support is a located line on stderr, with nothing on stdout and exit
+  status 1. The `aarch64` verb is unchanged.
+- **`alatyr aarch64-ir` passes the ninth and later argument words on the stack (#2189).** A function with
+  more than eight parameter words, and every call of one, was refused.
+- **`alatyr aarch64-ir` emits generic instances (#2190).** A program that called a generic function was
+  refused at the call. The instance is built and named as x86_64 does; one the shared IR does not build is
+  a located line that names it.
+- **`alatyr aarch64-ir` returns an aggregate of more than eight words (#2194).** The caller passes the
+  address of the result in `x8` (ABI appendix §4.4). A function with such a result, and every call of one,
+  was refused.
+- **`alatyr aarch64-ir` writes Mach-O assembler text for a package whose target is `Machine.Macos` (#2206).**
+  Apple's `as` takes it and `ld -lSystem -e __start` links it. An `@abi(syscall)` declaration the
+  program calls is refused (ABI appendix §5). The verb refused the target before.
+- **`alatyr aarch64-ir` calls `@extern` functions (#2208).** At most eight integer, `bool` or pointer parameters
+  and such a result, by the target's C ABI. A program with such a call also emits every `@export("name")`
+  function. Refused are an export C could not call that way or that the verb cannot emit, two symbols of one
+  name, a signature type whose name the program declares twice, and an `@extern` with an `@abi` other than `c`
+  or `aapcs64`. A function that called an `@extern` one was refused.
+- **`alatyr aarch64-ir` calls C variadics (#2210).** An `@extern @abi(c)` function with `args : ...` takes
+  integer, `bool` and pointer arguments, at most eight in total: in registers on Linux, the rest on the stack
+  on macOS. A function that called one was refused.
+- On aarch64, riscv64 and wasm, a function with a float traps where a block's local or a `for` variable
+  would share the place of the local or parameter it hides and give a wrong value (Declarations §6.1). It
+  is built where the hidden one is not read again or is written first (#2297).
+- A bare call means the nearest binding of its name when that is a type or a brand from a listed
+  projection, a parent module's alias of another function, or a name after `..`, also where the only
+  function of the name is in an unrelated module (Modules §3, Declarations §6.1). It ran that function, a
+  wrong value (#2382).
+- On x86_64 a generic call that leaves its type argument out gives its struct result; it was read as zero
+  (`g(w).v` with `g := fn(T : type, w : T) -> T`, #2557).
+- **An argument of a generic call is checked against the function the call names (#2562).** `vec::free(u64,
+  nope)` with an undeclared `nope` was accepted, because another module's generic `free` has a type
+  parameter at that position.
+- **A local lambda may pass a primitive type to a generic function (#2570).** A lambda with
+  `pick(u64, x)` in its body was refused as `unbound name`: the type's name was taken for a captured
+  one.
+
 ## 0.8.30 — 2026-12-26
 
 - A message or an assembly comment that names a standard-library file spells its path without `..`
