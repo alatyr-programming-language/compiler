@@ -1844,11 +1844,23 @@ pub is_view_struct := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usi
       match fd.next {
         Some(lq) => {
           ld := deref(fld_p(lq))
-          str_at((src + ld.ns), ld.nl) == "len"
+          last := match ld.next { Some(_n) => { false }; None => { true } }
+          last and str_at((src + ld.ns), ld.nl) == "len"
         }
         None => { false }
       }
     }
+    None => { false }
+  }
+}
+
+## The declarations of the program being lowered, for a question asked where only the source is at hand.
+mut LAYOUT_DECLS : Option(ptr(rt::Vec)) = Option.None
+pub layout_decls_publish := fn(decls : ptr(rt::Vec)) { LAYOUT_DECLS = Option(ptr(rt::Vec)).Some(decls) }
+## Whether the `Slice` spelled at `s` is a struct the program declares itself, not the prelude's view.
+pub own_slice_struct := fn(src : ptr(u8), s : usize) -> bool {
+  match LAYOUT_DECLS {
+    Some(dp) => { struct_decl_of(dp, src, s, 5) >= 0 and not is_view_struct(dp, src, s, 5) }
     None => { false }
   }
 }
@@ -5698,10 +5710,14 @@ pub sig_type_span := fn(src : ptr(u8), ts : usize, tl : usize) -> LSpan {
   LSpan(s = ts, n = tl)
 }
 ## The element type written in a slice view annotation, `[T]` or `Slice(T)`, trimmed of spaces.
-## `{0,0}` for any other type, `str` included: its element is not spelled (#1576).
+## `{0,0}` for any other type, `str` included: its element is not spelled (#1576), and a struct of the program's
+## own that is named `Slice` (`own_slice_struct`).
 pub view_elem_span := fn(src : ptr(u8), ts : usize, tl : usize) -> LSpan {
   if tl > 2 and str_at((src + ts + tl - 1), 1) == "]" and is_view_type(src, ts, tl) { return arr_field_elem_span(src, ts, tl) }
-  if tl > 7 and str_at((src + ts), 6) == "Slice(" and str_at((src + ts + tl - 1), 1) == ")" { return span_trim(src, ts + 6, ts + tl - 1) }
+  if tl > 7 and str_at((src + ts), 6) == "Slice(" and str_at((src + ts + tl - 1), 1) == ")" {
+    if own_slice_struct(src, ts) { return LSpan(s = 0, n = 0) }
+    return span_trim(src, ts + 6, ts + tl - 1)
+  }
   LSpan(s = 0, n = 0)
 }
 

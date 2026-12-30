@@ -10153,6 +10153,79 @@ main := fn() -> u64 { mut r : [W1; 2] = [W1(v = 42), W1(v = 2)]; mut t := r[0..2
 main := fn() -> u64 { mut a : [char; 2] = ['a', 'b']; mut s : V = a[0..2]; mut z : Slice(char) = s; z[1] = '*'; if a[1] == '*' { 42 } else { 9 } }"
   _vps annotated_copy_narrow both "V := Slice(u32)
 main := fn() -> u64 { mut a : [u32; 2] = [1, 2]; mut s : V = a[0..2]; mut z : Slice(u32) = s; z[1] = 42; u64(a[1]) }"
+  ## The review of a070e943. A struct of the program's own named `Slice` is a view only with exactly `ptr` and `len`;
+  ## a one-word element of a named view is passed and returned, and a narrow struct element is copied at its stride.
+  _vps own_slice_len_first both "P := struct { a : u64, b : u64 }
+Slice := fn(T : type) -> type { struct { len : u64, items : ptr(T) } }
+f := fn(s : Slice(P)) -> u64 { u64(s.len) }
+main := fn() -> u64 { mut k := P(a = 1, b = 5); mut t := Slice(P)(len = 42, items = ptr(k)); f(t) }"
+  _vps own_slice_len_first_word both "Slice := fn(T : type) -> type { struct { len : u64, items : ptr(T) } }
+f := fn(s : Slice(u64)) -> u64 { u64(s.len) }
+main := fn() -> u64 { mut k : u64 = 5; mut t := Slice(u64)(len = 42, items = ptr(k)); f(t) }"
+  _vps own_slice_forward both "P := struct { a : u64, b : u64 }
+Slice := fn(T : type) -> type { struct { ptr : ptr(T), n : u64, m : u64 } }
+g := fn(s : Slice(P)) -> u64 { u64(s.m) }
+f := fn(s : Slice(P)) -> u64 { g(s) }
+main := fn() -> u64 { mut k := P(a = 1, b = 5); mut t := Slice(P)(ptr = ptr(k), n = 3, m = 42); f(t) }"
+  _vps own_slice_third_field both "Slice := fn(T : type) -> type { struct { ptr : ptr(T), len : usize, cap : u64 } }
+f := fn(s : Slice(u64)) -> u64 { u64(s.cap) }
+main := fn() -> u64 { mut k : u64 = 5; mut t := Slice(u64)(ptr = ptr(k), len = 3, cap = 42); f(t) }"
+  _vps own_slice_len_only both "P := struct { a : u64, b : u64 }
+Slice := fn(T : type) -> type { struct { len : u64 } }
+f := fn(s : Slice(P)) -> u64 { u64(s.len) }
+main := fn() -> u64 { mut k := P(a = 1, b = 5); mut t := Slice(P)(len = 42); f(t) }"
+  _vps own_slice_by_result default "P := struct { a : u64, b : u64 }
+Slice := fn(T : type) -> type { struct { ptr : ptr(T), len : usize, cap : u64 } }
+f := fn(s : Slice(P)) -> Slice(P) { s }
+main := fn() -> u64 { mut k := P(a = 1, b = 5); mut t := Slice(P)(ptr = ptr(k), len = 3, cap = 42); z := f(t); u64(z.cap) }"
+  _vps word_elem_arg both "W1 := struct { v : u64 }
+V := Slice(W1)
+h := fn(e : W1) -> u64 { e.v }
+f := fn(in out s : V) -> u64 { h(s[1]) }
+main := fn() -> u64 { mut a : [W1; 3] = [W1(v = 3), W1(v = 42), W1(v = 3)]; mut t := a[0..3]; x := f(t); x }"
+  _vps word_elem_arg_second both "CE := enum { X, Y, W }
+V := Slice(CE)
+h := fn(n : u64, e : CE) -> u64 { match e { X => { 1 }; Y => { 2 }; W => { 42 } } }
+f := fn(in out s : V) -> u64 { h(1, s[1]) }
+main := fn() -> u64 { mut a : [CE; 3] = [CE.X, CE.W, CE.X]; mut t := a[0..3]; x := f(t); x }"
+  _vps word_elem_arg_folded both "h := fn(e : Option(ptr(u64))) -> u64 { match e { Some(q) => { deref(q) }; None => { 1 } } }
+f := fn(in out s : Slice(Option(ptr(u64)))) -> u64 { h(s[1]) }
+main := fn() -> u64 { mut k : u64 = 42; mut a : [Option(ptr(u64)); 3] = [Option(ptr(u64)).None, Option(ptr(u64)).Some(ptr(k)), Option(ptr(u64)).None]; mut t := a[0..3]; x := f(t); x }"
+  _vps word_elem_arg_targ both "Q1 := fn(T : type) -> type { struct { v : T } }
+h := fn(e : Q1(u64)) -> u64 { e.v }
+f := fn(U : type, in out s : U) -> u64 { h(s[1]) }
+main := fn() -> u64 { mut a : [Q1(u64); 3] = [Q1(u64)(v = 3), Q1(u64)(v = 42), Q1(u64)(v = 3)]; mut t := a[0..3]; x := f(Slice(Q1(u64)), t); x }"
+  _vps word_elem_arg_nested both "W0 := struct { q : u64 }
+S := struct { a : W0 }
+V := Slice(S)
+h := fn(e : S) -> u64 { e.a.q }
+f := fn(in out s : V) -> u64 { h(s[1]) }
+main := fn() -> u64 { mut a : [S; 3] = [S(a = W0(q = 3)), S(a = W0(q = 42)), S(a = W0(q = 3))]; mut t := a[0..3]; x := f(t); x }"
+  _vps word_elem_tail both "W1 := struct { v : u64 }
+V := Slice(W1)
+k9 := fn(in out s : V) -> W1 { s[1] }
+f := fn(in out s : V) -> u64 { e := k9(s); e.v }
+main := fn() -> u64 { mut a : [W1; 3] = [W1(v = 3), W1(v = 42), W1(v = 3)]; mut t := a[0..3]; x := f(t); x }"
+  _vps word_elem_return both "CE := enum { X, Y, W }
+V := Slice(CE)
+k9 := fn(in out s : V) -> CE { return s[1] }
+f := fn(in out s : V) -> u64 { e := k9(s); match e { X => { 1 }; Y => { 2 }; W => { 42 } } }
+main := fn() -> u64 { mut a : [CE; 3] = [CE.X, CE.W, CE.X]; mut t := a[0..3]; x := f(t); x }"
+  _vps word_elem_return_if both "V := Slice(Option(ptr(u64)))
+k9 := fn(in out s : V) -> Option(ptr(u64)) { if s.len == 9 { s[0] } else { s[1] } }
+f := fn(in out s : V) -> u64 { e := k9(s); match e { Some(q) => { deref(q) }; None => { 1 } } }
+main := fn() -> u64 { mut k : u64 = 42; mut a : [Option(ptr(u64)); 3] = [Option(ptr(u64)).None, Option(ptr(u64)).Some(ptr(k)), Option(ptr(u64)).None]; mut t := a[0..3]; x := f(t); x }"
+  _vps narrow_elem_copy both "N3 := struct { v : u8, z : u32, y : u8 }
+V := Slice(N3)
+f := fn(in out s : V) -> u64 { e := s[1]; u64(e.v) + u64(e.z) + u64(e.y) }
+main := fn() -> u64 { mut a : [N3; 3] = [N3(v = 1, z = 2, y = 3), N3(v = 30, z = 10, y = 2), N3(v = 1, z = 2, y = 3)]; mut t := a[0..3]; x := f(t); x }"
+  _vps narrow_elem_copy_written both "N3 := struct { v : u8, z : u32, y : u8 }
+f := fn(in out s : Slice(N3)) -> u64 { e := s[1]; u64(e.v) + u64(e.z) + u64(e.y) }
+main := fn() -> u64 { mut a : [N3; 3] = [N3(v = 1, z = 2, y = 3), N3(v = 30, z = 10, y = 2), N3(v = 1, z = 2, y = 3)]; mut t := a[0..3]; x := f(t); x }"
+  _vps narrow_elem_annotated both "N3 := struct { v : u8, z : u32, y : u8 }
+V := Slice(N3)
+f := fn(in out s : V) -> u64 { e : N3 = s[1]; u64(e.v) + u64(e.z) + u64(e.y) }
+main := fn() -> u64 { mut a : [N3; 3] = [N3(v = 1, z = 2, y = 3), N3(v = 30, z = 10, y = 2), N3(v = 1, z = 2, y = 3)]; mut t := a[0..3]; x := f(t); x }"
   if [ "$bad" = 0 ]; then echo "ok   view place store: $n programs answer 42"; else fail=1; fi
   ## A literal has no word value to store, `for` does not type its variable, and a field of an element bound with no
   ## type has no place: 0 or a crash.
@@ -10174,6 +10247,16 @@ main := fn() -> u64 { mut r : [W1; 2] = [W1(v = 40), W1(v = 2)]; mut t := r[0..2
 f := fn(U : type, in out s : U) -> u64 { mut r : u64 = 0; x := s[1]; r = u64(x.v)
  r }
 main := fn() -> u64 { mut a : [W1; 2] = [W1(v = 3), W1(v = 42)]; mut t := a[0..2]; n := f(Slice(W1), t); n }" > "$d/view_word_field.al"
+  printf '%s\n' "W0 := struct { q : u64 }
+S := struct { a : W0 }
+V := Slice(S)
+f := fn(in out s : V) -> u64 { x := s[1]; x.a.q }
+main := fn() -> u64 { mut a : [S; 2] = [S(a = W0(q = 3)), S(a = W0(q = 42))]; mut t := a[0..2]; f(t) }" > "$d/view_word_nested_field.al"
+  printf '%s\n' "P := struct { a : u64, b : u64 }
+V := Slice(P)
+k9 := fn(in out s : V) -> P { return s[1] }
+f := fn(in out s : V) -> u64 { e := k9(s); e.a + e.b }
+main := fn() -> u64 { mut a : [P; 3] = [P(a = 1, b = 2), P(a = 40, b = 2), P(a = 1, b = 2)]; mut t := a[0..3]; x := f(t); x }" > "$d/view_wide_return.al"
   ## Places the emitter cannot write yet are refused, located: the first stored beside the pair, the second crashed.
   printf '%s\n' "cut := fn(p : ptr(mut str)) { p.len = 1 }
 main := fn() -> u64 { mut t := \"abc\"; cut(ptr(mut t)); if t.len == 1 { 42 } else { 7 } }" > "$d/view_store_through_name.al"
@@ -10209,6 +10292,8 @@ main := fn() -> u64 { mut a : [str; 2] = [\"x\", \"y\"]; mut t := a[0..2]; f(t);
   build_reject_has view_word_for "\`for\` over a view whose type is an alias or a type argument"
   build_reject_has view_word_for_out "\`for\` over a view whose type is an alias or a type argument"
   build_reject_has view_word_field "is off a local the x86_64 emitter holds as one plain word"
+  build_reject_has view_word_nested_field "is off a local the x86_64 emitter holds as one plain word"
+  build_reject_has view_wide_return "an element of a view whose type is an alias or a type argument"
   build_reject_has view_named_wide "element of type Slice(T) is supported on x86_64 only for Slice(u8)"
   build_reject_has view_local_str_global "element is supported for a str literal, a range slice or a view local"
   build_reject_has view_store_bracket_targ "a write to \`len\` or \`ptr\` of a parameter whose type argument is written \`[T]\`"
