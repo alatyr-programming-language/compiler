@@ -1152,7 +1152,7 @@ d_try_capture := fn(at : ptr(mut Stmt), fs : usize, fl : usize, v : ptr(Expr), b
       ## with a capture the unrolled copies do not all resolve.
       if c.unrolled { panic("selfhost: FN-6 — a capturing lambda with a comptime-for/comptime-match body is unsupported") }
       if rt::vec_len(c.names) > 64 { panic("selfhost: FN-6 — a lambda that captures more than 32 variables is unsupported") }
-      u : capt::CaptWalk = capt::closure_uses(stmt_next(at), fn_val, fs, fl, na, src)
+      u : capt::CaptWalk = capt::closure_uses_of(stmt_next(at), fn_val, fs, fl, c.names, na, src)
       ## a use inside another lambda: that one would have to capture this closure, environment and all
       if u.nested { d_escape_reject(u, fs, fl) }
       match u.lost {
@@ -1165,6 +1165,13 @@ d_try_capture := fn(at : ptr(mut Stmt), fs : usize, fl : usize, v : ptr(Expr), b
       match lb {
         Some(in2) => {
           d_named_call_reject(src, in2, "selfhost: FN-6 — a variable of a lambda with the name of a variable it captures is hidden by another one of that name, which is unsupported; rename the inner one: `", in2, "`", na)
+        }
+        None => {}
+      }
+      lc : Option(CSpan) = capt::layout_clash(ptr(site), c.names, u, fn_val)
+      match lc {
+        Some(at3) => {
+          d_named_call_reject(src, at3, "selfhost: FN-6 — a captured name is declared again with another layout, which is unsupported here; rename this one: `", at3, "`", na)
         }
         None => {}
       }

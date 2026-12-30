@@ -113,11 +113,135 @@ pub CaptWalk := struct {
   typed : bool,
   ## a `comptime for` or `comptime match` stands in the body
   unrolled : bool,
+  ## the captures asked about after the closure, and those of which a further declaration is read
+  caps : rt::Vec, under : rt::Vec,
+  ## every binding that is not one of a nested lambda, `LAY_W` words each: its name and its layout
+  layouts : rt::Vec,
 }
 walk_new := fn(site : Option(ptr(Site)), fs : usize, fl : usize, na : ptr(mut rt::Arena), src : ptr(u8)) -> CaptWalk {
   none := rt::vec_cap(deref(na), 0)
-  CaptWalk(site = site, na = na, src = src, scope = none, every = none, flat = none, own_run = none, valued = 0, inner = 0, fs = fs, fl = fl, calls = none, met = none, vars = none, values = 0, vs = 0, args = 0, hof = Option.None, hs = 0, hl = 0, ap = 0, erased = false, nested = false, again = false, hid = none, frame = 0, depth = 0, own = false, held = none, left = none, ended = none, far = none, lost = Option.None, lost_top = Option.None, free = none, bases = none, typed = false, unrolled = false)
+  CaptWalk(site = site, na = na, src = src, scope = none, every = none, flat = none, own_run = none, valued = 0, inner = 0, fs = fs, fl = fl, calls = none, met = none, vars = none, values = 0, vs = 0, args = 0, hof = Option.None, hs = 0, hl = 0, ap = 0, erased = false, nested = false, again = false, hid = none, frame = 0, depth = 0, own = false, held = none, left = none, ended = none, far = none, lost = Option.None, lost_top = Option.None, free = none, bases = none, typed = false, unrolled = false, caps = none, under = none, layouts = none)
 }
+## ---- the layout a binding shows ----
+## The legacy paths take the layout of a variable by its NAME in a function, so a further binding of a captured name
+## with another layout makes a copy of the capture, or a read of either variable, take the other's shape.
+## `Int` is an integer or `bool`, `Text` a `str`, `Named` a type by its text, `Unshown` what the source does not tell.
+Layout := enum { Int, Text, Named(CSpan), Unshown }
+LAY_W : usize = 5
+push_layout := fn(in out w : CaptWalk, s : usize, n : usize, l : Layout) {
+  if w.inner != 0 { return }
+  push_name(w.layouts, w.na, s, n)
+  mut k : usize = 0
+  mut t := CSpan(s = 0, n = 0)
+  match l {
+    Layout::Int => { k = 1 }
+    Layout::Text => { k = 2 }
+    Layout::Named(x) => { k = 3; t = x }
+    Layout::Unshown => {}
+  }
+  push_grow(w.layouts, w.na, k)
+  push_name(w.layouts, w.na, t.s, t.n)
+}
+## The layout of the type written at `[s, s+n)`.
+type_layout := fn(s : usize, n : usize, src : ptr(u8)) -> Layout {
+  if n == 0 { return Layout.Unshown }
+  t := str_at((src + s), n)
+  if t == "u8" or t == "u16" or t == "u32" or t == "u64" or t == "usize" or t == "i8" or t == "i16" or t == "i32" or t == "i64" or t == "isize" or t == "bool" { return Layout.Int }
+  if t == "str" { return Layout.Text }
+  Layout.Named(CSpan(s = s, n = n))
+}
+## The layout the value `v` shows by itself.
+value_layout := fn(v : ptr(Expr), src : ptr(u8)) -> Layout {
+  match deref(v) {
+    Expr::Num | Expr::BoolLit => { Layout.Int }
+    Expr::StrLit => { Layout.Text }
+    Expr::StructLit(ss, sl, nf, fh) => { Layout.Named(CSpan(s = ss, n = sl)) }
+    Expr::EnumLit(es, el, vs, vl, np, ph) => { Layout.Named(CSpan(s = es, n = el)) }
+    Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::Field | Expr::AddrOf | Expr::Deref
+      | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
+      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { Layout.Unshown }
+  }
+}
+## The layout of a declaration of `[ns, ns+nl)` with the value `v`: of the written type, else of the value.
+decl_layout := fn(w : CaptWalk, ns : usize, nl : usize, v : ptr(Expr)) -> Layout {
+  lt := ast::local_type_span(w.src, ns, nl)
+  if lt.n != 0 { return type_layout(lt.s, lt.n, w.src) }
+  match w.site {
+    Some(t) => {
+      ct := d_call_ret_type_span(v, deref(t).decls, w.src)
+      if ct.n != 0 { return type_layout(ct.s, ct.n, w.src) }
+    }
+    None => {}
+  }
+  value_layout(v, w.src)
+}
+## The layout of an item of the loop whose variable stands at `vs`: of the element type, where the collection is a
+## variable named after `in` whose written type is `[T; N]`.
+item_layout := fn(w : CaptWalk, vs : usize) -> Layout {
+  src := w.src
+  mut i := vs
+  while str_at((src + i), 1) != " " { i = i + 1 }
+  while str_at((src + i), 1) == " " { i = i + 1 }
+  i = i + 2
+  while str_at((src + i), 1) == " " { i = i + 1 }
+  mut n : usize = 0
+  while is_ident_byte(str_at((src + i + n), 1)) { n = n + 1 }
+  if n == 0 { return Layout.Unshown }
+  mut k : usize = 0
+  while k < rt::vec_len(w.layouts) {
+    if str_at((src + rt::vec_get(w.layouts, k)), rt::vec_get(w.layouts, k + 1)) == str_at((src + i), n) and rt::vec_get(w.layouts, k + 2) == 3 {
+      mut t := rt::vec_get(w.layouts, k + 3)
+      if str_at((src + t), 1) != "[" { return Layout.Unshown }
+      t = t + 1
+      mut m : usize = 0
+      while is_ident_byte(str_at((src + t + m), 1)) { m = m + 1 }
+      return type_layout(t, m, src)
+    }
+    k = k + LAY_W
+  }
+  Layout.Unshown
+}
+is_ident_byte := fn(c : str) -> bool { (c >= "a" and c <= "z") or (c >= "A" and c <= "Z") or (c >= "0" and c <= "9") or c == "_" }
+## Is every payload a variant `[vs, vs+vl)` of some enum can have one integer? A payload has a slot of its own, and
+## such a one has the layout of a word whatever it hides.
+int_payload := fn(w : CaptWalk, vs : usize, vl : usize) -> bool {
+  mut seen := false
+  match w.site {
+    Some(t) => {
+      for i in 0..rt::vec_len(deref(t).decls) {
+        d := deref(decl_at(Decl, rt::vec_get(deref(t).decls, i)))
+        mut f := d.fields_head
+        loop {
+          match f {
+            Some(fq) => {
+              fd := deref(ast::fld_p(fq))
+              ## kind-literal-ok: `ast::Decl.kind` is still an integer with no named forms; 3 is an enum declaration
+              if d.kind == 3 and fd.arity != 0 and str_at((w.src + fd.ns), fd.nl) == str_at((w.src + vs), vl) {
+                if fd.arity != 1 { return false }
+                match type_layout(fd.ts, fd.tl, w.src) { Layout::Int => { seen = true }; Layout::Text => { return false }; Layout::Named(_t) => { return false }; Layout::Unshown => { return false } }
+              }
+              f = fd.next
+            }
+            None => { break }
+          }
+        }
+      }
+    }
+    None => {}
+  }
+  seen
+}
+## Do the layouts `a` and that of entry `at` of `v` agree?
+same_layout := fn(a : Layout, v : rt::Vec, at : usize, src : ptr(u8)) -> bool {
+  k := rt::vec_get(v, at + 2)
+  match a {
+    Layout::Int => { k == 1 }
+    Layout::Text => { k == 2 }
+    Layout::Named(t) => { k == 3 and str_at((src + t.s), t.n) == str_at((src + rt::vec_get(v, at + 3)), rt::vec_get(v, at + 4)) }
+    Layout::Unshown => { false }
+  }
+}
+
 bind_name := fn(in out w : CaptWalk, s : usize, n : usize, payload : bool) {
   if w.fl != 0 and str_at((w.src + s), n) == str_at((w.src + w.fs), w.fl) {
     hide_name(w, s, payload)
@@ -203,7 +327,12 @@ bind_params := fn(ph : Option(ptr(mut Param)), in out w : CaptWalk) {
   mut p := ph
   loop {
     match p {
-      Some(pq) => { pm := deref(param_p(pq)); bind_name(w, pm.ns, pm.nl, false); p = pm.next }
+      Some(pq) => {
+        pm := deref(param_p(pq))
+        bind_name(w, pm.ns, pm.nl, false)
+        push_layout(w, pm.ns, pm.nl, type_layout(pm.ts, pm.tl, w.src))
+        p = pm.next
+      }
       None => { break }
     }
   }
@@ -325,7 +454,12 @@ walk_arms := fn(ah : Option(ptr(mut Arm)), in out w : CaptWalk) {
         mut b : Option(ptr(mut Bind)) = am.binds_head
         loop {
           match b {
-            Some(bq) => { bind_name(w, ast::bnd_ns(bq), ast::bnd_nl(bq), true); b = ast::bnd_next(bq) }
+            Some(bq) => {
+              bind_name(w, ast::bnd_ns(bq), ast::bnd_nl(bq), true)
+              ## an integer payload competes with no layout, and is not listed
+              if not int_payload(w, am.vs, am.vl) { push_layout(w, ast::bnd_ns(bq), ast::bnd_nl(bq), Layout.Unshown) }
+              b = ast::bnd_next(bq)
+            }
             None => { break }
           }
         }
@@ -405,6 +539,10 @@ walk_loop := fn(c : Option(ptr(Expr)), ends : bool, body : Option(ptr(mut Stmt))
 walk_for := fn(vs : usize, vl : usize, counts : bool, body : Option(ptr(mut Stmt)), in out w : CaptWalk) {
   mark : Mark = enter_scope(w)
   bind_name(w, vs, vl, false)
+  ## the variable of a range is an integer, an item of a collection is not shown
+  mut l := Layout.Unshown
+  if counts { l = Layout.Int } else { l = item_layout(w, vs) }
+  push_layout(w, vs, vl, l)
   walk_loop(Option.None, true, body, w)
   if counts and w.fl != 0 and str_at((w.src + vs), vl) == str_at((w.src + w.fs), w.fl) { read_slot(w) }
   leave_scope(w, mark)
@@ -419,7 +557,10 @@ walk_stmts := fn(head : Option(ptr(mut Stmt)), in out w : CaptWalk) {
           ## a name is visible behind its declaration, so the initializer still means the outer one
           Stmt::Assign(ns, nl, e, nx) => {
             walk_expr(e, w)
-            if not ast::assign_is_reassign(w.src, ns, nl) { bind_name(w, ns, nl, false) }
+            if not ast::assign_is_reassign(w.src, ns, nl) {
+              bind_name(w, ns, nl, false)
+              push_layout(w, ns, nl, decl_layout(w, ns, nl, e))
+            }
             else if w.fl != 0 and is_closure(w, ns, nl) { w.again = true }
             else if hides(w, ns, nl) { write_slot(w) }
           }
@@ -500,9 +641,15 @@ first_met := fn(in out w : CaptWalk, h : usize) -> bool {
   push_grow(w.met, w.na, h)
   true
 }
+## The variable `[vs, vs+vn)` is read: note it if it is a further declaration of a captured name.
+meet_read := fn(in out w : CaptWalk, vs : usize, vn : usize) {
+  if w.inner != 0 or is_unhidden(w, vs, vn) { return }
+  if names_have(w.caps, vs, vn, w.src) and not names_have(w.under, vs, vn, w.src) { push_name(w.under, w.na, vs, vn) }
+}
 meet_use := fn(e : ptr(Expr), in out w : CaptWalk) {
   match deref(e) {
     Expr::Var(vs, vn) => {
+      meet_read(w, vs, vn)
       if is_closure(w, vs, vn) {
         if w.inner != 0 { w.nested = true }
         ## unchecked-ok: a node handle kept in a word vector, read back by `rename`
@@ -575,6 +722,15 @@ addressed := fn(e : ptr(Expr)) -> CSpan {
 ## binds it, and in the trailing value `val`. What stands before that statement cannot mean the closure.
 pub closure_uses := fn(head : Option(ptr(mut Stmt)), val : ptr(Expr), fs : usize, fl : usize, na : ptr(mut rt::Arena), src : ptr(u8)) -> CaptWalk {
   mut w := walk_new(Option.None, fs, fl, na, src)
+  walk_stmts(head, w)
+  walk_expr(val, w)
+  w
+}
+
+## `closure_uses`, noting too of which captures `caps` a further declaration is read.
+pub closure_uses_of := fn(head : Option(ptr(mut Stmt)), val : ptr(Expr), fs : usize, fl : usize, caps : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8)) -> CaptWalk {
+  mut w := walk_new(Option.None, fs, fl, na, src)
+  w.caps = caps
   walk_stmts(head, w)
   walk_expr(val, w)
   w
@@ -889,7 +1045,19 @@ pub capture_type := fn(t : ptr(Site), s : usize, n : usize) -> CSpan {
   b : Bound = bound_at(t, s, n)
   match b.stmt {
     Some(q) => {}
-    None => { if is_bound(b) { return d_param_type_span(deref(t).eph, s, n, deref(t).decls, deref(t).src) } }
+    None => {
+      if is_bound(b) {
+        ## an integer parameter gives its capture its type too: the twins build no call that passes an untyped one
+        match b.param {
+          Some(pq) => {
+            pm := deref(param_p(pq))
+            match type_layout(pm.ts, pm.tl, deref(t).src) { Layout::Int => { return CSpan(s = pm.ts, n = pm.tl) }; Layout::Text => {}; Layout::Named(_x) => {}; Layout::Unshown => {} }
+          }
+          None => {}
+        }
+        return d_param_type_span(deref(t).eph, s, n, deref(t).decls, deref(t).src)
+      }
+    }
   }
   local_type(t, s, n)
 }
@@ -909,7 +1077,7 @@ varies := fn(t : ptr(Site), s : usize, n : usize) -> bool {
   match b.param { Some(pq) => { return deref(param_p(pq)).pmode != 0 }; None => {} }
   true
 }
-## The type written on the declaration of the variable `[s, s+n)`, empty for a parameter.
+## The type written on the declaration of the variable `[s, s+n)`, or on the parameter.
 written_type := fn(t : ptr(Site), s : usize, n : usize) -> CSpan {
   b : Bound = bound_at(t, s, n)
   match b.stmt {
@@ -918,7 +1086,12 @@ written_type := fn(t : ptr(Site), s : usize, n : usize) -> CSpan {
       lt := ast::local_type_span(deref(t).src, nm.s, nm.n)
       CSpan(s = lt.s, n = lt.n)
     }
-    None => { CSpan(s = 0, n = 0) }
+    None => {
+      match b.param {
+        Some(pq) => { pm := deref(param_p(pq)); CSpan(s = pm.ts, n = pm.tl) }
+        None => { CSpan(s = 0, n = 0) }
+      }
+    }
   }
 }
 ## Every name the function the closure is handed to binds. The clone made of it (`d_hof_specialize`) takes each
@@ -943,6 +1116,116 @@ pub body_lost := fn(caps : rt::Vec, bh : Option(ptr(mut Stmt)), val : ptr(Expr),
     c := name_at(caps, k)
     w : CaptWalk = closure_uses(bh, val, c.s, c.n, na, src)
     match w.lost_top { Some(s) => { return Option.Some(CSpan(s = s, n = c.n)) }; None => {} }
+  }
+  Option.None
+}
+## The first binding of the name `c` among `v` (a `layouts` list) with another layout than `l`, the one at `own` aside.
+odd_binding := fn(v : rt::Vec, c : CSpan, l : Layout, own : usize, src : ptr(u8)) -> Option(CSpan) {
+  mut i : usize = 0
+  while i < rt::vec_len(v) {
+    s := rt::vec_get(v, i)
+    n := rt::vec_get(v, i + 1)
+    if s != own and str_at((src + s), n) == str_at((src + c.s), c.n) and not same_layout(l, v, i, src) { return Option.Some(CSpan(s = s, n = n)) }
+    i = i + LAY_W
+  }
+  Option.None
+}
+## Every binding of the function of the site, whose trailing value is `val`, with its layout.
+site_layouts := fn(t : ptr(Site), val : ptr(Expr)) -> CaptWalk {
+  mut w := walk_new(Option.Some(t), 0, 0, deref(t).na, deref(t).src)
+  bind_params(deref(t).eph, w)
+  walk_stmts(deref(t).body, w)
+  walk_expr(val, w)
+  w
+}
+## The layout of the variable the capture `c` means where the lambda stands.
+capture_layout := fn(t : ptr(Site), c : CSpan) -> Layout {
+  src := deref(t).src
+  ty := capture_type(t, c.s, c.n)
+  if ty.n != 0 { return type_layout(ty.s, ty.n, src) }
+  b : Bound = bound_at(t, c.s, c.n)
+  match b.stmt {
+    Some(q) => {
+      match deref(stmt_p(Stmt, q)) {
+        Stmt::Assign(ns, nl, v, nx) => { return value_layout(v, src) }
+        Stmt::While | Stmt::FieldAssign | Stmt::Return | Stmt::If | Stmt::Match | Stmt::For | Stmt::DerefAssign
+          | Stmt::IndexAssign | Stmt::IndexFieldAssign | Stmt::FieldPathAssign | Stmt::Loop | Stmt::Break
+          | Stmt::Continue | Stmt::ExprStmt | Stmt::CompIf | Stmt::CompFor | Stmt::CompMatch | Stmt::CompForRange
+          | Stmt::Unchecked | Stmt::AllocWith => {}
+      }
+    }
+    None => {}
+  }
+  match b.param {
+    Some(pq) => { pm := deref(param_p(pq)); type_layout(pm.ts, pm.tl, src) }
+    None => { Layout.Unshown }
+  }
+}
+## Where the variable the capture `c` means is declared.
+bound_name := fn(t : ptr(Site), c : CSpan) -> usize {
+  b : Bound = bound_at(t, c.s, c.n)
+  match b.stmt { Some(q) => { nm := assigned(q); return nm.s }; None => {} }
+  match b.param { Some(pq) => { return deref(param_p(pq)).ns }; None => {} }
+  0
+}
+## A declaration in the function of the site, whose trailing value is `val`, of the name of the capture `c` with
+## another layout than the captured variable's.
+other_layout := fn(t : ptr(Site), c : CSpan, val : ptr(Expr)) -> Option(CSpan) {
+  src := deref(t).src
+  w : CaptWalk = site_layouts(t, val)
+  odd_binding(w.layouts, c, capture_layout(t, c), bound_name(t, c), src)
+}
+## Is the type written `[at.s, at.s+at.n)` a struct's: neither an array, a slice nor an enum?
+struct_named := fn(t : ptr(Site), at : CSpan) -> bool {
+  src := deref(t).src
+  txt := str_at((src + at.s), at.n)
+  if str_at((src + at.s), 1) == "[" or (at.n > 5 and str_at((src + at.s), 6) == "Slice(") { return false }
+  for i in 0..rt::vec_len(deref(t).decls) {
+    d := deref(decl_at(Decl, rt::vec_get(deref(t).decls, i)))
+    ## kind-literal-ok: `ast::Decl.kind` is still an integer with no named forms; 3 is an enum declaration
+    if d.kind == 3 and str_at((src + d.name_start), d.name_len) == txt { return false }
+  }
+  true
+}
+## The declaration of the name of the capture `c`, an integer, as a struct. A copy of the capture takes the struct's
+## layout where the types of the two are taken by name, read or not.
+widened := fn(t : ptr(Site), c : CSpan, val : ptr(Expr)) -> Option(CSpan) {
+  match capture_layout(t, c) {
+    Layout::Int => {}
+    Layout::Text => { return Option.None }
+    Layout::Named(_x) => { return Option.None }
+    Layout::Unshown => { return Option.None }
+  }
+  w : CaptWalk = site_layouts(t, val)
+  mut i : usize = 0
+  while i < rt::vec_len(w.layouts) {
+    s := rt::vec_get(w.layouts, i)
+    n := rt::vec_get(w.layouts, i + 1)
+    if str_at((deref(t).src + s), n) == str_at((deref(t).src + c.s), c.n) and rt::vec_get(w.layouts, i + 2) == 3
+      and struct_named(t, CSpan(s = rt::vec_get(w.layouts, i + 3), n = rt::vec_get(w.layouts, i + 4))) { return Option.Some(CSpan(s = s, n = n)) }
+    i = i + LAY_W
+  }
+  Option.None
+}
+## The declaration that makes the captures `caps` of the closure at the site unsupported: one of a capture's name with
+## another layout, which is read in a function that also uses the closure (the read would take the captured
+## variable's layout), or a struct that shares its name with a captured integer (`widened`).
+pub layout_clash := fn(t : ptr(Site), caps : rt::Vec, u : CaptWalk, val : ptr(Expr)) -> Option(CSpan) {
+  src := deref(t).src
+  for k in 0..(rt::vec_len(caps) / 2) {
+    c := name_at(caps, k)
+    if names_have(u.every, c.s, c.n, src) {
+      match widened(t, c, val) {
+        Some(at) => { return Option.Some(at) }
+        None => {}
+      }
+    }
+    if names_have(u.under, c.s, c.n, src) and names_have(u.every, c.s, c.n, src) {
+      match other_layout(t, c, val) {
+        Some(at) => { return Option.Some(at) }
+        None => {}
+      }
+    }
   }
   Option.None
 }

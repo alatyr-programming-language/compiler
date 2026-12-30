@@ -2815,6 +2815,117 @@ main := fn() -> u64 {
   return f(1)
 }
 EOF
+  held_refusal issue2598_capture_hidden_struct 7 "a captured name is declared again with another layout" <<'EOF'
+S := struct { x : u64, y : u64 }
+main := fn() -> u64 {
+  s := S(x = 1, y = 2)
+  f := fn(n : u64) -> u64 { return n + s.y }
+  one : u64 = 1
+  if one == 1 {
+    s : u64 = 3
+    return f(s)
+  }
+  return 0
+}
+EOF
+  held_refusal issue2598_capture_hidden_str 6 "a captured name is declared again with another layout" <<'EOF'
+main := fn() -> u64 {
+  s : str = "ab"
+  f := fn(n : u64) -> u64 { return n + s.len }
+  one : u64 = 1
+  if one == 1 {
+    s : u64 = 3
+    return f(s)
+  }
+  return 0
+}
+EOF
+  held_refusal issue2598_capture_hidden_slice 7 "a captured name is declared again with another layout" <<'EOF'
+main := fn() -> u64 {
+  a : [u64; 3] = [1, 5, 7]
+  s : Slice(u64) = a[0..3]
+  f := fn(n : u64) -> u64 { return n + s[1] }
+  one : u64 = 1
+  if one == 1 {
+    s : u64 = 3
+    return f(s)
+  }
+  return 0
+}
+EOF
+  held_refusal issue2598_capture_hidden_array 6 "a captured name is declared again with another layout" <<'EOF'
+main := fn() -> u64 {
+  s : [u64; 3] = [1, 5, 7]
+  f := fn(n : u64) -> u64 { return n + s[1] }
+  one : u64 = 1
+  if one == 1 {
+    s : u64 = 3
+    return f(s)
+  }
+  return 0
+}
+EOF
+  held_refusal issue2598_capture_hidden_enum 11 "a captured name is declared again with another layout" <<'EOF'
+E := enum { A(u64), B }
+main := fn() -> u64 {
+  s : E = E.A(5)
+  f := fn(n : u64) -> u64 {
+    mut r : u64 = 0
+    match s { E::A(v) => { r = v }; E::B => { r = 0 } }
+    return n + r
+  }
+  one : u64 = 1
+  if one == 1 {
+    s : u64 = 3
+    return f(s)
+  }
+  return 0
+}
+EOF
+  held_refusal issue2598_capture_hidden_by_struct 7 "a captured name is declared again with another layout" <<'EOF'
+S := struct { x : u64, y : u64, z : u64 }
+main := fn() -> u64 {
+  s : u8 = 3
+  f := fn(n : u64) -> u64 { return n + u64(s) }
+  one : u64 = 1
+  if one == 1 {
+    s : S = S(x = 1, y = 3, z = 5)
+    return f(10) + s.x
+  }
+  return 0
+}
+EOF
+  held_program issue2598_capture_payload_name 6 x86_64 <<'EOF'
+O := enum { A(u64), B }
+main := fn() -> u64 {
+  s : str = "ab"
+  f := fn(n : u64) -> u64 { return n + s.len }
+  o : O = O.A(4)
+  mut r : u64 = 0
+  match o { O::A(s) => { r = f(s) }; O::B => { r = 9 } }
+  return r
+}
+EOF
+  held_program issue2598_capture_param_u8 13 x86_64 aarch64 riscv64 wasm <<'EOF'
+g := fn(c : u8) -> u64 {
+  f := fn(n : u64) -> u64 { return n + u64(c) }
+  return f(10)
+}
+main := fn() -> u64 { return g(3) }
+EOF
+  held_program issue2598_capture_hidden_unread 13 x86_64 wasm <<'EOF'
+S := struct { x : u64, y : u64 }
+main := fn() -> u64 {
+  s := S(x = 1, y = 3)
+  f := fn(n : u64) -> u64 { return n + s.y }
+  one : u64 = 1
+  if one == 1 {
+    s : u64 = 5
+    return f(10)
+  }
+  return 0
+}
+EOF
 }
 ## #2070: which library functions a program reaches is read from its text. A string runs over newlines to its
 ## closing quote, so a `#` inside one starts no comment, and a quote written as a character opens no string.
