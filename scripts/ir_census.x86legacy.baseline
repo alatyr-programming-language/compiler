@@ -383,8 +383,8 @@
 # With main e6b51a8d merged and the delta review's findings repaired, measured on forest the same way:
 # lib 247 -> 235, corpus 1428 -> 1146, pilots 56 -> 39, refused 318 -> 314; src stays at 38.
 # With main 562d7931 merged, measured the same way: corpus 1376 -> 1107; the other counts as above.
-# Both stacks together (#2526 and #2498, main 562d7931), measured on forest (`--gate --targets --jobs 4`):
-# src 38 -> 4, lib 247 -> 219, corpus 1376 -> 1073, pilots 56 -> 39, refused 318 -> 313.
+# Both stacks together (#2526 and #2498, main 562d7931), measured on omen (`--gate --targets --jobs 4`):
+# src 38 -> 4, lib 247 -> 219, corpus 1376 -> 1071, pilots 56 -> 39, refused 318 -> 313.
 #
 # #1992, extern/`@abi(c)` calls (part 1): measured with this change's own Stage1 on native x86_64 at
 # `88dbcca25`, `scripts/ir_census.sh --targets --part targets --jobs 8`: corpus 1376 -> 1339; src, lib,
@@ -399,6 +399,6 @@
 # 1321 -> 1311 and pilots 56 -> 51; src and refused do not move.
 src=4
 lib=219
-corpus=1073
+corpus=1071
 pilots=39
 refused=313
