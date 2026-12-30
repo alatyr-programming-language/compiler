@@ -45,6 +45,7 @@ pub nc_begin := fn() {
   NC_N = 0
   NC_DONE = 0
   NC_TOOK_N = 0
+  NC_LENT_N = 0
 }
 pub nc_enter := fn(at : usize, ms : usize, ml : usize) {
   NC_AT = at
@@ -99,6 +100,36 @@ pub nc_open_default := fn(decls : rt::Vec, at : usize, src : ptr(u8)) -> Option(
   }
   Option(usize).None
 }
+## The calls that `aarch64-ir` completed by the parameter list of a function they may not run, two words each: the
+## calling declaration's handle and where the call stands.
+mut NC_LENT : rt::WTab = rt::WTab(0)
+mut NC_LENT_CAP : rt::Words = rt::Words(0)
+mut NC_LENT_N : usize = 0
+pub nc_lent := fn(decls : rt::Vec, cs : usize) {
+  mut b := NC_LENT
+  mut c := NC_LENT_CAP
+  rt::wtab_reserve(b, c, rt::wtab_words(NC_LENT_N, 2), rt::wtab_words(NC_LENT_N + 1, 2))
+  NC_LENT = b
+  NC_LENT_CAP = c
+  rt::wtab_set(NC_LENT, rt::wtab_at(NC_LENT_N, 2, 0), rt::vec_get(decls, NC_AT))
+  rt::wtab_set(NC_LENT, rt::wtab_at(NC_LENT_N, 2, 1), cs)
+  NC_LENT_N = NC_LENT_N + 1
+}
+## Where the declaration `at` makes such a call.
+pub nc_open_callee := fn(decls : rt::Vec, at : usize) -> Option(usize) {
+  h := rt::vec_get(decls, at)
+  for k in 0..NC_LENT_N {
+    if rt::wtab_get(NC_LENT, rt::wtab_at(k, 2, 0)) == h { return Option(usize).Some(rt::wtab_get(NC_LENT, rt::wtab_at(k, 2, 1))) }
+  }
+  Option(usize).None
+}
+## The source position of the call whose name is at `cs`, written in `d`: of the operator, when a rewrite made the
+## name (`driver::d_idxop_call`), and of `d` itself when nothing says where that is.
+pub nc_place := fn(d : Decl, cs : usize) -> usize {
+  mut at := cs
+  for _k in 0..4 { at = ast::span_origin(at) }
+  if ast::span_is_synthetic(at) { d.name_start } else { at }
+}
 ## Hand the functions made since the last call over to the program.
 pub nc_drain := fn(in out decls : rt::Vec) {
   while NC_DONE < NC_N {
@@ -115,6 +146,10 @@ nc_is_receiver_call := fn(src : ptr(u8), cs : usize) -> bool {
 ## -1 when the name is bound to nothing there (the resolver's guess over all modules is not an answer).
 pub nc_bound_callee := fn(decls : rt::Vec, cs : usize, cl : usize, src : ptr(u8)) -> i64 {
   if nc_is_receiver_call(src, cs) { return 0 - 1 }
+  nc_bound_name(decls, cs, cl, src)
+}
+## `nc_bound_callee` of the name alone, whether or not a receiver stands before it.
+nc_bound_name := fn(decls : rt::Vec, cs : usize, cl : usize, src : ptr(u8)) -> i64 {
   mut dv := decls
   ri := lower::resolve_callee_idx(ptr(dv), src, cs, cl, NC_MS, NC_ML)
   if ri < 0 { return ri }
@@ -276,7 +311,8 @@ nc_is_member := fn(d : Decl, r : Decl, src : ptr(u8)) -> bool {
 ## The member of the overload set of `di` that takes the written names (Functions §5.2). None does: `di`, whose
 ## refusal says why. Several do: any of them when they take the same names in the same order and the call
 ## writes them all, since the positional call is then one and its types choose; else `several` is true.
-pub Member := struct { i : usize, several : bool }
+## `sure`: no other function can be the one the call runs, or each other one is completed alike.
+pub Member := struct { i : usize, several : bool, sure : bool }
 pub nc_member := fn(decls : rt::Vec, di : usize, w : rt::Vec, amb : usize, na : ptr(mut rt::Arena), src : ptr(u8)) -> Member {
   r := deref(decl_at(Decl, rt::vec_get(decls, di)))
   mut n : usize = 0
@@ -294,7 +330,7 @@ pub nc_member := fn(decls : rt::Vec, di : usize, w : rt::Vec, amb : usize, na : 
       n += 1
     }
   }
-  Member(i = at, several = not one)
+  Member(i = at, several = not one, sure = true)
 }
 
 ## What an evaluation can show: nothing (`0`: a constant, a name that cannot change, the address of a name); a read,
@@ -1402,24 +1438,48 @@ pub nc_forward := fn(decls : rt::Vec, di : usize, ord : rt::Vec, ss : usize, na 
 
 ## The index + 1 of the function whose allocator parameter the positional call of `callee` with `nargs`
 ## arguments may omit (Functions §5.5), or 0. `last` is the last function of that name in the program with such a
-## parameter: the answer for a receiver call and for a name bound to nothing here. Otherwise it is the member of
-## the callee's overload set that FN-16 reads as eliding; `several` when two of them would be completed
-## differently.
+## parameter: the answer for a name bound to nothing here, and for a receiver call (but see `nc_a64_callee`).
+## Otherwise it is the member of the callee's overload set that FN-16 reads as eliding; `several` when two of them
+## would be completed differently.
 pub nc_alloc_callee := fn(decls : rt::Vec, callee : CSpan, nargs : usize, last : usize, na : ptr(mut rt::Arena), src : ptr(u8)) -> Member {
-  ri := nc_bound_callee(decls, callee.s, callee.n, src)
-  if ri < 0 { return Member(i = last, several = false) }
+  mut ri := nc_bound_callee(decls, callee.s, callee.n, src)
+  here := ri >= 0
+  if not here and D_A64_IR { ri = nc_a64_callee(decls, callee.s, callee.n, src) }
+  if ri < 0 { return Member(i = last, several = false, sure = nc_named_once(decls, callee.s, callee.n, src)) }
   r := deref(decl_at(Decl, rt::vec_get(decls, usize(ri))))
   mut at : usize = 0
   mut one := true
+  mut left : usize = 0
   cnt := rt::vec_len(decls)
   for i in 0..cnt {
     d := deref(decl_at(Decl, rt::vec_get(decls, i)))
-    if nc_is_member(d, r, src) and d_arena_param_idx(decls, i, na, src) >= 0 and sema::fn16_splices(d, nargs, src) {
+    if not nc_is_member(d, r, src) { continue }
+    if d_arena_param_idx(decls, i, na, src) >= 0 and sema::fn16_splices(d, nargs, src) {
       if at != 0 and not nc_same_completion(decls, at - 1, i, nargs, na, src) { one = false }
       at = i + 1
-    }
+    } else { left += 1 }
   }
-  Member(i = at, several = not one)
+  ## a call that only `nc_a64_callee` answers is refused where it is reached, not for being in the program
+  Member(i = at, several = here and not one, sure = one and left == 0)
+}
+## What `aarch64-ir` runs for a call that `nc_bound_callee` does not answer, or -1. The builder reads `x.f(…)` as
+## `f(x, …)` whatever the receiver (Grammar §3.4), so a method is the function its bare name is bound to here, and
+## it follows a path through a type or a re-export (`ir::build::ib_callee`).
+nc_a64_callee := fn(decls : rt::Vec, cs : usize, cl : usize, src : ptr(u8)) -> i64 {
+  if nc_is_receiver_call(src, cs) { return nc_bound_name(decls, cs, cl, src) }
+  mut dv := decls
+  lower::qual_callee_by_hop(ptr(dv), src, cs, cl, NC_MS, NC_ML)
+}
+## Does the program hold one function of the name `[cs, cs+cl)`, read without its path?
+pub nc_named_once := fn(decls : rt::Vec, cs : usize, cl : usize, src : ptr(u8)) -> bool {
+  t := d_span_tail(src, cs, cl)
+  mut n : usize = 0
+  cnt := rt::vec_len(decls)
+  for i in 0..cnt {
+    d := deref(decl_at(Decl, rt::vec_get(decls, i)))
+    if d.is_fn and nc_same_text(src, d.name_start, d.name_len, t.s, t.n) { n += 1 }
+  }
+  n == 1
 }
 ## Are the calls of `a` and `b` with `nargs` positional arguments completed alike: the allocator in the same place,
 ## and no default written into either?

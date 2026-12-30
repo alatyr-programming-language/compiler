@@ -2102,6 +2102,8 @@ d_rewrite_named_call := fn(e : ptr(Expr), ss : usize, sl : usize, nf : usize, fh
   if m == 0 { d_named_call_reject(src, callee, "selfhost: internal: the names of a named call were not kept", CSpan(s = ss, n = 0), "", na) }
   mb : nmc::Member = nmc::nc_member(decls, di0, w, amb, na, src)
   di := mb.i
+  ## a name bound to nothing here took the last function of the name
+  if D_A64_IR and nmc::nc_bound_callee(decls, ss, sl, src) < 0 and not nmc::nc_named_once(decls, ss, sl, src) { nmc::nc_lent(decls, ss) }
   dd := deref(decl_at(Decl, rt::vec_get(decls, di)))
   arity := dd.arity
   ## every written name binds exactly one parameter, once
@@ -2475,15 +2477,18 @@ d_param_default_at := fn(d : Decl, q : usize, src : ptr(u8)) -> ptr(Expr) {
 d_elide_call := fn(e : ptr(Expr), cs : usize, cl : usize, nargs : usize, ah : Option(ptr(mut Arg)), amb : usize, decls : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8)) {
   last := d_alloc_callee(decls, cs, cl, na, src)
   mut di1 : usize = 0
+  mut sure := true
   if last != 0 and not nmc::nc_local_callee(decls, e, cs, cl, src) {
     mb : nmc::Member = nmc::nc_alloc_callee(decls, CSpan(s = cs, n = cl), nargs, last, na, src)
     if mb.several { d_named_call_reject(src, CSpan(s = cs, n = cl), "selfhost: more than one overload of `", CSpan(s = cs, n = cl), "` could take the omitted allocator here, each with other arguments; write the allocator (Functions §5.5)", na) }
     di1 = mb.i
+    sure = mb.sure
   }
   if di1 != 0 {
     k := d_arena_param_idx(decls, di1 - 1, na, src)
     d := deref(decl_at(Decl, rt::vec_get(decls, di1 - 1)))
     if k >= 0 and sema::fn16_splices(d, nargs, src) {
+      if D_A64_IR and not sure { nmc::nc_lent(decls, cs) }
       ## #1913 — parameters between the written arguments and the allocator all have defaults
       ## (FN-16's elided reading is viable): write them out so the ambient lands at index `k`.
       mut h : Option(ptr(mut Arg)) = ah
@@ -3200,11 +3205,13 @@ d_idxop_base := fn(b : ptr(Expr), name : str, decls : rt::Vec, src : ptr(u8), bo
   d_idxop_provides(decls, src, name, tb.s, tb.n)
 }
 
-## The call `name(a0, a1[, a2])` — the node a UFCS `a0.name(a1[, a2])` parses to.
-d_idxop_call := fn(na : ptr(mut rt::Arena), src : ptr(u8), name : str, a0 : ptr(Expr), a1 : ptr(Expr), a2 : Option(ptr(Expr))) -> Expr {
+## The call `name(a0, a1[, a2])` — the node a UFCS `a0.name(a1[, a2])` parses to. `at` is where the operator stands,
+## which `aarch64-ir` names in a refusal of the call.
+d_idxop_call := fn(na : ptr(mut rt::Arena), src : ptr(u8), name : str, a0 : ptr(Expr), a1 : ptr(Expr), a2 : Option(ptr(Expr)), at : Option(u64)) -> Expr {
   mut cl := 0
   ## unchecked-ok: a synthesized name is addressed relative to the source base, as `d_iterfor_rewrite` does.
   cs := d_iterfor_lit(na, unchecked bitcast(usize, src), name, ptr(cl))
+  if D_A64_IR { match at { Some(p) => { ast::synth_origin_mark(cs, usize(p)) }; None => {} } }
   mut nargs : usize = 2
   mut tail : Option(ptr(mut Arg)) = Option.None
   match a2 {
@@ -3222,24 +3229,27 @@ d_idxop_expr := fn(e : ptr(Expr), body : Option(ptr(mut Stmt)), ph : Option(ptr(
   if unchecked bitcast(usize, e) == 0 { return }
   match deref(e) {
     Expr::Index(b, ix) => {
+      ## asked before the base is rewritten in its turn
+      at := ir::expr_span(b)
       d_idxop_expr(b, body, ph, mq, decls, src, na)
       d_idxop_expr(ix, body, ph, mq, decls, src, na)
       if d_idxop_base(b, "at", decls, src, body, ph, mq, na) {
         ## Bound before the store. Since seed 0.3.0 a direct `deref(p) = f()` stores every word (#1237), so the
         ## binding is no longer required; collapsing it moves the compiler's own GAS and is a change of its own.
-        ce := d_idxop_call(na, src, "at", b, ix, Option.None)
+        ce := d_idxop_call(na, src, "at", b, ix, Option.None, at)
         ## unchecked-ok: the AST arena owns the node; the in-place rewrite is the d_lift_expr idiom.
         deref(unchecked bitcast(ptr(mut Expr), e)) = ce
       }
     }
     Expr::Slice(b, lo, hi) => {
+      at := ir::expr_span(b)
       d_idxop_expr(b, body, ph, mq, decls, src, na)
       d_idxop_expr(lo, body, ph, mq, decls, src, na)
       d_idxop_expr(hi, body, ph, mq, decls, src, na)
       if d_idxop_base(b, "index_range", decls, src, body, ph, mq, na) {
         ## Bound before the store. Since seed 0.3.0 a direct `deref(p) = f()` stores every word (#1237), so the
         ## binding is no longer required; collapsing it moves the compiler's own GAS and is a change of its own.
-        ce := d_idxop_call(na, src, "index_range", b, lo, Option.Some(hi))
+        ce := d_idxop_call(na, src, "index_range", b, lo, Option.Some(hi), at)
         ## unchecked-ok: the AST arena owns the node; the in-place rewrite is the d_lift_expr idiom.
         deref(unchecked bitcast(ptr(mut Expr), e)) = ce
       }
@@ -3302,11 +3312,12 @@ d_idxop_stmts := fn(head : Option(ptr(mut Stmt)), body : Option(ptr(mut Stmt)), 
         st := deref(stmt_p(Stmt, sq))
         match st {
           Stmt::IndexAssign(b, ix, v, nx) => {
+            at := ir::expr_span(b)
             d_idxop_expr(b, body, ph, mq, decls, src, na)
             d_idxop_expr(ix, body, ph, mq, decls, src, na)
             d_idxop_expr(v, body, ph, mq, decls, src, na)
             if d_idxop_base(b, "index_set", decls, src, body, ph, mq, na) {
-              ce := parser::newnode(na, d_idxop_call(na, src, "index_set", b, ix, Option.Some(v)))
+              ce := parser::newnode(na, d_idxop_call(na, src, "index_set", b, ix, Option.Some(v), at))
               deref(stmt_p(Stmt, sq)) = Stmt.ExprStmt(ce, nx)
             }
           }

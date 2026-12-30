@@ -2080,8 +2080,8 @@ EOF
 ir_a64_call_module_held_test() {
   local d="$T/ir_a64_call_module_held_test" p rc
   rm -rf "$d"
-  mkdir -p "$d/elided/src" "$d/held/src" || { echo "FAIL ir_a64_call_module: scratch"; fail=1; return; }
-  for p in elided held; do
+  mkdir -p "$d/elided/src" "$d/held/src" "$d/methods/src" || { echo "FAIL ir_a64_call_module: scratch"; fail=1; return; }
+  for p in elided held methods; do
     cat > "$d/$p/package.al" <<'EOF'
 app := Package(
   version = "0.1.0",
@@ -2124,6 +2124,48 @@ EOF
   else
     echo "FAIL a64_ir_refusal(default_module): rc=$rc, stdout $(wc -c < "$d/held.s") bytes"; sed 's/^/     /' "$d/held.err" | head -4; fail=1
   fi
+  # the same for a method call: each module has a `put` for its own type, and `main` reaches two of them, by an alias
+  # and through a type of the other module
+  cat > "$d/methods/src/a.al" <<'EOF'
+pub A := struct { v : u64 }
+pub put := fn(self : A, ar : ptr(mut Arena), y : u64 = 2) -> u64 { self.v + y }
+pub run := fn(ar : ptr(mut Arena)) -> u64 {
+  x := A(v = 8)
+  x.put()
+}
+EOF
+  cat > "$d/methods/src/b.al" <<'EOF'
+pub B := struct { v : u64 }
+pub put := fn(self : B, ar : ptr(mut Arena), y : u64 = 4) -> u64 { self.v + y }
+EOF
+  cat > "$d/methods/src/c.al" <<'EOF'
+C := struct { v : u64 }
+put := fn(self : C, ar : ptr(mut Arena), y : u64 = 9) -> u64 { self.v + y }
+pub run := fn(ar : ptr(mut Arena)) -> u64 {
+  x := C(v = 1)
+  x.put()
+}
+EOF
+  cat > "$d/methods/src/main.al" <<'EOF'
+(A) := a
+(B) := b
+put := b::put
+alias := fn(ar : ptr(mut Arena)) -> u64 {
+  x := B(v = 6)
+  x.put()
+}
+path := fn(ar : ptr(mut Arena)) -> u64 {
+  x := A(v = 10)
+  A::put(x)
+}
+main := fn() -> u64 {
+  mut ar := Arena(base = unchecked bitcast(ptr(mut bits8), usize(4096)), cap = 0, off = 0)
+  if a::run(ptr(mut ar)) != 10 { return 1 }
+  if c::run(ptr(mut ar)) != 10 { return 2 }
+  if alias(ptr(mut ar)) != 10 { return 3 }
+  30 + path(ptr(mut ar))
+}
+EOF
   # the `at` and `index_set` of the program's own type, which a rewrite makes calls as well
   cat > "$d/index_ops.al" <<'EOF'
 B := struct { x : u64, y : u64 }
@@ -2135,9 +2177,23 @@ main := fn() -> u64 {
   b[0] + b[1]
 }
 EOF
+  # one overload of `index_set` is chosen by the types, and its own default is the one it takes
+  cat > "$d/index_two.al" <<'EOF'
+A := struct { v : u64 }
+B := struct { v : u64 }
+index_set := fn(in out self : A, i : usize, v : u64, k : u64 = 2) { self.v = v + k }
+index_set := fn(in out self : B, i : usize, v : u64, k : u64 = 9) { self.v = v + k }
+main := fn() -> u64 {
+  mut a := A(v = 1)
+  a[1] = 40
+  a.v
+}
+EOF
   local E2E_TEST="$d"
   run_a64_ir elided/package 42
+  run_a64_ir methods/package 42
   run_a64_ir index_ops 42
+  run_a64_ir index_two 42
 }
 
 # Issue #41 / Modules §6.1–§7.2 — a qualified AArch64 call must execute and its named, non-generic
@@ -22862,6 +22918,16 @@ check_a64_ir_refusal default_named 'this call takes a default .*(#2422).*' 'K : 
 check_a64_ir_refusal default_allocator 'this call takes a default .*(#2422).*' 'K : u64 = 2\ntake := fn(ar : ptr(mut Arena), x : u64, y : u64 = K) -> u64 { x + y }\nouter := fn(ar : ptr(mut Arena), K : u64) -> u64 { take(40) + K - K }\nmain := fn() -> u64 {\n  mut ar := Arena(base = unchecked bitcast(ptr(mut bits8), usize(4096)), cap = 0, off = 0)\n  outer(ptr(mut ar), 7)\n}\n'
 check_a64_ir_refusal default_shared 'this call takes a default .*(#2422).*' 'K : u64 = 2\nf := fn(a : u64, b : u64 = K) -> u64 { a * 10 + b }\ng := fn() -> u64 { f(a = 1) }\nmain := fn() -> u64 {\n  K : u64 = 9\n  if K != 9 or g() != 12 { return 1 }\n  f(4)\n}\n'
 check_a64_ir_refusal default_param 'this call takes a default .*(#2422).*' 'f := fn(a : u64, b : u64 = a + 1) -> u64 { a * 10 + b }\nmain := fn() -> u64 { a : u64 = 9\n  if a != 9 { return 1 }\n  f(a = 4) }\n'
+## a method call that omits its allocator, where two types have the method: the defaults of one are not the other's
+check_a64_ir_refusal method_two 'this call leaves out arguments, and more than one function may be the one it calls (Functions §1.4).* pass every argument' 'A := struct { v : u64 }\nB := struct { v : u64 }\nput := fn(self : A, ar : ptr(mut Arena), y : u64 = 2) -> u64 { self.v + y }\nput := fn(self : B, ar : ptr(mut Arena), y : u64 = 9) -> u64 { self.v + y }\ng := fn(ar : ptr(mut Arena)) -> u64 {\n  x := A(v = 40)\n  x.put()\n}\nmain := fn() -> u64 {\n  mut ar := Arena(base = unchecked bitcast(ptr(mut bits8), usize(4096)), cap = 0, off = 0)\n  g(ptr(mut ar))\n}\n'
+check_a64_ir_refusal method_arg 'this call leaves out arguments, and more than one function may be the one it calls (Functions §1.4).* pass every argument' 'A := struct { v : u64 }\nB := struct { v : u64 }\nput := fn(self : A, ar : ptr(mut Arena), a : u64, y : u64 = 2) -> u64 { self.v + a + y }\nput := fn(self : B, ar : ptr(mut Arena), a : u64, y : u64 = 9) -> u64 { self.v + a + y }\ng := fn(ar : ptr(mut Arena)) -> u64 {\n  x := A(v = 30)\n  x.put(10)\n}\nmain := fn() -> u64 {\n  mut ar := Arena(base = unchecked bitcast(ptr(mut bits8), usize(4096)), cap = 0, off = 0)\n  g(ptr(mut ar))\n}\n'
+check_a64_ir_refusal method_scalar 'this call leaves out arguments, and more than one function may be the one it calls (Functions §1.4).* pass every argument' 'put := fn(self : u64, ar : ptr(mut Arena), y : u64 = 2) -> u64 { self + y }\nput := fn(self : u8, ar : ptr(mut Arena), y : u64 = 9) -> u64 { u64(self) + y }\ng := fn(ar : ptr(mut Arena)) -> u64 {\n  x : u64 = 40\n  x.put()\n}\nmain := fn() -> u64 {\n  mut ar := Arena(base = unchecked bitcast(ptr(mut bits8), usize(4096)), cap = 0, off = 0)\n  g(ptr(mut ar))\n}\n'
+check_a64_ir_refusal method_chained 'this call leaves out arguments, and more than one function may be the one it calls (Functions §1.4).* pass every argument' 'A := struct { v : u64 }\nB := struct { v : u64 }\nput := fn(self : A, ar : ptr(mut Arena), y : u64 = 2) -> u64 { self.v + y }\nput := fn(self : B, ar : ptr(mut Arena), y : u64 = 9) -> u64 { self.v + y }\nmk := fn(self : B, ar : ptr(mut Arena)) -> A { A(v = self.v) }\ng := fn(ar : ptr(mut Arena)) -> u64 {\n  x := B(v = 40)\n  x.mk().put()\n}\nmain := fn() -> u64 {\n  mut ar := Arena(base = unchecked bitcast(ptr(mut bits8), usize(4096)), cap = 0, off = 0)\n  g(ptr(mut ar))\n}\n'
+check_a64_ir_refusal method_generic 'this call leaves out arguments, and more than one function may be the one it calls (Functions §1.4).* pass every argument' 'A := struct { v : u64 }\nB := struct { v : u64 }\nput := fn(self : A, ar : ptr(mut Arena), y : u64 = 2) -> u64 { self.v + y }\nput := fn(self : B, ar : ptr(mut Arena), y : u64 = 9) -> u64 { self.v + y }\nh := fn(T : type, x : T, ar : ptr(mut Arena)) -> u64 { x.put() }\ng := fn(ar : ptr(mut Arena)) -> u64 {\n  x := A(v = 40)\n  h(A, x, ar)\n}\nmain := fn() -> u64 {\n  mut ar := Arena(base = unchecked bitcast(ptr(mut bits8), usize(4096)), cap = 0, off = 0)\n  g(ptr(mut ar))\n}\n'
+## an operator that a rewrite made a call is refused where it stands in the source
+check_a64_ir_refusal default_at 'this call takes a default .*(#2422).* by its name, with every argument' 'K : u64 = 2\nA := struct { x : u64 }\nat := fn(self : A, i : usize, k : u64 = K) -> u64 { self.x + u64(i) * k }\nmain := fn() -> u64 {\n  K : u64 = 9\n  if K != 9 { return 1 }\n  a := A(x = 40)\n  a[1]\n}\n'
+check_a64_ir_refusal default_index_set 'this call takes a default .*(#2422).* by its name, with every argument' 'K : u64 = 2\nA := struct { x : u64 }\nindex_set := fn(in out self : A, i : usize, v : u64, k : u64 = K) { self.x = v + k }\nmain := fn() -> u64 {\n  K : u64 = 9\n  if K != 9 { return 1 }\n  mut a := A(x = 1)\n  a[1] = 40\n  a.x\n}\n'
+check_a64_ir_refusal default_index_range 'this call takes a default .*(#2422).* by its name, with every argument' 'A := struct { x : u64 }\nK : u64 = 2\nindex_range := fn(self : A, lo : usize, hi : usize, k : u64 = K) -> u64 { self.x + k }\nmain := fn() -> u64 {\n  K : u64 = 9\n  if K != 9 { return 1 }\n  a := A(x = 40)\n  a[0..1]\n}\n'
 check_a64_ir_refusal label 'another symbol of the program has the same name' 'pick := fn(T : type, v : T) -> T { v }\npick__u64 := fn(v : u64) -> u64 { v + 1 }\nmain := fn() -> u64 { pick(u64, 20) + pick__u64(21) }\n'
 ## #2194 — a result of more than eight words is written through x8.
 run_a64_ir ir_a64_wide_result 42
