@@ -6568,14 +6568,14 @@ field_path_type := fn(e : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> AddrPlace
   no_addr_place()
 }
 ## Is `e` a struct or enum reached through two steps or more, a step being a field or an element, or an element of
-## a module global? `emit_arg` has an arm for one step from a local.
+## a module global or of a view whose slot is held as a struct (`s : V`)? `emit_arg` has an arm for one step from a local.
 deep_agg_path := fn(e : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> bool {
   fp := field_place_parts(e)
   ix := field_base_index(e)
   mut base := fp.base
   if ix.is_ix { base = ix.arr }
   else if fp.fl == 0 { return false }
-  deep := field_place_parts(base).fl != 0 or field_base_index(base).is_ix or (ix.is_ix and names_mut_global(base, cx))
+  deep := field_place_parts(base).fl != 0 or field_base_index(base).is_ix or (ix.is_ix and (names_mut_global(base, cx) or slice_var_ref(base, cx).ok))
   if not deep { return false }
   p := field_path_type(e, cx, a)
   if not p.ok or p.tl == 0 { return false }
@@ -6844,6 +6844,18 @@ names_view_pair := fn(v : CSpan, cx : ptr(LCtx)) -> bool {
     None => { false }
   }
 }
+## The expression whose value `e` is, when `e` only wraps it: `unchecked x`, `deref(ptr(x))`.
+same_value := fn(e : ptr(Expr)) -> Option(ptr(Expr)) {
+  if is_unchecked_expr(e) { return unchecked_operand(e) }
+  if not parser::expr_is_deref(e) { return Option.None }
+  match deref(deref_inner_expr(e)) {
+    Expr::AddrOf(x) => { Option.Some(x) }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
+      | Expr::StructLit | Expr::Field | Expr::EnumLit | Expr::Deref | Expr::StrLit | Expr::ArrayLit
+      | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
+      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { Option.None }
+  }
+}
 ## Is `e` a view `Slice(T)` this frame reaches through a pair: a local or a parameter, a field, a pointee, or an
 ## `if` / `match` whose first arm is one?
 gives_view_pair := fn(e : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> bool {
@@ -6856,7 +6868,12 @@ gives_view_pair := fn(e : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> bool {
       h := base_type_name(cx.src, u.s, u.n)
       lower_layout::is_view_struct(cx.decls, cx.src, h.s, h.n)
     }
+    Expr::Unchecked(inner) => { gives_view_pair(inner, cx, a) }
     Expr::Deref(inner) => {
+      match same_value(e) {
+        Some(x) => { return gives_view_pair(x, cx, a) }
+        None => {}
+      }
       if deref_addr_view_ptr_local(e, cx.slots, cx.src) { return true }
       q := var_name_span(inner)
       if q.n == 0 { return false }
@@ -6876,11 +6893,15 @@ gives_view_pair := fn(e : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> bool {
     }
     Expr::Num | Expr::BoolLit | Expr::Bin | Expr::Call | Expr::StructLit | Expr::EnumLit | Expr::AddrOf
       | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice
-      | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { false }
+      | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { false }
   }
 }
 ## Push the address of the pair of a view `gives_view_pair` answers for.
 emit_view_pair_addr := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) {
+  match same_value(e) {
+    Some(x) => { emit_view_pair_addr(x, sb, cx, a, nl); return }
+    None => {}
+  }
   if parser::expr_is_deref(e) { emit_gas(deref_inner_expr(e), sb, cx, a, nl); return }
   if emit_local_pair_arg(e, sb, cx) { return }
   emit_arg(e, sb, cx, a, nl, -1)
@@ -6892,7 +6913,10 @@ emit_view_value_arg := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LC
   mi := match_info(e)
   ii := if_info(e)
   if not mi.is_m and not ii.is_if {
-    if not parser::expr_is_deref(e) or deref_addr_view_ptr_local(e, cx.slots, cx.src) or not gives_view_pair(e, cx, a) { return false }
+    if not parser::expr_is_deref(e) { return false }
+    ## `deref(mk(t))`: the call answers the address of the pair.
+    if parser::expr_is_call(deref_inner_expr(e)) { emit_view_pair_addr(e, sb, cx, a, nl); return true }
+    if deref_addr_view_ptr_local(e, cx.slots, cx.src) or not gives_view_pair(e, cx, a) { return false }
     emit_view_pair_addr(e, sb, cx, a, nl)
     return true
   }
@@ -6908,21 +6932,89 @@ emit_view_value_arg := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LC
 in_agg_pool := fn(base : i64, cx : ptr(LCtx)) -> bool {
   cx.agg_tmp >= 0 and base > cx.agg_tmp - i64(cx.agg_w)
 }
-## Is `e` an element `h[i]` of a named array that holds one word per element? As a view that word is the address of
-## its elements, with no length (`mut h : [V; 2] = [s, t]`).
-word_elem_name := fn(e : ptr(Expr), cx : ptr(LCtx)) -> CSpan {
-  match deref(e) {
-    Expr::Index(base, _i) => {
-      vn := var_name_span(base)
-      if vn.n == 0 or call_arg_is_str_elem(e, cx) { return CSpan(s = 0, n = 0) }
-      ent := deref(svec_at(SlotEntry, cx.slots, entry_of(cx.slots, cx.src, vn.s, vn.n)))
-      if not lower_ctx::streq(cx.src, ent.ns, ent.nl, vn.s, vn.n) or ent.ek != 5 or ent.estride != 1 { return CSpan(s = 0, n = 0) }
-      vn
+## Is `v` a local whose slot is one word? A parameter's one word is the address of the caller's pair.
+names_one_word := fn(v : CSpan, cx : ptr(LCtx)) -> bool {
+  match local_entry(cx.slots, cx.src, v.s, v.n) {
+    ## kind-literal-ok: `SlotEntry.ek` is an integer kind until it becomes an enum
+    Some(i) => {
+      ent := deref(svec_at(SlotEntry, cx.slots, usize(i)))
+      ent.ek == 0 and not ent.is_param
     }
-    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
-      | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Try
-      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
-      | Expr::Bitcast | Expr::Loop => { CSpan(s = 0, n = 0) }
+    None => { false }
+  }
+}
+## Is the local `q` declared as the address of a view held as one word: `q := ptr(z)` of such a local `z`, or `ptr` of
+## an element or of a component of a tuple? So is a copy `q := r` of another pointer, whose target is not known here. The declaration is read from the source, with or without a type.
+points_at_one_word := fn(q : CSpan, cx : ptr(LCtx)) -> bool {
+  src := cx.src
+  ent := match local_entry(cx.slots, src, q.s, q.n) {
+    Some(i) => deref(svec_at(SlotEntry, cx.slots, usize(i)))
+    None => { return false }
+  }
+  if ent.is_param { return false }
+  end := LOWER_SRC_N
+  mut p := ent.ns + ent.nl
+  while p < end and lower_ctx::slice_scan_ws(src, end, p) { p += 1 }
+  if p >= end or not lower_ctx::slice_scan_has(src, end, p, ":") { return false }
+  while p < end and str_at((src + p), 1) != "=" and str_at((src + p), 1) != "\n" { p += 1 }
+  p += 1
+  while p < end and lower_ctx::slice_scan_ws(src, end, p) { p += 1 }
+  if not lower_ctx::slice_scan_has(src, end, p, "ptr(") {
+    ws := p
+    while p < end and lower_layout::ll_ident_byte(src, p) { p += 1 }
+    after := str_at((src + p), 1)
+    return p != ws and after != "." and after != "[" and names_one_word(CSpan(s = ws, n = p - ws), cx)
+  }
+  p += 4
+  while p < end and lower_ctx::slice_scan_ws(src, end, p) { p += 1 }
+  if lower_ctx::slice_scan_has(src, end, p, "mut ") { p += 4 }
+  while p < end and lower_ctx::slice_scan_ws(src, end, p) { p += 1 }
+  vs := p
+  while p < end {
+    ch := str_at((src + p), 1)
+    if ch == ")" { return names_one_word(CSpan(s = vs, n = p - vs), cx) }
+    if ch == "[" { return true }
+    if ch == "." { return p + 1 < end and str_at((src + p + 1), 1) >= "0" and str_at((src + p + 1), 1) <= "9" }
+    if ch == "(" or ch == "\n" or ch == ";" { return false }
+    p += 1
+  }
+  false
+}
+## Is the view `e`, passed to a parameter of a view type, held here as one word, the address of its elements, with
+## no length? So is an element of an array of views, a component of a tuple, a local bound from either or from an
+## `if` / `match` of views, and what a pointer to one of them points at. The parameter reads a pair.
+one_word_view := fn(e : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> bool {
+  match deref(e) {
+    Expr::Var(s, n) => { names_one_word(CSpan(s = s, n = n), cx) }
+    Expr::Index => { true }
+    Expr::Unchecked(inner) => { one_word_view(inner, cx, a) }
+    Expr::Deref(inner) => {
+      if deref_addr_view_ptr_local(e, cx.slots, cx.src) or gives_view_pair(e, cx, a) { return false }
+      match same_value(e) {
+        Some(x) => { return one_word_view(x, cx, a) }
+        None => {}
+      }
+      q := var_name_span(inner)
+      q.n != 0 and points_at_one_word(q, cx)
+    }
+    Expr::If(_c, t, f) => { one_word_view(t, cx, a) or one_word_view(f, cx, a) }
+    Expr::Match(_s, head) => {
+      mut p := head
+      mut found := false
+      loop {
+        match p {
+          Some(h) => {
+            if one_word_view(deref(arm_p(h)).body, cx, a) { found = true }
+            p = deref(arm_p(h)).next
+          }
+          None => { break }
+        }
+      }
+      found
+    }
+    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::Call | Expr::StructLit | Expr::Field | Expr::EnumLit
+      | Expr::AddrOf | Expr::StrLit | Expr::ArrayLit | Expr::Try | Expr::FloatLit | Expr::Slice
+      | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { false }
   }
 }
 
@@ -6932,13 +7024,17 @@ word_elem_name := fn(e : ptr(Expr), cx : ptr(LCtx)) -> CSpan {
 ## argument the shape-driven `emit_arg`.
 emit_param_arg := fn(e : ptr(Expr), cidx : i64, pidx : usize, args_head : Option(ptr(mut Arg)), skip : i64, skip2 : i64, skip3 : i64, tmp_off : i64, in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) {
   reject_scalar_str_elem_arg(e, cx, cidx, pidx)
-  we := word_elem_name(e, cx)
-  if we.n != 0 or var_name_span(e).n != 0 or parser::expr_is_deref(e) or if_info(e).is_if or match_info(e).is_m {
+  if field_base_index(e).is_ix or is_unchecked_expr(e) or var_name_span(e).n != 0 or parser::expr_is_deref(e) or if_info(e).is_if or match_info(e).is_m {
     vt := callee_param_view(cidx, pidx, args_head, skip, skip2, skip3, cx, a)
     if vt.n != 0 and not is_view_type(cx.src, vt.s, vt.n) {
-      if we.n != 0 {
-        lower_show_src_line(cx.src, we.s)
-        panic("selfhost: an element of an array of views (the source line above) passed to a parameter of a view type is not lowered on x86_64: the array holds one word per element; bind the view to a local of its own and pass the local")
+      if one_word_view(e, cx, a) {
+        blm := index_base_blame_off(e)
+        lower_show_src_line(cx.src, if blm != 0 { blm } else { call_s })
+        panic("selfhost: this argument of a view parameter (the source line above) is held on x86_64 as the address of its elements with no length — an element of an array of views, a component of a tuple, or a local bound from one or from an `if`/`match`; pass the slice `a[lo..hi]` or the local bound from it")
+      }
+      match same_value(e) {
+        Some(x) => { emit_param_arg(x, cidx, pidx, args_head, skip, skip2, skip3, tmp_off, sb, cx, a, nl); return }
+        None => {}
       }
       if emit_local_pair_arg(e, sb, cx) or emit_view_value_arg(e, sb, cx, a, nl) { return }
     }
@@ -29585,6 +29681,17 @@ slice_val_str_espan := fn(src : ptr(u8), sns : usize, snl : usize) -> CSpan {
   CSpan(s = eta.s, n = eta.n)
 }
 
+## The enum element type of a `Slice(E)` VALUE local, else 0/0.
+slice_val_enum_espan := fn(src : ptr(u8), sns : usize, snl : usize, decls : ptr(rt::Vec)) -> CSpan {
+  bn := base_type_name(src, sns, snl)
+  if str_at((src + bn.s), bn.n) != "Slice" { return CSpan(s = 0, n = 0) }
+  eta := typearg_at(src, bn.s, bn.n, 0)
+  if eta.n == 0 { return CSpan(s = 0, n = 0) }
+  eb := base_type_name(src, eta.s, eta.n)
+  if enum_decl_of(decls, src, eb.s, eb.n) < 0 { return CSpan(s = 0, n = 0) }
+  CSpan(s = eta.s, n = eta.n)
+}
+
 ## Word stride for a multiword element of a `Slice(T)` VALUE. The `str` case is deliberately
 ## explicit: it is a two-word `{ptr,len}` element even though `str` is not a named struct declaration.
 slice_val_elem_stride := fn(src : ptr(u8), sns : usize, snl : usize, decls : ptr(rt::Vec), a : rt::Arena) -> usize {
@@ -29592,6 +29699,8 @@ slice_val_elem_stride := fn(src : ptr(u8), sns : usize, snl : usize, decls : ptr
   if sse.n != 0 { return 2 }
   sse2 := slice_val_struct_espan(src, sns, snl, decls, a)
   if sse2.n != 0 { return struct_words(decls, src, sse2.s, sse2.n, a) }
+  sse3 := slice_val_enum_espan(src, sns, snl, decls)
+  if sse3.n != 0 { return lower_layout::enum_elem_words(decls, src, sse3.s, sse3.n, a) }
   0
 }
 
@@ -29624,6 +29733,9 @@ index_value_layout := fn(v : ptr(Expr), slots : ptr(SVec), src : ptr(u8), decls 
         ## data pointer (distinct from the frame-array / global-array element sources).
         se := slice_val_struct_espan(src, ent.sns, ent.snl, decls, a)
         res = IVLayout(is_agg = true, arr = b, idx = i, stride = struct_words(decls, src, se.s, se.n, a), eek = 2, ess = se.s, esl = se.n)
+      } else if ent.ek == 2 and var_name_span(b).n != 0 and slice_val_enum_espan(src, ent.sns, ent.snl, decls).n != 0 {
+        se := slice_val_enum_espan(src, ent.sns, ent.snl, decls)
+        res = IVLayout(is_agg = true, arr = b, idx = i, stride = lower_layout::enum_elem_words(decls, src, se.s, se.n, a), eek = 3, ess = se.s, esl = se.n)
       } else {
         ## a STRUCT-element mutable ARRAY GLOBAL indexed (`e := ARR[i]`, ARR a `mut [Pt; N]` global —
         ## no frame slot). Resolve the element struct type + stride from the global's ArrayLit first
@@ -34462,10 +34574,16 @@ bind_param_shape := fn(in out slots : SVec, pm : Param, src : ptr(u8), decls : p
     by_alias := av.s != pts
     pts = av.s
     ptl = av.n
-    if by_alias and word_held_scalar(src, ae.s, ae.n) {
-      mut msb := rt::strbuf(deref(synth), 128)
-      push_str(msb, "Slice(mut ")
-      push_str(msb, str_at((src + ae.s), ae.n))
+    ## The element is spelled as its own declaration too (`El := str`, `V := Slice(El)`).
+    is_mut := lower_layout::targ_is_mut(src, ae.s, ae.n)
+    mt := if is_mut { lower_layout::targ_trim(src, ae.s + 3, ae.n - 3) } else { ae }
+    eu := lower_layout::targ_unalias(decls, src, mt.s, mt.n)
+    word_step := by_alias and word_held_scalar(src, eu.s, eu.n)
+    if word_step or (by_alias and eu.s != mt.s) {
+      mut msb := rt::strbuf(deref(synth), eu.n + 128)
+      push_str(msb, "Slice(")
+      if word_step or is_mut { push_str(msb, "mut ") }
+      push_str(msb, str_at((src + eu.s), eu.n))
       push_str(msb, ")")
       ## unchecked-ok: the synthesized name is named, as every type is, by its distance from `src`.
       pts = unchecked (bitcast(usize, rt::strbuf_base(msb)) - bitcast(usize, src))

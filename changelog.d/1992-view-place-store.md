@@ -8,11 +8,17 @@
   a function value (`f := cut; f(t[1])`) still loses the store (#2519).
 - **A parameter typed by an alias of a view is the view the alias names (#1992).** With `V := Slice(T)`, `s : V` read
   its elements through the address of the elements and its length through the address of the pair, so one of the two
-  was wrong on x86_64. It is bound as `s : Slice(T)` is, for `in`, `in out` and a type argument, and for a view of
-  pointers. A view of `u16`, `u32`, `char`, `f32` or `bool` is bound as `Slice(mut T)` is, which steps as a local
-  array does. An `if` or a `match` of views, and `deref(q)` with `q := ptr(s)` of a view parameter, pass the whole
-  pair to a view parameter. An element `h[i]` of an array `[V; N]` given to a view parameter is refused with its
-  source line: the array keeps no length, and only the elements were right before.
+  was wrong on x86_64. It is bound as the pair the alias names, for `in`, `in out` and a type argument, and for a view
+  of pointers. A view of `u16`, `i16`, `bits16`, `u32`, `i32`, `bits32`, `char`, `f32` or `bool` is bound as
+  `Slice(mut T)` is, which steps as a local array does. A structure, an enum, an `Option` or a `str` that is an element
+  `s[i]` of such a view is passed by value from its own place, also when the alias names the element type
+  (`El := str`, `V := Slice(El)`); before, only `s[0]` was right.
+- **A view held as one word is refused as an argument (#1992).** x86_64 keeps some views as the address of their
+  elements, with no length: an element of an array of views, a component of a tuple, a loop variable over an array of
+  views, a local bound from one of those or from an `if` / `match` of views, and what a pointer to one points at.
+  Given to a view parameter, also as a branch of an `if` or `match`, it is refused with its source line; before, the
+  callee read right elements and a wrong length, or crashed. An `if` or a `match` whose branches are whole views,
+  `unchecked v`, and `deref(q)` of a pointer to a whole view pass the pair.
 - **A view given as a type argument, and a view of pointers, are passed as the pair they are (#1992).** `f := fn(U :
   type, in out s : U)` called `f(Slice(P), t)` with a view local `t` crashed or lost the store on x86_64; its
   elements are now read, stored and addressed (`ptr(mut s[1])`) in the caller's array. A store into its `str`

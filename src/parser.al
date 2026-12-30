@@ -4290,7 +4290,7 @@ expr_is_index := fn(e : ptr(Expr)) -> bool {
       | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { false }
   }
 }
-expr_is_call := fn(e : ptr(Expr)) -> bool {
+pub expr_is_call := fn(e : ptr(Expr)) -> bool {
   match deref(e) {
     Expr::Call(cs, cl, cn, ca) => { true }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::StructLit

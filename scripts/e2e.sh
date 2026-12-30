@@ -11126,6 +11126,100 @@ f := fn(s : V) -> u64 { if s[1] == '*' { s.len + 39 } else { 9 } }
 main := fn() -> u64 { mut a : [char; 3] = ['a', '*', 'b']; mut t := a[0..3]; f(t) }"
   _vps annotated_copy_narrow both "V := Slice(u32)
 main := fn() -> u64 { mut a : [u32; 2] = [1, 2]; mut s : V = a[0..2]; mut z : Slice(u32) = s; z[1] = 42; u64(a[1]) }"
+  ## The review of 863d7c4a. An element of a view named by an alias is passed by value: structs, enums, `str`.
+  _vps alias_elem_st both "P := struct { a : u64, b : u64 }
+V := Slice(P)
+h := fn(e : P) -> u64 { e.b }
+f := fn(s : V) -> u64 { h(s[1]) }
+main := fn() -> u64 { mut a : [P; 2] = [P(a = 1, b = 4), P(a = 3, b = 42)]; mut t := a[0..2]; f(t) }"
+  _vps alias_elem_stloc both "P := struct { a : u64, b : u64 }
+V := Slice(P)
+h := fn(e : P) -> u64 { e.b }
+f := fn(s : V) -> u64 { x := s[1]; h(x) }
+main := fn() -> u64 { mut a : [P; 2] = [P(a = 1, b = 4), P(a = 3, b = 42)]; mut t := a[0..2]; f(t) }"
+  _vps alias_elem_stcp both "P := struct { a : u64, b : u64 }
+V := Slice(P)
+h := fn(e : P) -> u64 { e.b }
+f := fn(s : V) -> u64 { z := s; h(z[1]) }
+main := fn() -> u64 { mut a : [P; 2] = [P(a = 1, b = 4), P(a = 3, b = 42)]; mut t := a[0..2]; f(t) }"
+  _vps alias_elem_stU both "P := struct { a : u64, b : u64 }
+V := Slice(P)
+h := fn(e : P) -> u64 { e.b }
+f := fn(U : type, s : U) -> u64 { h(s[1]) }
+main := fn() -> u64 { mut a : [P; 2] = [P(a = 1, b = 4), P(a = 3, b = 42)]; mut t := a[0..2]; f(V, t) }"
+  _vps alias_elem_stufcs both "P := struct { a : u64, b : u64 }
+V := Slice(P)
+h := fn(e : P) -> u64 { e.b }
+f := fn(s : V) -> u64 { s[1].h() }
+main := fn() -> u64 { mut a : [P; 2] = [P(a = 1, b = 4), P(a = 3, b = 42)]; mut t := a[0..2]; f(t) }"
+  _vps alias_elem_one both "P := struct { b : u64 }
+V := Slice(P)
+h := fn(e : P) -> u64 { u64(e.b) }
+f := fn(s : V) -> u64 { h(s[1]) }
+main := fn() -> u64 { mut a : [P; 2] = [P(b = 4), P(b = 42)]; mut t := a[0..2]; f(t) }"
+  _vps alias_elem_three both "P := struct { a : u64, b : u64, c : u64 }
+V := Slice(P)
+h := fn(e : P) -> u64 { u64(e.b) }
+f := fn(s : V) -> u64 { h(s[1]) }
+main := fn() -> u64 { mut a : [P; 2] = [P(a = 1, b = 4, c = 5), P(a = 1, b = 42, c = 5)]; mut t := a[0..2]; f(t) }"
+  _vps alias_elem_narrow both "P := struct { a : u8, b : u8 }
+V := Slice(P)
+h := fn(e : P) -> u64 { u64(e.b) }
+f := fn(s : V) -> u64 { h(s[1]) }
+main := fn() -> u64 { mut a : [P; 2] = [P(a = 1, b = 4), P(a = 1, b = 42)]; mut t := a[0..2]; f(t) }"
+  _vps alias_elem_en both "E := enum { A(u64), B }
+V := Slice(E)
+h := fn(x : E) -> u64 { match x { A(n) => { n }; B => { 9 } } }
+f := fn(s : V) -> u64 { h(s[1]) }
+main := fn() -> u64 { mut a : [E; 3] = [E.B, E.A(42), E.A(3)]; mut t := a[0..3]; f(t) }"
+  _vps alias_elem_enloc both "E := enum { A(u64), B }
+V := Slice(E)
+h := fn(x : E) -> u64 { match x { A(n) => { n }; B => { 9 } } }
+f := fn(s : V) -> u64 { x := s[1]; h(x) }
+main := fn() -> u64 { mut a : [E; 3] = [E.B, E.A(42), E.A(3)]; mut t := a[0..3]; f(t) }"
+  _vps alias_elem_opt both "V := Slice(Option(u64))
+h := fn(x : Option(u64)) -> u64 { match x { Some(n) => { n }; None => { 9 } } }
+f := fn(s : V) -> u64 { h(s[1]) }
+main := fn() -> u64 { mut a : [Option(u64); 2] = [Option(u64).None, Option(u64).Some(42)]; mut t := a[0..2]; f(t) }"
+  _vps alias_elem_optw both "V := Slice(Option(u64))
+h := fn(x : Option(u64)) -> u64 { match x { Some(n) => { n }; None => { 9 } } }
+f := fn(s : Slice(Option(u64))) -> u64 { h(s[1]) }
+main := fn() -> u64 { mut a : [Option(u64); 2] = [Option(u64).None, Option(u64).Some(42)]; mut t := a[0..2]; f(t) }"
+  _vps alias_elem_str both "El := str
+V := Slice(El)
+h := fn(x : str) -> u64 { u64(x.len) + 38 }
+f := fn(s : V) -> u64 { h(s[1]) }
+main := fn() -> u64 { mut a : [str; 3] = [\"xy\", \"abcd\", \"z\"]; mut t := a[0..3]; f(t) }"
+  _vps alias_elem_strd both "El := str
+V := Slice(str)
+h := fn(x : str) -> u64 { u64(x.len) + 38 }
+f := fn(s : V) -> u64 { h(s[1]) }
+main := fn() -> u64 { mut a : [str; 3] = [\"xy\", \"abcd\", \"z\"]; mut t := a[0..3]; f(t) }"
+  ## A wrapped view passes the pair of the view it wraps, with its length.
+  _vps view_wrap_ununch both "V := Slice(u64)
+g := fn(s : V) -> u64 { u64(s.len) + 38 }
+main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; g(unchecked (unchecked t)) }"
+  _vps view_wrap_uncall both "V := Slice(u64)
+g := fn(s : V) -> u64 { u64(s.len) + 38 }
+main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; g(unchecked a[0..4]) }"
+  _vps view_wrap_ifderef both "V := Slice(u64)
+g := fn(s : V) -> u64 { u64(s.len) + 38 }
+main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; q := ptr(t); g(if t.len == 4 { deref(q) } else { t }) }"
+  _vps view_wrap_ifdin both "V := Slice(u64)
+g := fn(s : V) -> u64 { u64(s.len) + 38 }
+main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut w := a[0..1]; g(if t.len == 4 { deref(ptr(t)) } else { w }) }"
+  _vps view_wrap_pard both "V := Slice(u64)
+g := fn(s : V) -> u64 { u64(s.len) + 38 }
+via := fn(s : V) -> u64 { g(deref(ptr(s))) }
+main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; via(t) }"
+  _vps view_wrap_pcallin both "V := Slice(u64)
+mk := fn(t : ptr(V)) -> ptr(V) { t }
+g := fn(s : V) -> u64 { s[2] }
+main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; g(deref(mk(ptr(t)))) }"
+  _vps view_wrap_unf both "V := Slice(u64)
+P := struct { v : V }
+g := fn(s : V) -> u64 { u64(s.len) + 38 }
+main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; x := P(v = t); g(unchecked x.v) }"
   ## The review of a070e943. A struct of the program's own named `Slice` is a view only with exactly `ptr` and `len`.
   _vps own_slice_len_first both "P := struct { a : u64, b : u64 }
 Slice := fn(T : type) -> type { struct { len : u64, items : ptr(T) } }
@@ -11364,8 +11458,43 @@ main := fn() -> u64 { $arr; x := E.A(t); match x { A(s) => { e : ptr(P) = s[1]; 
   printf '%s\n' "$ua
 g := fn(s : V) -> u64 { s[2] }
 main := fn() -> u64 { $um; mut h : [V; 2] = [t, t]; g(h[1]) }" > "$d/view_word_elem_arg.al"
-  local E2E_TEST="$d"
-  build_reject_has view_word_elem_arg "an element of an array of views"
+  ## Every other view held as one word: a local bound from an element, an `if` or a `match`, a component of a tuple, a
+  ## loop variable, and what a pointer to one points at.
+  printf '%s\n' "V := Slice(u64)
+g := fn(s : V) -> u64 { s[2] }
+main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut b : [V; 2] = [t, t]; z := b[1]; g(z) }" > "$d/view_word_elem_local.al"
+  printf '%s\n' "V := Slice(u64)
+g := fn(s : V) -> u64 { s[2] }
+main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut w := a[0..1]; z := if t.len == 4 { t } else { w }; g(z) }" > "$d/view_word_if_local.al"
+  printf '%s\n' "V := Slice(u64)
+g := fn(s : V) -> u64 { s[2] }
+main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut w := a[0..1]; z := match t.len { 4 => { t }; _ => { w } }; g(z) }" > "$d/view_word_match_local.al"
+  printf '%s\n' "V := Slice(u64)
+g := fn(s : V) -> u64 { s[2] }
+main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; x : (Slice(u64), u64) = (t, 1); z := x.0; g(z) }" > "$d/view_word_tuple_local.al"
+  printf '%s\n' "V := Slice(u64)
+g := fn(s : V) -> u64 { s[2] }
+main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut b : [V; 2] = [t, t]; mut r : u64 = 0; for z in b { r = g(z) }; r }" > "$d/view_word_loop.al"
+  printf '%s\n' "V := Slice(u64)
+g := fn(s : V) -> u64 { s[2] }
+S := struct { p : (V, u64) }
+main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; x := S(p = (t, 1)); g(x.p.0) }" > "$d/view_word_field_tuple.al"
+  printf '%s\n' "V := Slice(u64)
+g := fn(s : V) -> u64 { s[2] }
+main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut b : [V; 2] = [t, t]; g(if t.len == 4 { b[1] } else { t }) }" > "$d/view_word_if_elem.al"
+  printf '%s\n' "V := Slice(u64)
+g := fn(s : V) -> u64 { s[2] }
+main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut b : [V; 2] = [t, t]; g(if t.len == 4 { t } else { b[1] }) }" > "$d/view_word_else_elem.al"
+  printf '%s\n' "V := Slice(u64)
+g := fn(s : V) -> u64 { s[2] }
+main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; x : (u64, Slice(u64)) = (1, t); g(x.1) }" > "$d/view_word_tuple.al"
+  printf '%s\n' "V := Slice(u64)
+g := fn(s : V) -> u64 { s[2] }
+main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut b : [V; 2] = [t, t]; q := ptr(b[1]); g(deref(q)) }" > "$d/view_word_deref_elem.al"
+  local E2E_TEST="$d" vw
+  for vw in elem_arg elem_local if_local match_local tuple_local loop field_tuple if_elem else_elem tuple deref_elem; do
+    build_reject_has "view_word_$vw" "is held on x86_64 as the address of its elements with no length"
+  done
   build_reject_has view_word_if_field "is off a local the x86_64 emitter holds as one plain word"
   build_reject_has view_ptr_alias_field "stored in a field or payload whose type is an alias of"
   build_reject_has view_ptr_alias_payload "stored in a field or payload whose type is an alias of"
