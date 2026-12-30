@@ -11,17 +11,14 @@ mut N : u64 = 0
 tick := fn() -> u64 { N = N + 1 ; N }
 up := fn(x : u64) -> u64 { N = N + 1 ; N }
 of_param := fn(bits8 : fn(u64) -> u64) -> u64 { two(b = bits8(5), a = tick()) }
-of_local := fn() -> u64 {
-  bits16 := up
-  two(b = bits16(5), a = tick())
-}
 
 main := fn() -> u64 {
   s : SliceP = ptr(mut g)
   if two(b = s.x, a = bump(ptr(mut g))) != 12 { return 1 }
   if of_param(up) != 21 { return 2 }
   N = 0
-  if of_local() != 21 { return 3 }
+  bits16 := up
+  if two(b = bits16(5), a = tick()) != 21 { return 3 }
   42
 }
 ## expect: run 42
