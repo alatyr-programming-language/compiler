@@ -6724,16 +6724,16 @@ callee_param_bound := fn(cidx : i64, pidx : usize, args_head : Option(ptr(mut Ar
 ## Push the address of the elements of the view PARAMETER `e`, whose slot points at the caller's pair, for a type
 ## parameter bound to, or written as, the alias `[bs, bs+bn)` of a view: its slot holds that address. False, with nothing
 ## emitted, for any other argument or type.
-emit_pair_param_data := fn(e : ptr(Expr), bs : usize, bn : usize, only_targ : bool, in out sb : strbuf::StrBuf, cx : ptr(LCtx)) -> bool {
+emit_pair_param_data := fn(e : ptr(Expr), bs : usize, bn : usize, in out sb : strbuf::StrBuf, cx : ptr(LCtx)) -> bool {
   vn := var_name_span(e)
   if vn.n == 0 or bn == 0 { return false }
   ent := deref(svec_at(SlotEntry, cx.slots, entry_of(cx.slots, cx.src, vn.s, vn.n)))
   if not lower_ctx::streq(cx.src, ent.ns, ent.nl, vn.s, vn.n) { return false }
-  ## A parameter written `s : Slice(T)` is a slice slot; `s : U` with `U = Slice(T)` is one of the struct `Slice`.
-  ## An array parameter has a slice slot too, but it points at the elements themselves (`view_var_kind`).
-  ## `only_targ` takes the second alone: the first is passed to a parameter written `V` as the pair, which is still wrong there (#2519).
-  pair := not only_targ and view_slot_by_ref(ent) and view_var_kind(e, cx.slots, cx.src) == VIEW_KIND_SLICE or ent.ek == 2 and ent.is_ref and str_at((cx.src + ent.sns), ent.snl) == "Slice"
-  if not ent.is_param or not pair or only_targ and not param_written_out(ent.ns, cx) { return false }
+  ## `s : U` with `U = Slice(T)` has the slot of the struct `Slice`. `s : Slice(ptr(T))` written out has it too, but
+  ## holds the address of the elements. `s : Slice(T)` is a slice slot, passed as its pair: the elements are still
+  ## wrong there and the length right, as before (#2519).
+  pair := ent.ek == 2 and ent.is_ref and str_at((cx.src + ent.sns), ent.snl) == "Slice" and slice_ann_elem_span(cx.src, ent.ns, ent.nl).n == 0
+  if not ent.is_param or not pair or not param_written_out(ent.ns, cx) { return false }
   u := lower_layout::targ_unalias(cx.decls, cx.src, bs, bn)
   h := base_type_name(cx.src, u.s, u.n)
   if u.s == bs or str_at((cx.src + h.s), h.n) != "Slice" { return false }
@@ -6837,10 +6837,9 @@ emit_param_arg := fn(e : ptr(Expr), cidx : i64, pidx : usize, args_head : Option
     if emit_view_place_arg(e, view, sb, cx, a, nl) { return }
     ## `callee_out_scalar` reads the type as written, so `in out s : U` with `U = Slice(T)` is a scalar to it.
     if not view and callee_param_view(cidx, pidx, args_head, skip, skip2, skip3, cx, a).n != 0 and emit_local_pair_arg(e, sb, cx) { return }
-    if bt.s != callee_param_ty_span(cx.decls, cidx, pidx).s and emit_pair_param_data(e, bt.s, bt.n, false, sb, cx) { return }
   }
   ## `in out s : U` with `U = Slice(T)` forwarded to a parameter whose type is an alias of the view: `kv(s)`, `s : V`.
-  if emit_pair_param_data(e, bt.s, bt.n, true, sb, cx) { return }
+  if emit_pair_param_data(e, bt.s, bt.n, sb, cx) { return }
   refuse_pair_param_fn_value(e, cidx, cx)
   if callee_param_is_fixed_array(cx.decls, cidx, pidx) { refuse_array_arg_stride(e, cx, a) }
   if callee_out_scalar(cx.decls, cx.src, a, cidx, pidx) {
@@ -9832,9 +9831,6 @@ slice_ann_elem_span := fn(src : ptr(u8), s : usize, n : usize) -> CSpan {
   if ee == es { return CSpan(s = 0, n = 0) }
   CSpan(s = es, n = ee - es)
 }
-
-## What `view_var_kind` answers for a slice view (4 is a `str`, 0 no view).
-VIEW_KIND_SLICE : u8 = 5
 
 ## Types §9.4 / §7.2 — the VIEW kind of a plain `Var` used as a VALUE: `4` = a `str`, `5` = a
 ## `Slice(T)`, `0` = anything else. A view is the 2-word `{ptr, len}` value `emit_str_pair`

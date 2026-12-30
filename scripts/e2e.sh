@@ -10021,9 +10021,10 @@ f := fn(U : type, in out s : U) -> u64 { s[1] = s[1] + 1; s[1] }'
 main := fn() -> u64 { mut a : [u64; 4] = [10, 40, 30, 40]; mut t := a[0..4]; x := f(V, t); y := f(Slice(u64), t); y }"
   _vps targ_view_first both "$bump
 main := fn() -> u64 { mut a : [u64; 4] = [10, 40, 30, 40]; mut t := a[0..4]; x := f(Slice(u64), t); y := f(V, t); y }"
-  _vps targ_param_to_alias both "$bump
+  _vps targ_param_to_alias_len both "V := Slice(u64)
+f := fn(U : type, in out s : U) -> u64 { u64(s.len) + 38 }
 g := fn(in out s : Slice(u64)) -> u64 { f(V, s) }
-main := fn() -> u64 { mut a : [u64; 4] = [10, 40, 30, 40]; mut t := a[0..4]; x := g(t); y := g(t); y }"
+main := fn() -> u64 { mut a : [u64; 4] = [10, 40, 30, 40]; mut t := a[0..4]; g(t) }"
   _vps targ_generic_to_alias both "$bump
 g := fn(U : type, in out s : U) -> u64 { f(U, s) }
 main := fn() -> u64 { mut a : [u64; 4] = [10, 40, 30, 40]; mut t := a[0..4]; x := f(V, t); y := g(Slice(u64), t); y }"
@@ -10047,6 +10048,10 @@ $fwm"
 f := fn(U : type, in out s : U) -> u64 { s[1] }
 ha := fn(a : [u64; 2]) -> u64 { x := f(V, a); x }
 main := fn() -> u64 { mut a : [u64; 2] = [1, 42]; x := ha(a); x }"
+  _vps ptr_elems_forward both "V := Slice(ptr(u64))
+g := fn(in out s : V) { s[0] = s[1] }
+f := fn(in out s : Slice(ptr(u64))) { g(s) }
+main := fn() -> u64 { mut k : u64 = 1; mut j : u64 = 42; mut a : [ptr(u64); 2] = [ptr(k), ptr(j)]; f(a); e : ptr(u64) = a[0]; deref(e) }"
   _vps targ_two_views both "V := Slice(u64)
 f := fn(U : type, W : type, in out s : U, in out r : W) -> u64 { s[1] = s[1] + r[0]; s[1] }
 main := fn() -> u64 { mut a : [u64; 4] = [1, 40, 30, 40]; mut t := a[0..4]; x := f(V, Slice(u64), t, t); y := f(Slice(u64), V, t, t); y }"
