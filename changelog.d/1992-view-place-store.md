@@ -25,9 +25,15 @@
   `deref(q)`, `q` may be a pointer parameter, a pointer field, a payload of the argument's own `match`, a call, a local
   bound by `q := ptr(t)`, or a copy of such a local. A `q` bound in another way, such as from an array of pointers, a
   tuple, an `if` or a block, is refused. So is `q := ptr(t)` with a line break or a comment inside the parentheses, a
-  space before them, a comment before `:=` or a tab after `unchecked`.
+  space before them, a comment before `:=` or a tab after `unchecked`. A branch may be `unchecked` or an `if` or
+  `match` of its own. A parameter `s : U` of an instance whose `U` is given as `[T]`, in brackets or by a name, is held
+  as one word too: an `in out` one passed on to a parameter over `[T]` gives the address of the elements. To a view
+  parameter it is refused when it is `in out`, when it is one branch of an `if` or `match`, and when it is read through
+  a pointer that comes from a call, a field or a payload. A call through a function value that passes no view is not
+  affected.
 - **A `match` on an `Option(ptr(T))` whose arms give a struct or a view takes the right arm (#1992).** Its one word was
-  read as a tag, so `z := match o { Some(q) => { S(x = 0, y = deref(q)) }; ... }` gave zeros on x86_64.
+  read as a tag, so `z := match o { Some(q) => { S(x = 0, y = deref(q)) }; ... }` gave zeros on x86_64. Under
+  `x86-legacy` a `match` on an `Option` that a call returned still takes the `None` arm (#2519).
 - **A view given as a type argument, and a view of pointers, are passed as the pair they are (#1992).** `f := fn(U :
   type, in out s : U)` called `f(Slice(P), t)` with a view local `t` crashed or lost the store on x86_64; its
   elements are now read, stored and addressed (`ptr(mut s[1])`) in the caller's array. A store into its `str`

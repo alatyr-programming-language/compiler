@@ -130,7 +130,7 @@ fnty_ret_tuple := fn(src : ptr(u8), p0 : usize) -> CSpan {
 ## statement list `head`. Mirrors `block_decl_type`'s FLAT walk (`lower_stmt_nx` steps past every
 ## non-`Assign` statement). `nl == 0` when the name is not bound there.
 BindInfo := struct { rhs : ptr(Expr), ns : usize, nl : usize }
-body_binding := fn(head : Option(ptr(mut Stmt)), ns2 : usize, nl2 : usize, src : ptr(u8), a : rt::Arena) -> BindInfo {
+pub body_binding := fn(head : Option(ptr(mut Stmt)), ns2 : usize, nl2 : usize, src : ptr(u8), a : rt::Arena) -> BindInfo {
   z := unchecked bitcast(ptr(Expr), 0)
   mut r := BindInfo(rhs = z, ns = 0, nl = 0)
   mut s : Option(ptr(mut Stmt)) = head
@@ -830,6 +830,45 @@ scalar_ty_text := fn(s : usize, n : usize, cx : ptr(LCtx)) -> bool {
   if n == 0 { return false }
   nm := str_at((cx.src + s), n)
   nm != "ptr" and (nm == "f64" or nm == "f32" or ecallee_ret_scalar(cx.src, s, n))
+}
+## Is `e` known to be no view held as a pair or as the address of its elements, so that no such parameter takes it?
+## Sema's record says so by the class of the value (a number, `bool`, a pointer) or by its written type; a `str`
+## is no `Slice(T)`. A value with no record that names a type is not known.
+pub known_no_view := fn(e : ptr(Expr), cx : ptr(LCtx)) -> bool {
+  if known_scalar(e, cx, 0) { return true }
+  x := value_of(e)
+  if fnref_info(x).is_r or if_info(x).is_if and (known_no_view(if_info(x).then_e, cx) or known_no_view(if_info(x).else_e, cx)) { return true }
+  t : ir::VTy = ir::sty_get_cur(x)
+  if ir::vty_is_int(t) or ir::vty_is_bool(t) or ir::vty_is_ptr(t) or ir::vty_is_float(t) or ir::vty_is_lit(t) { return true }
+  sp : ir::TySpell = ir::sty_spell_get_cur(x)
+  if ir::spell_bytes_view(sp) or ir::spell_ptr_layer(sp) or ir::spell_array(sp) or ir::spell_tuple_lit(sp) { return true }
+  if ir::spell_is_text(sp) and sp.ed == 0 { return no_view_ty(sp.s, sp.n, cx) }
+  w := expr_type_span(x, cx)
+  if no_view_ty(w.s, w.n, cx) { return true }
+  v := var_name_span(x)
+  if v.n == 0 or not stmt_any(EMIT_BODY) { return false }
+  binds_fn(v, cx, 0)
+}
+## Is the local `v` bound from a lambda, a named function or a copy of such a local?
+binds_fn := fn(v : CSpan, cx : ptr(LCtx), depth : usize) -> bool {
+  if depth > 8 or v.n == 0 { return false }
+  b := body_binding(EMIT_BODY, v.s, v.n, cx.src, arena_of(cx))
+  if b.nl == 0 { return false }
+  q := var_name_span(value_of(b.rhs))
+  fnref_info(b.rhs).is_r or fn_decl_named(q, cx) or not lower_ctx::streq(cx.src, q.s, q.n, v.s, v.n) and binds_fn(q, cx, depth + 1)
+}
+fn_decl_named := fn(v : CSpan, cx : ptr(LCtx)) -> bool { v.n != 0 and fn_decl_by_span(cx.decls, cx.src, v.s, v.n) >= 0 }
+## Is the type written `<s,n>` known, and neither `Slice(T)` nor `[T]`, written or behind a name?
+no_view_ty := fn(s : usize, n : usize, cx : ptr(LCtx)) -> bool {
+  if n == 0 { return false }
+  w := call_targ_span(cx, s, n)
+  t := lower_layout::targ_unalias(cx.decls, cx.src, w.s, w.n)
+  if t.n == 0 { return false }
+  if str_at((cx.src + t.s), t.n) == "str" { return true }
+  if is_word_view_ty(t.s, t.n, cx) { return false }
+  h := lower_layout::base_type_name(cx.src, t.s, t.n)
+  if h.n == 0 or str_at((cx.src + h.s), h.n) == "Slice" { return false }
+  true
 }
 ## Is `e` known to be a single number, so that no parameter that takes it is a view?
 pub known_scalar := fn(e : ptr(Expr), cx : ptr(LCtx), depth : usize) -> bool {

@@ -103,7 +103,7 @@ pub place_sext_bytes := fn(e : ptr(Expr), src : ptr(u8)) -> usize {
 ## Does the source around the read `[s, s+n)`, up to a `}` in the first column on each side (a whole function,
 ## or more), write `ptr(name` or `ptr(mut name`? A longer name or a comment may answer yes: a needless
 ## extension changes no value in its type's range.
-var_addr_taken := fn(src : ptr(u8), s : usize, n : usize) -> bool {
+pub var_addr_taken := fn(src : ptr(u8), s : usize, n : usize) -> bool {
   end := ast::src_extent()
   if n == 0 or s >= end or n > end - s { return false }
   mut p := s
@@ -7389,7 +7389,7 @@ targ_is_tparam := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) 
 ## A QUALIFIED head first resolves its qualifier to the module it names (`qm_resolve`); the declaration is
 ## then that module's own. Only a qualifier no scope binds is ranked by its text (`targ_cand_rank`), and
 ## only with no spelling module at all is a module alias found by name alone (`qualified_module_alias`).
-targ_kind0_decl := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> i64 {
+pub targ_kind0_decl := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> i64 {
   kqh := type_path_head(src, s, n)
   if kqh.n != 0 {
     nmod := type_naming_at(src, s)
