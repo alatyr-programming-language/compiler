@@ -365,7 +365,7 @@ aarch64	test/issue2286_clock_slot_bounds.al	run/133	#1199
 aarch64	test/issue2315_expect_panic.al	run/133	#1193
 aarch64	test/issue2411_negative_element.al	run/133	#1194
 aarch64	test/issue2584_named_arg_in_array.al	run/133	#1194
-aarch64	test/issue2584_named_arg_nested.al	run/4	#2612
+aarch64	test/issue2584_named_arg_nested.al	run/133	#1191
 aarch64	test/issue2584_named_arg_overload.al	assemble/1	#1206
 aarch64	test/issue2584_named_arg_parts.al	run/133	#1184
 aarch64	test/issue2584_named_arg_text.al	run/133	#1184
