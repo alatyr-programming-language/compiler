@@ -549,8 +549,10 @@ sa_mem := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst), copy : b
   true
 }
 ## The argument run of call or syscall `ip` into x0, x1, … (the one register mapping both share).
-sa_args := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst)) {
-  mut n := ir::i_n(ip)
+sa_args := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst)) { sa_args_n(sb, x, ip, ir::i_n(ip)) }
+## The first `cnt` argument words of the call `ip`, as `sa_args` loads them.
+sa_args_n := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst), cnt : usize) {
+  mut n := cnt
   if n > SA_REG_ARGS { n = SA_REG_ARGS }
   mut j : usize = 0
   while j < n {
@@ -594,7 +596,7 @@ sa_stack_args := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst)) {
 }
 ## A direct call: the arguments in x0..x7, `bl` the callee's legacy label, the result from x0,
 ## re-canonicalized from the destination's type. x8 carries the address of a wide result (`sa_wide_dst`).
-sa_call := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst)) -> bool {
+sa_call := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst), a : rt::Arena) -> bool {
   n := ir::i_n(ip)
   if not sa_nargs_ok(x, n) { return false }
   ## IR-40 (#1786): beside a legacy peer a generic instance is declined. The legacy emitter spells an
@@ -603,7 +605,7 @@ sa_call := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst)) -> bool
   ## peer the program's instances are mono's, under x86_64's label.
   if ir::opnd_is_inst_sym(x.p, ir::i_ak(ip), ir::i_av(ip)) {
     if sa_mixed(x) { return false }
-    return sa_call_inst(sb, x, ip, n)
+    return sa_call_inst(sb, x, ip, n, a)
   }
   cdo : Option(ptr(Decl)) = sa_sym_decl(x, ip)
   match cdo {
@@ -619,7 +621,7 @@ sa_call := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst)) -> bool
       if not sa_wide_dst(sb, x, ip) { return false }
       sa_put(sb, "  bl ")
       sa_sym_pre(sb)
-      a64_emit_fn_label(sb, x.src, cd)
+      if sa_mixed(x) { a64_emit_fn_label(sb, x.src, cd) } else { sa_fn_label(sb, x.decls, x.src, cd, a) }
       sa_put(sb, "\n")
       sa_call_end(sb, x, ip, n)
     }
@@ -627,14 +629,14 @@ sa_call := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst)) -> bool
   }
 }
 ## The call of a generic instance. `x86_inst_label_ok` admits the ones whose definition mono's list makes
-## certain, on any target: it holds the instance, and its label is the bare one.
-sa_call_inst := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst), n : usize) -> bool {
+## certain, on any target: it holds the instance, no `when` guard drops it, and its label is the bare one.
+sa_call_inst := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst), n : usize, a : rt::Arena) -> bool {
   s := ir::SymId(usize(ir::i_av(ip)))
   gi := ir::sym_decl(x.p, s)
   to : Option(ir::IrTArgs) = ir::sym_targs(x.p, s)
   match to {
     Some(t) => {
-      if not lower::x86_inst_label_ok(x.decls, x.src, gi, t.ts, t.tl, t.ts2, t.tl2, t.ts3, t.tl3, false) { return false }
+      if not lower::x86_inst_label_ok(x.decls, x.src, gi, t.ts, t.tl, t.ts2, t.tl2, t.ts3, t.tl3, false, a) { return false }
       d : Decl = deref(lower_ctx::decl_get(x.decls, gi))
       sa_stack_args(sb, x, ip)
       sa_args(sb, x, ip)
@@ -658,9 +660,79 @@ pub sa_inst_targs := fn(ii : usize) -> ir::IrTArgs {
   n : lower_layout::Inst = sa_inst_at(ii)
   ir::IrTArgs(ts = n.ts, tl = n.tl, ts2 = n.ts2, tl2 = n.tl2, ts3 = n.ts3, tl3 = n.tl3)
 }
+## The label of plain function `d` in a program with no legacy function. A member of an overload set carries
+## its signature, as on x86_64: the call names the member the builder chose, and the legacy emitter's bare
+## label is the same for all of them.
+pub sa_fn_label := fn(in out sb : rt::StrBuf, decls : ptr(rt::Vec), src : ptr(u8), d : Decl, a : rt::Arena) {
+  a64_emit_fn_label(sb, src, d)
+  lower::emit_overload_def_suffix(sb, decls, src, d, a)
+}
 ## The label of generic `d`'s instance at `t`, the one x86_64 defines and calls it under.
 pub sa_inst_label := fn(in out sb : rt::StrBuf, src : ptr(u8), d : Decl, t : ir::IrTArgs) {
   lower::emit_generic_label(sb, src, d.mod_start, d.mod_len, d.name_start, d.name_len, t.ts, t.tl, t.ts2, t.tl2, t.ts3, t.tl3)
+}
+## A C variadic's rest: Linux passes it as the named arguments, in registers; Apple's variant puts each
+## argument of it into its own eight-byte stack slot, and none into a register (ABI appendix §4.4).
+sa_c_named := fn(src : ptr(u8), d : Decl, n : usize) -> usize {
+  mut np : usize = 0
+  mut pp := d.params_head
+  loop {
+    match pp {
+      Some(pq) => {
+        pm := deref(param_p(pq))
+        if lower_attrs::type_is_variadic_rest(src, pm.ts, pm.tl) { return np }
+        np = np + 1
+        pp = pm.next
+      }
+      None => { return n }
+    }
+  }
+  n
+}
+sa_c_rest := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst), named : usize) {
+  mut j := named
+  while j < ir::i_n(ip) {
+    sa_ldv(sb, "x9", ir::pool_get(x.f, ir::i_pool(ip) + j))
+    sa_put(sb, "  str x9, [sp, #")
+    sa_u(sb, (j - named) * 8)
+    sa_put(sb, "]\n")
+    j = j + 1
+  }
+}
+## `%r = call_c sym(args…)` — a C function by AAPCS64 (ABI appendix §4.4): integer-class words in x0..x7, the
+## result in x0. A slot is canonical, so a narrow argument leaves extended to its word, more than Linux's
+## variant asks for and what Apple's asks. The callee promises nothing above its result's width: a narrow
+## integer is extended again by `sa_call_end`, a `bool` is its low byte.
+sa_call_c := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst)) -> bool {
+  n := ir::i_n(ip)
+  if n > SA_REG_ARGS { return false }
+  cdo : Option(ptr(Decl)) = sa_sym_decl(x, ip)
+  match cdo {
+    Some(dq) => {
+      d : Decl = deref(dq)
+      ex := lower::extern_symbol(x.src, d.name_start, d.name_len)
+      if ex.n == 0 { return false }
+      named := sa_c_named(x.src, d, n)
+      mut room : usize = 0
+      if SA_MACHO { room = (n - named + (n - named) % 2) * 8 }
+      if room > 0 {
+        sa_put(sb, "  sub sp, sp, #"); sa_u(sb, room); sa_put(sb, "\n")
+        sa_c_rest(sb, x, ip, named)
+        sa_args_n(sb, x, ip, named)
+      } else {
+        sa_args(sb, x, ip)
+      }
+      sa_put(sb, "  bl ")
+      sa_sym_pre(sb)
+      sa_put(sb, str_at((x.src + ex.s), ex.n))
+      sa_put(sb, "\n")
+      if room > 0 { sa_put(sb, "  add sp, sp, #"); sa_u(sb, room); sa_put(sb, "\n") }
+      dv : Option(usize) = sa_dst(ip)
+      match dv { Some(v) => { if ir::kty_is_bool(ir::vreg_ty(x.f, v)) { sa_put(sb, "  and w0, w0, #0xff\n") } }; None => {} }
+      sa_call_end(sb, x, ip, n)
+    }
+    None => { false }
+  }
 }
 ## After the `bl` of a call with `n` argument words: the stack slots released, the result received.
 sa_call_end := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst), n : usize) -> bool {
@@ -886,7 +958,8 @@ sa_inst := fn(in out sb : rt::StrBuf, x : SaX, in out a : rt::Arena, i : usize) 
     OpZero => { sa_mem(sb, x, ip, false) }
     OpGep => { sa_gep(sb, ip) }
     OpBound => { sa_bound(sb, x, ip) }
-    OpCall => { sa_call(sb, x, ip) }
+    OpCall => { sa_call(sb, x, ip, a) }
+    OpCallC => { sa_call_c(sb, x, ip) }
     OpSyscall => { sa_syscall(sb, x, ip) }
     OpBlock | OpUnch => { stk_push(x, a, i); true }
     OpLoop => { stk_push(x, a, i); sa_def_lbl(sb, x, i); true }
@@ -982,7 +1055,7 @@ sa_fn := fn(in out sb : rt::StrBuf, x : SaX, d : Decl, in out a : rt::Arena) -> 
     None => {
       emit_a64_export(sb, x.src, d.name_start, d.name_len)
       sa_sym_pre(sb)
-      a64_emit_fn_label(sb, x.src, d)
+      if sa_mixed(x) { a64_emit_fn_label(sb, x.src, d) } else { sa_fn_label(sb, x.decls, x.src, d, a) }
     }
   }
   sa_put(sb, ":\n")

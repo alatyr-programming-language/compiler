@@ -350,8 +350,20 @@
 # holds four functions of the new fixtures that stay legacy: `sp` of test/ir_never_start.al, a naked function,
 # and the one function of each of three fixtures that calls `print`.
 # Merged with main `7dd723e4`, GitHub gate run 52006179421 measures corpus 1428 (main 1438); held at that number.
-src=38
+#
+# #1992, the calls the IR builder refused by name: a call to a member of an overload set, to a name several
+# library modules declare, to a generic behind a `when` guard, with the type argument left out, in method form,
+# and behind a type or a re-export; and `size` and `align` of a type the builder does not lay out. Measured on
+# omen with this change's own compiler (`scripts/ir_census.sh --targets --part targets --jobs 3`, fd 96), merged
+# with main `7dd723e4`: corpus 1438 -> 1370; src, lib, pilots and refused do not move.
+# Merged with main `e6b51a8d`: corpus 1365 (main 1428); src, lib, pilots and refused as on main.
+# With #2575 merged as well, corpus 1376: its lambda fixtures hold eleven functions the IR builder does not
+# take yet (GitHub gate runs: main 1423, main with #2575 1434).
+# With #2590 the corpus is 1381 (main 1373): its new fixtures hold eight functions the IR builder does not take yet
+# (3 in issue2584_closure_callee_module, 2 in issue2584_elided_callee_module, 2 in issue2584_named_arg_names, 1 in
+# issue2584_named_arg_nested). No function that existed before moved (GitHub gate run 52791347003).
+src=37
 lib=247
-corpus=1428
+corpus=1381
 pilots=56
 refused=318

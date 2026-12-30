@@ -48,6 +48,7 @@ WordKind := lexrt::WordKind
 ## (on rt); `lexer.al` (the alloc::vec lexer) is no longer used by the driver.
 PC := parser::PC
 ifc := iface
+nmc := named_call
 ## A typed pointer to a Decl node at arena handle `h` (the per-module `decl_at`, duplicated here —
 ## the self-host lower compiles a per-module copy). Lets the `test` runner read each decl's `kind`.
 decl_at := fn(T : type, h : usize) -> ptr(T) { return unchecked bitcast(ptr(T), h) }
@@ -885,7 +886,64 @@ d_flag_nonscalar_base := fn(b : ptr(Expr), ph : Option(ptr(mut Param)), na : ptr
       | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
   }
 }
-d_cap_free := fn(e : ptr(Expr), ph : Option(ptr(mut Param)), na : ptr(mut rt::Arena), decls : rt::Vec, src : ptr(u8), locals : ptr(rt::Vec), caps : ptr(rt::Vec), body : Option(ptr(mut Stmt)), hardreject : ptr(mut bool)) {
+## Is parameter `i` of the function `d` declared `: type`?
+d_param_is_type := fn(d : Decl, i : usize, src : ptr(u8)) -> bool {
+  mut p := d.params_head
+  mut k : usize = 0
+  loop {
+    match p {
+      Some(pq) => {
+        pm := deref(param_p(pq))
+        if k == i { return str_at((src + pm.ts), pm.tl) == "type" }
+        k += 1
+        p = pm.next
+      }
+      None => { return false }
+    }
+  }
+  false
+}
+## #2570 — is argument `i` of a call to `[cs,cl)` a primitive TYPE's name passed where a type is
+## expected (`pick(u64, x)`, `size(u8)`)? Such a name is not a capture. The name is not a keyword
+## (Grammar §2.3), so one the enclosing function binds (`body`, `eph`) stays a capture. So does one at a
+## position some function of the callee's name does not declare `: type`: unbound there, it is refused,
+## because the call could still be resolved to that function (#1376).
+d_is_type_arg := fn(cs : usize, cl : usize, i : usize, e : ptr(Expr), decls : rt::Vec, na : ptr(mut rt::Arena), body : Option(ptr(mut Stmt)), eph : Option(ptr(mut Param)), src : ptr(u8)) -> bool {
+  match deref(e) {
+    Expr::Var(s, n) => {
+      if str_at((src + s), n) != "str" and not sema::sema_prim_name(src, s, n) { return false }
+      if d_is_param(s, n, eph, na, src) { return false }
+      mut bound := rt::vec_cap(deref(na), 32)
+      mut unhandled := false
+      d_cap_locals(body, na, ptr(bound), ptr(unhandled))
+      if d_cap_has(ptr(bound), s, n, src) { return false }
+      ## the callee by its last path segment
+      mut t := cs
+      mut k : usize = 0
+      while k + 1 < cl {
+        if str_at((src + cs + k), 2) == "::" { t = cs + k + 2 }
+        k += 1
+      }
+      nm := str_at((src + t), cl - (t - cs))
+      mut takes := nm == "size" or nm == "align" or nm == "typeinfo" or nm == "ptr"
+      mut j : usize = 0
+      while j < rt::vec_len(decls) {
+        d := deref(decl_at(Decl, rt::vec_get(decls, j)))
+        if d.is_fn and str_at((src + d.name_start), d.name_len) == nm {
+          if not d_param_is_type(d, i, src) { return false }
+          takes = true
+        }
+        j += 1
+      }
+      takes
+    }
+    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
+      | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
+      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { false }
+  }
+}
+d_cap_free := fn(e : ptr(Expr), ph : Option(ptr(mut Param)), na : ptr(mut rt::Arena), decls : rt::Vec, src : ptr(u8), locals : ptr(rt::Vec), caps : ptr(rt::Vec), body : Option(ptr(mut Stmt)), eph : Option(ptr(mut Param)), hardreject : ptr(mut bool)) {
   match deref(e) {
     Expr::Var(s, n) => {
       mut skip := false
@@ -893,21 +951,25 @@ d_cap_free := fn(e : ptr(Expr), ph : Option(ptr(mut Param)), na : ptr(mut rt::Ar
       if d_cap_has(caps, s, n, src) { skip = true }
       if skip == false { rt::vec_push(deref(caps), s * 1024 + n) }
     }
-    Expr::Bin(op, l, r) => { d_cap_free(l, ph, na, decls, src, locals, caps, body, hardreject); d_cap_free(r, ph, na, decls, src, locals, caps, body, hardreject) }
-    Expr::Unchecked(inner) => { d_cap_free(inner, ph, na, decls, src, locals, caps, body, hardreject) }
-    Expr::AddrOf(inner) => { d_cap_free(inner, ph, na, decls, src, locals, caps, body, hardreject) }
-    Expr::Deref(inner) => { d_cap_free(inner, ph, na, decls, src, locals, caps, body, hardreject) }
-    Expr::Try(inner) => { d_cap_free(inner, ph, na, decls, src, locals, caps, body, hardreject) }
-    Expr::Field(b, fs, fl) => { d_flag_nonscalar_base(b, ph, na, decls, src, locals, body, hardreject); d_cap_free(b, ph, na, decls, src, locals, caps, body, hardreject) }
-    Expr::Index(b, ix) => { d_flag_nonscalar_base(b, ph, na, decls, src, locals, body, hardreject); d_cap_free(b, ph, na, decls, src, locals, caps, body, hardreject); d_cap_free(ix, ph, na, decls, src, locals, caps, body, hardreject) }
-    Expr::If(c, th, el) => { d_cap_free(c, ph, na, decls, src, locals, caps, body, hardreject); d_cap_free(th, ph, na, decls, src, locals, caps, body, hardreject); d_cap_free(el, ph, na, decls, src, locals, caps, body, hardreject) }
+    Expr::Bin(op, l, r) => { d_cap_free(l, ph, na, decls, src, locals, caps, body, eph, hardreject); d_cap_free(r, ph, na, decls, src, locals, caps, body, eph, hardreject) }
+    Expr::Unchecked(inner) => { d_cap_free(inner, ph, na, decls, src, locals, caps, body, eph, hardreject) }
+    Expr::AddrOf(inner) => { d_cap_free(inner, ph, na, decls, src, locals, caps, body, eph, hardreject) }
+    Expr::Deref(inner) => { d_cap_free(inner, ph, na, decls, src, locals, caps, body, eph, hardreject) }
+    Expr::Try(inner) => { d_cap_free(inner, ph, na, decls, src, locals, caps, body, eph, hardreject) }
+    Expr::Field(b, fs, fl) => { d_flag_nonscalar_base(b, ph, na, decls, src, locals, body, hardreject); d_cap_free(b, ph, na, decls, src, locals, caps, body, eph, hardreject) }
+    Expr::Index(b, ix) => { d_flag_nonscalar_base(b, ph, na, decls, src, locals, body, hardreject); d_cap_free(b, ph, na, decls, src, locals, caps, body, eph, hardreject); d_cap_free(ix, ph, na, decls, src, locals, caps, body, eph, hardreject) }
+    Expr::If(c, th, el) => { d_cap_free(c, ph, na, decls, src, locals, caps, body, eph, hardreject); d_cap_free(th, ph, na, decls, src, locals, caps, body, eph, hardreject); d_cap_free(el, ph, na, decls, src, locals, caps, body, eph, hardreject) }
     Expr::Call(cs, cl, nargs, ah) => {
       mut g : Option(ptr(mut Arg)) = ah
+      mut i : usize = 0
       loop {
         match g {
           Some(gq) => {
             ga := deref(arg_p(gq))
-            d_cap_free(ga.e, ph, na, decls, src, locals, caps, body, hardreject)
+            if not d_is_type_arg(cs, cl, i, ga.e, decls, na, body, eph, src) {
+              d_cap_free(ga.e, ph, na, decls, src, locals, caps, body, eph, hardreject)
+            }
+            i += 1
             g = ga.next
           }
           None => { break }
@@ -967,34 +1029,34 @@ d_cap_locals := fn(head : Option(ptr(mut Stmt)), na : ptr(mut rt::Arena), locals
   }
 }
 ## Collect the free vars over a lambda body's STATEMENTS (calls `d_cap_free` on each stmt's exprs).
-d_cap_free_stmts := fn(head : Option(ptr(mut Stmt)), ph : Option(ptr(mut Param)), na : ptr(mut rt::Arena), decls : rt::Vec, src : ptr(u8), locals : ptr(rt::Vec), caps : ptr(rt::Vec), body : Option(ptr(mut Stmt)), hardreject : ptr(mut bool)) {
+d_cap_free_stmts := fn(head : Option(ptr(mut Stmt)), ph : Option(ptr(mut Param)), na : ptr(mut rt::Arena), decls : rt::Vec, src : ptr(u8), locals : ptr(rt::Vec), caps : ptr(rt::Vec), body : Option(ptr(mut Stmt)), eph : Option(ptr(mut Param)), hardreject : ptr(mut bool)) {
   mut st : Option(ptr(mut Stmt)) = head
   loop {
     match st {
       Some(stq) => {
         x := deref(stmt_p(Stmt, stq))
         match x {
-          Stmt::Assign(ns, nl, v, nx) => { d_cap_free(v, ph, na, decls, src, locals, caps, body, hardreject) }
-          Stmt::Return(rv, nx) => { if unchecked bitcast(usize, rv) != 0 { d_cap_free(rv, ph, na, decls, src, locals, caps, body, hardreject) } }
-          Stmt::ExprStmt(e, nx) => { d_cap_free(e, ph, na, decls, src, locals, caps, body, hardreject) }
-          Stmt::If(c, th, el, nx) => { d_cap_free(c, ph, na, decls, src, locals, caps, body, hardreject); d_cap_free_stmts(th, ph, na, decls, src, locals, caps, body, hardreject); d_cap_free_stmts(el, ph, na, decls, src, locals, caps, body, hardreject) }
-          Stmt::While(c, b, nx) => { d_cap_free(c, ph, na, decls, src, locals, caps, body, hardreject); d_cap_free_stmts(b, ph, na, decls, src, locals, caps, body, hardreject) }
-          Stmt::For(fns, fnl, lo, hi, b, nx) => { if unchecked bitcast(usize, lo) != 0 { d_cap_free(lo, ph, na, decls, src, locals, caps, body, hardreject) }; if unchecked bitcast(usize, hi) != 0 { d_cap_free(hi, ph, na, decls, src, locals, caps, body, hardreject) }; d_cap_free_stmts(b, ph, na, decls, src, locals, caps, body, hardreject) }
-          Stmt::Loop(b, nx) => { d_cap_free_stmts(b, ph, na, decls, src, locals, caps, body, hardreject) }
-          Stmt::Unchecked(b, nx) => { d_cap_free_stmts(b, ph, na, decls, src, locals, caps, body, hardreject) }
-          Stmt::AllocWith(ae, b, nx) => { d_cap_free_stmts(b, ph, na, decls, src, locals, caps, body, hardreject) }
-          Stmt::DerefAssign(p, v, nx) => { d_cap_free(p, ph, na, decls, src, locals, caps, body, hardreject); d_cap_free(v, ph, na, decls, src, locals, caps, body, hardreject) }
-          Stmt::IndexAssign(b, ix, v, nx) => { d_cap_free(b, ph, na, decls, src, locals, caps, body, hardreject); d_cap_free(ix, ph, na, decls, src, locals, caps, body, hardreject); d_cap_free(v, ph, na, decls, src, locals, caps, body, hardreject) }
-          Stmt::FieldAssign(bns, bnl, fns, fnl, fv, nx) => { d_cap_free(fv, ph, na, decls, src, locals, caps, body, hardreject) }
+          Stmt::Assign(ns, nl, v, nx) => { d_cap_free(v, ph, na, decls, src, locals, caps, body, eph, hardreject) }
+          Stmt::Return(rv, nx) => { if unchecked bitcast(usize, rv) != 0 { d_cap_free(rv, ph, na, decls, src, locals, caps, body, eph, hardreject) } }
+          Stmt::ExprStmt(e, nx) => { d_cap_free(e, ph, na, decls, src, locals, caps, body, eph, hardreject) }
+          Stmt::If(c, th, el, nx) => { d_cap_free(c, ph, na, decls, src, locals, caps, body, eph, hardreject); d_cap_free_stmts(th, ph, na, decls, src, locals, caps, body, eph, hardreject); d_cap_free_stmts(el, ph, na, decls, src, locals, caps, body, eph, hardreject) }
+          Stmt::While(c, b, nx) => { d_cap_free(c, ph, na, decls, src, locals, caps, body, eph, hardreject); d_cap_free_stmts(b, ph, na, decls, src, locals, caps, body, eph, hardreject) }
+          Stmt::For(fns, fnl, lo, hi, b, nx) => { if unchecked bitcast(usize, lo) != 0 { d_cap_free(lo, ph, na, decls, src, locals, caps, body, eph, hardreject) }; if unchecked bitcast(usize, hi) != 0 { d_cap_free(hi, ph, na, decls, src, locals, caps, body, eph, hardreject) }; d_cap_free_stmts(b, ph, na, decls, src, locals, caps, body, eph, hardreject) }
+          Stmt::Loop(b, nx) => { d_cap_free_stmts(b, ph, na, decls, src, locals, caps, body, eph, hardreject) }
+          Stmt::Unchecked(b, nx) => { d_cap_free_stmts(b, ph, na, decls, src, locals, caps, body, eph, hardreject) }
+          Stmt::AllocWith(ae, b, nx) => { d_cap_free_stmts(b, ph, na, decls, src, locals, caps, body, eph, hardreject) }
+          Stmt::DerefAssign(p, v, nx) => { d_cap_free(p, ph, na, decls, src, locals, caps, body, eph, hardreject); d_cap_free(v, ph, na, decls, src, locals, caps, body, eph, hardreject) }
+          Stmt::IndexAssign(b, ix, v, nx) => { d_cap_free(b, ph, na, decls, src, locals, caps, body, eph, hardreject); d_cap_free(ix, ph, na, decls, src, locals, caps, body, eph, hardreject); d_cap_free(v, ph, na, decls, src, locals, caps, body, eph, hardreject) }
+          Stmt::FieldAssign(bns, bnl, fns, fnl, fv, nx) => { d_cap_free(fv, ph, na, decls, src, locals, caps, body, eph, hardreject) }
           Stmt::Match(sc, ah, nx) => {
-            d_cap_free(sc, ph, na, decls, src, locals, caps, body, hardreject)
+            d_cap_free(sc, ph, na, decls, src, locals, caps, body, eph, hardreject)
             mut arm : Option(ptr(mut Arm)) = ah
             loop {
               match arm {
                 Some(armq) => {
                   am := deref(arm_p(armq))
-                  d_cap_free_stmts(am.body_stmts, ph, na, decls, src, locals, caps, body, hardreject)
-                  if unchecked bitcast(usize, am.body) != 0 { d_cap_free(am.body, ph, na, decls, src, locals, caps, body, hardreject) }
+                  d_cap_free_stmts(am.body_stmts, ph, na, decls, src, locals, caps, body, eph, hardreject)
+                  if unchecked bitcast(usize, am.body) != 0 { d_cap_free(am.body, ph, na, decls, src, locals, caps, body, eph, hardreject) }
                   arm = am.next
                 }
                 None => { break }
@@ -1005,10 +1067,10 @@ d_cap_free_stmts := fn(head : Option(ptr(mut Stmt)), ph : Option(ptr(mut Param))
           ## against its injected param). CompFor/CompForRange/CompMatch stay `unhandled` (set in d_cap_locals)
           ## but their free vars are still collected here, so a CAPTURING one has caps > 0 → d_try_capture
           ## rejects it fail-loud (never a silent miscompile from an un-injected capture in a comptime body).
-          Stmt::CompIf(c, th, el, nx) => { d_cap_free(c, ph, na, decls, src, locals, caps, body, hardreject); d_cap_free_stmts(th, ph, na, decls, src, locals, caps, body, hardreject); d_cap_free_stmts(el, ph, na, decls, src, locals, caps, body, hardreject) }
-          Stmt::CompForRange(vs, vl, lo, hi, b, nx) => { if unchecked bitcast(usize, lo) != 0 { d_cap_free(lo, ph, na, decls, src, locals, caps, body, hardreject) }; if unchecked bitcast(usize, hi) != 0 { d_cap_free(hi, ph, na, decls, src, locals, caps, body, hardreject) }; d_cap_free_stmts(b, ph, na, decls, src, locals, caps, body, hardreject) }
-          Stmt::CompFor(vs, vl, iv, b, nx) => { d_cap_free_stmts(b, ph, na, decls, src, locals, caps, body, hardreject) }
-          Stmt::CompMatch(sc, ah, nx) => { d_cap_free(sc, ph, na, decls, src, locals, caps, body, hardreject) }
+          Stmt::CompIf(c, th, el, nx) => { d_cap_free(c, ph, na, decls, src, locals, caps, body, eph, hardreject); d_cap_free_stmts(th, ph, na, decls, src, locals, caps, body, eph, hardreject); d_cap_free_stmts(el, ph, na, decls, src, locals, caps, body, eph, hardreject) }
+          Stmt::CompForRange(vs, vl, lo, hi, b, nx) => { if unchecked bitcast(usize, lo) != 0 { d_cap_free(lo, ph, na, decls, src, locals, caps, body, eph, hardreject) }; if unchecked bitcast(usize, hi) != 0 { d_cap_free(hi, ph, na, decls, src, locals, caps, body, eph, hardreject) }; d_cap_free_stmts(b, ph, na, decls, src, locals, caps, body, eph, hardreject) }
+          Stmt::CompFor(vs, vl, iv, b, nx) => { d_cap_free_stmts(b, ph, na, decls, src, locals, caps, body, eph, hardreject) }
+          Stmt::CompMatch(sc, ah, nx) => { d_cap_free(sc, ph, na, decls, src, locals, caps, body, eph, hardreject) }
           Stmt::IndexFieldAssign | Stmt::FieldPathAssign | Stmt::Break | Stmt::Continue => {}
         }
         st = stmt_next(stq)
@@ -1572,7 +1634,11 @@ d_hof_specialize := fn(nf : usize, nt : usize, hs : usize, hl : usize, ap : usiz
   if nf != 1 { ok = false }        ## exactly one HOF call carries f
   if nt != 1 { ok = false }        ## f is used ONLY as that one argument
   mut di1 := 0
-  if ok { di1 = d_find_fn_decl(hs, hl, decls, src) }
+  if ok {
+    ## the callee the call names from here, not a same-named function of another module
+    bi := nmc::nc_bound_callee(decls, hs, hl, src)
+    if bi >= 0 { di1 = usize(bi) + 1 } else { di1 = d_find_fn_decl(hs, hl, decls, src) }
+  }
   if di1 == 0 { ok = false }
   mut gs := 0
   mut gl := 0
@@ -1757,8 +1823,8 @@ d_try_capture := fn(fs : usize, fl : usize, v : ptr(Expr), body : Option(ptr(mut
       mut unhandled := false
       mut hardreject := false
       d_cap_locals(bh, na, ptr(locals), ptr(unhandled))
-      d_cap_free_stmts(bh, lph, na, decls, src, ptr(locals), ptr(caps), body, ptr(hardreject))
-      d_cap_free(lval, lph, na, decls, src, ptr(locals), ptr(caps), body, ptr(hardreject))
+      d_cap_free_stmts(bh, lph, na, decls, src, ptr(locals), ptr(caps), body, eph, ptr(hardreject))
+      d_cap_free(lval, lph, na, decls, src, ptr(locals), ptr(caps), body, eph, ptr(hardreject))
       ## `hardreject` = a NON-SCALAR capture (field/index-accessed) whose type could NOT be resolved from
       ## its enclosing binding — it would get an untyped-word param + a field access → silent miscompile.
       ## Reject fail-loud. (A non-scalar capture whose type DID resolve is given a typed by-ref param and
@@ -1885,15 +1951,24 @@ d_fwd_hof_arity := fn(d : Decl, na : ptr(mut rt::Arena), src : ptr(u8)) -> i64 {
 }
 d_fwd_call_arity := fn(decls : rt::Vec, cs : usize, cl : usize, na : ptr(mut rt::Arena), src : ptr(u8)) -> i64 {
   mut r : i64 = 0 - 1
+  mut some := false
   mut i : usize = 0
   while i < rt::vec_len(decls) {
     ## The name's length is read through the pointer first: this runs for every call over every declaration.
     dp := decl_at(Decl, rt::vec_get(decls, i))
     if deref(dp).name_len == cl and cl != 0 {
       d := deref(dp)
-      if d.is_fn and str_at((src + d.name_start), cl) == str_at((src + cs), cl) { r = d_fwd_hof_arity(d, na, src) }
+      if d.is_fn and str_at((src + d.name_start), cl) == str_at((src + cs), cl) { r = d_fwd_hof_arity(d, na, src) ; if r >= 0 { some = true } }
     }
     i = i + 1
+  }
+  ## a forwarder has the name: is it the function the name is bound to here?
+  if some {
+    bi := nmc::nc_bound_callee(decls, cs, cl, src)
+    if bi >= 0 {
+      bd := deref(decl_at(Decl, rt::vec_get(decls, usize(bi))))
+      r = d_fwd_hof_arity(bd, na, src)
+    }
   }
   r
 }
@@ -1902,23 +1977,13 @@ d_fwd_call_arity := fn(decls : rt::Vec, cs : usize, cl : usize, na : ptr(mut rt:
 ## from a struct literal — same `Name(field = value)` syntax — and DISCARDS the field names, keeping
 ## only the values by position). When `f` is a VALUE-returning function (not a struct/enum type nor a
 ## generic `Name := fn(T) -> type` constructor), that literal is really a named call. A driver pass
-## recovers the field names by SOURCE-SCAN (the established discipline for parser-erased info), matches
-## them to `f`'s parameters, REORDERS the value args into parameter order, and overwrites the node with
-## a `Call` (StructLit and Call have the same 4-field shape). A name that binds nothing, or a parameter
-## left unbound, is a located refusal (a silent 0-struct miscompile otherwise). No AST growth — names
-## live in the source, values in the args.
-d_ident_char := fn(c : str) -> bool {
-  if c == "" { return false }
-  if c == " " { return false }
-  if c == "=" { return false }
-  if c == "," { return false }
-  if c == "(" { return false }
-  if c == ")" { return false }
-  if c == "\n" { return false }
-  if c == "\t" { return false }
-  true
-}
-## Decl index+1 of a VALUE-returning fn named `[cs,cl)` (is_fn, return type not `type`), else 0.
+## takes the names the parser recorded beside the tree (`parser::written_fields`), matches them to `f`'s
+## parameters, REORDERS the value args into parameter order, and overwrites the node with a `Call`
+## (StructLit and Call have the same 4-field shape). A name that binds nothing, or a parameter left
+## unbound, is a located refusal (a silent 0-struct miscompile otherwise). When the arguments run is
+## `named_call`'s question (Functions §5.4).
+## Decl index+1 of the VALUE-returning fn (is_fn, return type not `type`) that `[cs,cl)` names where it is
+## written, else 0. The scan by name is the quick answer for a struct literal; `nmc::nc_value_fn` resolves the rest.
 d_value_fn_idx := fn(decls : rt::Vec, cs : usize, cl : usize, na : ptr(mut rt::Arena), src : ptr(u8)) -> usize {
   mut r : usize = 0
   mut i : usize = 0
@@ -1933,40 +1998,8 @@ d_value_fn_idx := fn(decls : rt::Vec, cs : usize, cl : usize, na : ptr(mut rt::A
     }
     i = i + 1
   }
-  r
-}
-## The j-th (0-based) field-name span in a `(n0 = v0, n1 = v1, …)` list beginning at/after `pos` (the
-## source right after the callee name). {0,0} if absent. Skips balanced parens inside a value.
-d_field_name_at := fn(src : ptr(u8), pos : usize, j : usize) -> CSpan {
-  mut i := pos
-  mut go := true
-  while go { c := str_at((src + i), 1); if c == "(" { go = false } else { if c == "" { go = false } else { i = i + 1 } } }
-  if str_at((src + i), 1) != "(" { return CSpan(s = 0, n = 0) }
-  i = i + 1
-  mut depth := 0
-  mut ai : usize = 0
-  mut atname := true
-  mut r := CSpan(s = 0, n = 0)
-  mut scanning := true
-  while scanning {
-    c := str_at((src + i), 1)
-    if c == "" { scanning = false }
-    else if c == "(" { depth = depth + 1; i = i + 1 }
-    else if c == ")" { if depth == 0 { scanning = false } else { depth = depth - 1; i = i + 1 } }
-    else if c == "," { if depth == 0 { ai = ai + 1; atname = true }; i = i + 1 }
-    else if c == " " { i = i + 1 }
-    else {
-      if atname {
-        mut k := i
-        mut rd := true
-        while rd { if d_ident_char(str_at((src + k), 1)) { k = k + 1 } else { rd = false } }
-        if ai == j { r = CSpan(s = i, n = k - i); scanning = false }
-        atname = false
-        i = k
-      } else { i = i + 1 }
-    }
-  }
-  r
+  if r == 0 { return 0 }
+  nmc::nc_value_fn(decls, cs, cl, r, src)
 }
 ## Name span of the p-th (0-based) parameter of the fn at decl index `di`, or {0,0}.
 d_param_name_at := fn(decls : rt::Vec, di : usize, p : usize, na : ptr(mut rt::Arena)) -> CSpan {
@@ -2058,73 +2091,84 @@ d_named_call_reject := fn(src : ptr(u8), callee : CSpan, a : str, nm : CSpan, b 
 ## function's own allocator parameter). With every argument named, the positional arguments reach no
 ## parameter, so FN-16's two readings are one binding and the allocator is elided. A parameter left
 ## over with nothing to bind it, a name that matches no parameter, and a name given twice are refused,
-## located at the callee.
-d_rewrite_named_call := fn(e : ptr(Expr), ss : usize, sl : usize, nf : usize, fhead : Option(ptr(mut Arg)), di : usize, decls : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8), amb : usize) {
+## located at the callee. Where the parameter order is not the order written and that can be seen
+## (Functions §5.4), the call goes through a function `named_call` makes, whose parameters stand in the
+## written order.
+d_rewrite_named_call := fn(e : ptr(Expr), ss : usize, sl : usize, nf : usize, fhead : Option(ptr(mut Arg)), di0 : usize, decls : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8), amb : usize) {
+  callee := CSpan(s = ss, n = sl)
+  if nmc::nc_local_callee(decls, e, ss, sl, src) { d_named_call_reject(src, callee, "selfhost: named arguments in a call of the local function value `", callee, "`: not supported (compiler limitation); pass the arguments by position", na) }
+  w := nmc::nc_written(ss, fhead, na)
+  m := nmc::nc_written_len(w)
+  if m == 0 { d_named_call_reject(src, callee, "selfhost: internal: the names of a named call were not kept", CSpan(s = ss, n = 0), "", na) }
+  mb : nmc::Member = nmc::nc_member(decls, di0, w, amb, na, src)
+  di := mb.i
   dd := deref(decl_at(Decl, rt::vec_get(decls, di)))
   arity := dd.arity
-  m := d_arg_count(fhead, na)
-  callee := CSpan(s = ss, n = sl)
   ## every written name binds exactly one parameter, once
-  mut jn : usize = 0
-  while jn < m {
-    fnj := d_field_name_at(src, ss + sl, jn)
+  for jn in 0..m {
+    fnj := nmc::nc_written_name(w, jn)
     mut hit := false
-    mut q : usize = 0
-    while q < arity {
+    for q in 0..arity {
       pq := d_param_name_at(decls, di, q, na)
-      if fnj.n != 0 { if str_at((src + fnj.s), fnj.n) == str_at((src + pq.s), pq.n) { hit = true } }
-      q += 1
+      if str_at((src + fnj.s), fnj.n) == str_at((src + pq.s), pq.n) { hit = true }
     }
     if not hit { d_named_call_reject(src, callee, "selfhost: the named argument `", fnj, "` matches no parameter of the callee (Functions §5.2)", na) }
-    mut jp : usize = 0
-    while jp < jn {
-      fnp := d_field_name_at(src, ss + sl, jp)
-      if str_at((src + fnp.s), fnp.n) == str_at((src + fnj.s), fnj.n) { d_named_call_reject(src, callee, "selfhost: the argument `", fnj, "` is named twice (Functions §5.3)", na) }
-      jp += 1
-    }
-    jn += 1
+    if nmc::nc_written_at(w, fnj.s, fnj.n, src) != jn + 1 { d_named_call_reject(src, callee, "selfhost: the argument `", fnj, "` is named twice (Functions §5.3)", na) }
   }
+  if mb.several { d_named_call_reject(src, callee, "selfhost: more than one overload of `", CSpan(s = dd.name_start, n = dd.name_len), "` takes these argument names; call it with positional arguments (Functions §1.4, §5.2)", na) }
   el := d_arena_param_idx(decls, di, na, src)
+  ## the value of every parameter, in parameter order
+  mut vals := rt::vec_cap(deref(na), arity + 1)
   mut ph := dd.params_head
-  ## build the reordered arg list: output position p = the value whose field name == param p's name.
-  mut head : Option(ptr(mut Arg)) = Option.None
-  mut tail : Option(ptr(mut Arg)) = Option.None
-  mut p : usize = 0
-  while p < arity {
+  for p in 0..arity {
     pm := deref(param_p(ast::param_at(ph, "d_rewrite_named_call: a parameter past the list's end")))
     ph = pm.next
-    pn := d_param_name_at(decls, di, p, na)
-    ## find the source-order field j whose name matches param p
-    mut j := 0
-    mut found := 0 - 1
-    while j < i64(m) {
-      fn0 := d_field_name_at(src, ss + sl, usize(j))
-      if fn0.n != 0 { if str_at((src + fn0.s), fn0.n) == str_at((src + pn.s), pn.n) { found = j } }
-      j = j + 1
-    }
+    pn := CSpan(s = pm.ns, n = pm.nl)
+    j := nmc::nc_written_at(w, pm.ns, pm.nl, src)
     mut vo : Option(ptr(Expr)) = Option(ptr(Expr)).None
-    if found >= 0 { vo = Option(ptr(Expr)).Some(d_arg_e_at(fhead, usize(found), na)) }
+    if j != 0 { vo = Option(ptr(Expr)).Some(nmc::nc_written_value(w, j - 1)) }
     else if i64(p) == el {
       if amb == 0 { d_named_call_reject(src, callee, "selfhost: the named call leaves the allocator parameter `", pn, "` unbound: no `alloc::with` encloses it and the calling function has no allocator parameter; pass it explicitly (Functions §5.5, step 4)", na) }
       vo = Option(ptr(Expr)).Some(d_amb_arg(amb, na))
     } else if ast::param_has_default(pm, src) {
-      ## unchecked-ok: the parser keeps a default's arena-linked `Expr` in `pps` (`lower::fill_call` reads it the same way)
-      vo = Option(ptr(Expr)).Some(unchecked bitcast(ptr(Expr), pm.pps))
+      vo = Option(ptr(Expr)).Some(d_param_default_at(dd, p, src))
     } else {
       d_named_call_reject(src, callee, "selfhost: the named call leaves parameter `", pn, "` unbound: it has no default, so it needs an argument (Functions §2.3, §5.1)", na)
     }
     match vo {
-      Some(ve) => {
-        argh := parser::gnode(na, Arg(e = ve, next = Option.None))
-        match tail { Some(tl0) => { parser::set_arg_next(na, tl0, Option.Some(argh)) }; None => { head = Option.Some(argh) } }
-        tail = Option.Some(argh)
-      }
+      ## unchecked-ok: an arena node's address, kept in a word list
+      Some(ve) => { np := rt::vec_push(vals, unchecked bitcast(usize, ve)) }
       None => { panic("d_rewrite_named_call: a parameter neither bound nor refused") }
     }
-    p = p + 1
   }
-  nc := Expr.Call(ss, sl, arity, head)
-  deref(unchecked bitcast(ptr(mut Expr), e)) = nc
+  ## A callee this module may not name is refused by sema, at the plain call.
+  mut other := false
+  if nmc::nc_visible(decls, di, src) {
+    od : nmc::Order = nmc::nc_order(decls, di, w, na, src)
+    match od {
+      Same => {}
+      Other => { other = true }
+      Default(q) => { d_named_call_reject(src, callee, "selfhost: the named call leaves parameter `", d_param_name_at(decls, di, q, na), "` to its default, which would run before a written argument, and the order of the two cannot be shown unobservable; pass the argument (Functions §5.1, §5.4)", na) }
+    }
+  }
+  mut to := callee
+  mut ord := rt::vec_cap(deref(na), arity + 1)
+  if other {
+    if not nmc::nc_can_forward(decls, di, w, amb, na, src) { d_named_call_reject(src, callee, "selfhost: the arguments of this call of `", CSpan(s = dd.name_start, n = dd.name_len), "` are written in another order than its parameters, and the order cannot be shown unobservable, which is not supported for a variadic callee, for one with a type parameter of its own name, or where an overload takes the same names; write them in parameter order, or bind them to locals first (Functions §5.4)", na) }
+    ord = nmc::nc_parameter_order(dd, w, na, src)
+    to = nmc::nc_forward(decls, di, ord, ss, na, src)
+  } else { for p in 0..arity { np := rt::vec_push(ord, p) } }
+  mut head : Option(ptr(mut Arg)) = Option.None
+  mut tail : Option(ptr(mut Arg)) = Option.None
+  for k in 0..arity {
+    ## unchecked-ok: the address stored above
+    ve := unchecked bitcast(ptr(Expr), rt::vec_get(vals, rt::vec_get(ord, k)))
+    argh := parser::gnode(na, Arg(e = ve, next = Option.None))
+    match tail { Some(tl0) => { parser::set_arg_next(na, tl0, Option.Some(argh)) }; None => { head = Option.Some(argh) } }
+    tail = Option.Some(argh)
+  }
+  ## unchecked-ok: in-place rewrite of an arena-owned Expr reached through a read-only link
+  deref(unchecked bitcast(ptr(mut Expr), e)) = Expr.Call(to.s, to.n, arity, head)
 }
 
 d_rewrite_fwd_expr := fn(e : ptr(Expr), decls : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8)) {
@@ -2133,9 +2177,6 @@ d_rewrite_fwd_expr := fn(e : ptr(Expr), decls : rt::Vec, na : ptr(mut rt::Arena)
     Expr::StructLit(ss, sl, nf, fhead) => {
       mut g : Option(ptr(mut Arg)) = fhead
       loop { match g { Some(gq) => { ga := deref(arg_p(gq)); d_rewrite_fwd_expr(ga.e, decls, na, src); g = ga.next }; None => { break } } }
-      di := d_value_fn_idx(decls, ss, sl, na, src)
-      ## #1914 — a named call `d_elide_alloc_expr` did not reach has no ambient to give an omitted allocator
-      if di != 0 { d_rewrite_named_call(e, ss, sl, nf, fhead, di - 1, decls, na, src, 0) }
     }
     Expr::Unchecked(inner) => { d_rewrite_fwd_expr(inner, decls, na, src) }
     Expr::Try(inner) => { d_rewrite_fwd_expr(inner, decls, na, src) }
@@ -2358,7 +2399,8 @@ d_param_count := fn(decls : rt::Vec, di : usize, na : ptr(mut rt::Arena)) -> usi
   loop { match ph { Some(phq) => { pm := deref(param_p(phq)); k = k + 1; ph = pm.next }; None => { break } } }
   k
 }
-## di+1 of a fn decl whose name (tail-matched) has a `ptr(mut Arena)` param, else 0.
+## di+1 of the last fn decl whose name (tail-matched) has a `ptr(mut Arena)` param, else 0: the quick answer for
+## a call of nothing like it. `nmc::nc_alloc_callee` finds the one the call means.
 d_alloc_callee := fn(decls : rt::Vec, cs : usize, cl : usize, na : ptr(mut rt::Arena), src : ptr(u8)) -> usize {
   ct := d_span_tail(src, cs, cl)
   mut r : usize = 0
@@ -2431,7 +2473,13 @@ d_param_default_at := fn(d : Decl, q : usize, src : ptr(u8)) -> ptr(Expr) {
 ## (step 2, enclosing function's own parameter, #1468), the ambient IS the `ptr(mut Arena)` — inject
 ## directly, no `AddrOf`.
 d_elide_call := fn(e : ptr(Expr), cs : usize, cl : usize, nargs : usize, ah : Option(ptr(mut Arg)), amb : usize, decls : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8)) {
-  di1 := d_alloc_callee(decls, cs, cl, na, src)
+  last := d_alloc_callee(decls, cs, cl, na, src)
+  mut di1 : usize = 0
+  if last != 0 and not nmc::nc_local_callee(decls, e, cs, cl, src) {
+    mb : nmc::Member = nmc::nc_alloc_callee(decls, CSpan(s = cs, n = cl), nargs, last, na, src)
+    if mb.several { d_named_call_reject(src, CSpan(s = cs, n = cl), "selfhost: more than one overload of `", CSpan(s = cs, n = cl), "` could take the omitted allocator here, each with other arguments; write the allocator (Functions §5.5)", na) }
+    di1 = mb.i
+  }
   if di1 != 0 {
     k := d_arena_param_idx(decls, di1 - 1, na, src)
     d := deref(decl_at(Decl, rt::vec_get(decls, di1 - 1)))
@@ -3320,8 +3368,11 @@ d_desugar_index_ops := fn(decls : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8
 ## (`decl_at` bitcast over `vec_get`).
 d_lift_lambdas := fn(in out decls : rt::Vec, na : ptr(mut rt::Arena), tar : ptr(mut rt::Arena), src : ptr(u8)) {
   mut i : usize = 0
+  nmc::nc_begin()
+  nmc::nc_rewrite_defaults(decls, na, src)
   while i < rt::vec_len(decls) {
     d := deref(decl_at(Decl, rt::vec_get(decls, i)))
+    nmc::nc_enter(i, d.mod_start, d.mod_len)
     ## Most non-function declarations carry a Num(0) placeholder, so this is a no-op for them. A
     ## require alias carrying an inline predicate instead has a Lambda value and must be lifted before
     ## the function-only capture pass below.
@@ -3358,11 +3409,18 @@ d_lift_lambdas := fn(in out decls : rt::Vec, na : ptr(mut rt::Arena), tar : ptr(
       ## expression is NOT part of body_stmts — the parser stores it separately (parser.al line 6724).
       ## Walk it too: a call in `fn(a : ptr(mut Arena)) -> T { callee(x) }` is in d.value, not stmts.
       if s2amb != 0 { d_elide_alloc_expr(d.value, s2amb, decls, na, src) }
+      ## and the named calls it does not enter, wherever they stand
+      nmc::nc_rewrite_stmts(d.body_stmts, decls, na, src)
+      nmc::nc_rewrite_expr(d.value, decls, na, src)
+      ## a function made for a named call is a declaration like any other from here on, and is walked in turn
+      nmc::nc_drain(decls)
       d_capture_pass(d.body_stmts, d.value, decls, na, d.params_head, src)
+      nmc::nc_drain(decls)
       d_lift_stmts(d.body_stmts, d.mod_start, d.mod_len, decls, na, tar)
     }
     i = i + 1
   }
+  parser::drop_written()
 }
 
 ## A fresh arena for what one lowering pass allocates for itself. The pass also gets `ptr(na)`, the arena of
@@ -6274,6 +6332,7 @@ compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry 
   collect_type_decls(decls, srcb, tar, tv)
   parser::set_type_decls(ptr(tv))
   na.off = 0
+  parser::drop_written()   ## its lists were in `na`
   ast::bitcast_identity_reset()   ## the rewound arena invalidates every recorded node (#529)
   ast::neg_zero_reset()   ## and every recorded negation zero (#1154)
   ast::arg_name_reset()   ## and every recorded argument name (#1142)
@@ -7122,7 +7181,8 @@ mut D_EML : usize = 0
 ## names the declaration its path names, so the call is that declaration's. x86_64 answers it with
 ## `lower::binding_callee_idx` (`callee_decl_idx`'s fallback); this asks the same resolver, so the twins
 ## and x86_64 cannot disagree on the target. Only a name the calling module does not itself declare as
-## a function is an alias call: its own function is the ordinary bare call, left as it is.
+## a function is an alias call: its own function is the ordinary bare call, left as it is. An enclosing
+## module's alias under another name is followed too (#2382): the twins find a callee by its name alone.
 d_alias_callee := fn(cs : usize, cl : usize, ms : usize, ml : usize, decls : rt::Vec, src : ptr(u8)) -> usize {
   if cl == 0 or d_colon_pos(src, cs, cl) >= 0 { return 0 }
   cnt := rt::vec_len(decls)
@@ -7135,7 +7195,8 @@ d_alias_callee := fn(cs : usize, cl : usize, ms : usize, ml : usize, decls : rt:
     i += 1
   }
   mut dv := decls
-  bi := lower::binding_callee_idx(ptr(dv), src, cs, cl, ms, ml)
+  mut bi := lower::binding_callee_idx(ptr(dv), src, cs, cl, ms, ml)
+  if bi < 0 { bi = lower::outer_alias_callee(ptr(dv), src, cs, cl, ms, ml) }
   if bi < 0 { return 0 }
   td := deref(decl_at(Decl, rt::vec_get(decls, usize(bi))))
   if not td.is_fn or td.is_generic or td.name_len == 0 { return 0 }
@@ -7879,6 +7940,7 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
   collect_type_decls(decls, srcb, tar, tv)
   parser::set_type_decls(ptr(tv))
   na.off = 0
+  parser::drop_written()   ## its lists were in `na`
   ast::bitcast_identity_reset()   ## the rewound arena invalidates every recorded node (#529)
   ast::neg_zero_reset()   ## and every recorded negation zero (#1154)
   ast::arg_name_reset()   ## and every recorded argument name (#1142)
@@ -7940,7 +8002,7 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
     d_lift_lambdas(decls, ptr(na), ptr(tar), srcb)
     d_desugar_iter_for(decls, ptr(na), srcb)
     d_desugar_index_ops(decls, ptr(na), srcb)
-    lower::collect_program(ptr(decls), base, ptr(na), na)
+    lower::collect_program(ptr(decls), srcb, ptr(na), na)
     io := lower::mono_insts_opt()
     match io { Some(iv) => { sih := sema::set_insts(iv) }; None => {} }
   }
@@ -8382,6 +8444,7 @@ pub compile_file_fmt := fn(path : str, in out a : Arena) -> strbuf::StrBuf {
   tar.off = pass1_decl_mark
   ## reset for PASS 2 (the AST arena, decls, and the token buffer)
   na.off = 0
+  parser::drop_written()   ## its lists were in `na`
   ast::bitcast_identity_reset()   ## the rewound arena invalidates every recorded node (#529)
   ast::neg_zero_reset()   ## and every recorded negation zero (#1154)
   ast::arg_name_reset()   ## and every recorded argument name (#1142)
@@ -8791,6 +8854,7 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
   collect_type_decls(decls, srcb, tar, tv)
   parser::set_type_decls(ptr(tv))
   na.off = 0
+  parser::drop_written()   ## its lists were in `na`
   ast::bitcast_identity_reset()   ## the rewound arena invalidates every recorded node (#529)
   ast::neg_zero_reset()   ## and every recorded negation zero (#1154)
   ast::arg_name_reset()   ## and every recorded argument name (#1142)
@@ -9201,6 +9265,7 @@ pub check := fn(src : str, in out a : Arena) -> usize {
       collect_type_decls(decls, srcb, tar, tv)
       parser::set_type_decls(ptr(tv))
       na.off = 0
+      parser::drop_written()   ## its lists were in `na`
       ast::bitcast_identity_reset()   ## the rewound arena invalidates every recorded node (#529)
       ast::neg_zero_reset()   ## and every recorded negation zero (#1154)
       ast::arg_name_reset()   ## and every recorded argument name (#1142)
