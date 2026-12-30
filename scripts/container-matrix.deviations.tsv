@@ -20,6 +20,9 @@
 # argument hands its callee a bad pointer (`same(v[i], …)` faults in its `rep movsb`).
 # Since #1415 holds the three #1304 traps, the list has 34 rows: 21 REFUSED, 10 CRASH, 3 TRAP. Measured so
 # on omen with main b2d6e8b4's Stage1, with the length and absent-key checks of #1616: the same counts.
+# The `v[a..b]` cells of #1280 and the grown OMap cells of #1308 over `Option` values observe OK since #2498: an
+# element of a view is passed from its own place. Its full gate counts 428 cells, OK=398 WRONG=0 TRAP=3 CRASH=6
+# REFUSED=21, and the list has 30 rows.
 x86_64	deque.front_back.array3	REFUSED	#1250
 x86_64	deque.pop_back.array3	REFUSED	#1250
 x86_64	deque.pop_front.array3	REFUSED	#1250
@@ -32,8 +35,6 @@ x86_64	hashmap.value.array3	REFUSED	#1250
 x86_64	none.control.array3	REFUSED	#1250
 x86_64	none.control.option_u64	REFUSED	#1249
 x86_64	omap.value.array3	REFUSED	#1250
-x86_64	omap.value.option_ptr	CRASH 139	#1308
-x86_64	omap.value.option_u64	CRASH 139	#1308
 x86_64	vec.for_in.array3	REFUSED	#1250
 x86_64	vec.for_in.option_ptr	CRASH 139	#1608
 x86_64	vec.for_in.option_u64	CRASH 139	#1608
@@ -47,8 +48,6 @@ x86_64	vec.len.array3	REFUSED	#1250
 x86_64	vec.pop.array3	REFUSED	#1250
 x86_64	vec.push_at.array3	REFUSED	#1250
 x86_64	vec.range.array3	REFUSED	#1250
-x86_64	vec.range.option_ptr	CRASH 139	#1280
-x86_64	vec.range.option_u64	CRASH 139	#1280
 x86_64	vec.set.array3	REFUSED	#1250
 x86_64	vec.try_at.array3	REFUSED	#1250
 x86_64	vec.ufcs.array3	REFUSED	#1250
