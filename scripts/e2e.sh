@@ -2504,9 +2504,10 @@ main := fn() -> u64 {
 EOF
   held_program issue2598_shadow_value_if 11 x86_64 wasm <<'EOF'
 main := fn() -> u64 {
+  one : u64 = 1
   c : u64 = 1
   f := fn(n : u64) -> u64 { return n + c }
-  r : u64 = if c == 1 {
+  r : u64 = if one == 1 {
     c : u64 = 7
     f(10) + c - 7
   } else { 0 }
