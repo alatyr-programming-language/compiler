@@ -103,7 +103,7 @@ pub place_sext_bytes := fn(e : ptr(Expr), src : ptr(u8)) -> usize {
 ## Does the source around the read `[s, s+n)`, up to a `}` in the first column on each side (a whole function,
 ## or more), write `ptr(name` or `ptr(mut name`? A longer name or a comment may answer yes: a needless
 ## extension changes no value in its type's range.
-pub var_addr_taken := fn(src : ptr(u8), s : usize, n : usize) -> bool {
+var_addr_taken := fn(src : ptr(u8), s : usize, n : usize) -> bool {
   end := ast::src_extent()
   if n == 0 or s >= end or n > end - s { return false }
   mut p := s

@@ -365,6 +365,7 @@ aarch64	test/issue2286_clock_slot_bounds.al	run/133	#1199
 aarch64	test/issue2315_expect_panic.al	run/133	#1193
 aarch64	test/issue2411_negative_element.al	run/133	#1194
 aarch64	test/issue2584_named_arg_in_array.al	run/133	#1194
+aarch64	test/issue2584_named_arg_nested.al	run/4	#2612
 aarch64	test/issue2584_named_arg_overload.al	assemble/1	#1206
 aarch64	test/issue2584_named_arg_parts.al	run/133	#1184
 aarch64	test/issue2584_named_arg_text.al	run/133	#1184
@@ -539,7 +540,7 @@ aarch64	test/package/issue1922_projection_overload/package.al	run/133	#1191
 aarch64	test/package/issue2188_two_helpers/package.al	run/133	#41
 aarch64	test/package/issue2206_macho/package.al	run/133	#1184
 aarch64	test/package/issue2292_ancestor_callee_ir/package.al	run/133	#41
-aarch64	test/package/issue2584_closure_callee_module/package.al	link/1	#1195
+aarch64	test/package/issue2584_closure_callee_module/package.al	run/133	#1195
 aarch64	test/package/issue2584_elided_callee_module/package.al	run/133	#41
 aarch64	test/package/issue2584_named_callee_module/package.al	run/133	#41
 aarch64	test/package/issue703_global_module_scope/package.al	run/133	#1187
@@ -1066,6 +1067,7 @@ riscv64	test/issue2286_clock_slot_bounds.al	run/133	#1199
 riscv64	test/issue2315_expect_panic.al	run/133	#1193
 riscv64	test/issue2411_negative_element.al	run/133	#1194
 riscv64	test/issue2584_named_arg_in_array.al	run/133	#1194
+riscv64	test/issue2584_named_arg_nested.al	run/133	#1194
 riscv64	test/issue2584_named_arg_overload.al	assemble/1	#1206
 riscv64	test/issue2584_named_arg_parts.al	run/133	#1184
 riscv64	test/issue2584_named_arg_text.al	run/133	#1184
@@ -1242,7 +1244,7 @@ riscv64	test/package/issue1922_projection_overload/package.al	run/133	#1191
 riscv64	test/package/issue2188_two_helpers/package.al	run/133	#41
 riscv64	test/package/issue2206_macho/package.al	run/133	#1184
 riscv64	test/package/issue2292_ancestor_callee_ir/package.al	run/133	#41
-riscv64	test/package/issue2584_closure_callee_module/package.al	link/1	#1195
+riscv64	test/package/issue2584_closure_callee_module/package.al	run/133	#1195
 riscv64	test/package/issue2584_elided_callee_module/package.al	run/133	#41
 riscv64	test/package/issue2584_named_callee_module/package.al	run/133	#41
 riscv64	test/package/issue703_global_module_scope/package.al	run/133	#1187
@@ -1775,6 +1777,7 @@ wasm	test/issue2287_panic_targets.al	run/134	#1200
 wasm	test/issue2315_expect_panic.al	run/134	#1193
 wasm	test/issue2411_negative_element.al	run/134	#1194
 wasm	test/issue2584_named_arg_in_array.al	run/134	#1194
+wasm	test/issue2584_named_arg_nested.al	run/134	#1194
 wasm	test/issue2584_named_arg_overload.al	assemble/1	#1206
 wasm	test/issue2584_named_arg_parts.al	run/134	#1184
 wasm	test/issue2584_named_arg_text.al	run/134	#1184

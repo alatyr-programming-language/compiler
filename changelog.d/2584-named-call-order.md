@@ -4,7 +4,8 @@
   written order; every other named call compiles as before. Refused with the callee's line: a call that leaves a
   parameter to a default which would run before a written argument, unless their order cannot be seen (which runs
   first is open in the specification, spec #290): beside a default that is a call, an argument may not be a call, may
-  not trap (`n + 1`) and may not read what the default could change; one with effects out of order to a variadic
+  not run a conversion or an operator the program defines, may not trap (`n + 1`, `t[k]`, `u8(n)`) and may not read
+  what the default could change; one with effects out of order to a variadic
   callee, to a callee with a type parameter of its own name, or where two overloads take the same names; and named
   arguments in a call of a local function value that hides a function of its name.
 - **A named call, a call that omits its allocator and a call that is passed a capturing closure mean the function

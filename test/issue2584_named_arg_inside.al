@@ -1,7 +1,7 @@
 ## #2584 / Functions §5.2: a named call is a call wherever an expression may stand. Only some positions were walked,
 ## and a named call left in another one reached the back ends as a struct literal: a wrong value in an element or a
-## payload, a refusal in an assignment to a field. One inside another call's array argument is in
-## `issue2584_named_arg_in_array`.
+## payload, a refusal in an assignment to a field. The other positions are in `issue2584_named_arg_in_array` and
+## `issue2584_named_arg_nested`.
 mut N : u64 = 0
 tick := fn() -> u64 { N = N + 1 ; N }
 two := fn(a : u64, b : u64) -> u64 { a * 10 + b }
@@ -25,9 +25,7 @@ main := fn() -> u64 {
   w[two(b = 1, a = 0)] = two(b = 5, a = 1)
   if w[1] != 15 { return 5 }
   if t[two(b = 1, a = 0)] != 3 { return 6 }
-  r : [u64; 3] = [two(b = 1, a = 2); 3]
-  if r[2] != 21 { return 7 }
-  if dflt(b = 1) != 22 { return 8 }
+  if dflt(b = 1) != 22 { return 7 }
   42
 }
 ## expect: run 42

@@ -16100,6 +16100,13 @@ check_accept issue2584_named_arg_in_array
 run issue2584_named_arg_in_array 42
 check_accept issue2584_named_arg_parts
 run issue2584_named_arg_parts 42
+check_accept issue2584_named_arg_nested
+run issue2584_named_arg_nested 42
+## a conversion the program declares is an effect; a conversion or a place that may fail traps where it is written
+check_accept issue2584_named_arg_convert
+run issue2584_named_arg_convert 42
+run issue2584_named_arg_range_trap 132
+run issue2584_named_arg_place_trap 132
 ## #1913 — FN-16 decides elision from both readings: dk(), g(35), h() and step 2 elide; x86 only,
 ## the twins trap `alloc::with` (#2154) and wasm traps sys_mmap (#1186), rows in known-deviations.tsv;
 ## the ambiguous dk(ptr(mut other)) refusal is judged by its `## expect: reject`

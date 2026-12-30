@@ -16266,14 +16266,18 @@ ufcs_scope_decl := fn(ans : usize, anl : usize, v : ptr(Expr), ts : usize, tn : 
 ## The local a name is bound to where it stands. `bound` is false for a parameter of the function, for a
 ## module-level name, and for a name that was not found. `fixed`: no binding of the name on the way there is
 ## `mut` or a by-place parameter of a lambda. The type is its annotation, else 0/0, and then `init` is its
-## initialiser, if this reads one, or the bound that gives a `for` variable its type.
-pub LocalName := struct { seen : bool, bound : bool, fixed : bool, ts : usize, tn : usize, init : Option(ptr(Expr)) }
+## initialiser, if this reads one, or the bound that gives a `for` variable its type. `top`: no value of the
+## name exceeds what `init` is, nor is below zero when `init` is not. A `for` variable's may be: `-3..2`. `below`: every
+## value is less than `init`, which is the end of the range.
+pub LocalName := struct { seen : bool, bound : bool, fixed : bool, ts : usize, tn : usize, init : Option(ptr(Expr)), top : bool, below : bool }
 ## Set by `ufcs_scope_decl` and by a lambda's parameters, cleared by `local_name`.
 mut SCOPE_SAW_MUT : bool = false
 ## Set around the body of a `for` over a range that binds the name, dropped by any other binding of an unread type.
 mut SCOPE_FOR_BOUND : Option(ptr(Expr)) = Option.None
+## Set with it: does that range start at a number that is not negative, and end at the bound?
+mut SCOPE_FOR_TOP : bool = false
 ## The bound of `lo..hi` that types the loop variable (CF-13): the one that is not a bare literal, or the upper of
-## two literals, which no value of the variable exceeds. Of two others the wider one does, which is not read here.
+## two literals. Of two others the wider one does, which is not read here.
 for_typing_bound := fn(lo : ptr(Expr), hi : ptr(Expr)) -> Option(ptr(Expr)) {
   ## null-ok: #1069 — the parser gives a `for` over a container no upper bound
   if unchecked bitcast(usize, hi) == 0 { return Option(ptr(Expr)).None }
@@ -16281,20 +16285,27 @@ for_typing_bound := fn(lo : ptr(Expr), hi : ptr(Expr)) -> Option(ptr(Expr)) {
   if lower_layout::ex_is_num_lit(hi) { return Option(ptr(Expr)).Some(lo) }
   Option(ptr(Expr)).None
 }
+## Is no value of the variable of `lo..hi` negative, and none above `hi`? A literal's bits are signed: one written
+## below zero is, and one past the signed range, which reads so too, is no bound here.
+for_top_known := fn(lo : ptr(Expr), hi : ptr(Expr)) -> bool {
+  ## null-ok: #1069 — the parser gives a `for` over a container no upper bound
+  if unchecked bitcast(usize, hi) == 0 { return false }
+  lower_layout::ex_is_num_lit(lo) and lower_ctx::num_lit_value(lo) >= 0
+}
 ## What the name `[ts, ts+tn)`, which stands as an `Expr.Var` in the function whose statements are `head` and
 ## whose result is `tail`, is bound to there.
 pub local_name := fn(head : Option(ptr(mut Stmt)), tail : ptr(Expr), ts : usize, tn : usize, src : ptr(u8)) -> LocalName {
   SCOPE_SAW_MUT = false
   r : Option(UfcsBind) = ufcs_scope_body(head, Option(ptr(Expr)).Some(tail), ts, tn, src)
-  mut l := LocalName(seen = false, bound = false, fixed = not SCOPE_SAW_MUT, ts = 0, tn = 0, init = Option(ptr(Expr)).None)
+  mut l := LocalName(seen = false, bound = false, fixed = not SCOPE_SAW_MUT, ts = 0, tn = 0, init = Option(ptr(Expr)).None, top = false, below = false)
   match r {
     Some(b) => {
       l.seen = true
       match b {
         UfcsBind::Outer => {}
         UfcsBind::Typed(s, n) => { l.bound = true ; l.ts = s ; l.tn = n }
-        UfcsBind::Init(e) => { l.bound = true ; l.init = Option(ptr(Expr)).Some(e) }
-        UfcsBind::Unread => { l.bound = true ; l.init = SCOPE_FOR_BOUND }
+        UfcsBind::Init(e) => { l.bound = true ; l.init = Option(ptr(Expr)).Some(e) ; l.top = true }
+        UfcsBind::Unread => { l.bound = true ; l.init = SCOPE_FOR_BOUND ; l.top = SCOPE_FOR_TOP ; l.below = SCOPE_FOR_TOP }
       }
     }
     None => {}
@@ -16367,10 +16378,11 @@ ufcs_scope_stmts := fn(head : Option(ptr(mut Stmt)), ts : usize, tn : usize, cur
             if not ufcs_found(r) { r = ufcs_scope_expr(hi, ts, tn, cur, src) }
             if not ufcs_found(r) {
               was : Option(ptr(Expr)) = SCOPE_FOR_BOUND
+              was_top := SCOPE_FOR_TOP
               inner : UfcsBind = ufcs_scope_hide(fns, fnl, ts, tn, cur, src)
-              if lower_ctx::streq(src, fns, fnl, ts, tn) { SCOPE_FOR_BOUND = for_typing_bound(lo, hi) }
+              if lower_ctx::streq(src, fns, fnl, ts, tn) { SCOPE_FOR_BOUND = for_typing_bound(lo, hi) ; SCOPE_FOR_TOP = for_top_known(lo, hi) }
               r = ufcs_scope_stmts(fb, ts, tn, inner, src)
-              if not ufcs_found(r) { SCOPE_FOR_BOUND = was }
+              if not ufcs_found(r) { SCOPE_FOR_BOUND = was ; SCOPE_FOR_TOP = was_top }
             }
           }
           Stmt::Loop(lb, _nx) => { r = ufcs_scope_stmts(lb, ts, tn, cur, src) }

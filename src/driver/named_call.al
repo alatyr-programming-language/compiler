@@ -267,16 +267,16 @@ nc_names_of := fn(at : Names, ms : usize, ml : usize) -> Names {
 ## A name's value, for as long as the call lasts: `fixed` when nothing can change it; `own` for a `mut` local whose
 ## address the function does not take. Its type is `[ts, ts+tn)`, or
 ## that of `init`, whose own names are those of the module `[ms, ms+ml)` when the name is a `global`. A type not
-## known is 0/0 without an `init`.
-Named := struct { fixed : bool, own : bool, ts : usize, tn : usize, init : Option(ptr(Expr)), global : bool, ms : usize, ml : usize }
-nc_unknown := fn(fixed : bool) -> Named { Named(fixed = fixed, own = false, ts = 0, tn = 0, init = Option(ptr(Expr)).None, global = false, ms = 0, ml = 0) }
+## known is 0/0 without an `init`. `top`: the value is between zero and that of `init` when `init` is not negative.
+Named := struct { fixed : bool, own : bool, ts : usize, tn : usize, init : Option(ptr(Expr)), top : bool, below : bool, global : bool, ms : usize, ml : usize }
+nc_unknown := fn(fixed : bool) -> Named { Named(fixed = fixed, own = false, ts = 0, tn = 0, init = Option(ptr(Expr)).None, top = false, below = false, global = false, ms = 0, ml = 0) }
 nc_name := fn(vs : usize, vl : usize, at : Names) -> Named {
   mut z : Named = nc_unknown(false)
   if not at.deflt {
     f := deref(decl_at(Decl, rt::vec_get(at.decls, NC_AT)))
     l := lower::local_name(f.body_stmts, f.value, vs, vl, at.src)
     if not l.seen { return z }
-    if l.bound { return Named(fixed = l.fixed, own = not l.fixed and not lower_layout::var_addr_taken(at.src, vs, vl), ts = l.ts, tn = l.tn, init = l.init, global = false, ms = 0, ml = 0) }
+    if l.bound { return Named(fixed = l.fixed, own = not l.fixed and not nc_addr_taken(at, vs, vl), ts = l.ts, tn = l.tn, init = l.init, top = l.top, below = l.below, global = false, ms = 0, ml = 0) }
     mut ph := f.params_head
     loop {
       match ph {
@@ -310,10 +310,55 @@ nc_name := fn(vs : usize, vl : usize, at : Names) -> Named {
       z.ms = g.mod_start
       z.ml = g.mod_len
       ## null-ok: #1069 — a declaration may carry no value expression (`lower::named_value_through`)
-      if t.n == 0 and unchecked bitcast(usize, g.value) != 0 { z.init = Option(ptr(Expr)).Some(g.value) }
+      if unchecked bitcast(usize, g.value) != 0 { z.init = Option(ptr(Expr)).Some(g.value) ; z.top = true }
     }
   }
   z
+}
+## Does the text around the name `[vs, vs+vl)`, from the declaration before it to the one after, write `ptr(` and
+## then the name, with blanks, comments, `mut` and more brackets between? The text of a string may answer yes.
+nc_addr_taken := fn(at : Names, vs : usize, vl : usize) -> bool {
+  src := at.src
+  mut p : usize = 0
+  mut end := ast::src_extent()
+  ## a name the compiler made stands at no place of the text
+  if vs >= end { return true }
+  cnt := rt::vec_len(at.decls)
+  for i in 0..cnt {
+    d := deref(decl_at(Decl, rt::vec_get(at.decls, i))).name_start
+    if d <= vs and d > p { p = d }
+    if d > vs and d < end { end = d }
+  }
+  while p < end {
+    mut hit := false
+    if lower_ctx::slice_scan_has(src, end, p, "ptr") and not nc_ident_byte(src, p + 3) {
+      mut q := nc_skip_blank(src, p + 3, end)
+      if lower_ctx::slice_scan_has(src, end, q, "(") {
+        loop {
+          if lower_ctx::slice_scan_has(src, end, q, "(") { q = nc_skip_blank(src, q + 1, end) }
+          else if lower_ctx::slice_scan_has(src, end, q, "mut") and not nc_ident_byte(src, q + 3) { q = nc_skip_blank(src, q + 3, end) }
+          else { break }
+        }
+        hit = lower_ctx::slice_scan_has(src, end, q, str_at((src + vs), vl)) and not nc_ident_byte(src, q + vl)
+      }
+    }
+    if hit { return true }
+    p += 1
+  }
+  false
+}
+nc_skip_blank := fn(src : ptr(u8), from : usize, end : usize) -> usize {
+  mut q := from
+  loop {
+    if lower_ctx::slice_scan_ws(src, end, q) { q += 1 }
+    else if lower_ctx::slice_scan_has(src, end, q, "#") { while q < end and str_at((src + q), 1) != "\n" { q += 1 } }
+    else { break }
+  }
+  q
+}
+nc_ident_byte := fn(src : ptr(u8), p : usize) -> bool {
+  c := str_at((src + p), 1)
+  c == "_" or c >= "a" and c <= "z" or c >= "A" and c <= "Z" or c >= "0" and c <= "9"
 }
 ## The whole type of the parameter `pm`. An array's or a tuple's is recorded by its element, so it is read from
 ## the source, from the bracket that opens it.
@@ -442,11 +487,12 @@ nc_has_payload := fn(d : Decl) -> bool {
 }
 nc_has_convert := fn(decls : rt::Vec, src : ptr(u8)) -> bool {
   cnt := rt::vec_len(decls)
-  for i in 0..cnt {
-    d := deref(decl_at(Decl, rt::vec_get(decls, i)))
-    if d.is_fn and d.name_len != 0 and lower::fn_is_convert(src, d.name_start, d.name_len) { return true }
-  }
+  for i in 0..cnt { if nc_is_convert(deref(decl_at(Decl, rt::vec_get(decls, i))), src) { return true } }
   false
+}
+## Is `d` a `@convert` of the program? The library's own, to `char`, is not counted: it has no effect.
+nc_is_convert := fn(d : Decl, src : ptr(u8)) -> bool {
+  d.is_fn and d.name_len != 0 and lower::fn_is_convert(src, d.name_start, d.name_len) and not sema::sema_module_is_lib(src, d.mod_start, d.mod_len)
 }
 ## The kind of the value of `e`. A name is followed to its initialiser, at most `depth` 16 deep.
 nc_kind := fn(e : ptr(Expr), at : Names, depth : usize) -> Kind {
@@ -603,8 +649,8 @@ nc_fixed := fn(e : ptr(Expr), at : Names) -> bool {
         Kind::KNone | Kind::KLit | Kind::KInt | Kind::KBool | Kind::KFloat | Kind::KWord | Kind::KElems => { false }
       }
     }
-    ## an element at a constant position
-    Expr::Index(b, ix) => { nc_is_number(ix) and nc_fixed(b, at) and nc_holds_elems(b, at) }
+    ## an element at a position that is one of the array's
+    Expr::Index(b, ix) => { nc_fixed(b, at) and nc_in_bounds(b, ix, at) }
     Expr::Num | Expr::BoolLit | Expr::FloatLit | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Bin | Expr::If
       | Expr::Unchecked | Expr::Bitcast | Expr::Deref | Expr::Slice | Expr::AddrOf | Expr::StructLit | Expr::EnumLit
       | Expr::ArrayLit | Expr::Call | Expr::Match | Expr::Try | Expr::Loop => { false }
@@ -645,6 +691,40 @@ nc_holds_elems := fn(e : ptr(Expr), at : Names) -> bool {
     Kind::KNone | Kind::KLit | Kind::KInt | Kind::KBool | Kind::KFloat | Kind::KWord | Kind::KView => { false }
   }
 }
+## Is `ix`, whenever it runs, the position of an element of the array or tuple `b`? The length must be a number in the
+## type or the elements of the literal; a view's is not known here.
+nc_in_bounds := fn(b : ptr(Expr), ix : ptr(Expr), at : Names) -> bool {
+  mut j : usize = 0
+  o : Option(usize) = nc_top(ix, at, 0)
+  match o { Some(v) => { j = v }; None => { return false } }
+  k : Kind = nc_kind(b, at, 0)
+  match k {
+    Kind::KElems(lit, _gl, _ms, _ml) => {
+      el : Option(ptr(Expr)) = nc_elem_of(lit, j)
+      match el { Some(_e) => { true }; None => { false } }
+    }
+    Kind::KType(ts, tn) => {
+      a := nc_array_type(ts, tn, at)
+      if a.n == 0 { return false }
+      ## the checker refuses a position a tuple does not have
+      if str_at((at.src + a.s), 1) == "(" { return nc_is_number(ix) }
+      j < nc_array_length(at.src, a.s, a.n)
+    }
+    Kind::KNone | Kind::KLit | Kind::KInt | Kind::KBool | Kind::KFloat | Kind::KWord | Kind::KView => { false }
+  }
+}
+## The length of the array type `[ts, ts+tn)` when it is written in decimal digits, else 0.
+nc_array_length := fn(src : ptr(u8), ts : usize, tn : usize) -> usize {
+  mut i := nc_length_at(src, ts, tn)
+  if i == 0 { return 0 }
+  i += 1
+  while i + 1 < tn and str_at((src + ts + i), 1) == " " { i += 1 }
+  mut e := i
+  while e + 1 < tn and str_at((src + ts + e), 1) >= "0" and str_at((src + ts + e), 1) <= "9" { e += 1 }
+  digits := str_at((src + ts + i), e - i)
+  while e + 1 < tn { if str_at((src + ts + e), 1) != " " { return 0 } ; e += 1 }
+  if digits.len == 0 or digits.len > 9 { 0 } else { lexrt::dec_val(digits) }
+}
 ## The value of a literal number that is not negative.
 nc_number := fn(e : ptr(Expr)) -> Option(usize) {
   match deref(e) {
@@ -662,17 +742,65 @@ nc_is_number := fn(e : ptr(Expr)) -> bool {
       | Expr::StructLit | Expr::EnumLit | Expr::ArrayLit | Expr::Call | Expr::Match | Expr::Try | Expr::Loop => { false }
   }
 }
-## The number an immutable local or constant without a written type was given (`n := 2`), or a literal itself.
-nc_known_number := fn(e : ptr(Expr), at : Names) -> Option(usize) {
+## A number that no value of `e` exceeds, where none is negative either and `e` cannot fail: a literal, an immutable
+## name that was given one, a loop's variable, a size, and the sum, the product and the conversion of such.
+nc_top := fn(e : ptr(Expr), at : Names, depth : usize) -> Option(usize) {
+  if depth > 16 { return Option(usize).None }
   match deref(e) {
     Expr::Var(vs, vl) => {
       n : Named = nc_name(vs, vl, at)
-      if not n.fixed or n.tn != 0 { return Option(usize).None }
-      match n.init { Some(v) => { nc_number(v) }; None => { Option(usize).None } }
+      if not n.fixed or not n.top { return Option(usize).None }
+      match n.init {
+        Some(v) => {
+          if n.global { return nc_top(v, nc_names_of(at, n.ms, n.ml), depth + 1) }
+          t : Option(usize) = nc_top(v, at, depth + 1)
+          if n.below { nc_before(t) } else { t }
+        }
+        None => { Option(usize).None }
+      }
     }
-    Expr::Num | Expr::BoolLit | Expr::StrLit | Expr::FloatLit | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Bin
-      | Expr::If | Expr::Unchecked | Expr::Bitcast | Expr::Field | Expr::Deref | Expr::Index | Expr::Slice | Expr::AddrOf
-      | Expr::StructLit | Expr::EnumLit | Expr::ArrayLit | Expr::Call | Expr::Match | Expr::Try | Expr::Loop => { nc_number(e) }
+    Expr::Bin(op, l, r) => {
+      ## inside `unchecked` a sum may wrap
+      if at.raw or op != 16 and op != 18 or not nc_is_builtin(op, at) { return Option(usize).None }
+      a : Option(usize) = nc_top(l, at, depth + 1)
+      b : Option(usize) = nc_top(r, at, depth + 1)
+      nc_top_of(op, a, b)
+    }
+    Expr::Call(cs, cl, n, ah) => {
+      if nc_is_layout_query(cs, cl, at) { return Option(usize).Some(NC_WIDE) }
+      if n != 1 or not nc_is_conversion(cs, cl, at) { return Option(usize).None }
+      v := d_arg_e_at(ah, 0, at.na)
+      if nc_conversion_shows(cs, cl, v, at) != QUIET { return Option(usize).None }
+      nc_top(v, at, depth + 1)
+    }
+    Expr::Num | Expr::BoolLit | Expr::StrLit | Expr::FloatLit | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::If
+      | Expr::Unchecked | Expr::Bitcast | Expr::Field | Expr::Deref | Expr::Index | Expr::Slice | Expr::AddrOf
+      | Expr::StructLit | Expr::EnumLit | Expr::ArrayLit | Expr::Match | Expr::Try | Expr::Loop => { nc_number(e) }
+  }
+}
+## The number before `t`. Before 0 there is none, and a loop up to it does not run.
+nc_before := fn(t : Option(usize)) -> Option(usize) {
+  match t { Some(v) => { if v == 0 { Option(usize).Some(0) } else { Option(usize).Some(v - 1) } }; None => { Option(usize).None } }
+}
+## Half of a word: two numbers up to it have a sum and a product in 64 bits, and no type is larger.
+NC_WIDE : usize = 2147483648
+nc_top_of := fn(op : u8, l : Option(usize), r : Option(usize)) -> Option(usize) {
+  mut a : usize = 0
+  mut b : usize = 0
+  match l { Some(v) => { a = v }; None => { return Option(usize).None } }
+  match r { Some(v) => { b = v }; None => { return Option(usize).None } }
+  if a > NC_WIDE or b > NC_WIDE { return Option(usize).None }
+  if op == 16 { Option(usize).Some(a + b) } else { Option(usize).Some(a * b) }
+}
+## Is `e` made of numbers and constants by operators? The compiler computes it, and refuses one that fails.
+nc_is_constant := fn(e : ptr(Expr), at : Names) -> bool {
+  match deref(e) {
+    Expr::Num => { true }
+    Expr::Var(vs, vl) => { at.deflt and nc_name(vs, vl, at).fixed }
+    Expr::Bin(_op, l, r) => { nc_is_constant(l, at) and nc_is_constant(r, at) }
+    Expr::BoolLit | Expr::StrLit | Expr::FloatLit | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::If
+      | Expr::Unchecked | Expr::Bitcast | Expr::Field | Expr::Deref | Expr::Index | Expr::Slice | Expr::AddrOf
+      | Expr::StructLit | Expr::EnumLit | Expr::ArrayLit | Expr::Call | Expr::Match | Expr::Try | Expr::Loop => { false }
   }
 }
 
@@ -713,10 +841,15 @@ nc_first_value_type := fn(d : Decl, src : ptr(u8)) -> CSpan {
   }
   CSpan(s = 0, n = 0)
 }
-## Does `l op r` give the same whenever it runs, its operands apart? Not when the operator is the program's, when
-## it compares what a view or an aggregate holds, or when it may trap (Types §2.2).
-nc_op_is_quiet := fn(op : u8, l : ptr(Expr), r : ptr(Expr), at : Names) -> bool {
-  if nc_is_logic(op) { return true }
+nc_is_builtin := fn(op : u8, at : Names) -> bool {
+  own : OwnOp = nc_own_op(op, at)
+  match own { OwnOp::OpBuiltin => { true }; OwnOp::OpOfStruct | OwnOp::OpOfScalar => { false } }
+}
+## What `l op r` shows apart from its operands. One that may be a function of the program is an effect. One of the
+## language shows nothing where it gives the same whenever it runs: not when it compares what a view or an aggregate
+## holds, and not when it may trap (Types §2.2).
+nc_op_shows := fn(op : u8, l : ptr(Expr), r : ptr(Expr), at : Names) -> usize {
+  if nc_is_logic(op) { return QUIET }
   lk : Kind = nc_kind(l, at, 0)
   rk : Kind = nc_kind(r, at, 0)
   own : OwnOp = nc_own_op(op, at)
@@ -724,20 +857,40 @@ nc_op_is_quiet := fn(op : u8, l : ptr(Expr), r : ptr(Expr), at : Names) -> bool 
   match own {
     ## the two operands have one type, so one known operand tells the other
     OwnOp::OpBuiltin => {
-      if (op == 20 or op == 28) and (nc_is_bare_variant(l) or nc_is_bare_variant(r)) { return true }
+      if nc_is_constant(l, at) and nc_is_constant(r, at) { return QUIET }
+      if (op == 20 or op == 28) and (nc_is_bare_variant(l) or nc_is_bare_variant(r)) { return QUIET }
       scalars = nc_is_scalar(lk) or nc_is_scalar(rk)
+      if not scalars { return READS }
     }
-    OwnOp::OpOfStruct => { scalars = nc_is_scalar(lk) and nc_is_scalar(rk) }
-    OwnOp::OpOfScalar => {}
+    OwnOp::OpOfStruct => {
+      scalars = nc_is_scalar(lk) and nc_is_scalar(rk)
+      if not scalars { return ACTS }
+    }
+    OwnOp::OpOfScalar => { return ACTS }
   }
-  if not scalars { return false }
-  if nc_is_compare(op) or nc_is_bitwise(op) or nc_is_float(lk) or nc_is_float(rk) { return true }
+  if nc_is_compare(op) or nc_is_bitwise(op) or nc_is_float(lk) or nc_is_float(rk) { return QUIET }
   ## a division by a positive literal has no way to fail
   if op == 19 or op == 29 {
     j : Option(usize) = nc_number(r)
-    match j { Some(v) => { return v > 0 }; None => { return false } }
+    match j { Some(v) => { if v > 0 { return QUIET } }; None => {} }
+    return READS
   }
-  at.raw
+  if at.raw { return QUIET }
+  ## a sum or a product whose operands are known to be small enough
+  if op == 16 or op == 18 {
+    a : Option(usize) = nc_top(l, at, 0)
+    b : Option(usize) = nc_top(r, at, 0)
+    t : Option(usize) = nc_top_of(op, a, b)
+    if nc_top_holds(t, lk) or nc_top_holds(t, rk) { return QUIET }
+  }
+  READS
+}
+## Is `t` a number that the integer kind `k` holds?
+nc_top_holds := fn(t : Option(usize), k : Kind) -> bool {
+  match k {
+    Kind::KInt(b, sg) => { nc_number_fits(t, b, sg) }
+    Kind::KNone | Kind::KLit | Kind::KBool | Kind::KFloat | Kind::KWord | Kind::KView | Kind::KType | Kind::KElems => { false }
+  }
 }
 ## A variant without a payload: only the tags are compared with it.
 nc_is_bare_variant := fn(e : ptr(Expr)) -> bool {
@@ -751,29 +904,133 @@ nc_is_bare_variant := fn(e : ptr(Expr)) -> bool {
 ## Is the call of `[cs, cs+cl)` a conversion to a built-in scalar, `u64(v)`? It is then no call of a function.
 nc_is_conversion := fn(cs : usize, cl : usize, at : Names) -> bool {
   nm := str_at((at.src + cs), cl)
+  ## the names of the bit blocks are not reserved
+  if cl > 4 and str_at((at.src + cs), 4) == "bits" and nc_names_a_function(at.decls, cs, cl, at.src) { return false }
   lower_layout::scalar_name_is_int_conv(nm) or nm == "f64" or nm == "f32" or nm == "char" or nm == "bool" or nm == "bits8" or nm == "bits16" or nm == "bits32" or nm == "bits64"
 }
-## Does the conversion of `v` to the scalar `[cs, cs+cl)` show nothing of its own? A widening does not, nor one of a
-## number that is known to fit; one that may fail is a read, and one the program may define is a call.
+## What the conversion of `v` to the scalar `[cs, cs+cl)` shows of its own. Nothing, where it is the language's and
+## every value `v` can have fits; one that may fail is a read, and one the program may define is an effect.
 nc_conversion_shows := fn(cs : usize, cl : usize, v : ptr(Expr), at : Names) -> usize {
   k : Kind = nc_kind(v, at, 0)
-  if not nc_is_scalar(k) {
-    if nc_has_convert(at.decls, at.src) { return ACTS }
-    return READS
-  }
   to : Kind = nc_type_kind(cs, cl, at, 0)
+  is_char := str_at((at.src + cs), cl) == "char"
+  if is_char or not nc_is_lattice(to, k) {
+    if nc_may_convert(cs, cl, k, at) { return ACTS }
+  }
+  if not nc_is_scalar(k) { return READS }
   mut quiet := false
   match to {
-    Kind::KFloat => { quiet = true }
+    Kind::KFloat => { quiet = nc_is_lattice(to, k) or nc_fits_int(k, 1, false) }
     Kind::KInt(tb, tsg) => {
-      ## a surrogate is no `char`, so only a byte is one for certain
-      if str_at((at.src + cs), cl) == "char" { quiet = nc_fits_int(k, 1, false) }
-      else { quiet = nc_fits_int(k, tb, tsg) or nc_number_fits(nc_known_number(v, at), tb, tsg) }
+      ## a surrogate is no `char`, so only what is below them all is one for certain
+      if is_char { quiet = nc_fits_int(k, 1, false) or nc_top_below(nc_top(v, at, 0), 55296) }
+      else { quiet = nc_int_holds(v, k, tb, tsg, at) }
       if at.raw { quiet = true }
     }
     Kind::KNone | Kind::KLit | Kind::KBool | Kind::KWord | Kind::KView | Kind::KType | Kind::KElems => {}
   }
   if quiet { QUIET } else { READS }
+}
+## Is the conversion of a `from` to a `to` the language's own between numbers, which no `@convert` precedes (Types
+## §4.6)? A `bool` is no number.
+nc_is_lattice := fn(to : Kind, from : Kind) -> bool { nc_is_numeric(to) and nc_is_numeric(from) }
+nc_is_numeric := fn(k : Kind) -> bool {
+  match k {
+    Kind::KLit | Kind::KInt | Kind::KFloat => { true }
+    Kind::KNone | Kind::KBool | Kind::KWord | Kind::KView | Kind::KType | Kind::KElems => { false }
+  }
+}
+## Does every value of `v`, of the kind `k`, fit an integer of `tb` bytes, signed when `tsg`?
+nc_int_holds := fn(v : ptr(Expr), k : Kind, tb : usize, tsg : bool, at : Names) -> bool {
+  nc_fits_int(k, tb, tsg) or nc_number_fits(nc_top(v, at, 0), tb, tsg) or tsg and nc_negative_fits(v, tb, at.src)
+}
+## Is `v` a number written below zero that a signed integer of `tb` bytes holds? Its bits are signed too, and those
+## of a literal past the signed range look the same.
+nc_negative_fits := fn(v : ptr(Expr), tb : usize, src : ptr(u8)) -> bool {
+  match deref(v) {
+    Expr::Num(n, s, sn) => {
+      if n >= 0 or sn == 0 or str_at((src + s), 1) != "-" { return false }
+      if tb == 1 { return n >= -128 }
+      if tb == 2 { return n >= -32768 }
+      if tb == 4 { return n >= -2147483648 }
+      true
+    }
+    Expr::BoolLit | Expr::StrLit | Expr::FloatLit | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Var | Expr::Bin
+      | Expr::If | Expr::Unchecked | Expr::Bitcast | Expr::Field | Expr::Deref | Expr::Index | Expr::Slice | Expr::AddrOf
+      | Expr::StructLit | Expr::EnumLit | Expr::ArrayLit | Expr::Call | Expr::Match | Expr::Try | Expr::Loop => { false }
+  }
+}
+nc_top_below := fn(t : Option(usize), end : usize) -> bool { match t { Some(v) => { v < end }; None => { false } } }
+## What the brand `[cs, cs+cl)` of `v` shows of its own (Types §4.2): nothing, where no `@convert` precedes it and the
+## branded type holds every value of `v`.
+nc_brand_shows := fn(cs : usize, cl : usize, v : ptr(Expr), at : Names) -> usize {
+  k : Kind = nc_kind(v, at, 0)
+  if nc_may_convert(cs, cl, k, at) { return ACTS }
+  mut dv := at.decls
+  b := lower_layout::brand_underlying(ptr(dv), at.src, cs, cl)
+  to : Kind = nc_type_kind(b.s, b.n, at, 0)
+  match to {
+    Kind::KInt(tb, tsg) => { if nc_is_numeric(k) and not at.raw and not nc_int_holds(v, k, tb, tsg, at) { return READS } }
+    Kind::KNone | Kind::KLit | Kind::KBool | Kind::KFloat | Kind::KWord | Kind::KView | Kind::KType | Kind::KElems => {}
+  }
+  QUIET
+}
+## May a `@convert` of the program be what `T(v)` runs, for `T` the type `[cs, cs+cl)` and a `v` of the kind `k` (Types
+## §4.6): one that returns a `T` and may accept `v`? Which are in scope is not asked.
+nc_may_convert := fn(cs : usize, cl : usize, k : Kind, at : Names) -> bool {
+  t := nc_type_tail(cs, cl, at)
+  cnt := rt::vec_len(at.decls)
+  for i in 0..cnt {
+    d := deref(decl_at(Decl, rt::vec_get(at.decls, i)))
+    if nc_is_convert(d, at.src) {
+      r := nc_type_tail(d.ret_ts, d.ret_tl, at)
+      if nc_same_text(at.src, t.s, t.n, r.s, r.n) and nc_may_accept(d, k, at) { return true }
+    }
+  }
+  false
+}
+## The name a type has where it is declared, without its module and its arguments.
+nc_type_tail := fn(ts : usize, tn : usize, at : Names) -> CSpan {
+  mut dv := at.decls
+  u := lower_layout::targ_unalias(ptr(dv), at.src, ts, tn)
+  b := lower_layout::base_type_name(at.src, u.s, u.n)
+  t := lower_layout::name_tail(at.src, b.s, b.n)
+  CSpan(s = t.s, n = t.n)
+}
+## May the parameter of the conversion `d` take a value of the kind `k`? Not when both are known and differ. A brand
+## is `KWord` in a program with a conversion, so a number is of a built-in type.
+nc_may_accept := fn(d : Decl, k : Kind, at : Names) -> bool {
+  if d.arity != 1 { return true }
+  t := nc_param_type(nc_param_of(d, 0), at.src)
+  p : Kind = nc_type_kind(t.s, t.n, at, 0)
+  match p {
+    Kind::KNone | Kind::KLit => { true }
+    Kind::KInt(pb, psg) => {
+      match k {
+        Kind::KInt => { nc_fits_int(k, pb, psg) }
+        Kind::KNone | Kind::KLit => { true }
+        Kind::KBool | Kind::KFloat | Kind::KWord | Kind::KView | Kind::KType | Kind::KElems => { false }
+      }
+    }
+    Kind::KFloat => {
+      match k {
+        Kind::KNone | Kind::KLit | Kind::KFloat => { true }
+        Kind::KInt | Kind::KBool | Kind::KWord | Kind::KView | Kind::KType | Kind::KElems => { false }
+      }
+    }
+    Kind::KBool => {
+      match k {
+        Kind::KNone | Kind::KBool => { true }
+        Kind::KLit | Kind::KInt | Kind::KFloat | Kind::KWord | Kind::KView | Kind::KType | Kind::KElems => { false }
+      }
+    }
+    Kind::KWord | Kind::KView | Kind::KType | Kind::KElems => {
+      match k {
+        Kind::KLit | Kind::KInt | Kind::KBool | Kind::KFloat => { false }
+        Kind::KNone | Kind::KWord | Kind::KView | Kind::KType | Kind::KElems => { true }
+      }
+    }
+  }
 }
 ## Does every value of the kind `k` fit an integer of `tb` bytes, signed when `tsg`?
 nc_fits_int := fn(k : Kind, tb : usize, tsg : bool) -> bool {
@@ -783,7 +1040,7 @@ nc_fits_int := fn(k : Kind, tb : usize, tsg : bool) -> bool {
     Kind::KNone | Kind::KLit | Kind::KFloat | Kind::KWord | Kind::KView | Kind::KType | Kind::KElems => { false }
   }
 }
-## The number `j` is of a literal that is not negative, so it is below 2^63.
+## `j` is a number no value exceeds, and none is negative; it is below 2^63.
 nc_number_fits := fn(j : Option(usize), tb : usize, tsg : bool) -> bool {
   mut n : usize = 0
   match j { Some(v) => { n = v }; None => { return false } }
@@ -793,17 +1050,19 @@ nc_number_fits := fn(j : Option(usize), tb : usize, tsg : bool) -> bool {
   if tsg { top = top / 2 }
   tb == 8 or n < top
 }
-## An operation or a conversion a default computes from constants alone is itself a constant.
+## What the evaluation of `e` shows. The forms that show nothing are listed here, each with its proof: the value is the
+## same whenever `e` runs, and `e` can neither fail nor run a function. Every other form is a read or an effect, and
+## stays in the written order beside one.
 nc_shows := fn(e : ptr(Expr), at : Names) -> usize {
   ## null-ok: #1069 — an `if` without `else` and an open slice bound carry a null expression (`lower::ufcs_scope_expr`)
   if unchecked bitcast(usize, e) == 0 { return QUIET }
   match deref(e) {
-    Expr::Num | Expr::BoolLit | Expr::StrLit | Expr::FloatLit | Expr::CompField | Expr::Lambda | Expr::FnRef => { QUIET }
+    Expr::Num | Expr::BoolLit | Expr::StrLit | Expr::FloatLit | Expr::Lambda | Expr::FnRef => { QUIET }
+    ## the field is chosen when the program is compiled
+    Expr::CompField(b, _f) => { if nc_fixed(b, at) and nc_holds_itself(b, at) { QUIET } else { nc_wider(READS, nc_shows(b, at)) } }
     Expr::Var(vs, vl) => { if nc_name(vs, vl, at).fixed or nc_own(e, at) { QUIET } else { READS } }
     Expr::Bin(op, l, r) => {
-      s := nc_wider(nc_shows(l, at), nc_shows(r, at))
-      if at.deflt or nc_is_number(l) and nc_is_number(r) { return s }
-      if nc_op_is_quiet(op, l, r, at) { s } else { nc_wider(READS, s) }
+      nc_wider(nc_op_shows(op, l, r, at), nc_wider(nc_shows(l, at), nc_shows(r, at)))
     }
     Expr::If(c, t, f) => { nc_wider(nc_shows(c, at), nc_wider(nc_shows(t, at), nc_shows(f, at))) }
     Expr::Unchecked(inner) => {
@@ -823,13 +1082,11 @@ nc_shows := fn(e : ptr(Expr), at : Names) -> usize {
     Expr::Call(cs, cl, n, ah) => {
       if nc_is_layout_query(cs, cl, at) { return QUIET }
       if nc_is_conversion(cs, cl, at) and n == 1 {
-        s := nc_list_shows(ah, at)
-        if at.deflt or nc_all_numbers(ah) { return s }
-        return nc_wider(s, nc_conversion_shows(cs, cl, d_arg_e_at(ah, 0, at.na), at))
+        return nc_wider(nc_list_shows(ah, at), nc_conversion_shows(cs, cl, d_arg_e_at(ah, 0, at.na), at))
       }
       mut dv := at.decls
       w : Option(ptr(Expr)) = lower_layout::brand_ctor_value(ptr(dv), at.src, e)
-      match w { Some(v) => { nc_shows(v, at) }; None => { ACTS } }
+      match w { Some(v) => { nc_wider(nc_brand_shows(cs, cl, v, at), nc_shows(v, at)) }; None => { ACTS } }
     }
     Expr::Match(sc, ah) => { nc_match_shows(sc, ah, at) }
     Expr::Try | Expr::Loop => { ACTS }
@@ -868,27 +1125,36 @@ nc_is_layout_query := fn(cs : usize, cl : usize, at : Names) -> bool {
   if nm != "size" and nm != "align" { return false }
   not nc_names_a_function(at.decls, cs, cl, at.src)
 }
-nc_all_numbers := fn(head : Option(ptr(mut Arg))) -> bool {
-  mut g : Option(ptr(mut Arg)) = head
-  loop { match g { Some(gq) => { ga := deref(arg_p(gq)) ; if not nc_is_number(ga.e) { return false } ; g = ga.next }; None => { break } } }
-  true
-}
 nc_list_shows := fn(head : Option(ptr(mut Arg)), at : Names) -> usize {
   mut r := QUIET
   mut g : Option(ptr(mut Arg)) = head
   loop { match g { Some(gq) => { ga := deref(arg_p(gq)) ; r = nc_wider(r, nc_shows(ga.e, at)) ; g = ga.next }; None => { break } } }
   r
 }
-## The same for finding a place without reading it.
+## The same for finding a place without reading it. The way to it may read, through a pointer or a view, and a
+## position that is not known to be one of the array's may trap.
 nc_place_shows := fn(e : ptr(Expr), at : Names) -> usize {
   match deref(e) {
     Expr::Var => { QUIET }
-    Expr::Field(b, _fs, _fl) => { nc_place_shows(b, at) }
-    Expr::Index(b, ix) => { nc_wider(nc_place_shows(b, at), nc_shows(ix, at)) }
+    Expr::Field(b, _fs, _fl) => { if nc_holds_itself(b, at) { nc_place_shows(b, at) } else { nc_shows(b, at) } }
+    Expr::Index(b, ix) => {
+      s := nc_shows(ix, at)
+      if nc_in_bounds(b, ix, at) { return nc_wider(nc_place_shows(b, at), s) }
+      if nc_holds_elems(b, at) { return nc_wider(READS, nc_wider(nc_place_shows(b, at), s)) }
+      nc_wider(READS, nc_wider(nc_shows(b, at), s))
+    }
     Expr::Deref(p) => { nc_shows(p, at) }
     Expr::Num | Expr::BoolLit | Expr::StrLit | Expr::FloatLit | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Bin
       | Expr::If | Expr::Unchecked | Expr::Bitcast | Expr::Slice | Expr::AddrOf | Expr::StructLit | Expr::EnumLit
       | Expr::ArrayLit | Expr::Call | Expr::Match | Expr::Try | Expr::Loop => { nc_shows(e, at) }
+  }
+}
+## Does the value of `e` hold its fields and elements itself, and not point to them?
+nc_holds_itself := fn(e : ptr(Expr), at : Names) -> bool {
+  k : Kind = nc_kind(e, at, 0)
+  match k {
+    Kind::KView | Kind::KType | Kind::KElems => { true }
+    Kind::KNone | Kind::KLit | Kind::KInt | Kind::KBool | Kind::KFloat | Kind::KWord => { false }
   }
 }
 nc_names_a_function := fn(decls : rt::Vec, s : usize, n : usize, src : ptr(u8)) -> bool {
