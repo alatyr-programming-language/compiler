@@ -866,9 +866,24 @@ pub emit_elem_copy_in := fn(arr : ptr(Expr), idx : ptr(Expr), dst : i64, in out 
         }
         push_str(sb, "  pushq %rax\n")
         emit_gas(idx, sb, cx, a, nl)                 ## index → stack (top)
+        ## An element with narrow fields lies at its §6.4 stride, and its image is copied byte for byte.
+        ses := slice_val_struct_espan(cx.src, sent.sns, sent.snl, cx.decls, a)
+        ## kind-literal-ok: #1936 — `std_copy_kind` answers an integer kind until it becomes an enum
+        sbyte := ses.n != 0 and std_array_elem_byte_tier(cx.decls, cx.src, ses.s, ses.n, a) and std_copy_kind(cx.decls, cx.src, ses.s, ses.n, a) == 1
+        sstep := if sbyte { layout_elem_stride_bytes(cx.decls, cx.src, ses.s, ses.n, a) } else { sgw * 8 }
         push_str(sb, "  popq %rcx\n  imulq $")
-        push_int(sb, i64(sgw * 8))
+        push_int(sb, i64(sstep))
         push_str(sb, ", %rcx\n  popq %rax\n  addq %rcx, %rax\n  movq %rax, %r13\n")
+        if sbyte {
+          for k in 0..std_copy_image_bytes(cx.decls, cx.src, ses.s, ses.n, a) {
+            push_str(sb, "  movzbq ")
+            push_int(sb, i64(k))
+            push_str(sb, "(%r13), %rax\n  movb %al, -")
+            push_int(sb, (dst + 1) * 8 - i64(k))
+            push_str(sb, "(%rbp)\n")
+          }
+          return
+        }
         for k in 0..sgw {
           push_str(sb, "  movq ")
           push_int(sb, i64(k) * 8)

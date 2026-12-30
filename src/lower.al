@@ -5303,6 +5303,11 @@ emit_arg := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt
       push_str(sb, "  pushq %rax\n")
       return
     }
+    if one_word_view_elem(iaex.arr, iaex.idx, cx) {
+      emit_index_addr(iaex.arr, iaex.idx, sb, cx, a, nl)
+      push_str(sb, "  pushq %rax\n")
+      return
+    }
     ## The same aggregate-element rule applies to an ARRAY FIELD of a mutable global. Its `.data`
     ## image is ascending and has no frame slot, so `emit_index_addr` deliberately rejects this root;
     ## compute the label + field offset + element stride directly and pass that element address.
@@ -9615,14 +9620,6 @@ slot_is_slice_param := fn(ent : SlotEntry, src : ptr(u8)) -> bool {
   ent.sns == 1 or (ent.is_param and (ent.eek == 2 or ent.eek == 3) and slice_ann_elem_span(src, ent.ns, ent.nl).n != 0)
 }
 
-## Whether the `Slice` spelled at `s` is a struct the program declares itself, not the prelude's view.
-own_slice_struct := fn(src : ptr(u8), s : usize) -> bool {
-  match MONO_DECLS {
-    Some(dp) => { struct_decl_of(dp, src, s, 5) >= 0 and not lower_layout::is_view_struct(dp, src, s, 5) }
-    None => { false }
-  }
-}
-
 ## Recover the element type from a PARAMETER written `name : Slice(T)` without widening
 ## `SlotEntry`/`LCtx`. The parser stores generic parameter types as the bare head (`Slice`), so this
 ## source scan supplies the erased `T` where the lower needs aggregate stride/field metadata.
@@ -9651,7 +9648,7 @@ slice_ann_elem_span := fn(src : ptr(u8), s : usize, n : usize) -> CSpan {
     }
     return CSpan(s = 0, n = 0)
   }
-  if own_slice_struct(src, p) { return CSpan(s = 0, n = 0) }
+  if lower_layout::own_slice_struct(src, p) { return CSpan(s = 0, n = 0) }
   mut es := p + 6
   mut ee := es
   while ee < end {
@@ -14781,6 +14778,7 @@ emit_unwrap_check := fn(inner : ptr(Expr), msg : Option(ptr(Expr)), in out sb : 
 ##    generic Call lowering) — the registers ARE the result.
 ## The deref-`match` on the expr pointer stays here (a direct PARAM) — the lowerable shape.
 emit_enum_value := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) {
+  if emit_named_view_elem_value(e, sb, cx, a, nl) { return }
   ## An enum-underlying require alias has the same register representation as its enum, but its
   ## constructor must preserve/check the complete value before those registers are exposed. Keep this
   ## before the ordinary enum source match so a require CALL never falls through to the scalar-word
@@ -15977,6 +15975,7 @@ emit_byte_array_return_value := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx
 }
 
 emit_struct_value := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) {
+  if emit_named_view_elem_value(e, sb, cx, a, nl) { return }
   ## `R(v)` is represented as a Call but has no scalar stack result. In a small aggregate return
   ## context, materialize/check it through the dedicated aggregate path before the ordinary Call arm.
   if require_agg_parts(e, cx.decls, cx.src, a).ok {
@@ -27632,7 +27631,7 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
             emit_packed_load(sb, scalar_byte_size(cx.src, fbs.ts, fbs.tl), lower_layout::scalar_name_is_signed(cx.src, fbs.ts, fbs.tl), fbs.disp, false)
             emit_image_f32_widen(sb, cx.src, fbs.ts, fbs.tl)
           } else if not p7 {
-            refuse_word_local_field(pv7, fs, fl, cx)
+            refuse_word_local_field(base, fs, fl, cx)
             slot := field_slot(base, fs, fl, cx)
             if slot >= 0 {
               push_str(sb, "  movq -")
@@ -29575,8 +29574,13 @@ slice_elem_w_known := fn(src : ptr(u8), s : usize, n : usize) -> bool {
 ## A field read off a local held as one plain word (`x := s[1]` over a view of one-word structs held as a struct, or
 ## the `y` of `A(n, y)` where the variant holds a struct or `str` beside another value): no layout is known for it,
 ## and `field_slot` names the slot beside it (#2519).
-refuse_word_local_field := fn(vn : CSpan, fs : usize, fl : usize, cx : ptr(LCtx)) {
-  if vn.n == 0 { return }
+refuse_word_local_field := fn(base : ptr(Expr), fs : usize, fl : usize, cx : ptr(LCtx)) {
+  vn := var_name_span(base)
+  if vn.n == 0 {
+    fp := field_place_parts(base)
+    if fp.fl != 0 { refuse_word_local_field(fp.base, fp.fs, fp.fl, cx) }
+    return
+  }
   ent := deref(svec_at(SlotEntry, cx.slots, entry_of(cx.slots, cx.src, vn.s, vn.n)))
   if ent.ek != 0 or not lower_ctx::streq(cx.src, ent.ns, ent.nl, vn.s, vn.n) { return }
   if field_word_offset(cx.decls, cx.src, ent.sns, ent.snl, fs, fl, deref(cx.mar)) >= 0 { return }
@@ -29596,17 +29600,9 @@ refuse_named_view_elem := fn(base : ptr(Expr), use : ViewUse, what : str, cx : p
   et := named_view_elem(base, cx)
   if et.n == 0 { return }
   eb := base_type_name(cx.src, et.s, et.n)
-  a := deref(cx.mar)
   is_str := str_at((cx.src + et.s), et.n) == "str"
-  mut word := false
-  if struct_decl_of(cx.decls, cx.src, eb.s, eb.n) >= 0 {
-    st := inst_struct_span_cx(et.s, et.n, cx)
-    sh := base_type_name(cx.src, st.s, st.n)
-    word = struct_words(cx.decls, cx.src, st.s, st.n, a) == 1 and standard_struct_bytes(cx.decls, cx.src, sh.s, sh.n, a) == 8
-  } else if enum_decl_of(cx.decls, cx.src, eb.s, eb.n) >= 0 {
-    en := inst_enum_span_cx(et.s, et.n, cx)
-    word = is_niche_folded(cx.src, en.s, en.n) or enum_inst_words(cx.decls, cx.src, en.s, en.n, a) == 0
-  } else if not is_str { return }
+  word := agg_is_one_word(et, cx)
+  if struct_decl_of(cx.decls, cx.src, eb.s, eb.n) < 0 and enum_decl_of(cx.decls, cx.src, eb.s, eb.n) < 0 and not is_str { return }
   match use {
     Read => { if word or is_str { return } }
     Store(v) => { if word and not gives_payload_literal(v, cx) { return } }
@@ -29614,6 +29610,42 @@ refuse_named_view_elem := fn(base : ptr(Expr), use : ViewUse, what : str, cx : p
   }
   lower_show_src_line(cx.src, var_name_span(base).s)
   panic(what)
+}
+## Whether `et` is a struct or an enum that is exactly one word of memory.
+agg_is_one_word := fn(et : CSpan, cx : ptr(LCtx)) -> bool {
+  if et.n == 0 { return false }
+  a := deref(cx.mar)
+  eb := base_type_name(cx.src, et.s, et.n)
+  if struct_decl_of(cx.decls, cx.src, eb.s, eb.n) >= 0 {
+    st := inst_struct_span_cx(et.s, et.n, cx)
+    sh := base_type_name(cx.src, st.s, st.n)
+    return struct_words(cx.decls, cx.src, st.s, st.n, a) == 1 and standard_struct_bytes(cx.decls, cx.src, sh.s, sh.n, a) == 8
+  }
+  if enum_decl_of(cx.decls, cx.src, eb.s, eb.n) < 0 { return false }
+  en := inst_enum_span_cx(et.s, et.n, cx)
+  is_niche_folded(cx.src, en.s, en.n) or enum_inst_words(cx.decls, cx.src, en.s, en.n, a) == 0
+}
+## An element of a view held as a struct, as the value a function returns: one word goes back in %rax, and an
+## element of any other size is refused by the read. False, with nothing emitted, for any other expression.
+emit_named_view_elem_value := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) -> bool {
+  ix := field_base_index(e)
+  if not ix.is_ix or named_view_elem(ix.arr, cx).n == 0 { return false }
+  emit_gas(e, sb, cx, a, nl)
+  push_str(sb, "  popq %rax\n")
+  true
+}
+## Is `arr[idx]` a struct or an enum of one word in a view held as a struct, or a folded `Option(ptr(T))` in any
+## view? Its slot says "a plain word", and yet a parameter takes its address and a return its value.
+one_word_view_elem := fn(arr : ptr(Expr), idx : ptr(Expr), cx : ptr(LCtx)) -> bool {
+  if agg_is_one_word(named_view_elem(arr, cx), cx) { return true }
+  vn := var_name_span(arr)
+  if vn.n == 0 { return false }
+  ent := deref(svec_at(SlotEntry, cx.slots, entry_of(cx.slots, cx.src, vn.s, vn.n)))
+  if ent.ek != 5 or not ent.is_ref or not lower_ctx::streq(cx.src, ent.ns, ent.nl, vn.s, vn.n) { return false }
+  es := place_elem_span(ent, idx, cx)
+  if es.n == 0 { return false }
+  en := inst_enum_span_cx(es.s, es.n, cx)
+  is_niche_folded(cx.src, en.s, en.n)
 }
 ## Whether the value `e` is, or an `if` / `match` arm of it is, a struct literal or a variant literal with a payload.
 gives_payload_literal := fn(e : ptr(Expr), cx : ptr(LCtx)) -> bool {
@@ -37764,6 +37796,7 @@ fill_stmts := fn(head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), src : ptr(u
 pub fill_program := fn(decls : ptr(rt::Vec), src : ptr(u8), mar : ptr(mut rt::Arena)) {
   ## `fill_callee_idx` types a call's arguments through the declarations and the function being walked
   MONO_DECLS = Option(ptr(rt::Vec)).Some(decls)
+  lower_layout::layout_decls_publish(decls)
   cnt := rt::vec_len(deref(decls))
   for i in 0..cnt {
     d := deref(lower_ctx::decl_get(decls, i))

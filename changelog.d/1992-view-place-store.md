@@ -14,13 +14,16 @@
   element of a `Slice(str)`: it wrote the pointer and kept the old length; any other `str` value still does
   through a parameter (#2519), and is refused through a local declared `z : Slice(str)`. Through an
   `in out` parameter whose view is named by an alias (`V := Slice(P)`), or a parameter given one as a type argument
-  (`f(Slice(P), t)`), the pair itself is the caller's. An element of exactly one word is read, copied and stored
-  there; a stored literal, `for`, and every use of another struct or enum element as a whole are refused with
-  their line, and so are a store and `for` over `str` elements, a range of anything wider than a byte, an `in
-  out` view of floats or of scalars narrower than a word, and a field read off a local bound to an element (`x :=
-  s[1]; x.v`). Most answered wrong or crashed; some uses of the float and narrow views answered right. A plain
+  (`f(Slice(P), t)`), the pair itself is the caller's. An element of exactly one word is read,
+  copied, stored, passed (`h(s[1])`) and returned there. Any other struct or enum element is right when it is bound to
+  a local, and refused with its line when it is stored, passed or returned as it stands. Refused with their line are
+  also a stored literal and `for`, a store and `for` over `str` elements, a range of anything wider than a byte, an
+  `in out` view of floats or of scalars narrower than a word, and a field read off a local that holds a one-word
+  element or a pointer the emitter knows no type for (`x := s[1]; x.v`, `for p in ps { p.v }`), also where the read is
+  never reached. Most answered wrong or crashed; some uses of the float and narrow views answered right. A plain
   `in` parameter named by an alias (`s : V`) still answers wrong for its elements (#2519). An element of a view
-  written `Slice(Bx(T))`, an instance of a generic struct, still is not stored right (#2519). A literal of a
+  written `Slice(Bx(T))`, an instance of a generic struct, still is not stored right (#2519). A struct of the
+  program's own named `Slice` is a view only with exactly the fields `ptr` and `len`. A literal of a
   generic struct or enum stored through a pointer (`deref(p) = Bx(T)(k = 1, v = v)`) moves the whole of a `T` of
   two words or more; it moved one word. A
   variant that holds such a value beside another payload value (`E(T).A(1, v)`) is refused with its source line.
