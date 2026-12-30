@@ -4916,7 +4916,7 @@ pub set_lib_modules := fn(p : usize, n : usize) -> i64 {
   0
 }
 
-sema_module_is_lib := fn(src : ptr(u8), ms : usize, ml : usize) -> bool {
+pub sema_module_is_lib := fn(src : ptr(u8), ms : usize, ml : usize) -> bool {
   if SEMA_LIB_MODULES_SET == false { return is_lib_module(src, ms, ml) }
   tbl := unchecked bitcast(ptr(mut u8), SEMA_LIB_MODULES_P)
   mut i : usize = 0

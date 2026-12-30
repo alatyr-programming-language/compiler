@@ -1034,8 +1034,12 @@ pub renum_str_stmts := fn(a : ptr(mut rt::Arena), head : Option(ptr(mut Stmt)), 
 ## total byte length is written to `lenout`. `fnpos` (the closure's `fn` src offset = its lifted-fn
 ## label id) makes distinct closures get distinct clone names.
 pub synth_hof_name := fn(a : ptr(mut rt::Arena), src_int : usize, fnpos : usize, lenout : ptr(mut usize)) -> usize {
+  synth_fn_name(a, src_int, "__hoflam", fnpos, lenout)
+}
+## The same for a function the driver makes under another prefix: `<pre><fnpos>`.
+pub synth_fn_name := fn(a : ptr(mut rt::Arena), src_int : usize, pre : str, fnpos : usize, lenout : ptr(mut usize)) -> usize {
   mut sb := rt::strbuf(deref(a), 64)
-  rt::push_str(sb, "__hoflam")
+  rt::push_str(sb, pre)
   total := rt::push_int(sb, i64(fnpos))
   base_abs := unchecked bitcast(usize, rt::strbuf_base(sb))
   deref(lenout) = total
@@ -2347,6 +2351,58 @@ pub set_manifest_value := fn(known : bool, at : usize) {
 ## be dropped from a program.
 mut P_IN_PACKAGE : bool = false
 
+## What each `Name(field = value, …)` wrote, in its own order: three words per literal, the head's start, the
+## `FInit` list and 1 when the values were moved into a struct's field order. A named call has the same syntax
+## and is told apart later, in the driver, which needs the names and the order (Functions §5.2, §5.4).
+mut P_WRITTEN_BASE : rt::WTab = rt::WTab(0)
+mut P_WRITTEN_CAP : rt::Words = rt::Words(0)
+mut P_WRITTEN_N : usize = 0
+note_written := fn(hs : usize, head : Option(ptr(mut FInit)), moved : bool) {
+  mut h : usize = 0
+  ## unchecked-ok: an arena node's address, kept in a word table
+  match head { Some(q) => { h = unchecked bitcast(usize, q) }; None => { return } }
+  mut b := P_WRITTEN_BASE
+  mut c := P_WRITTEN_CAP
+  rt::wtab_reserve(b, c, rt::wtab_words(P_WRITTEN_N, 3), rt::wtab_words(P_WRITTEN_N + 1, 3))
+  P_WRITTEN_BASE = b
+  P_WRITTEN_CAP = c
+  rt::wtab_set(P_WRITTEN_BASE, rt::wtab_at(P_WRITTEN_N, 3, 0), hs)
+  rt::wtab_set(P_WRITTEN_BASE, rt::wtab_at(P_WRITTEN_N, 3, 1), h)
+  mut mv : usize = 0
+  if moved { mv = 1 }
+  rt::wtab_set(P_WRITTEN_BASE, rt::wtab_at(P_WRITTEN_N, 3, 2), mv)
+  P_WRITTEN_N = P_WRITTEN_N + 1
+}
+## Forget them: the driver has rewritten the program's named calls, or has reset the arena they are in.
+pub drop_written := fn() { P_WRITTEN_N = 0 }
+## The written list of the literal whose head starts at `hs` and which holds the value node at `first`. `own` is
+## false when the node is a copy: the list is then the original's, and only its names and its order hold.
+pub WrittenFields := struct { head : Option(ptr(mut FInit)), own : bool }
+pub written_fields := fn(hs : usize, first : usize) -> WrittenFields {
+  mut like : Option(ptr(mut FInit)) = Option.None
+  mut i := P_WRITTEN_N
+  while i > 0 {
+    i = i - 1
+    if rt::wtab_get(P_WRITTEN_BASE, rt::wtab_at(i, 3, 0)) == hs {
+      ## unchecked-ok: the address `note_written` stored
+      h := unchecked bitcast(ptr(mut FInit), rt::wtab_get(P_WRITTEN_BASE, rt::wtab_at(i, 3, 1)))
+      mut g : Option(ptr(mut FInit)) = Option.Some(h)
+      loop {
+        match g {
+          Some(gq) => {
+            ## unchecked-ok: the node's address, compared with the one asked for
+            if unchecked bitcast(usize, finit_expr(gq)) == first { return WrittenFields(head = Option.Some(h), own = true) }
+            g = finit_next(gq)
+          }
+          None => { break }
+        }
+      }
+      if rt::wtab_get(P_WRITTEN_BASE, rt::wtab_at(i, 3, 2)) == 0 { like = Option.Some(h) }
+    }
+  }
+  WrittenFields(head = like, own = false)
+}
+
 ## A struct literal's `field = expr` list, the cursor just past its `(`, built into the `StructLit` with
 ## the head span `[hs, hs+hn)`: the values are REORDERED into the declaration order of the struct
 ## record `rec` (by-name construction, TYP-8, Types §9.3), so `P(y = 6, x = 5)` and `P(x = 5, y = 6)`
@@ -2372,6 +2428,7 @@ p_struct_lit := fn(in out pc : PC, hs : usize, hn : usize, rec : i64) -> ptr(mut
   }
   P_IN_PACKAGE = outer_package
   pc.idx = pc.idx + 1             ## ')'
+  note_written(hs, fihead, rec >= 0)
   ## Build the value `Arg` list in DECLARATION order. `fhead`/`ftail` are the emitted list; the
   ## inline link store mirrors the historical struct-ctor idiom exactly.
   mut fnf := 0

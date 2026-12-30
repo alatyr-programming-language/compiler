@@ -19448,6 +19448,51 @@ check_accept issue1914_named_alloc
 ## the twins trap on its `alloc::with` statement (#2154) and wasm on `sys_mmap` (#1186): deviation rows
 run issue1914_named_alloc 42
 ## the three refusals (test/reject_issue1914_named_*.al) state name and line in `## expect: reject`
+## #2584 / Functions §5.4: named arguments run in the order written, on every target. The twins trap on the string
+## argument of the second (#1184) and do not assemble an overload set (#1206): deviation rows. The packages of the
+## same name (test/package/issue2584_*) and the refusals state their results in `## expect:`
+check_accept issue2584_named_arg_order
+run issue2584_named_arg_order 42
+run_a64 issue2584_named_arg_order 42
+run_rv64 issue2584_named_arg_order 42
+run_wat issue2584_named_arg_order 42
+check_accept issue2584_named_arg_text
+run issue2584_named_arg_text 42
+check_accept issue2584_named_arg_overload
+run issue2584_named_arg_overload 42
+check_accept issue2584_named_arg_quiet
+run issue2584_named_arg_quiet 42
+run_a64 issue2584_named_arg_quiet 42
+run_rv64 issue2584_named_arg_quiet 42
+run_wat issue2584_named_arg_quiet 42
+check_accept issue2584_named_arg_operators
+run issue2584_named_arg_operators 42
+run_a64 issue2584_named_arg_operators 42
+run_rv64 issue2584_named_arg_operators 42
+run_wat issue2584_named_arg_operators 42
+check_accept issue2584_named_arg_inside
+run issue2584_named_arg_inside 42
+run_a64 issue2584_named_arg_inside 42
+run_rv64 issue2584_named_arg_inside 42
+run_wat issue2584_named_arg_inside 42
+## the twins trap on an array argument beside a named call (#1194) and on text (#1184): deviation rows
+check_accept issue2584_named_arg_in_array
+run issue2584_named_arg_in_array 42
+check_accept issue2584_named_arg_parts
+run issue2584_named_arg_parts 42
+check_accept issue2584_named_arg_nested
+run issue2584_named_arg_nested 42
+## a conversion the program declares is an effect; a conversion or a place that may fail traps where it is written
+check_accept issue2584_named_arg_convert
+run issue2584_named_arg_convert 42
+run issue2584_named_arg_range_trap 132
+run issue2584_named_arg_place_trap 132
+run issue2584_named_arg_index_trap 132
+## the twins trap on a call of a function parameter (#1196) and on `t.len` (#1187): deviation rows
+check_accept issue2584_named_arg_names
+run issue2584_named_arg_names 42
+check_accept issue2584_named_arg_typed_index
+run issue2584_named_arg_typed_index 42
 ## #1913 — FN-16 decides elision from both readings: dk(), g(35), h() and step 2 elide; x86 only,
 ## the twins trap `alloc::with` (#2154) and wasm traps sys_mmap (#1186), rows in known-deviations.tsv;
 ## the ambiguous dk(ptr(mut other)) refusal is judged by its `## expect: reject`

@@ -562,7 +562,7 @@ slice_variadic_callee_idx := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize,
 ## The SURFACE SYMBOL of a binary operator opcode (`""` for a non-routable op — the boolean
 ## short-circuits 40/41 and `not` 42 are control flow, never library operators). Used to match an
 ## `@inline` operator fn whose DECL NAME is the symbol (`@inline + := fn(a, b) { … }`).
-op_symbol := fn(op : i64) -> str {
+pub op_symbol := fn(op : i64) -> str {
   if op == 16 { return "+" }
   if op == 17 { return "-" }
   if op == 18 { return "*" }
@@ -1315,6 +1315,60 @@ binding_head_span := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : us
     }
   }
   BindHead(s = hs, n = hl, ts = ts, tn = tl)
+}
+
+## The module-level value that `[s, s+n)`, bare or a path, names in the module `[ms, ms+ml)` (Modules §3, §4.1):
+## the declaration it is found at, through the aliases on the way. `NvMany`: this does not tell which one.
+pub NamedValue := enum { NvNone, NvAt(usize), NvMany }
+pub named_value := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, ms : usize, ml : usize, depth : usize) -> NamedValue {
+  if depth > 8 { return NamedValue.NvMany }
+  g := gref_split(src, s, n)
+  if g.nl == 0 { return NamedValue.NvNone }
+  cnt := rt::vec_len(deref(decls))
+  mut best : i64 = 0 - 1
+  mut at := cnt
+  mut some := false
+  for i in 0..cnt {
+    dp : ptr(Decl) = lower_ctx::decl_get(decls, i)
+    if deref(dp).name_len == g.nl and not deref(dp).is_fn {
+      d := deref(dp)
+      if d.kind == lower_layout::DECL_KIND_VALUE and d.arity == 0 and lower_ctx::streq(src, d.name_start, d.name_len, g.ns, g.nl) {
+        some = true
+        mut r : i64 = 0 - 1
+        if not g.qual { r = mod_anc_rank_from(src, d.mod_start, d.mod_len, ms, ml) }
+        else if mod_seg_eq(src, d.mod_start, d.mod_len, g.ms, g.ml) { r = 0 }
+        if r > best { best = r ; at = i }
+      }
+    }
+  }
+  if not g.qual {
+    ## a listed projection `(NAME) := m`, in this module or an ancestor nearer than the declaration
+    b := shadowing_binding_in(decls, src, g.ns, g.nl, ms, ml, BindRank(rank = best, s = 0, n = 0), true)
+    if b.rank > best {
+      h := binding_head_span(decls, src, g.ns, g.nl, b.s, b.n)
+      if h.n == 0 { return NamedValue.NvMany }
+      mut hit := cnt
+      for i in 0..cnt {
+        d := deref(lower_ctx::decl_get(decls, i))
+        if not d.is_fn and d.kind == lower_layout::DECL_KIND_VALUE and d.arity == 0 and lower_ctx::streq(src, d.name_start, d.name_len, h.ts, h.tn) and mod_seg_eq(src, d.mod_start, d.mod_len, h.s, h.n) { hit = i }
+      }
+      if hit == cnt { return NamedValue.NvMany }
+      return named_value_through(decls, src, hit, depth)
+    }
+  }
+  if at == cnt { if some { return NamedValue.NvMany } ; return NamedValue.NvNone }
+  named_value_through(decls, src, at, depth)
+}
+## Declaration `i`, or what it is another name of.
+named_value_through := fn(decls : ptr(rt::Vec), src : ptr(u8), i : usize, depth : usize) -> NamedValue {
+  d := deref(lower_ctx::decl_get(decls, i))
+  if d.ret_tl != 0 { return named_value(decls, src, d.ret_ts, d.ret_tl, d.mod_start, d.mod_len, depth + 1) }
+  if ast::local_is_mut(src, d.name_start) { return NamedValue.NvAt(i) }
+  ## null-ok: a declaration may carry no value expression, as in `gref_names_global`
+  if unchecked bitcast(usize, d.value) == 0 { return NamedValue.NvAt(i) }
+  v := var_name_span(d.value)
+  if v.n != 0 { return named_value(decls, src, v.s, v.n, d.mod_start, d.mod_len, depth + 1) }
+  NamedValue.NvAt(i)
 }
 
 ## The complete RHS of a NAMED qualified binding in module `[cs, cl)`, or 0/0. `binding_head_span`
@@ -2510,7 +2564,7 @@ gref_decl_visible := fn(src : ptr(u8), d : Decl) -> bool {
 ## The same question asked from an EXPLICIT naming module — the predicate every non-global
 ## declaration kind shares (Modules §3). `decl_is_pub` is the ONE `pub` reader (it handles both
 ## `pub mut NAME` and a first-line `pub`, which is why this no longer needs a local copy).
-decl_visible_from := fn(src : ptr(u8), d : Decl, cs : usize, cl : usize) -> bool {
+pub decl_visible_from := fn(src : ptr(u8), d : Decl, cs : usize, cl : usize) -> bool {
   if mod_anc_rank_from(src, d.mod_start, d.mod_len, cs, cl) >= 0 { return true }
   decl_is_pub(src, d.name_start)
 }
@@ -17981,9 +18035,84 @@ ufcs_bind_expr := fn(e : ptr(Expr), ns : usize, nl : usize, tpos : usize, hs : u
 ## when it declares the name `[ts, ts+tn)`, else `cur` unchanged.
 ufcs_scope_decl := fn(ans : usize, anl : usize, v : ptr(Expr), ts : usize, tn : usize, cur : UfcsBind, src : ptr(u8)) -> UfcsBind {
   if not (lower_ctx::streq(src, ans, anl, ts, tn) and assign_is_decl(src, ans, anl)) { return cur }
+  if ast::local_is_mut(src, ans) { SCOPE_SAW_MUT = true }
   lt := local_type_span(src, ans, anl)
-  if lt.n != 0 { return UfcsBind.Typed(lt.s, lt.n) }
+  if lt.n != 0 and not (SCOPE_READS_LIT and not ast::local_is_uninit(src, ans, anl) and lower_layout::ex_is_num_lit(v)) { return UfcsBind.Typed(lt.s, lt.n) }
   UfcsBind.Init(v)
+}
+
+## The local a name is bound to where it stands. `bound` is false for a parameter of the function, for a
+## module-level name, and for a name that was not found. `fixed`: no binding of the name on the way there is
+## `mut` or a by-place parameter of a lambda. The type is its annotation, and then `init` is its initialiser only
+## when that is a literal number. Without an annotation the type is 0/0, and `init` is its initialiser, if this
+## reads one, or the bound that gives a `for` variable its type. `top`: no value of the name exceeds what `init`
+## is, nor is below zero when `init` is not. A `for` variable's may be: `-3..2`. `below`: every value is less than
+## `init`, which is the end of the range.
+pub LocalName := struct { seen : bool, bound : bool, fixed : bool, ts : usize, tn : usize, init : Option(ptr(Expr)), top : bool, below : bool }
+## Set by `ufcs_scope_decl` and by a lambda's parameters, cleared by `local_name`.
+mut SCOPE_SAW_MUT : bool = false
+## Is a declaration with a type and a literal number to be answered by the number? Set by `scope_literal` alone.
+mut SCOPE_READS_LIT : bool = false
+## Set around the body of a `for` over a range that binds the name, dropped by any other binding of an unread type.
+mut SCOPE_FOR_BOUND : Option(ptr(Expr)) = Option.None
+## Set with it: does that range start at a number that is not negative, and end at the bound?
+mut SCOPE_FOR_TOP : bool = false
+## The bound of `lo..hi` that types the loop variable (CF-13): the one that is not a bare literal, or the upper of
+## two literals. Of two others the wider one does, which is not read here.
+for_typing_bound := fn(lo : ptr(Expr), hi : ptr(Expr)) -> Option(ptr(Expr)) {
+  ## null-ok: #1069 — the parser gives a `for` over a container no upper bound
+  if unchecked bitcast(usize, hi) == 0 { return Option(ptr(Expr)).None }
+  if lower_layout::ex_is_num_lit(lo) { return Option(ptr(Expr)).Some(hi) }
+  if lower_layout::ex_is_num_lit(hi) { return Option(ptr(Expr)).Some(lo) }
+  Option(ptr(Expr)).None
+}
+## Is no value of the variable of `lo..hi` negative, and none above `hi`? A literal's bits are signed: one written
+## below zero is, and one past the signed range, which reads so too, is no bound here.
+for_top_known := fn(lo : ptr(Expr), hi : ptr(Expr)) -> bool {
+  ## null-ok: #1069 — the parser gives a `for` over a container no upper bound
+  if unchecked bitcast(usize, hi) == 0 { return false }
+  lower_layout::ex_is_num_lit(lo) and lower_ctx::num_lit_value(lo) >= 0
+}
+## The literal number that initialises the annotated binding which the occurrence `[ts, ts+tn)` sees, if one does.
+scope_literal := fn(head : Option(ptr(mut Stmt)), tail : ptr(Expr), ts : usize, tn : usize, src : ptr(u8)) -> Option(ptr(Expr)) {
+  SCOPE_READS_LIT = true
+  r : Option(UfcsBind) = ufcs_scope_body(head, Option(ptr(Expr)).Some(tail), ts, tn, src)
+  SCOPE_READS_LIT = false
+  match r {
+    Some(b) => {
+      match b {
+        UfcsBind::Init(e) => { Option(ptr(Expr)).Some(e) }
+        UfcsBind::Outer | UfcsBind::Typed | UfcsBind::Unread => { Option(ptr(Expr)).None }
+      }
+    }
+    None => { Option(ptr(Expr)).None }
+  }
+}
+## What the name `[ts, ts+tn)`, which stands as an `Expr.Var` in the function whose statements are `head` and
+## whose result is `tail`, is bound to there.
+pub local_name := fn(head : Option(ptr(mut Stmt)), tail : ptr(Expr), ts : usize, tn : usize, src : ptr(u8)) -> LocalName {
+  SCOPE_SAW_MUT = false
+  r : Option(UfcsBind) = ufcs_scope_body(head, Option(ptr(Expr)).Some(tail), ts, tn, src)
+  mut l := LocalName(seen = false, bound = false, fixed = not SCOPE_SAW_MUT, ts = 0, tn = 0, init = Option(ptr(Expr)).None, top = false, below = false)
+  match r {
+    Some(b) => {
+      l.seen = true
+      match b {
+        UfcsBind::Outer => {}
+        UfcsBind::Typed(s, n) => {
+          l.bound = true
+          l.ts = s
+          l.tn = n
+          l.init = scope_literal(head, tail, ts, tn, src)
+          match l.init { Some(_v) => { l.top = true }; None => {} }
+        }
+        UfcsBind::Init(e) => { l.bound = true ; l.init = Option(ptr(Expr)).Some(e) ; l.top = true }
+        UfcsBind::Unread => { l.bound = true ; l.init = SCOPE_FOR_BOUND ; l.top = SCOPE_FOR_TOP ; l.below = SCOPE_FOR_TOP }
+      }
+    }
+    None => {}
+  }
+  l
 }
 
 ## #1230 — the binding the occurrence `[ts, ts+tn)` sees in a fn body: its statement list `head`, then
@@ -18049,7 +18178,14 @@ ufcs_scope_stmts := fn(head : Option(ptr(mut Stmt)), ts : usize, tn : usize, cur
             if fns == ts and fnl == tn { return Option(UfcsBind).Some(cur) }
             r = ufcs_scope_expr(lo, ts, tn, cur, src)
             if not ufcs_found(r) { r = ufcs_scope_expr(hi, ts, tn, cur, src) }
-            if not ufcs_found(r) { r = ufcs_scope_stmts(fb, ts, tn, ufcs_scope_hide(fns, fnl, ts, tn, cur, src), src) }
+            if not ufcs_found(r) {
+              was : Option(ptr(Expr)) = SCOPE_FOR_BOUND
+              was_top := SCOPE_FOR_TOP
+              inner : UfcsBind = ufcs_scope_hide(fns, fnl, ts, tn, cur, src)
+              if lower_ctx::streq(src, fns, fnl, ts, tn) { SCOPE_FOR_BOUND = for_typing_bound(lo, hi) ; SCOPE_FOR_TOP = for_top_known(lo, hi) }
+              r = ufcs_scope_stmts(fb, ts, tn, inner, src)
+              if not ufcs_found(r) { SCOPE_FOR_BOUND = was ; SCOPE_FOR_TOP = was_top }
+            }
           }
           Stmt::Loop(lb, _nx) => { r = ufcs_scope_stmts(lb, ts, tn, cur, src) }
           Stmt::Unchecked(ub, _nx) => { r = ufcs_scope_stmts(ub, ts, tn, cur, src) }
@@ -18130,7 +18266,7 @@ ufcs_scope_or := fn(r : Option(UfcsBind), blk : Option(ptr(mut Stmt)), ts : usiz
 ## #1230 — the binding inside a scope that binds `[bs, bs+bl)` with a type this does not read (a `for`
 ## or `comptime for` variable): unread when it is the name looked for, else `cur`.
 ufcs_scope_hide := fn(bs : usize, bl : usize, ts : usize, tn : usize, cur : UfcsBind, src : ptr(u8)) -> UfcsBind {
-  if lower_ctx::streq(src, bs, bl, ts, tn) { return UfcsBind.Unread }
+  if lower_ctx::streq(src, bs, bl, ts, tn) { SCOPE_FOR_BOUND = Option(ptr(Expr)).None ; return UfcsBind.Unread }
   cur
 }
 
@@ -18243,7 +18379,10 @@ ufcs_scope_expr := fn(e : ptr(Expr), ts : usize, tn : usize, cur : UfcsBind, src
         match q {
           Some(qq) => {
             qm := deref(param_p(qq))
-            if lower_ctx::streq(src, qm.ns, qm.nl, ts, tn) { lcur = UfcsBind.Typed(qm.ts, qm.tl) }
+            if lower_ctx::streq(src, qm.ns, qm.nl, ts, tn) {
+              lcur = UfcsBind.Typed(qm.ts, qm.tl)
+              if ast::param_by_place(qm) or ast::param_array_by_place(qm) { SCOPE_SAW_MUT = true }
+            }
             q = qm.next
           }
           None => { break }
