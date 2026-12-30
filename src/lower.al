@@ -6892,7 +6892,9 @@ names_view_pair := fn(v : CSpan, cx : ptr(LCtx)) -> bool {
       ent := deref(svec_at(SlotEntry, cx.slots, usize(i)))
       if ent.ek == 5 { return ent.is_ref }
       if ent.ek != 2 { return false }
-      h := base_type_name(cx.src, ent.sns, ent.snl)
+      ## A payload binding keeps the type as the variant spells it, so an alias is looked through here.
+      u := lower_layout::targ_unalias(cx.decls, cx.src, ent.sns, ent.snl)
+      h := base_type_name(cx.src, u.s, u.n)
       lower_layout::is_view_struct(cx.decls, cx.src, h.s, h.n)
     }
     None => { false }
@@ -6911,7 +6913,7 @@ same_value := fn(e : ptr(Expr)) -> Option(ptr(Expr)) {
   }
 }
 ## Is `e` a view `Slice(T)` this frame reaches through a pair: a local or a parameter, a field, a pointee, or an
-## `if` / `match` whose first arm is one?
+## `if` / `match` with such a branch?
 gives_view_pair := fn(e : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> bool {
   match deref(e) {
     Expr::Var(s, n) => { names_view_pair(CSpan(s = s, n = n), cx) }
@@ -6929,22 +6931,13 @@ gives_view_pair := fn(e : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> bool {
         None => {}
       }
       if deref_addr_view_ptr_local(e, cx.slots, cx.src) { return true }
-      q := var_name_span(inner)
+      q := var_name_span(value_of(inner))
       if q.n == 0 { return false }
-      v := slot_addressed_name(cx.slots, cx.src, q.s, q.n)
-      if v.n == 0 { return false }
-      match local_entry(cx.slots, cx.src, v.s, v.n) {
-        Some(i) => { deref(svec_at(SlotEntry, cx.slots, usize(i))).is_param and names_view_pair(v, cx) }
-        None => { false }
-      }
+      t := declared_target(q, cx, 0)
+      t.n != 0 and names_view_pair(t, cx)
     }
-    Expr::If(_c, t, _f) => { gives_view_pair(t, cx, a) }
-    Expr::Match(_s, head) => {
-      match head {
-        Some(h) => { gives_view_pair(deref(arm_p(h)).body, cx, a) }
-        None => { false }
-      }
-    }
+    Expr::If(_c, t, f) => { gives_view_pair(t, cx, a) or gives_view_pair(f, cx, a) }
+    Expr::Match(sc, head) => { any_view_arm(sc, head, false, cx, a) }
     Expr::Num | Expr::BoolLit | Expr::Bin | Expr::Call | Expr::StructLit | Expr::EnumLit | Expr::AddrOf
       | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice
       | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { false }
@@ -6997,42 +6990,140 @@ names_one_word := fn(v : CSpan, cx : ptr(LCtx)) -> bool {
     None => { false }
   }
 }
-## Is the local `q` declared as the address of a view held as one word: `q := ptr(z)` of such a local `z`, or `ptr` of
-## an element or of a component of a tuple? So is a copy `q := r` of another pointer, whose target is not known here. The declaration is read from the source, with or without a type.
-points_at_one_word := fn(q : CSpan, cx : ptr(LCtx)) -> bool {
+## `e` without the `unchecked` around it.
+value_of := fn(e : ptr(Expr)) -> ptr(Expr) {
+  match unchecked_operand(e) {
+    Some(x) => { value_of(x) }
+    None => { e }
+  }
+}
+## The first offset from `from` that holds neither white space, nor a comment, nor what only wraps a value: `(`
+## and `unchecked`.
+skip_to_value := fn(src : ptr(u8), from : usize) -> usize {
+  end := LOWER_SRC_N
+  mut p := from
+  while p < end {
+    if lower_ctx::slice_scan_ws(src, end, p) or str_at((src + p), 1) == "(" { p += 1 }
+    else if lower_ctx::slice_scan_has(src, end, p, "##") { while p < end and str_at((src + p), 1) != "\n" { p += 1 } }
+    else if lower_ctx::slice_scan_has(src, end, p, "unchecked ") { p += 10 }
+    else { return p }
+  }
+  p
+}
+## The local or parameter `t` whose address the local `q` is declared as, `q := ptr(t)` with or without a type, or
+## as a copy `q := r` of such a pointer; empty for any other declaration. The frame keeps no target for a pointer
+## bound from an element, a component of a tuple or an `if`, and it may be a view held as one word.
+declared_target := fn(q : CSpan, cx : ptr(LCtx), depth : usize) -> CSpan {
   src := cx.src
+  end := LOWER_SRC_N
+  none := CSpan(s = 0, n = 0)
+  if depth > 8 { return none }
   ent := match local_entry(cx.slots, src, q.s, q.n) {
     Some(i) => deref(svec_at(SlotEntry, cx.slots, usize(i)))
-    None => { return false }
+    None => { return none }
   }
-  if ent.is_param { return false }
-  end := LOWER_SRC_N
+  if ent.is_param or ent.ns >= end or ent.nl > end - ent.ns { return none }
   mut p := ent.ns + ent.nl
   while p < end and lower_ctx::slice_scan_ws(src, end, p) { p += 1 }
-  if p >= end or not lower_ctx::slice_scan_has(src, end, p, ":") { return false }
+  if not lower_ctx::slice_scan_has(src, end, p, ":") { return none }
   while p < end and str_at((src + p), 1) != "=" and str_at((src + p), 1) != "\n" { p += 1 }
-  p += 1
-  while p < end and lower_ctx::slice_scan_ws(src, end, p) { p += 1 }
-  if not lower_ctx::slice_scan_has(src, end, p, "ptr(") {
-    ws := p
-    while p < end and lower_layout::ll_ident_byte(src, p) { p += 1 }
-    after := str_at((src + p), 1)
-    return p != ws and after != "." and after != "[" and names_one_word(CSpan(s = ws, n = p - ws), cx)
+  if not lower_ctx::slice_scan_has(src, end, p, "=") { return none }
+  p = skip_to_value(src, p + 1)
+  addr := lower_ctx::slice_scan_has(src, end, p, "ptr(")
+  if addr {
+    p = skip_to_value(src, p + 4)
+    if lower_ctx::slice_scan_has(src, end, p, "mut ") { p = skip_to_value(src, p + 4) }
   }
-  p += 4
-  while p < end and lower_ctx::slice_scan_ws(src, end, p) { p += 1 }
-  if lower_ctx::slice_scan_has(src, end, p, "mut ") { p += 4 }
-  while p < end and lower_ctx::slice_scan_ws(src, end, p) { p += 1 }
   vs := p
-  while p < end {
-    ch := str_at((src + p), 1)
-    if ch == ")" { return names_one_word(CSpan(s = vs, n = p - vs), cx) }
-    if ch == "[" { return true }
-    if ch == "." { return p + 1 < end and str_at((src + p + 1), 1) >= "0" and str_at((src + p + 1), 1) <= "9" }
-    if ch == "(" or ch == "\n" or ch == ";" { return false }
-    p += 1
+  while p < end and lower_layout::ll_ident_byte(src, p) { p += 1 }
+  if p == vs { return none }
+  v := CSpan(s = vs, n = p - vs)
+  while p < end and lower_ctx::slice_scan_has(src, end, p, " ") { p += 1 }
+  if p >= end { return none }
+  after := str_at((src + p), 1)
+  ## A name declared after `q` hides the one `q` was bound from.
+  match local_entry(cx.slots, src, v.s, v.n) {
+    Some(i) => { if deref(svec_at(SlotEntry, cx.slots, usize(i))).ns >= ent.ns { return none } }
+    None => { return none }
   }
-  false
+  if addr { return if after == ")" { v } else { none } }
+  if after == ";" or after == "\n" or after == ")" or after == "}" or after == "#" { return declared_target(v, cx, depth + 1) }
+  none
+}
+## Is `v` a parameter? Its slot holds the address of the caller's pair.
+names_param := fn(v : CSpan, cx : ptr(LCtx)) -> bool {
+  match local_entry(cx.slots, cx.src, v.s, v.n) {
+    Some(i) => { deref(svec_at(SlotEntry, cx.slots, usize(i))).is_param }
+    None => { false }
+  }
+}
+## May the pointer `p` point at something other than a pair, as far as this frame knows? A parameter, a call, a
+## field of a struct and a local with a pointee type of its own carry the type; any other local must be proven.
+pointee_unproven := fn(p : ptr(Expr), cx : ptr(LCtx)) -> bool {
+  v := value_of(p)
+  if parser::expr_is_call(v) { return false }
+  q := var_name_span(v)
+  if q.n == 0 { return not names_struct_field(v, cx) }
+  match local_entry(cx.slots, cx.src, q.s, q.n) {
+    Some(i) => {
+      ent := deref(svec_at(SlotEntry, cx.slots, usize(i)))
+      ## kind-literal-ok: `SlotEntry.ek` is an integer kind until it becomes an enum
+      if ent.ek != 0 or ent.is_param { return false }
+      t := declared_target(q, cx, 0)
+      t.n == 0 or not (names_view_pair(t, cx) or names_param(t, cx))
+    }
+    None => { false }
+  }
+}
+## Is `e` a field with a name, `s.f`, rather than a component of a tuple, `x.0`?
+names_struct_field := fn(e : ptr(Expr), cx : ptr(LCtx)) -> bool {
+  f := guard_field_tail(e)
+  f.n != 0 and (str_at((cx.src + f.s), 1) < "0" or str_at((cx.src + f.s), 1) > "9")
+}
+## Does an arm of `match sc { … }` answer `gives_view_pair`, or with `unproven` `view_unproven`? The bindings of
+## an arm are in scope while its value is read, as they are when it is emitted. An enum the copy cannot stage, one
+## that a call returns, leaves every arm unproven.
+any_view_arm := fn(sc : ptr(Expr), head : Option(ptr(mut Arm)), unproven : bool, cx : ptr(LCtx), a : rt::Arena) -> bool {
+  si := scrut_enum_info(sc, cx)
+  mut es := si.es
+  mut el := si.el
+  staged := parser::expr_is_index(sc) or guard_field_tail(sc).n != 0
+  if not si.is_e and not parser::expr_is_call(sc) {
+    t := expr_type_span(sc, cx)
+    if t.n != 0 and enum_decl_of(cx.decls, cx.src, t.s, t.n) >= 0 { es = t.s; el = t.n }
+    else { el = 0 }
+  }
+  mut p := head
+  mut found := false
+  loop {
+    match p {
+      Some(h) => {
+        am := deref(arm_p(h))
+        if unproven and am.vl != 0 and el == 0 and not staged { found = true }
+        saved := svec_len(cx.slots)
+        mut b := am.binds_head
+        mut bi : usize = 0
+        loop {
+          match b {
+            Some(bq) => {
+              mut k := MatchBind(ek = 0, s = 0, n = 0)
+              if el != 0 and am.vl != 0 { k = match_bind_kind(es, el, am.vs, am.vl, bind_count(am.binds_head), bi, cx, a) }
+              svec_push(deref(cx.slots), SlotEntry(ns = bnd_ns(bq), nl = bnd_nl(bq), off = 0, sns = k.s, snl = k.n, ek = k.ek, estride = 1, eek = 0, is_ref = false))
+              bi += 1
+              b = bnd_next(bq)
+            }
+            None => { break }
+          }
+        }
+        if unproven { if view_unproven(am.body, cx, a) { found = true } }
+        else if gives_view_pair(am.body, cx, a) { found = true }
+        svec_truncate(deref(cx.slots), saved)
+        p = am.next
+      }
+      None => { break }
+    }
+  }
+  found
 }
 ## The source offset a refused view argument is shown at; an `if` and a `match` keep none of their own, so
 ## the first branch or the scrutinee that has one stands for them.
@@ -7049,38 +7140,25 @@ view_arg_blame := fn(e : ptr(Expr)) -> usize {
   if m.is_m { return index_base_blame_off(m.scrut) }
   0
 }
-## Is the view `e`, passed to a parameter of a view type, held here as one word, the address of its elements, with
-## no length? So is an element of an array of views, a component of a tuple, a local bound from either or from an
-## `if` / `match` of views, and what a pointer to one of them points at. The parameter reads a pair.
-one_word_view := fn(e : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> bool {
+## Is the view `e`, passed to a parameter of a view type, not known to be a pair here? An element of an array of
+## views, a component of a tuple, a local bound from either, from an `if` / `match` or from `unchecked`, is one
+## word, the address of its elements, with no length; so may be what a pointer of unknown target points at. The
+## parameter reads a pair.
+view_unproven := fn(e : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> bool {
   match deref(e) {
     Expr::Var(s, n) => { names_one_word(CSpan(s = s, n = n), cx) }
     Expr::Index => { true }
-    Expr::Unchecked(inner) => { one_word_view(inner, cx, a) }
+    Expr::Unchecked(inner) => { view_unproven(inner, cx, a) }
     Expr::Deref(inner) => {
       if deref_addr_view_ptr_local(e, cx.slots, cx.src) or gives_view_pair(e, cx, a) { return false }
       match same_value(e) {
-        Some(x) => { return one_word_view(x, cx, a) }
+        Some(x) => { return view_unproven(x, cx, a) }
         None => {}
       }
-      q := var_name_span(inner)
-      q.n != 0 and points_at_one_word(q, cx)
+      pointee_unproven(inner, cx)
     }
-    Expr::If(_c, t, f) => { one_word_view(t, cx, a) or one_word_view(f, cx, a) }
-    Expr::Match(_s, head) => {
-      mut p := head
-      mut found := false
-      loop {
-        match p {
-          Some(h) => {
-            if one_word_view(deref(arm_p(h)).body, cx, a) { found = true }
-            p = deref(arm_p(h)).next
-          }
-          None => { break }
-        }
-      }
-      found
-    }
+    Expr::If(_c, t, f) => { view_unproven(t, cx, a) or view_unproven(f, cx, a) }
+    Expr::Match(sc, head) => { any_view_arm(sc, head, true, cx, a) }
     Expr::Num | Expr::BoolLit | Expr::Bin | Expr::Call | Expr::StructLit | Expr::Field | Expr::EnumLit
       | Expr::AddrOf | Expr::StrLit | Expr::ArrayLit | Expr::Try | Expr::FloatLit | Expr::Slice
       | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { false }
@@ -7096,9 +7174,9 @@ emit_param_arg := fn(e : ptr(Expr), cidx : i64, pidx : usize, args_head : Option
   if field_base_index(e).is_ix or is_unchecked_expr(e) or var_name_span(e).n != 0 or parser::expr_is_deref(e) or if_info(e).is_if or match_info(e).is_m {
     vt := callee_param_view(cidx, pidx, args_head, skip, skip2, skip3, cx, a)
     if vt.n != 0 and not is_view_type(cx.src, vt.s, vt.n) {
-      if one_word_view(e, cx, a) {
+      if view_unproven(e, cx, a) {
         lower_show_src_line(cx.src, view_arg_blame(e))
-        panic("selfhost: this argument of a view parameter (the source line above) is held on x86_64 as the address of its elements with no length — an element of an array of views, a component of a tuple, or a local bound from one or from an `if`/`match`; pass the slice `a[lo..hi]` or the local bound from it")
+        panic("selfhost: this argument of a view parameter (the source line above) is held on x86_64 as the address of its elements with no length, or cannot be told from one that is — an element of an array or of a view of views, a component of a tuple, a local bound from one or from an `if`, `match`, `loop` or `unchecked`, an arm of a `match` on a call, or what a pointer bound other than by `q := ptr(name)` points at; pass the slice `a[lo..hi]` or the local bound from it")
       }
       match same_value(e) {
         Some(x) => { emit_param_arg(x, cidx, pidx, args_head, skip, skip2, skip3, tmp_off, sb, cx, a, nl); return }

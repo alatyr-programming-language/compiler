@@ -11445,6 +11445,37 @@ main := fn() -> u64 { mut p := P(x = 1, y = 2); mut h := H(n = 1, s = Slice(ptr(
 sum := fn(s : Slice(u8)) -> u64 { u64(s[0]) + u64(s[1]) }
 each := fn(in out s : Slice(u8), g : fn(Slice(u8)) -> u64) -> u64 { g(s) }
 main := fn() -> u64 { mut a : [u8; 2] = [40, 2]; mut t := a[0..2]; each(t, sum) }"
+  ## Every branch of an `if` / `match` is asked, the payload of an arm too, and a pointer by what it was bound from.
+  _vps payload_arm both "V := Slice(u64)
+g := fn(s : V) -> u64 { if s.len == 4 { s[2] } else { 9 } }
+main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut w := a[0..1]; o := Option(V).Some(t); g(match o { Some(v) => { v }; None => { w } }) }"
+  _vps payload_arm_wild both "V := Slice(u64)
+g := fn(s : V) -> u64 { if s.len == 4 { s[2] } else { 9 } }
+main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut w := a[0..1]; o := Option(V).Some(t); g(match o { Some(v) => { unchecked v }; _ => { w } }) }"
+  _vps payload_arm_none both "V := Slice(u64)
+g := fn(s : V) -> u64 { if s.len == 4 { s[2] } else { 9 } }
+main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut w := a[0..1]; o := Option(V).None; g(match o { Some(v) => { v }; None => { t } }) }"
+  _vps payload_field_arm both "V := Slice(u64)
+g := fn(s : V) -> u64 { if s.len == 4 { s[2] } else { 9 } }
+W := struct { k : u64, v : V }
+E := enum { A(W), B }
+main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut w := a[0..1]; e := E.A(W(k = 1, v = t)); g(match e { A(y) => { y.v }; B => { w } }) }"
+  _vps payload_if_in_arm both "V := Slice(u64)
+g := fn(s : V) -> u64 { if s.len == 4 { s[2] } else { 9 } }
+main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut w := a[0..1]; o := Option(V).Some(t); match o { Some(v) => { g(if t.len == 4 { v } else { w }) }; None => { 3 } } }"
+  _vps deref_paren both "V := Slice(u64)
+g := fn(s : V) -> u64 { if s.len == 4 { s[2] } else { 9 } }
+main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut w := a[0..1]; q := (ptr(t)); g(deref(q)) }"
+  _vps deref_unchecked both "V := Slice(u64)
+g := fn(s : V) -> u64 { if s.len == 4 { s[2] } else { 9 } }
+main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut w := a[0..1]; q := unchecked ptr(t); g(deref(unchecked q)) }"
+  _vps deref_comment both "V := Slice(u64)
+g := fn(s : V) -> u64 { if s.len == 4 { s[2] } else { 9 } }
+main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut w := a[0..1]; q := ## the view
+  ptr(t); g(deref(q)) }"
+  _vps deref_copy both "V := Slice(u64)
+g := fn(s : V) -> u64 { if s.len == 4 { s[2] } else { 9 } }
+main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut w := a[0..1]; q := ptr(t); r := q; g(deref(r)) }"
   ## A store into a `str` element of a view given as a type argument wrote the pointer and left the old length.
   printf '%s\n' "f := fn(U : type, in out s : U) { s[1] = \"abc\" }
 main := fn() -> u64 { mut a : [str; 2] = [\"x\", \"y\"]; mut t := a[0..2]; f(Slice(str), t); u64(a[1].len) + 39 }" > "$d/view_held_store.al"
@@ -11491,8 +11522,44 @@ main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; x : (u
   printf '%s\n' "V := Slice(u64)
 g := fn(s : V) -> u64 { s[2] }
 main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut b : [V; 2] = [t, t]; q := ptr(b[1]); g(deref(q)) }" > "$d/view_word_deref_elem.al"
+  ## A pointer this frame does not see bound from a whole view, and a `match` on a call, are refused as well.
+  printf '%s\n' "V := Slice(u64)
+g := fn(s : V) -> u64 { if s.len == 4 { s[2] } else { 9 } }
+main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut w := a[0..1]; qs : [ptr(V); 2] = [ptr(t), ptr(t)]; g(deref(qs[0])) }" > "$d/view_word_deref_array.al"
+  printf '%s\n' "V := Slice(u64)
+g := fn(s : V) -> u64 { if s.len == 4 { s[2] } else { 9 } }
+main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut w := a[0..1]; qs : [ptr(V); 2] = [ptr(t), ptr(t)]; q := qs[0]; g(deref(q)) }" > "$d/view_word_deref_array_local.al"
+  printf '%s\n' "V := Slice(u64)
+g := fn(s : V) -> u64 { if s.len == 4 { s[2] } else { 9 } }
+main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut w := a[0..1]; x := (ptr(t), 5); g(deref(x.0)) }" > "$d/view_word_deref_tuple.al"
+  printf '%s\n' "V := Slice(u64)
+g := fn(s : V) -> u64 { if s.len == 4 { s[2] } else { 9 } }
+main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut w := a[0..1]; q := if t.len == 4 { ptr(t) } else { ptr(w) }; g(deref(q)) }" > "$d/view_word_deref_if.al"
+  printf '%s\n' "V := Slice(u64)
+g := fn(s : V) -> u64 { if s.len == 4 { s[2] } else { 9 } }
+main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut w := a[0..1]; mut b : [V; 2] = [t, t]; z := b[1]; q := (ptr(z)); g(deref(q)) }" > "$d/view_word_deref_word.al"
+  printf '%s\n' "V := Slice(u64)
+g := fn(s : V) -> u64 { if s.len == 4 { s[2] } else { 9 } }
+main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut w := a[0..1]; mut b : [V; 2] = [t, t]; z := b[1]; q := unchecked ptr(z); g(deref(q)) }" > "$d/view_word_deref_word_unchecked.al"
+  printf '%s\n' "V := Slice(u64)
+g := fn(s : V) -> u64 { if s.len == 4 { s[2] } else { 9 } }
+main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut w := a[0..1]; mut b : [V; 2] = [t, t]; z := b[1]; q := ptr(z); r := q; g(deref(r)) }" > "$d/view_word_deref_word_copy.al"
+  printf '%s\n' "V := Slice(u64)
+g := fn(s : V) -> u64 { if s.len == 4 { s[2] } else { 9 } }
+mo := fn(s : V) -> Option(V) { Option(V).Some(s) }
+main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut w := a[0..1]; g(match mo(t) { Some(v) => { v }; None => { w } }) }" > "$d/view_word_call_arm.al"
+  printf '%s\n' "V := Slice(u64)
+g := fn(s : V) -> u64 { if s.len == 4 { s[2] } else { 9 } }
+main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut w := a[0..1]; z := loop { break t }; g(z) }" > "$d/view_word_loop_local.al"
+  printf '%s\n' "V := Slice(u64)
+g := fn(s : V) -> u64 { if s.len == 4 { s[2] } else { 9 } }
+main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut w := a[0..1]; z := unchecked t; g(z) }" > "$d/view_word_unchecked_local.al"
+  printf '%s\n' "V := Slice(u64)
+g := fn(s : V) -> u64 { if s.len == 4 { s[2] } else { 9 } }
+main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut w := a[0..1]; mut b : [V; 2] = [t, t]; o := b[0..2]; g(o[1]) }" > "$d/view_word_view_of_views.al"
   local E2E_TEST="$d" vw
-  for vw in elem_arg elem_local if_local match_local tuple_local loop field_tuple if_elem else_elem tuple deref_elem; do
+  for vw in elem_arg elem_local if_local match_local tuple_local loop field_tuple if_elem else_elem tuple deref_elem \
+    deref_array deref_array_local deref_tuple deref_if deref_word deref_word_unchecked deref_word_copy call_arm loop_local unchecked_local view_of_views; do
     build_reject_has "view_word_$vw" "is held on x86_64 as the address of its elements with no length"
   done
   build_reject_has view_word_if_field "is off a local the x86_64 emitter holds as one plain word"

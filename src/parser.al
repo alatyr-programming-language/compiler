@@ -4338,7 +4338,7 @@ expr_is_lambda := fn(e : ptr(Expr)) -> bool {
 ## Base kinds a call postfix is UNAMBIGUOUSLY applied to (see `p_field`'s trailing guard): an element
 ## read `a[i]`, a call result `f()`, a field read `s.f`, a load `deref(p)`, a sub-view `a[lo..hi]`, a
 ## `x?`. Each is its own single-arm probe (the shape the lean lower resolves), never one wide match.
-expr_is_index := fn(e : ptr(Expr)) -> bool {
+pub expr_is_index := fn(e : ptr(Expr)) -> bool {
   match deref(e) {
     Expr::Index(ib, ii) => { true }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
