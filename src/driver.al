@@ -1054,7 +1054,8 @@ d_hof_specialize := fn(u : capt::CaptWalk, site : ptr(capt::Site), fnpos : usize
     }
     gu : capt::CaptWalk = capt::closure_uses(cbody, cval, gs, gl, na, src)
     if gu.values != 0 or gu.nested { ok = false }
-    match gu.lost { Some(at2) => { ok = false }; None => {} }
+    gl2 : Option(usize) = gu.lost
+    match gl2 { Some(at2) => { ok = false }; None => {} }
     if ok {
       ## 0) RENUMBER the clone body's string-literal labels by a large per-clone base (unique, far
       ## above any real label) — the deep clone copied each `StrLit`'s label VERBATIM, so without this
@@ -1153,22 +1154,26 @@ d_escape_reject := fn(u : capt::CaptWalk, fs : usize, fl : usize) {
 d_try_capture := fn(at : ptr(mut Stmt), fs : usize, fl : usize, v : ptr(Expr), body : Option(ptr(mut Stmt)), fn_val : ptr(Expr), in out decls : rt::Vec, na : ptr(mut rt::Arena), eph : Option(ptr(mut Param)), src : ptr(u8)) {
   match deref(v) {
     Expr::Lambda(fnpos, lph, rts, rtl, bh, lval) => {
-      site := capt::Site(at = at, body = body, eph = eph, decls = decls, na = na, src = src)
-      c : capt::Captures = capt::lambda_captures(ptr(site), lph, bh, lval)
+      from := capt::Site(at = at, body = body, eph = eph, decls = decls, na = na, src = src, found = decls)
+      mut c : capt::Captures = capt::lambda_captures(ptr(from), lph, bh, lval)
       if rt::vec_len(c.names) == 0 { return }
       ## A NON-SCALAR capture (field/index-accessed) whose type could NOT be resolved from its enclosing
       ## binding would get an untyped-word param + a field access → silent miscompile. Reject fail-loud. (A
       ## non-scalar capture whose type DID resolve is given a typed by-ref param and works — see
       ## d_append_cap_params.)
-      if c.untyped { panic("selfhost: FN-6 — capturing a non-scalar local whose type is not a directly-bound struct/enum literal is unsupported") }
+      if rt::vec_len(c.untyped) != 0 {
+        x := capt::name_at(c.untyped, 0)
+        d_named_call_reject(src, x, "selfhost: FN-6 — capturing a non-scalar local whose type is not a directly-bound struct/enum literal is unsupported: `", x, "`", na)
+      }
       ## A comptime-for / comptime-match body that CAPTURES is unrolled → reject fail-loud rather than lift
       ## with a capture the unrolled copies do not all resolve.
       if c.unrolled { panic("selfhost: FN-6 — a capturing lambda with a comptime-for/comptime-match body is unsupported") }
       if rt::vec_len(c.names) > 64 { panic("selfhost: FN-6 — a lambda that captures more than 32 variables is unsupported") }
-      u : capt::CaptWalk = capt::closure_uses_of(stmt_next(at), fn_val, fs, fl, c.names, na, src)
+      mut u : capt::CaptWalk = capt::closure_uses_of(stmt_next(at), fn_val, fs, fl, c.names, na, src)
       ## a use inside another lambda: that one would have to capture this closure, environment and all
       if u.nested { d_escape_reject(u, fs, fl) }
-      match u.lost {
+      ul : Option(usize) = u.lost
+      match ul {
         Some(at2) => {
           d_named_call_reject(src, CSpan(s = at2, n = fl), "selfhost: FN-6 — a variable with the name of a capturing closure is hidden by another one of that name, which is unsupported; rename the inner one: `", CSpan(s = at2, n = fl), "`", na)
         }
@@ -1180,6 +1185,23 @@ d_try_capture := fn(at : ptr(mut Stmt), fs : usize, fl : usize, v : ptr(Expr), b
           d_named_call_reject(src, in2, "selfhost: FN-6 — a variable of a lambda with the name of a variable it captures is hidden by another one of that name, which is unsupported; rename the inner one: `", in2, "`", na)
         }
         None => {}
+      }
+      met := capt::Site(at = at, body = body, eph = eph, decls = decls, na = na, src = src, found = c.found)
+      if not u.erased and capt::own_variables(ptr(met), c.names, fn_val, fnpos) {
+        c = capt::lambda_captures(ptr(from), lph, bh, lval)
+        u = capt::closure_uses_of(stmt_next(at), fn_val, fs, fl, c.names, na, src)
+      }
+      site := capt::Site(at = at, body = body, eph = eph, decls = decls, na = na, src = src, found = c.found)
+      ut : Option(CSpan) = capt::unshown(ptr(site))
+      match ut {
+        Some(x) => {
+          d_named_call_reject(src, x, "selfhost: FN-6 — a variable whose type its declaration does not show is captured where that type is needed, which is unsupported; write its type: `", x, "`", na)
+        }
+        None => {}
+      }
+      if rt::vec_len(c.mixed) != 0 {
+        x := capt::name_at(c.mixed, 0)
+        d_named_call_reject(src, x, "selfhost: FN-6 — a variable captured for a named call of an overload set with a generic member is unsupported; call it with positional arguments: `", x, "`", na)
       }
       lc : Option(capt::Clash) = capt::layout_clash(ptr(site), c.names, u, fn_val)
       match lc {
@@ -1395,13 +1417,16 @@ d_named_call_reject := fn(src : ptr(u8), callee : CSpan, a : str, nm : CSpan, b 
   cl := callee.n
   mut mb := rt::strbuf(deref(na), 512 + nm.n + cl)
   k1 := rt::push_str(mb, a)
-  k2 := rt::push_str(mb, str_at((src + nm.s), nm.n))
+  ## a captured variable goes by the name the author gave it
+  said := ast::synth_stands_for(nm.s, nm.n)
+  k2 := rt::push_str(mb, str_at((src + said.s), said.n))
   k3 := rt::push_str(mb, b)
-  fo : Option(u64) = lower_layout::spelling_file_at(src, cs)
+  near := ast::synth_stands_for(cs, cl)
+  fo : Option(u64) = lower_layout::spelling_file_at(src, near.s)
   match fo {
     Some(fk) => {
       ms : lower_layout::ModSpan = lower_layout::spelling_module_of(fk)
-      ln := lower_layout::spelling_line_at(src, cs)
+      ln := lower_layout::spelling_line_at(src, near.s)
       k4 := rt::push_str(mb, " [module ")
       k5 := rt::push_str(mb, str_at((src + ms.s), ms.l))
       k6 := rt::push_str(mb, ", at line ")
@@ -1410,7 +1435,7 @@ d_named_call_reject := fn(src : ptr(u8), callee : CSpan, a : str, nm : CSpan, b 
     }
     None => { k11 := rt::push_str(mb, " [no source position published, near `") }
   }
-  k12 := rt::push_str(mb, str_at((src + cs), cl))
+  k12 := rt::push_str(mb, str_at((src + near.s), near.n))
   ## unchecked-ok: the message buffer's base read as an address to view it as a `str`
   mbi := unchecked bitcast(usize, rt::strbuf_base(mb))
   ## unchecked-ok: the same address back as a byte pointer
@@ -1448,8 +1473,8 @@ d_rewrite_named_call := fn(e : ptr(Expr), ss : usize, sl : usize, nf : usize, fh
     fnj := nmc::nc_written_name(w, jn)
     mut hit := false
     for q in 0..arity {
-      pq := d_param_name_at(decls, di, q, na)
-      if str_at((src + fnj.s), fnj.n) == str_at((src + pq.s), pq.n) { hit = true }
+      pq := nmc::nc_param_of(dd, q)
+      if str_at((src + fnj.s), fnj.n) == str_at((src + pq.ns), pq.nl) { hit = true }
     }
     if not hit { d_named_call_reject(src, callee, "selfhost: the named argument `", fnj, "` matches no parameter of the callee (Functions §5.2)", na) }
     if nmc::nc_written_at(w, fnj.s, fnj.n, src) != jn + 1 { d_named_call_reject(src, callee, "selfhost: the argument `", fnj, "` is named twice (Functions §5.3)", na) }
@@ -1458,10 +1483,8 @@ d_rewrite_named_call := fn(e : ptr(Expr), ss : usize, sl : usize, nf : usize, fh
   el := d_arena_param_idx(decls, di, na, src)
   ## the value of every parameter, in parameter order
   mut vals := rt::vec_cap(deref(na), arity + 1)
-  mut ph := dd.params_head
   for p in 0..arity {
-    pm := deref(param_p(ast::param_at(ph, "d_rewrite_named_call: a parameter past the list's end")))
-    ph = pm.next
+    pm := nmc::nc_param_of(dd, p)
     pn := CSpan(s = pm.ns, n = pm.nl)
     j := nmc::nc_written_at(w, pm.ns, pm.nl, src)
     mut vo : Option(ptr(Expr)) = Option(ptr(Expr)).None
@@ -2338,6 +2361,19 @@ d_iterfor_name := fn(a : ptr(mut rt::Arena), src_int : usize, pre : str, name : 
   rt::push_str(sb, pre)
   rt::push_str(sb, name)
   total := rt::push_int(sb, i64(n))
+  base_abs := unchecked bitcast(usize, rt::strbuf_base(sb))
+  deref(lenout) = total - pre.len
+  unchecked ((base_abs + pre.len) - src_int)
+}
+
+## The same for the name `__var<n>` a captured variable gets (`capt::own_variables`), with `tail` behind it: a reader of
+## the source finds there what stands behind the name it replaces.
+d_name_text := fn(a : ptr(mut rt::Arena), src_int : usize, pre : str, n : usize, tail : str, lenout : ptr(mut usize)) -> usize {
+  mut sb := rt::strbuf(deref(a), 64 + tail.len)
+  rt::push_str(sb, pre)
+  rt::push_str(sb, "__var")
+  total := rt::push_int(sb, i64(n))
+  rt::push_str(sb, tail)
   base_abs := unchecked bitcast(usize, rt::strbuf_base(sb))
   deref(lenout) = total - pre.len
   unchecked ((base_abs + pre.len) - src_int)

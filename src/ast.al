@@ -134,6 +134,39 @@ synth_type := fn(off : usize) -> LocalTypeSpan {
   LocalTypeSpan(s = 0, n = 0)
 }
 
+## The name in the source that a synthesized one replaces where it stands: a captured variable that another
+## binding of its name would clash with is renamed at its declaration and at each use (`driver::captures`). What this
+## file reads around a name (`local_type_span`, `assign_is_reassign` and the rest) is then still found around the one
+## it replaced. Three words per entry.
+mut SYNTH_FOR_BASE : rt::WTab = rt::WTab(0)
+mut SYNTH_FOR_CAP : rt::Words = rt::Words(0)
+mut SYNTH_FOR_N : usize = 0
+
+pub synth_for_mark := fn(syn : usize, s : usize, n : usize) {
+  mut sb := SYNTH_FOR_BASE
+  mut sc := SYNTH_FOR_CAP
+  rt::wtab_reserve(sb, sc, rt::wtab_words(SYNTH_FOR_N, 3), rt::wtab_words(SYNTH_FOR_N + 1, 3))
+  SYNTH_FOR_BASE = sb
+  SYNTH_FOR_CAP = sc
+  rt::wtab_set(SYNTH_FOR_BASE, rt::wtab_at(SYNTH_FOR_N, 3, 0), syn)
+  rt::wtab_set(SYNTH_FOR_BASE, rt::wtab_at(SYNTH_FOR_N, 3, 1), s)
+  rt::wtab_set(SYNTH_FOR_BASE, rt::wtab_at(SYNTH_FOR_N, 3, 2), n)
+  SYNTH_FOR_N = SYNTH_FOR_N + 1
+}
+## The name in the source that `[s, s+n)` stands for; itself, unless it was put in the place of one.
+pub synth_stands_for := fn(s : usize, n : usize) -> LocalTypeSpan {
+  if SYNTH_FOR_N != 0 and span_is_synthetic(s) {
+    mut i : usize = 0
+    while i < SYNTH_FOR_N {
+      if rt::wtab_get(SYNTH_FOR_BASE, rt::wtab_at(i, 3, 0)) == s {
+        return LocalTypeSpan(s = rt::wtab_get(SYNTH_FOR_BASE, rt::wtab_at(i, 3, 1)), n = rt::wtab_get(SYNTH_FOR_BASE, rt::wtab_at(i, 3, 2)))
+      }
+      i = i + 1
+    }
+  }
+  LocalTypeSpan(s = s, n = n)
+}
+
 pub span_origin := fn(off : usize) -> usize {
   mut i : usize = 0
   while i < SYNTH_ORIGIN_N {
@@ -343,8 +376,12 @@ pub proj_head_of := fn(src : ptr(u8), s : usize, n : usize, ns : usize, nl : usi
 ## locals.
 pub local_type_span := fn(src : ptr(u8), s : usize, n : usize) -> LocalTypeSpan {
   end := AST_SRC_N
-  if SYNTH_TYPE_N != 0 and span_is_synthetic(s) { return synth_type(s) }
-  mut p := ast_skip_trivia(src, end, s + n)
+  if SYNTH_TYPE_N != 0 and span_is_synthetic(s) {
+    t := synth_type(s)
+    if t.n != 0 { return t }
+  }
+  w := synth_stands_for(s, n)
+  mut p := ast_skip_trivia(src, end, w.s + w.n)
   if ast_scan_has(src, end, p, ":") == false { return LocalTypeSpan(s = 0, n = 0) }
   p += 1
   if ast_scan_has(src, end, p, "=") { return LocalTypeSpan(s = 0, n = 0) }
@@ -379,7 +416,8 @@ pub local_type_span := fn(src : ptr(u8), s : usize, n : usize) -> LocalTypeSpan 
 ## This is source metadata rather than an AST field so the existing bootstrap-sensitive Stmt.Assign
 ## layout remains unchanged. Returns false for `:=`, plain `=`, malformed, or multiline declarations.
 pub local_is_uninit := fn(src : ptr(u8), s : usize, n : usize) -> bool {
-  mut p := s + n
+  w := synth_stands_for(s, n)
+  mut p := w.s + w.n
   end := AST_SRC_N
   ## Deliberately NOT `ast_scan_ws`: a newline before the `:` means the declaration is not the exact
   ## single-line no-initializer form this predicate answers for, so it must terminate the scan.
@@ -437,7 +475,8 @@ pub local_is_uninit := fn(src : ptr(u8), s : usize, n : usize) -> bool {
 ## `lower` and `fmt` disagree about the very statement form this helper exists to keep them agreed on.
 pub compound_assign_op_at := fn(src : ptr(u8), ns : usize, nl : usize) -> str {
   end := AST_SRC_N
-  p := ast_skip_trivia(src, end, ns + nl)
+  w := synth_stands_for(ns, nl)
+  p := ast_skip_trivia(src, end, w.s + w.n)
   ## Proves `p + 1 < end`, hence `p < end`, so the operator byte below is inside the source too.
   if ast_scan_has(src, end, p + 1, "=") == false { return "" }
   c := (src + p).str_at(1)
@@ -457,20 +496,23 @@ pub compound_assign_op_at := fn(src : ptr(u8), ns : usize, nl : usize) -> str {
 ## consumer that must act only on a source-level local declaration needs the positive test.
 pub assign_is_decl := fn(src : ptr(u8), ns : usize, nl : usize) -> bool {
   end := AST_SRC_N
-  p := ast_skip_trivia(src, end, ns + nl)
+  w := synth_stands_for(ns, nl)
+  p := ast_skip_trivia(src, end, w.s + w.n)
   ast_scan_has(src, end, p, ":")
 }
 
 ## Whether a declaration's name `[ns, ns+nl)` carries a type annotation (`x : T = v`, not `x := v`).
 pub decl_is_annotated := fn(src : ptr(u8), ns : usize, nl : usize) -> bool {
   end := AST_SRC_N
-  p := ast_skip_trivia(src, end, ns + nl)
+  w := synth_stands_for(ns, nl)
+  p := ast_skip_trivia(src, end, w.s + w.n)
   ast_scan_has(src, end, p, ":") and not ast_scan_has(src, end, ast_skip_trivia(src, end, p + 1), "=")
 }
 
 pub assign_is_reassign := fn(src : ptr(u8), ns : usize, nl : usize) -> bool {
   end := AST_SRC_N
-  p := ast_skip_trivia(src, end, ns + nl)
+  w := synth_stands_for(ns, nl)
+  p := ast_skip_trivia(src, end, w.s + w.n)
   if ast_scan_has(src, end, p, ":") { return false }
   op := compound_assign_op_at(src, ns, nl)
   if op.len != 0 { return true }

@@ -200,14 +200,19 @@ pub nc_written_at := fn(w : rt::Vec, ns : usize, nl : usize, src : ptr(u8)) -> u
   0
 }
 
-nc_param_of := fn(d : Decl, q : usize) -> Param {
+pub nc_param_of := fn(d : Decl, q : usize) -> Param {
   mut ph := d.params_head
   mut i : usize = 0
   while i < q {
     ph = deref(param_p(ast::param_at(ph, "named_call: a parameter past the list's end"))).next
     i += 1
   }
-  deref(param_p(ast::param_at(ph, "named_call: a parameter past the list's end")))
+  mut pm := deref(param_p(ast::param_at(ph, "named_call: a parameter past the list's end")))
+  ## a captured parameter may have been renamed (`capt::own_variables`); a call still writes the name it had
+  w := ast::synth_stands_for(pm.ns, pm.nl)
+  pm.ns = w.s
+  pm.nl = w.n
+  pm
 }
 ## Is `pm` a type or a `comptime` parameter? Its argument is not evaluated at run time.
 nc_is_static := fn(pm : Param, src : ptr(u8)) -> bool {
@@ -273,6 +278,18 @@ pub nc_member := fn(decls : rt::Vec, di : usize, w : rt::Vec, amb : usize, na : 
   Member(i = at, several = not one)
 }
 
+## Is the function `di` one of several overloads, some of them generic? The twins and wasm take the first of these that
+## could take the number of arguments, whatever they are.
+pub nc_is_mixed := fn(decls : rt::Vec, di : usize, src : ptr(u8)) -> bool {
+  r := deref(decl_at(Decl, rt::vec_get(decls, di)))
+  mut n : usize = 0
+  mut generic := false
+  for i in 0..rt::vec_len(decls) {
+    d := deref(decl_at(Decl, rt::vec_get(decls, i)))
+    if nc_is_member(d, r, src) { n += 1 ; if d.is_generic { generic = true } }
+  }
+  n > 1 and generic
+}
 ## Does the argument of a named call of `di` that is written `[ns, ns+nl) = …` stand for a type: is that parameter
 ## declared `: type`?
 pub nc_names_type := fn(decls : rt::Vec, di : usize, nm : CSpan, src : ptr(u8)) -> bool {
@@ -466,7 +483,7 @@ nc_is_float := fn(k : Kind) -> bool {
   }
 }
 ## Does the type `[ts, ts+tn)` hold its elements itself: `[T; N]` or a tuple, and not the slice `[T]`?
-nc_type_is_array := fn(src : ptr(u8), ts : usize, tn : usize) -> bool {
+pub nc_type_is_array := fn(src : ptr(u8), ts : usize, tn : usize) -> bool {
   if tn < 2 { return false }
   if str_at((src + ts), 1) == "(" { return true }
   nc_length_at(src, ts, tn) != 0
@@ -710,46 +727,406 @@ pub nc_written_type := fn(e : ptr(Expr), at : Names, depth : usize) -> CSpan {
       | Expr::If | Expr::Deref | Expr::Slice | Expr::AddrOf | Expr::ArrayLit | Expr::Match | Expr::Try | Expr::Loop => { none }
   }
 }
-## The type of the float `e`: the written one that decides its width, or `f64` where only literals do. 0/0 for a value
-## that is no float, or whose width nothing read here tells.
-pub nc_float_type := fn(e : ptr(Expr), at : Names, depth : usize) -> CSpan {
-  none := CSpan(s = 0, n = 0)
-  k : Kind = nc_kind(e, at, depth)
-  match k {
-    Kind::KFloat => {}
-    Kind::KNone | Kind::KLit | Kind::KInt | Kind::KBool | Kind::KWord | Kind::KView | Kind::KType | Kind::KElems => { return none }
-  }
-  w := nc_written_type(e, at, depth)
-  if w.n != 0 { return w }
-  match deref(e) {
-    Expr::FloatLit => {
-      mut n : usize = 0
-      s := parser::synth_fn_name(at.na, unchecked bitcast(usize, at.src), "f", 64, ptr(mut n))
-      CSpan(s = s, n = n)
-    }
-    Expr::Var(vs, vl) => {
-      n : Named = nc_name(vs, vl, at)
-      match n.init {
-        Some(v) => { if n.global { nc_float_type(v, nc_names_of(at, n.ms, n.ml), depth + 1) } else { nc_float_type(v, at, depth + 1) } }
-        None => { none }
+## What is shown of the type of a value: that it is the number of a literal alone, which takes the type of what stands
+## beside it and else is an `i64` or an `f64`; its type as written somewhere; nothing.
+Shown := enum { ShNone, ShInt, ShFloat, ShType(CSpan) }
+sh_none := fn() -> Shown { Shown.ShNone }
+## The type `t`, unless it is empty or names a type parameter of the function being rewritten.
+sh_type := fn(t : CSpan, at : Names) -> Shown {
+  if t.n == 0 or nc_is_open(t, at) { return Shown.ShNone }
+  Shown.ShType(t)
+}
+## Does the type written `t` name a type parameter of the function being rewritten?
+pub nc_is_open := fn(t : CSpan, at : Names) -> bool { nc_mentions(deref(decl_at(Decl, rt::vec_get(at.decls, NC_AT))), t, at.src) }
+is_name_byte := fn(c : str) -> bool { c == "_" or c >= "a" and c <= "z" or c >= "A" and c <= "Z" or c >= "0" and c <= "9" }
+## Is a type parameter of the function `d` in the type written `t`?
+nc_mentions := fn(d : Decl, t : CSpan, src : ptr(u8)) -> bool {
+  mut i := t.s
+  e := t.s + t.n
+  while i < e {
+    if not is_name_byte(str_at((src + i), 1)) { i += 1 }
+    else {
+      s := i
+      while i < e and is_name_byte(str_at((src + i), 1)) { i += 1 }
+      for q in 0..d.arity {
+        pm := nc_param_of(d, q)
+        if str_at((src + pm.ts), pm.tl) == "type" and nc_same_text(src, pm.ns, pm.nl, s, i - s) { return true }
       }
     }
-    Expr::Unchecked(inner) => { nc_float_type(inner, at, depth + 1) }
-    Expr::Bin(_o, l, r) => {
-      a := nc_float_type(l, at, depth + 1)
-      b := nc_float_type(r, at, depth + 1)
-      if a.n == 0 or b.n == 0 { return none }
-      if str_at((at.src + a.s), a.n) == "f64" { b } else { a }
+  }
+  false
+}
+## The type of a value that is either `a` or `b`, or of an operation on both.
+sh_both := fn(a : Shown, b : Shown, at : Names) -> Shown {
+  match a {
+    Shown::ShNone => { sh_none() }
+    Shown::ShInt => {
+      match b {
+        Shown::ShInt => { b }
+        Shown::ShType(t) => { k : Kind = nc_type_kind(t.s, t.n, at, 0) ; if nc_is_int(k) { b } else { sh_none() } }
+        Shown::ShNone | Shown::ShFloat => { sh_none() }
+      }
     }
-    Expr::Num | Expr::BoolLit | Expr::StrLit | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::If | Expr::Deref
-      | Expr::Slice | Expr::AddrOf | Expr::ArrayLit | Expr::Match | Expr::Try | Expr::Loop | Expr::StructLit
-      | Expr::EnumLit | Expr::Call | Expr::Bitcast | Expr::Index | Expr::Field => { none }
+    Shown::ShFloat => {
+      match b {
+        Shown::ShFloat => { b }
+        Shown::ShType(t) => { k : Kind = nc_type_kind(t.s, t.n, at, 0) ; if nc_is_float(k) { b } else { sh_none() } }
+        Shown::ShNone | Shown::ShInt => { sh_none() }
+      }
+    }
+    Shown::ShType(x) => {
+      match b {
+        Shown::ShType(y) => {
+          mut dv := at.decls
+          if lower_layout::targ_same(ptr(dv), at.src, x.s, x.n, y.s, y.n) { a } else { sh_none() }
+        }
+        Shown::ShInt | Shown::ShFloat => { sh_both(b, a, at) }
+        Shown::ShNone => { sh_none() }
+      }
+    }
+  }
+}
+nc_is_int := fn(k : Kind) -> bool {
+  match k {
+    Kind::KInt => { true }
+    Kind::KNone | Kind::KLit | Kind::KBool | Kind::KFloat | Kind::KWord | Kind::KView | Kind::KType | Kind::KElems => { false }
+  }
+}
+## The scalar type `nm`, as a name that is not in the source.
+pub nc_spelled := fn(nm : str, at : Names) -> CSpan {
+  mut n : usize = 0
+  ## unchecked-ok: the source base, which a synthesized name's span is relative to (`d_iterfor_name`)
+  s := d_iterfor_lit(at.na, unchecked bitcast(usize, at.src), nm, ptr(mut n))
+  CSpan(s = s, n = n)
+}
+## Is `e` a number with no type of its own, which an integer of any type takes?
+pub nc_is_literal := fn(e : ptr(Expr), at : Names) -> bool {
+  r : Shown = nc_shown(e, at, 0)
+  match r { Shown::ShInt => { true }; Shown::ShNone => { false }; Shown::ShFloat => { false }; Shown::ShType(_t) => { false } }
+}
+## The type of the value of `e`: written, or that of the literals it is made of. 0/0 where nothing read here shows it.
+## Every value `e` can have is asked: both branches, each arm, each `break`, each element.
+pub nc_value_type := fn(e : ptr(Expr), at : Names) -> CSpan {
+  r : Shown = nc_shown(e, at, 0)
+  match r {
+    Shown::ShNone => { CSpan(s = 0, n = 0) }
+    Shown::ShInt => { nc_spelled("i64", at) }
+    Shown::ShFloat => { nc_spelled("f64", at) }
+    Shown::ShType(t) => { t }
+  }
+}
+nc_shown := fn(e : ptr(Expr), at : Names, depth : usize) -> Shown {
+  ## null-ok: #1069 — an arm with a statement body carries a null value expression (ast.al)
+  if depth > 24 or unchecked bitcast(usize, e) == 0 { return sh_none() }
+  d := depth + 1
+  match deref(e) {
+    Expr::Num => { Shown.ShInt }
+    Expr::FloatLit => { Shown.ShFloat }
+    Expr::BoolLit => { Shown.ShType(nc_spelled("bool", at)) }
+    Expr::StrLit => { Shown.ShType(nc_spelled("str", at)) }
+    Expr::Var(vs, vl) => {
+      n : Named = nc_name(vs, vl, at)
+      if n.tn != 0 { return sh_type(CSpan(s = n.ts, n = n.tn), at) }
+      match n.init {
+        Some(v) => { if n.global { nc_shown(v, nc_names_of(at, n.ms, n.ml), d) } else { nc_shown(v, at, d) } }
+        None => { sh_none() }
+      }
+    }
+    Expr::Unchecked(inner) => { nc_shown(inner, at, d) }
+    Expr::Bitcast(_i, ts, tn) => { sh_type(CSpan(s = ts, n = tn), at) }
+    Expr::StructLit | Expr::EnumLit => { sh_type(nc_literal_type(e, at), at) }
+    Expr::Bin(op, l, r) => {
+      if nc_is_compare(op) or nc_is_logic(op) { return Shown.ShType(nc_spelled("bool", at)) }
+      a : Shown = nc_shown(l, at, d)
+      b : Shown = nc_shown(r, at, d)
+      t : Shown = sh_both(a, b, at)
+      if sh_is_number(t, at) { t } else { sh_none() }
+    }
+    Expr::If(_c, th, el) => {
+      a : Shown = nc_shown(th, at, d)
+      b : Shown = nc_shown(el, at, d)
+      sh_both(a, b, at)
+    }
+    Expr::Match(_sc, ah) => { nc_arms_shown(ah, at, d) }
+    Expr::Loop(b) => {
+      r : Option(Shown) = nc_breaks_shown(b, 0, Option(Shown).None, at, d)
+      match r { Some(x) => { x }; None => { sh_none() } }
+    }
+    Expr::Index(b, ix) => { nc_element_shown(b, ix, at, d) }
+    Expr::Field(b, fs, fl) => {
+      t := sh_span(nc_shown(b, at, d))
+      if t.n == 0 { return sh_none() }
+      k : Kind = nc_type_kind(t.s, t.n, at, 0)
+      match k {
+        Kind::KView => { if str_at((at.src + fs), fl) == "len" { Shown.ShType(nc_spelled("usize", at)) } else { sh_none() } }
+        Kind::KType => {
+          mut dv := at.decls
+          if lower_layout::struct_decl_of(ptr(dv), at.src, t.s, t.n) < 0 { return sh_none() }
+          f := lower::field_type_span(ptr(dv), at.src, t.s, t.n, fs, fl, deref(at.na))
+          sh_type(CSpan(s = f.s, n = f.n), at)
+        }
+        Kind::KNone | Kind::KLit | Kind::KInt | Kind::KBool | Kind::KFloat | Kind::KWord | Kind::KElems => { sh_none() }
+      }
+    }
+    Expr::Deref(p) => { nc_pointee_shown(p, at, d) }
+    Expr::Try(o) => {
+      t0 := sh_span(nc_shown(o, at, d))
+      if t0.n == 0 { return sh_none() }
+      mut dv := at.decls
+      t := lower_layout::targ_unalias(ptr(dv), at.src, t0.s, t0.n)
+      h := lower_layout::base_type_name(at.src, t.s, t.n)
+      nm := str_at((at.src + h.s), h.n)
+      if h.n == t.n or nm != "Option" and nm != "Result" { return sh_none() }
+      a := lower_layout::typearg_at(at.src, h.s, h.n, 0)
+      sh_type(CSpan(s = a.s, n = a.n), at)
+    }
+    Expr::Call(cs, cl, na, ah) => {
+      if nc_is_layout_query(cs, cl, at) { return Shown.ShType(nc_spelled("usize", at)) }
+      w := nc_written_type(e, at, 0)
+      if w.n != 0 { return sh_type(w, at) }
+      nc_generic_shown(e, cs, cl, ah, at, d)
+    }
+    Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Slice | Expr::AddrOf | Expr::ArrayLit => { sh_none() }
+  }
+}
+## The written type of a struct or an enum literal. Not of a generic one, whose type arguments are not in it.
+nc_literal_type := fn(e : ptr(Expr), at : Names) -> CSpan {
+  t := nc_written_type(e, at, 0)
+  if t.n == 0 { return t }
+  mut dv := at.decls
+  h := lower_layout::base_type_name(at.src, t.s, t.n)
+  mut di := lower_layout::struct_decl_of(ptr(dv), at.src, h.s, h.n)
+  if di < 0 { di = lower_layout::enum_decl_of(ptr(dv), at.src, h.s, h.n) }
+  if di < 0 or h.n == t.n and deref(decl_at(Decl, rt::vec_get(at.decls, usize(di)))).is_generic { return CSpan(s = 0, n = 0) }
+  t
+}
+sh_span := fn(r : Shown) -> CSpan {
+  match r {
+    Shown::ShType(t) => { t }
+    Shown::ShNone => { CSpan(s = 0, n = 0) }
+    Shown::ShInt => { CSpan(s = 0, n = 0) }
+    Shown::ShFloat => { CSpan(s = 0, n = 0) }
+  }
+}
+sh_is_number := fn(r : Shown, at : Names) -> bool {
+  match r {
+    Shown::ShInt | Shown::ShFloat => { true }
+    Shown::ShType(t) => { k : Kind = nc_type_kind(t.s, t.n, at, 0) ; nc_is_int(k) or nc_is_float(k) }
+    Shown::ShNone => { false }
+  }
+}
+sh_join := fn(was : Option(Shown), x : Shown, at : Names) -> Option(Shown) {
+  match was {
+    Some(w) => { Option(Shown).Some(sh_both(w, x, at)) }
+    None => { Option(Shown).Some(x) }
+  }
+}
+nc_arms_shown := fn(ah : Option(ptr(mut Arm)), at : Names, depth : usize) -> Shown {
+  mut r : Option(Shown) = Option(Shown).None
+  mut arm := ah
+  loop {
+    match arm {
+      Some(aq) => {
+        am := deref(ast::arm_p(aq))
+        r = sh_join(r, nc_shown(am.body, at, depth), at)
+        arm = am.next
+      }
+      None => { break }
+    }
+  }
+  match r { Some(x) => { x }; None => { sh_none() } }
+}
+## `was` joined with what every `break` of the loop `out` loops around the statements `head` gives it.
+nc_breaks_shown := fn(head : Option(ptr(mut Stmt)), out : usize, was : Option(Shown), at : Names, depth : usize) -> Option(Shown) {
+  mut r : Option(Shown) = was
+  mut st := head
+  loop {
+    match st {
+      Some(sq) => {
+        match deref(ast::stmt_p(Stmt, sq)) {
+          Stmt::Break(e, bd, _nx) => { if bd == out { r = sh_join(r, nc_shown(e, at, depth), at) } }
+          Stmt::If(_c, th, el, _nx) => { r = nc_breaks_shown(el, out, nc_breaks_shown(th, out, r, at, depth), at, depth) }
+          Stmt::CompIf(_c, th, el, _nx) => { r = nc_breaks_shown(el, out, nc_breaks_shown(th, out, r, at, depth), at, depth) }
+          Stmt::While(_c, b, _nx) => { r = nc_breaks_shown(b, out + 1, r, at, depth) }
+          Stmt::For(_s, _n, _lo, _hi, b, _nx) => { r = nc_breaks_shown(b, out + 1, r, at, depth) }
+          Stmt::Loop(b, _nx) => { r = nc_breaks_shown(b, out + 1, r, at, depth) }
+          Stmt::Unchecked(b, _nx) => { r = nc_breaks_shown(b, out, r, at, depth) }
+          Stmt::AllocWith(_a, b, _nx) => { r = nc_breaks_shown(b, out, r, at, depth) }
+          Stmt::Match(_sc, ah, _nx) => {
+            mut arm := ah
+            loop {
+              match arm {
+                Some(aq) => { am := deref(ast::arm_p(aq)) ; r = nc_breaks_shown(am.body_stmts, out, r, at, depth) ; arm = am.next }
+                None => { break }
+              }
+            }
+          }
+          ## a body the compiler unrolls: what its `break` means is not read here
+          Stmt::CompFor | Stmt::CompMatch | Stmt::CompForRange => { r = Option(Shown).Some(sh_none()) }
+          Stmt::Assign | Stmt::FieldAssign | Stmt::Return | Stmt::DerefAssign | Stmt::IndexAssign | Stmt::IndexFieldAssign
+            | Stmt::FieldPathAssign | Stmt::Continue | Stmt::ExprStmt => {}
+        }
+        st = ast::stmt_next(sq)
+      }
+      None => { break }
+    }
+  }
+  r
+}
+## The type of the element `ix` of `b`. Those of a tuple differ, so there `ix` must be a number.
+nc_element_shown := fn(b : ptr(Expr), ix : ptr(Expr), at : Names, depth : usize) -> Shown {
+  k : Kind = nc_kind(b, at, 0)
+  match k {
+    Kind::KElems(lit, gl, ms, ml) => {
+      mut here := at
+      if gl { here = nc_names_of(at, ms, ml) }
+      return nc_elems_shown(d_expr_elems(lit), here, depth)
+    }
+    Kind::KNone | Kind::KLit | Kind::KInt | Kind::KBool | Kind::KFloat | Kind::KWord | Kind::KView | Kind::KType => {}
+  }
+  w := sh_span(nc_shown(b, at, depth))
+  if w.n == 0 { return sh_none() }
+  mut dv := at.decls
+  t := lower_layout::targ_unalias(ptr(dv), at.src, w.s, w.n)
+  if str_at((at.src + t.s), 1) == "(" {
+    j : Option(usize) = nc_number(ix)
+    return match j { Some(p) => { sh_type(nc_elem_type(at.src, t.s, t.n, p), at) }; None => { sh_none() } }
+  }
+  sh_type(nc_item_in(CSpan(s = t.s, n = t.n), at), at)
+}
+nc_elems_shown := fn(head : Option(ptr(mut Arg)), at : Names, depth : usize) -> Shown {
+  mut r : Option(Shown) = Option(Shown).None
+  mut g := head
+  loop {
+    match g {
+      Some(gq) => { ga := deref(arg_p(gq)) ; r = sh_join(r, nc_shown(ga.e, at, depth), at) ; g = ga.next }
+      None => { break }
+    }
+  }
+  match r { Some(x) => { x }; None => { sh_none() } }
+}
+## The type of what the pointer `p` points to.
+nc_pointee_shown := fn(p : ptr(Expr), at : Names, depth : usize) -> Shown {
+  match deref(p) {
+    Expr::AddrOf(x) => { return nc_shown(x, at, depth) }
+    Expr::Var(vs, vl) => {
+      n : Named = nc_name(vs, vl, at)
+      if n.tn == 0 {
+        return match n.init {
+          Some(v) => { if n.global or depth > 24 { sh_none() } else { nc_pointee_shown(v, at, depth + 1) } }
+          None => { sh_none() }
+        }
+      }
+    }
+    Expr::Num | Expr::BoolLit | Expr::StrLit | Expr::FloatLit | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Bin
+      | Expr::If | Expr::Unchecked | Expr::Bitcast | Expr::Field | Expr::Deref | Expr::Index | Expr::Slice | Expr::StructLit
+      | Expr::EnumLit | Expr::ArrayLit | Expr::Call | Expr::Match | Expr::Try | Expr::Loop => {}
+  }
+  mut t := sh_span(nc_shown(p, at, depth))
+  if t.n < 3 or str_at((at.src + t.s), 3) != "ptr" { return sh_none() }
+  ## a pointer parameter is recorded without what it points to
+  if t.n == 3 {
+    e := t.s + t.n
+    if ast::span_is_synthetic(t.s) or str_at((at.src + e), 1) != "(" { return sh_none() }
+    c := nc_closing(at.src, e)
+    if c == 0 { return sh_none() }
+    t = CSpan(s = t.s, n = c - t.s)
+  }
+  if str_at((at.src + t.s + 3), 1) != "(" { return sh_none() }
+  a := lower_layout::typearg_at(at.src, t.s, 3, 0)
+  if a.n > 4 and str_at((at.src + a.s), 4) == "mut " {
+    m := lower_layout::targ_trim(at.src, a.s + 4, a.n - 4)
+    return sh_type(CSpan(s = m.s, n = m.n), at)
+  }
+  sh_type(CSpan(s = a.s, n = a.n), at)
+}
+## The result of the call `e` of the generic function `[cs, cs+cl)` with the arguments `ah`, where that is one of its
+## type parameters: the type passed for it, or, when the call leaves the types out, the type of the first argument
+## whose parameter is declared with it.
+nc_generic_shown := fn(e : ptr(Expr), cs : usize, cl : usize, ah : Option(ptr(mut Arg)), at : Names, depth : usize) -> Shown {
+  if not at.deflt and nc_local_callee(at.decls, e, cs, cl, at.src) { return sh_none() }
+  was := nc_swap_module(at.ms, at.ml)
+  ci := nc_bound_callee(at.decls, cs, cl, at.src)
+  back := nc_swap_module(was.s, was.n)
+  if ci < 0 { return sh_none() }
+  f := deref(decl_at(Decl, rt::vec_get(at.decls, usize(ci))))
+  if not f.is_generic or f.ret_tl == 0 { return sh_none() }
+  for i in 0..rt::vec_len(at.decls) {
+    ## an overload set may hold another member the call runs
+    o := deref(decl_at(Decl, rt::vec_get(at.decls, i)))
+    if i != usize(ci) and o.name_len == f.name_len and nc_is_member(o, f, at.src) { return sh_none() }
+  }
+  rty := CSpan(s = f.ret_ts, n = f.ret_tl)
+  if not nc_mentions(f, rty, at.src) { return sh_type(rty, at) }
+  given := nc_args_len(ah)
+  mut types : usize = 0
+  for q in 0..f.arity { if nc_type_param(f, q, at.src) { types += 1 } }
+  mut k : usize = 0
+  for q in 0..f.arity {
+    pm := nc_param_of(f, q)
+    is_type := nc_type_param(f, q, at.src)
+    if given == f.arity {
+      if is_type and nc_same_text(at.src, pm.ns, pm.nl, rty.s, rty.n) { return nc_named_type(nc_arg_at(ah, q), at) }
+    } else if given + types == f.arity and not is_type {
+      if pm.pmode == 0 and nc_same_text(at.src, pm.ts, pm.tl, rty.s, rty.n) { return nc_arg_shown(ah, k, at, depth) }
+      k += 1
+    }
+  }
+  sh_none()
+}
+nc_type_param := fn(f : Decl, q : usize, src : ptr(u8)) -> bool { pm := nc_param_of(f, q) ; str_at((src + pm.ts), pm.tl) == "type" }
+nc_args_len := fn(ah : Option(ptr(mut Arg))) -> usize {
+  mut n : usize = 0
+  mut g := ah
+  loop { match g { Some(gq) => { n += 1 ; g = deref(arg_p(gq)).next }; None => { break } } }
+  n
+}
+nc_arg_at := fn(ah : Option(ptr(mut Arg)), k : usize) -> Option(ptr(Expr)) {
+  mut i : usize = 0
+  mut g := ah
+  loop {
+    match g {
+      Some(gq) => {
+        ga := deref(arg_p(gq))
+        if i == k { return Option(ptr(Expr)).Some(ga.e) }
+        i += 1
+        g = ga.next
+      }
+      None => { break }
+    }
+  }
+  Option(ptr(Expr)).None
+}
+nc_arg_shown := fn(ah : Option(ptr(mut Arg)), k : usize, at : Names, depth : usize) -> Shown {
+  a : Option(ptr(Expr)) = nc_arg_at(ah, k)
+  match a { Some(v) => { nc_shown(v, at, depth) }; None => { sh_none() } }
+}
+## The type a type argument names, where it is a bare name.
+nc_named_type := fn(a : Option(ptr(Expr)), at : Names) -> Shown {
+  match a {
+    Some(v) => {
+      match deref(v) {
+        Expr::Var(vs, vl) => {
+          t := CSpan(s = vs, n = vl)
+          k : Kind = nc_type_kind(vs, vl, at, 0)
+          match k {
+            Kind::KNone => { sh_none() }
+            Kind::KLit | Kind::KInt | Kind::KBool | Kind::KFloat | Kind::KWord | Kind::KView | Kind::KType | Kind::KElems => { sh_type(t, at) }
+          }
+        }
+        Expr::Num | Expr::BoolLit | Expr::StrLit | Expr::FloatLit | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Bin
+          | Expr::If | Expr::Unchecked | Expr::Bitcast | Expr::Field | Expr::Deref | Expr::Index | Expr::Slice | Expr::AddrOf
+          | Expr::StructLit | Expr::EnumLit | Expr::ArrayLit | Expr::Call | Expr::Match | Expr::Try | Expr::Loop => { sh_none() }
+      }
+    }
+    None => { sh_none() }
   }
 }
 ## The type of an item of `c`, whose own type is written `[T; N]`, `[T]` or `Slice(T)`; else 0/0.
-pub nc_item_type := fn(c : ptr(Expr), at : Names, depth : usize) -> CSpan {
+pub nc_item_type := fn(c : ptr(Expr), at : Names, depth : usize) -> CSpan { nc_item_in(nc_written_type(c, at, depth), at) }
+## The same for a value of the type written `w`.
+nc_item_in := fn(w : CSpan, at : Names) -> CSpan {
   none := CSpan(s = 0, n = 0)
-  w := nc_written_type(c, at, depth)
   if w.n == 0 { return none }
   mut dv := at.decls
   t := lower_layout::targ_unalias(ptr(dv), at.src, w.s, w.n)

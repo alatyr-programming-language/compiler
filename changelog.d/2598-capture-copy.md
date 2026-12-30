@@ -15,16 +15,25 @@
   with "unbound name", or gave a wrong value.
 - **Capturing a variable that has no value yet is refused where the closure is built** ("unbound name", Types
   §9.4, #2598), even when it is assigned before the first call: the capture reads it there.
-- **A captured name declared again with another layout is refused** (#432, #2598). A variable's place is still
-  found by its name, so `s := S(...)`, captured, then `s : u64 = 3` and `f(s)` answered a wrong value. The further
-  declaration is now refused when it is read in a function that also uses the closure and its layout is another
-  one, or cannot be told, which the message then says ("may have another layout"): a pointer, an enum without
-  payloads, a slice expression, two different named types, the result of `deref`, of `?`, of a value `match` or of
-  a generic function, and the payload of an enum whose type arguments are not written. A struct with the name of a
-  captured integer is refused read or not. Some programs main answers right are refused too: rename the inner
-  variable. The same layout, however it is written, is not refused.
-- **A captured scalar keeps its type** (#2598). A captured `c := 5.0`, a captured `f64` parameter and an alias of
-  `f64` were read as an integer, and a captured integer parameter lost its width on aarch64 and riscv64.
+- **A captured variable has a place of its own where another variable of the function takes its name** (#432, #2598).
+  A variable's place is found by its name, so `s := S(...)`, captured, then `s : u64 = 3` in an inner block and `f(s)`
+  gave a wrong value or trapped. A captured variable that another one hides is now told apart from it, whatever the
+  two types are. Four kinds are not, and there a further declaration of another layout is still refused where it is
+  read ("declared again with another layout", or "may have another layout" where it cannot be told): a variable
+  that gives an array type its length or that `dyn_over` puts in an environment, one a lambda with a call by that
+  name reads, and one that an inner variable of the same struct, `str` or float type hides too. Some programs the
+  wasm target answered right are refused for the last one: rename the inner variable.
+- **A captured float is a float where its declaration shows it** (#2598): a literal, arithmetic, an item, a field, a
+  value `if`, `match` or `loop` of such, `deref`, `?`, a conversion and a call, also a generic one. It was read as an
+  integer. A float that comes from a `match` payload, a tuple, a field of a generic struct or a method call is still
+  read as an integer, unless its type is written.
+- **A variable captured for a named call has a type, or is refused** (#2598). Such a capture was once an unbound
+  name. Where the declaration shows no type (`c := match o { Option::Some(v) => v; ... }`), or only a type parameter of
+  the function, the program is refused at the capture: write the type. So is one captured for a named call of an
+  overload set that has a generic member.
+- **A captured parameter keeps its type** (#2598): an `f64` one, or an alias of it, was read as an integer, and an
+  integer one was not passed on aarch64 and riscv64. A closure that adds a captured `i64` parameter to a `u64` is
+  now refused, as that sum is outside a closure.
 - **A closure given to a function whose name another module has too** (#2598) is checked and copied for against the
   function the call reaches, no longer against the first one of that name.
 - **A closure whose only capture stands in a value `if` with statements can no longer be handed to a function**

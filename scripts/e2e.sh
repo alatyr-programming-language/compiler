@@ -2815,7 +2815,8 @@ main := fn() -> u64 {
   return f(1)
 }
 EOF
-  held_refusal issue2598_capture_hidden_struct 7 "a captured name is declared again with another layout" <<'EOF'
+  ## A captured variable that another one of the function hides has a place of its own, whatever the two are.
+  held_program issue2598_capture_hidden_struct 5 x86_64 wasm <<'EOF'
 S := struct { x : u64, y : u64 }
 main := fn() -> u64 {
   s := S(x = 1, y = 2)
@@ -2828,7 +2829,7 @@ main := fn() -> u64 {
   return 0
 }
 EOF
-  held_refusal issue2598_capture_hidden_str 6 "a captured name is declared again with another layout" <<'EOF'
+  held_program issue2598_capture_hidden_str 5 x86_64 <<'EOF'
 main := fn() -> u64 {
   s : str = "ab"
   f := fn(n : u64) -> u64 { return n + s.len }
@@ -2840,7 +2841,7 @@ main := fn() -> u64 {
   return 0
 }
 EOF
-  held_refusal issue2598_capture_hidden_slice 7 "a captured name is declared again with another layout" <<'EOF'
+  held_program issue2598_capture_hidden_slice 8 x86_64 <<'EOF'
 main := fn() -> u64 {
   a : [u64; 3] = [1, 5, 7]
   s : Slice(u64) = a[0..3]
@@ -2853,7 +2854,7 @@ main := fn() -> u64 {
   return 0
 }
 EOF
-  held_refusal issue2598_capture_hidden_array 6 "a captured name is declared again with another layout" <<'EOF'
+  held_program issue2598_capture_hidden_array 8 x86_64 <<'EOF'
 main := fn() -> u64 {
   s : [u64; 3] = [1, 5, 7]
   f := fn(n : u64) -> u64 { return n + s[1] }
@@ -2865,7 +2866,7 @@ main := fn() -> u64 {
   return 0
 }
 EOF
-  held_refusal issue2598_capture_hidden_enum 11 "a captured name is declared again with another layout" <<'EOF'
+  held_program issue2598_capture_hidden_enum 8 x86_64 wasm <<'EOF'
 E := enum { A(u64), B }
 main := fn() -> u64 {
   s : E = E.A(5)
@@ -2882,7 +2883,7 @@ main := fn() -> u64 {
   return 0
 }
 EOF
-  held_refusal issue2598_capture_hidden_by_struct 7 "a captured name is declared again with another layout" <<'EOF'
+  held_program issue2598_capture_hidden_by_struct 14 x86_64 <<'EOF'
 S := struct { x : u64, y : u64, z : u64 }
 main := fn() -> u64 {
   s : u8 = 3
@@ -2893,6 +2894,263 @@ main := fn() -> u64 {
     return f(10) + s.x
   }
   return 0
+}
+EOF
+  ## The inner one of the same type keeps the name, so a third one of another layout is refused, as is one that
+  ## `dyn_over` finds by its name.
+  held_refusal issue2598_capture_hidden_by_two 11 "a captured name is declared again and may have another layout" <<'EOF'
+P := struct { x : u64, y : u64 }
+Q := struct { a : u64, b : u64, d : u64 }
+main := fn() -> u64 {
+  c := P(x = 5, y = 9)
+  f := fn(n : u64) -> u64 { return n + c.x }
+  r := f(10)
+  if r == 11 {
+    c := P(x = 70, y = 71)
+    return c.y
+  } else {
+    c := Q(a = 1, b = 2, d = 8)
+    return c.d
+  }
+}
+EOF
+  held_program issue2598_capture_hidden_same_struct 15 x86_64 wasm <<'EOF'
+P := struct { x : u64, y : u64 }
+main := fn() -> u64 {
+  c := P(x = 5, y = 9)
+  f := fn(n : u64) -> u64 { return n + c.x }
+  mut r := f(10)
+  if r == 15 {
+    c := P(x = 70, y = 71)
+    r += c.y - 71
+  }
+  return r
+}
+EOF
+  ## A captured scalar and one hidden by a variable that is never read: an array, a tuple, an `Option`.
+  held_program issue2598_capture_scalar_hidden_unread 60 x86_64 aarch64 riscv64 wasm <<'EOF'
+by_array := fn(one : u64) -> u64 {
+  c : u64 = 5
+  f := fn(n : u64) -> u64 { return n + c }
+  if one == 1 { c : [u64; 3] = [70, 71, 72] }
+  return f(10)
+}
+by_tuple := fn(one : u64) -> u64 {
+  c : u8 = 5
+  f := fn(n : u64) -> u64 { return n + u64(c) }
+  if one == 1 { c : (u64, u64, u64) = (70, 71, 72) }
+  return f(10)
+}
+by_option := fn(one : u64, c : u32) -> u64 {
+  f := fn(n : u64) -> u64 { return n + u64(c) }
+  if one == 1 { c : Option(u64) = Option.Some(70) }
+  return f(10)
+}
+changed := fn(one : u64) -> u64 {
+  mut c : u64 = 5
+  f := fn(n : u64) -> u64 { return n + c }
+  if one == 1 { c : [u64; 3] = [70, 71, 72] }
+  c = 9
+  return f(10)
+}
+main := fn() -> u64 { return by_array(1) + by_tuple(1) + by_option(1, 5) + changed(1) }
+EOF
+  ## A captured integer of no written type is an integer of the type written where its name is declared again, or of
+  ## its own type where the value may not fit that one.
+  held_program issue2598_capture_inferred_hidden 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+wide := fn(x : u64) -> u64 { return x * 300 }
+below := fn(x : i64) -> i64 { return x - 300 }
+main := fn() -> u64 {
+  one : u64 = 1
+  a := 5
+  f := fn(n : u64) -> u64 { return n + a }
+  if f(10) != 15 { return 1 }
+  if one == 1 { a : u64 = 7 }
+  b := wide(1)
+  g := fn(n : u64) -> u64 { return n + b }
+  if g(10) != 310 { return 2 }
+  if one == 1 { b : u8 = 7 }
+  c := below(1)
+  h := fn(n : u64) -> u64 { if c < 0 { return n }; return 9 }
+  if h(8) != 8 { return 3 }
+  if one == 1 { c : [u64; 2] = [70, 71] }
+  d := 5
+  k := fn(n : u64) -> u64 { return n + d }
+  if k(10) != 15 { return 4 }
+  if one == 1 { d : [u64; 2] = [70, 71] }
+  return 42
+}
+EOF
+  held_program issue2598_capture_pointer_hidden 30 x86_64 aarch64 riscv64 <<'EOF'
+of_param := fn(c : ptr(u64), one : u64) -> u64 {
+  f := fn(n : u64) -> u64 { return n + deref(c) }
+  r := f(10)
+  if one == 1 { c : u32 = 7 }
+  return r
+}
+main := fn() -> u64 {
+  one : u64 = 1
+  v : u64 = 5
+  c := ptr(v)
+  f := fn(n : u64) -> u64 { return n + deref(c) }
+  r := f(10)
+  if one == 1 { c : u64 = 7 }
+  return r + of_param(ptr(v), 1)
+}
+EOF
+  ## A variable of a block or `loop` used as a value.
+  held_program issue2598_capture_hidden_in_value_block 37 x86_64 <<'EOF'
+P := struct { x : u64, y : u64 }
+main := fn() -> u64 {
+  one : u64 = 1
+  c := P(x = 5, y = 9)
+  f := fn(n : u64) -> u64 { return n + c.x }
+  z := if one == 1 {
+    c : u64 = 7
+    c
+  } else { 0 }
+  s : str = "hello"
+  g := fn(n : u64) -> u64 { return n + s.len }
+  w := if one == 1 {
+    s : u64 = 0
+    s
+  } else { 1 }
+  return f(10) + z + g(10) + w
+}
+EOF
+  held_program issue2598_capture_hidden_in_value_block_struct 22 x86_64 wasm <<'EOF'
+P := struct { x : u64, y : u64 }
+main := fn() -> u64 {
+  one : u64 = 1
+  c := P(x = 5, y = 9)
+  f := fn(n : u64) -> u64 { return n + c.x }
+  z := if one == 1 {
+    c : u64 = 7
+    c
+  } else { 0 }
+  return f(10) + z
+}
+EOF
+  ## A payload with the name of a captured struct is that name in its arm only.
+  held_program issue2598_capture_struct_payload_name 16 x86_64 wasm <<'EOF'
+S := struct { x : u64, y : u64 }
+O := enum { A(u64), B }
+main := fn() -> u64 {
+  s : S = S(x = 5, y = 6)
+  o : O = O.A(1)
+  f := fn(n : u64) -> u64 { return n + s.x }
+  mut r : u64 = 0
+  match o { O::A(s) => { r = s }; O::B => {} }
+  return r + f(10)
+}
+EOF
+  held_program issue2598_capture_struct_payload_struct 11 x86_64 <<'EOF'
+S := struct { x : u64, y : u64 }
+O := enum { A(S), B }
+main := fn() -> u64 {
+  s : S = S(x = 5, y = 6)
+  o : O = O.A(S(x = 1, y = 2))
+  f := fn(n : u64) -> u64 { return n * 10 + s.x - 4 }
+  match o { O::A(s) => { return f(s.x) }; O::B => { return 0 } }
+  return 0
+}
+EOF
+  ## A generic function's own type parameter, passed by name in a closure, is no capture; an alias hides nothing.
+  held_program issue2598_body_own_type_parameter 25 x86_64 aarch64 riscv64 wasm <<'EOF'
+W := u64
+pick := fn(T : type, a : u64, n : u64) -> u64 { return a + n }
+own := fn(T : type, c : T) -> u64 {
+  f := fn(n : u64) -> u64 { return pick(T = T, a = 3, n = n) }
+  return f(10)
+}
+alias := fn(c : W) -> u64 {
+  f := fn(n : u64) -> u64 { return n + c }
+  r := f(10)
+  if r == 12 { c : W = 1 }
+  return r
+}
+main := fn() -> u64 { return own(u64, 1) + alias(2) }
+EOF
+  ## A float is captured as one however its declaration shows it.
+  held_program issue2598_capture_shown_float 120 x86_64 <<'EOF'
+two := fn(a : u64, b : u64) -> u64 { return a + b }
+id := fn(T : type, x : T) -> T { return x }
+of_try := fn(o : Option(f64)) -> Option(u64) {
+  c := o?
+  f := fn(n : u64) -> u64 { return n + u64(c) }
+  return Option.Some(f(10))
+}
+main := fn() -> u64 {
+  xs : [f64; 2] = [1.0, 5.0]
+  i : usize = xs.len - 1
+  v : f64 = 5.0
+  p := ptr(v)
+  a := if i == 1 { 5.0 } else { 1.0 }
+  b := xs[i]
+  c := loop { break 5.0 }
+  d := id(f64, 5.0)
+  e := deref(p)
+  fa := fn(n : u64) -> u64 { return two(b = u64(a), a = n) }
+  fb := fn(n : u64) -> u64 { return two(b = u64(b), a = n) }
+  fc := fn(n : u64) -> u64 { return two(b = u64(c), a = n) }
+  fd := fn(n : u64) -> u64 { return two(b = u64(d), a = n) }
+  fe := fn(n : u64) -> u64 { return two(b = u64(e), a = n) }
+  ga := fn(n : u64) -> u64 { return n + u64(a) }
+  gb := fn(n : u64) -> u64 { return n + u64(b) }
+  mut r := fa(10) + fb(10) + fc(10) + fd(10) + fe(10) + ga(10) + gb(10)
+  match of_try(Option.Some(5.0)) { Option::Some(x) => { r += x }; Option::None => {} }
+  return r
+}
+EOF
+  held_program issue2598_capture_shown_float_wasm 45 x86_64 wasm <<'EOF'
+two := fn(a : u64, b : u64) -> u64 { return a + b }
+main := fn() -> u64 {
+  one : u64 = 1
+  c := if one == 1 { 5.0 } else { 1.0 }
+  f := fn(n : u64) -> u64 { return two(b = u64(c), a = n) }
+  g := fn(n : u64) -> u64 { return n + u64(c) }
+  xs := [1.0, 5.0]
+  d := xs[one]
+  h := fn(n : u64) -> u64 { return two(b = u64(d), a = n) }
+  return f(10) + g(10) + h(10)
+}
+EOF
+  ## A capture a named call alone reads was once refused as an unbound name. Where nothing shows its type it still is
+  ## refused, where a type parameter is that type too.
+  held_refusal issue2598_capture_unshown 5 "a variable whose type its declaration does not show is captured where that type is needed" <<'EOF'
+two := fn(a : u64, b : u64) -> u64 { return a + b }
+main := fn() -> u64 {
+  o : Option(f64) = Option.Some(5.0)
+  c := match o { Option::Some(v) => v; Option::None => 0.0 }
+  f := fn(n : u64) -> u64 { return two(b = u64(c), a = n) }
+  return f(10)
+}
+EOF
+  held_refusal issue2598_capture_unshown_generic 4 "a variable whose type its declaration does not show is captured where that type is needed" <<'EOF'
+two := fn(a : u64, b : u64) -> u64 { return a + b }
+g := fn(T : type, x : T) -> u64 {
+  c := x
+  f := fn(n : u64) -> u64 { return two(b = u64(c), a = n) }
+  return f(10)
+}
+main := fn() -> u64 { return g(f64, 5.0) }
+EOF
+  held_refusal issue2598_capture_named_struct_parameter 4 "capturing a non-scalar local whose type is not a directly-bound struct/enum literal is unsupported" <<'EOF'
+P := struct { x : u64, y : u64 }
+two := fn(a : u64, b : u64) -> u64 { return a + b }
+g := fn(c : P) -> u64 {
+  f := fn(n : u64) -> u64 { return two(b = c.y, a = n) }
+  return f(10)
+}
+main := fn() -> u64 { return g(P(x = 3, y = 4)) }
+EOF
+  held_refusal issue2598_capture_mixed_overload_set 5 "a variable captured for a named call of an overload set with a generic member is unsupported" <<'EOF'
+pick := fn(T : type, a : T, n : u64) -> u64 { return a + n }
+pick := fn(a : u64, m : u64) -> u64 { return a * m }
+main := fn() -> u64 {
+  c : u64 = 3
+  f := fn(n : u64) -> u64 { return pick(m = n, a = c) }
+  return f(10)
 }
 EOF
   held_program issue2598_capture_payload_name 6 x86_64 <<'EOF'
@@ -3029,7 +3287,7 @@ main := fn() -> u64 {
   return r + f(10)
 }
 EOF
-  held_refusal issue2598_capture_hidden_pointer 7 "a captured name is declared again and may have another layout" <<'EOF'
+  held_program issue2598_capture_hidden_pointer 4 x86_64 aarch64 riscv64 <<'EOF'
 main := fn() -> u64 {
   c : u64 = 1
   mut w : u64 = 4
