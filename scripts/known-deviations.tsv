@@ -365,6 +365,7 @@ aarch64	test/issue2286_clock_slot_bounds.al	run/133	#1199
 aarch64	test/issue2315_expect_panic.al	run/133	#1193
 aarch64	test/issue2411_negative_element.al	run/133	#1194
 aarch64	test/issue2584_named_arg_in_array.al	run/133	#1194
+aarch64	test/issue2584_named_arg_names.al	run/133	#1196
 aarch64	test/issue2584_named_arg_nested.al	run/133	#1191
 aarch64	test/issue2584_named_arg_overload.al	assemble/1	#1206
 aarch64	test/issue2584_named_arg_parts.al	run/133	#1184
@@ -1067,6 +1068,7 @@ riscv64	test/issue2286_clock_slot_bounds.al	run/133	#1199
 riscv64	test/issue2315_expect_panic.al	run/133	#1193
 riscv64	test/issue2411_negative_element.al	run/133	#1194
 riscv64	test/issue2584_named_arg_in_array.al	run/133	#1194
+riscv64	test/issue2584_named_arg_names.al	run/133	#1196
 riscv64	test/issue2584_named_arg_nested.al	run/133	#1194
 riscv64	test/issue2584_named_arg_overload.al	assemble/1	#1206
 riscv64	test/issue2584_named_arg_parts.al	run/133	#1184
@@ -1777,6 +1779,7 @@ wasm	test/issue2287_panic_targets.al	run/134	#1200
 wasm	test/issue2315_expect_panic.al	run/134	#1193
 wasm	test/issue2411_negative_element.al	run/134	#1194
 wasm	test/issue2584_named_arg_in_array.al	run/134	#1194
+wasm	test/issue2584_named_arg_names.al	run/134	#1196
 wasm	test/issue2584_named_arg_nested.al	run/134	#1194
 wasm	test/issue2584_named_arg_overload.al	assemble/1	#1206
 wasm	test/issue2584_named_arg_parts.al	run/134	#1184

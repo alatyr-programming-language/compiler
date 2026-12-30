@@ -460,14 +460,18 @@ nc_type_kind := fn(ts : usize, tn : usize, at : Names, depth : usize) -> Kind {
   if c == "[" { if nc_type_is_array(src, ts, tn) { return Kind.KType(ts, tn) } ; return Kind.KView }
   mut dv := at.decls
   if lower_layout::struct_decl_of(ptr(dv), src, ts, tn) >= 0 { return Kind.KType(ts, tn) }
-  if tn >= 5 and str_at((src + ts), 5) == "Slice" { return Kind.KView }
   ei := lower_layout::enum_decl_of(ptr(dv), src, ts, tn)
   if ei >= 0 { if nc_has_payload(deref(decl_at(Decl, rt::vec_get(at.decls, usize(ei))))) { return Kind.KNone } ; return Kind.KWord }
   ## a brand is its underlying type, unless a conversion the program declares may run at `T(v)` (Types §4.6)
   b := lower_layout::brand_underlying(ptr(dv), src, ts, tn)
   if b.n != 0 { if nc_has_convert(at.decls, src) { return Kind.KWord } ; return nc_type_kind(b.s, b.n, at, depth + 1) }
   u := lower_layout::targ_unalias(ptr(dv), src, ts, tn)
-  if u.s == ts { return Kind.KNone }
+  if u.s == ts {
+    ## the whole name: `SliceP` is another type
+    h := lower_layout::base_type_name(src, u.s, u.n)
+    if str_at((src + h.s), h.n) == "Slice" { return Kind.KView }
+    return Kind.KNone
+  }
   nc_type_kind(u.s, u.n, at, depth + 1)
 }
 nc_int_bytes := fn(nm : str) -> usize {
@@ -567,7 +571,7 @@ nc_kind := fn(e : ptr(Expr), at : Names, depth : usize) -> Kind {
     Expr::Unchecked(inner) => { nc_kind(inner, at, depth + 1) }
     Expr::Bitcast(_i, ts, tn) => { nc_type_kind(ts, tn, at, 0) }
     Expr::Call(cs, cl, _n, _h) => {
-      if nc_is_conversion(cs, cl, at) { return nc_type_kind(cs, cl, at, 0) }
+      if nc_is_conversion(e, cs, cl, at) { return nc_type_kind(cs, cl, at, 0) }
       if nc_is_layout_query(cs, cl, at) { return Kind.KInt(8, false) }
       t := nc_result_type(cs, cl, at)
       nc_type_kind(t.s, t.n, at, 0)
@@ -760,11 +764,13 @@ nc_top := fn(e : ptr(Expr), at : Names, depth : usize) -> Option(usize) {
       if at.raw or op != 16 and op != 18 or not nc_is_builtin(op, at) { return Option(usize).None }
       a : Option(usize) = nc_top(l, at, depth + 1)
       b : Option(usize) = nc_top(r, at, depth + 1)
-      nc_top_of(op, a, b)
+      t : Option(usize) = nc_top_of(op, a, b)
+      ## one past the type of the operands traps
+      if nc_operands_hold(t, nc_kind(l, at, depth), nc_kind(r, at, depth)) { t } else { Option(usize).None }
     }
     Expr::Call(cs, cl, n, ah) => {
       if nc_is_layout_query(cs, cl, at) { return Option(usize).Some(NC_WIDE) }
-      if n != 1 or not nc_is_conversion(cs, cl, at) { return Option(usize).None }
+      if n != 1 or not nc_is_conversion(e, cs, cl, at) { return Option(usize).None }
       v := d_arg_e_at(ah, 0, at.na)
       if nc_conversion_shows(cs, cl, v, at) != QUIET { return Option(usize).None }
       nc_top(v, at, depth + 1)
@@ -772,6 +778,21 @@ nc_top := fn(e : ptr(Expr), at : Names, depth : usize) -> Option(usize) {
     Expr::Num | Expr::BoolLit | Expr::StrLit | Expr::FloatLit | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::If
       | Expr::Unchecked | Expr::Bitcast | Expr::Field | Expr::Deref | Expr::Index | Expr::Slice | Expr::AddrOf
       | Expr::StructLit | Expr::EnumLit | Expr::ArrayLit | Expr::Match | Expr::Try | Expr::Loop => { nc_number(e) }
+  }
+}
+## Does the type of the operands of the kinds `l` and `r` hold `t`? Two literals have the widest type; an operand whose
+## type is not known holds nothing.
+nc_operands_hold := fn(t : Option(usize), l : Kind, r : Kind) -> bool {
+  match l {
+    Kind::KInt => { nc_top_holds(t, l) }
+    Kind::KLit => {
+      match r {
+        Kind::KLit => { true }
+        Kind::KInt => { nc_top_holds(t, r) }
+        Kind::KNone | Kind::KBool | Kind::KFloat | Kind::KWord | Kind::KView | Kind::KType | Kind::KElems => { false }
+      }
+    }
+    Kind::KNone | Kind::KBool | Kind::KFloat | Kind::KWord | Kind::KView | Kind::KType | Kind::KElems => { false }
   }
 }
 ## The number before `t`. Before 0 there is none, and a loop up to it does not run.
@@ -897,11 +918,14 @@ nc_is_bare_variant := fn(e : ptr(Expr)) -> bool {
       | Expr::AddrOf | Expr::StructLit | Expr::ArrayLit | Expr::Call | Expr::Match | Expr::Try | Expr::Loop => { false }
   }
 }
-## Is the call of `[cs, cs+cl)` a conversion to a built-in scalar, `u64(v)`? It is then no call of a function.
-nc_is_conversion := fn(cs : usize, cl : usize, at : Names) -> bool {
+## Is the call `e` of `[cs, cs+cl)` a conversion to a built-in scalar, `u64(v)`? It is then no call of a function.
+nc_is_conversion := fn(e : ptr(Expr), cs : usize, cl : usize, at : Names) -> bool {
   nm := str_at((at.src + cs), cl)
-  ## the names of the bit blocks are not reserved
-  if cl > 4 and str_at((at.src + cs), 4) == "bits" and nc_names_a_function(at.decls, cs, cl, at.src) { return false }
+  ## the names of the bit blocks are not reserved: a function, a parameter or a local may have one
+  if cl > 4 and str_at((at.src + cs), 4) == "bits" {
+    if nc_names_a_function(at.decls, cs, cl, at.src) { return false }
+    if not at.deflt and nc_local_callee(at.decls, e, cs, cl, at.src) { return false }
+  }
   lower_layout::scalar_name_is_int_conv(nm) or nm == "f64" or nm == "f32" or nm == "char" or nm == "bool" or nm == "bits8" or nm == "bits16" or nm == "bits32" or nm == "bits64"
 }
 ## What the conversion of `v` to the scalar `[cs, cs+cl)` shows of its own. Nothing, where it is the language's and
@@ -1077,7 +1101,7 @@ nc_shows := fn(e : ptr(Expr), at : Names) -> usize {
     ## a conversion to a built-in scalar or a brand is no call of a function, and a layout query is a constant
     Expr::Call(cs, cl, n, ah) => {
       if nc_is_layout_query(cs, cl, at) { return QUIET }
-      if nc_is_conversion(cs, cl, at) and n == 1 {
+      if nc_is_conversion(e, cs, cl, at) and n == 1 {
         return nc_wider(nc_list_shows(ah, at), nc_conversion_shows(cs, cl, d_arg_e_at(ah, 0, at.na), at))
       }
       mut dv := at.decls

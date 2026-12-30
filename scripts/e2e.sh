@@ -16107,6 +16107,10 @@ check_accept issue2584_named_arg_convert
 run issue2584_named_arg_convert 42
 run issue2584_named_arg_range_trap 132
 run issue2584_named_arg_place_trap 132
+run issue2584_named_arg_index_trap 132
+## the twins trap on a call of a function parameter (#1196): deviation rows
+check_accept issue2584_named_arg_names
+run issue2584_named_arg_names 42
 ## #1913 — FN-16 decides elision from both readings: dk(), g(35), h() and step 2 elide; x86 only,
 ## the twins trap `alloc::with` (#2154) and wasm traps sys_mmap (#1186), rows in known-deviations.tsv;
 ## the ambiguous dk(ptr(mut other)) refusal is judged by its `## expect: reject`
