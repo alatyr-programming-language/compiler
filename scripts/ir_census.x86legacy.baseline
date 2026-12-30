@@ -385,9 +385,9 @@
 # With main 562d7931 merged, measured the same way: corpus 1376 -> 1107; the other counts as above.
 # Both stacks together (#2526 and #2498, main 562d7931), measured on omen (`--gate --targets --jobs 4`):
 # src 38 -> 4, lib 247 -> 219, corpus 1376 -> 1071, pilots 56 -> 39, refused 318 -> 313.
-# With #2590 merged as well, corpus 1076: the eight functions its fixtures hold.
+# With #2590 merged as well, measured: corpus 1074.
 src=4
 lib=219
-corpus=1076
+corpus=1074
 pilots=39
 refused=313

@@ -7034,6 +7034,21 @@ points_at_one_word := fn(q : CSpan, cx : ptr(LCtx)) -> bool {
   }
   false
 }
+## The source offset a refused view argument is shown at; an `if` and a `match` keep none of their own, so
+## the first branch or the scrutinee that has one stands for them.
+view_arg_blame := fn(e : ptr(Expr)) -> usize {
+  own := index_base_blame_off(e)
+  if own != 0 { return own }
+  c := if_info(e)
+  if c.is_if {
+    t := view_arg_blame(c.then_e)
+    if t != 0 { return t }
+    return view_arg_blame(c.else_e)
+  }
+  m := match_info(e)
+  if m.is_m { return index_base_blame_off(m.scrut) }
+  0
+}
 ## Is the view `e`, passed to a parameter of a view type, held here as one word, the address of its elements, with
 ## no length? So is an element of an array of views, a component of a tuple, a local bound from either or from an
 ## `if` / `match` of views, and what a pointer to one of them points at. The parameter reads a pair.
@@ -7082,8 +7097,7 @@ emit_param_arg := fn(e : ptr(Expr), cidx : i64, pidx : usize, args_head : Option
     vt := callee_param_view(cidx, pidx, args_head, skip, skip2, skip3, cx, a)
     if vt.n != 0 and not is_view_type(cx.src, vt.s, vt.n) {
       if one_word_view(e, cx, a) {
-        blm := index_base_blame_off(e)
-        lower_show_src_line(cx.src, if blm != 0 { blm } else { call_s })
+        lower_show_src_line(cx.src, view_arg_blame(e))
         panic("selfhost: this argument of a view parameter (the source line above) is held on x86_64 as the address of its elements with no length — an element of an array of views, a component of a tuple, or a local bound from one or from an `if`/`match`; pass the slice `a[lo..hi]` or the local bound from it")
       }
       match same_value(e) {
