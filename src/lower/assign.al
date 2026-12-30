@@ -2488,7 +2488,7 @@ pub emit_st_index_assign := fn(ib : ptr(Expr), ii : ptr(Expr), iv : ptr(Expr), i
     }
   }
   if iga_done == false and slice_base_elem_width(ib, cx) != 0 {
-    refuse_named_view_elem(ib, ViewUse.Store(iv), "selfhost: a store into an element of a view whose type is an alias or a type argument naming a `Slice` of structs, enums or `str` is not lowered; declare it `Slice(T)`", cx)
+    refuse_held_view_store(ib, iv, cx)
     ## #1238 — a `Slice(T)` view element write pairs the address `emit_index_addr` just computed with
     ## a store of the ELEMENT's own width. The generic tail is word-sized and would clobber the seven
     ## adjacent bytes of a `Slice(u16)` element (the byte tier had this pairing already; Types §6.4).

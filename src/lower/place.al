@@ -511,7 +511,7 @@ pub emit_addr_of := fn(p : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx)
         }
       }
       if ia_done == false {
-        emit_index_addr(base, idx, sb, cx, a, nl)
+        if not emit_held_view_elem_addr(base, idx, sb, cx, a, nl) { emit_index_addr(base, idx, sb, cx, a, nl) }
         push_str(sb, "  pushq %rax\n")
       }
     }
