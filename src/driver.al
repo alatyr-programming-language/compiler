@@ -850,43 +850,24 @@ d_param_is_type := fn(d : Decl, i : usize, src : ptr(u8)) -> bool {
   }
   false
 }
-## #2570 — is argument `i` of a call to `[cs,cl)` a primitive TYPE's name passed where a type is
-## expected (`pick(u64, x)`, `size(u8)`)? Such a name is not a capture. The name is not a keyword
-## (Grammar §2.3), so one the enclosing function binds stays a capture. So does one at a
-## position some function of the callee's name does not declare `: type`: unbound there, it is refused,
-## because the call could still be resolved to that function (#1376).
-d_is_type_arg := fn(cs : usize, cl : usize, i : usize, e : ptr(Expr), site : ptr(capt::Site)) -> bool {
-  src := deref(site).src
-  decls := deref(site).decls
-  match deref(e) {
-    Expr::Var(s, n) => {
-      if str_at((src + s), n) != "str" and not sema::sema_prim_name(src, s, n) { return false }
-      if capt::site_binds(site, s, n) { return false }
-      ## the callee by its last path segment
-      mut t := cs
-      mut k : usize = 0
-      while k + 1 < cl {
-        if str_at((src + cs + k), 2) == "::" { t = cs + k + 2 }
-        k += 1
-      }
-      nm := str_at((src + t), cl - (t - cs))
-      mut takes := nm == "size" or nm == "align" or nm == "typeinfo" or nm == "ptr"
-      mut j : usize = 0
-      while j < rt::vec_len(decls) {
-        d := deref(decl_at(Decl, rt::vec_get(decls, j)))
-        if d.is_fn and str_at((src + d.name_start), d.name_len) == nm {
-          if not d_param_is_type(d, i, src) { return false }
-          takes = true
-        }
-        j += 1
-      }
-      takes
+## #2570 — does a call to `[cs,cl)` take a TYPE as argument `i` (`pick(u64, x)`, `size(u8)`)? Not where some function
+## or generic type of the callee's name does not declare that parameter `: type`: the call could still be resolved to
+## that one (#1376), and a type's name is then refused as an unbound value.
+d_takes_type := fn(cs : usize, cl : usize, i : usize, decls : rt::Vec, src : ptr(u8)) -> bool {
+  ## the callee by its last path segment
+  t := d_span_tail(src, cs, cl)
+  nm := str_at((src + t.s), t.n)
+  mut takes := nm == "size" or nm == "align" or nm == "typeinfo" or nm == "ptr"
+  mut j : usize = 0
+  while j < rt::vec_len(decls) {
+    d := deref(decl_at(Decl, rt::vec_get(decls, j)))
+    if str_at((src + d.name_start), d.name_len) == nm {
+      if d_param_is_type(d, i, src) { takes = true }
+      else if d.is_fn { return false }
     }
-    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
-      | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
-      | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
-      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { false }
+    j += 1
   }
+  takes
 }
 ## ---- FN-6 §6.2 — capturing closure through a LOOP / NON-FORWARDING higher-order fn (HOF) ----
 ## When a capturing closure `f` escapes as a VALUE argument to a call `H(a, f, b)` where `H` is a
@@ -1060,7 +1041,7 @@ d_hof_specialize := fn(u : capt::CaptWalk, site : ptr(capt::Site), fnpos : usize
     }
     gu : capt::CaptWalk = capt::closure_uses(cbody, cval, gs, gl, na, src)
     if gu.values != 0 or gu.nested { ok = false }
-    match capt::rebound(gu) { Some(at2) => { ok = false }; None => {} }
+    match gu.lost { Some(at2) => { ok = false }; None => {} }
     if ok {
       ## 0) RENUMBER the clone body's string-literal labels by a large per-clone base (unique, far
       ## above any real label) — the deep clone copied each `StrLit`'s label VERBATIM, so without this
@@ -1174,9 +1155,16 @@ d_try_capture := fn(at : ptr(mut Stmt), fs : usize, fl : usize, v : ptr(Expr), b
       u : capt::CaptWalk = capt::closure_uses(stmt_next(at), fn_val, fs, fl, na, src)
       ## a use inside another lambda: that one would have to capture this closure, environment and all
       if u.nested { d_escape_reject(u, fs, fl) }
-      match capt::rebound(u) {
+      match u.lost {
         Some(at2) => {
           d_named_call_reject(src, CSpan(s = at2, n = fl), "selfhost: FN-6 — a variable with the name of a capturing closure is hidden by another one of that name, which is unsupported; rename the inner one: `", CSpan(s = at2, n = fl), "`", na)
+        }
+        None => {}
+      }
+      lb : Option(CSpan) = capt::body_lost(c.names, bh, lval, na, src)
+      match lb {
+        Some(in2) => {
+          d_named_call_reject(src, in2, "selfhost: FN-6 — a variable of a lambda with the name of a variable it captures is hidden by another one of that name, which is unsupported; rename the inner one: `", in2, "`", na)
         }
         None => {}
       }

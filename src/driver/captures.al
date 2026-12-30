@@ -44,6 +44,8 @@ push_name := fn(in out v : rt::Vec, na : ptr(mut rt::Arena), s : usize, n : usiz
   push_grow(v, na, s)
   push_grow(v, na, n)
 }
+## The words of an entry of `CaptWalk.hid`.
+HID_W : usize = 5
 ## Is `[s, s+n)` among the names `v`?
 names_have := fn(v : rt::Vec, s : usize, n : usize, src : ptr(u8)) -> bool {
   mut i : usize = 0
@@ -68,9 +70,10 @@ pub CaptWalk := struct {
   ## where the lambda stands whose free names are looked for
   site : Option(ptr(Site)),
   na : ptr(mut rt::Arena), src : ptr(u8),
-  ## the names bound since the walk began that are visible here, every one it ever met, and those of them bound
-  ## outside a `loop` used as a value (a value `if` or `match` with blocks is one too)
-  scope : rt::Vec, every : rt::Vec, flat : rt::Vec,
+  ## the names bound since the walk began that are visible here, every one it ever met, and of those the ones that
+  ## take a slot of the function itself (`flat`), and the variables of a `loop` used as a value (`own_run`; a value
+  ## `if` or `match` with blocks is one too). A `match` payload is neither: it has a slot of its own
+  scope : rt::Vec, every : rt::Vec, flat : rt::Vec, own_run : rt::Vec,
   ## how many such loops this place is in
   valued : usize,
   ## how many lambdas nested in the walked code this place is in
@@ -86,42 +89,115 @@ pub CaptWalk := struct {
   values : usize, vs : usize, args : usize,
   ## the last such call, its callee, and the argument's place in it
   hof : Option(ptr(Expr)), hs : usize, hl : usize, ap : usize,
-  ## `dyn_over(ptr(mut f))` stands somewhere (FN-11); a use stands in a nested lambda; it is assigned again
+  ## `dyn_over(ptr(mut f))` stands somewhere (FN-11); a use stands in a nested lambda; it is assigned
+  ## again, or its name bound again in its own scope
   erased : bool, nested : bool, again : bool,
-  ## the variable that hides the closure here, while its name is in `scope`: where it is bound, in how many value
-  ## loops and lambdas, and whether it is a `match` payload
-  hid_at : usize, hid_valued : usize, hid_inner : usize, hid_payload : bool,
-  ## such variables that are hidden themselves, each with the place of the binding that does it: `lost` holds
-  ## those whose slot that binding takes, `lost_deep` those it takes only for the value loop around it (`rebound`)
-  lost : rt::Vec, lost_deep : rt::Vec,
-  ## where the variables read are bound, and those of them read in a value loop inside their scope
-  read : rt::Vec, read_deep : rt::Vec,
+  ## the variables of the name looked for that are visible here, the innermost last: `HID_W` words each, the place
+  ## of the binding, its slot, the frame it is in, how many scopes are around it, and 1 for a payload
+  hid : rt::Vec,
+  ## how many value loops and lambdas this place is in, each a frame of its own, and how many scopes
+  frame : usize, depth : usize,
+  ## the statement list whose slots these are declares the name looked for itself (`walk_block`)
+  own : bool,
+  ## which variable a slot can hold here: pairs of a slot and the place of a binding. A slot not listed holds its
+  ## own. `left` has the pairs a `continue` ends an iteration of the loop around it with, `ended` those a `break`
+  ## leaves it with, and `far` those of a `break` or `continue` of a loop further out
+  held : rt::Vec, left : rt::Vec, ended : rt::Vec, far : rt::Vec,
+  ## the binding that has taken the slot of a variable read after it, and the same for a variable bound in the
+  ## outermost scope walked
+  lost : Option(usize), lost_top : Option(usize),
 
   ## the free names, and those a `.field`, `[index]` or slice is read from
   free : rt::Vec, bases : rt::Vec,
+  ## this place is in a type
+  typed : bool,
   ## a `comptime for` or `comptime match` stands in the body
   unrolled : bool,
 }
 walk_new := fn(site : Option(ptr(Site)), fs : usize, fl : usize, na : ptr(mut rt::Arena), src : ptr(u8)) -> CaptWalk {
   none := rt::vec_cap(deref(na), 0)
-  CaptWalk(site = site, na = na, src = src, scope = none, every = none, flat = none, valued = 0, inner = 0, fs = fs, fl = fl, calls = none, met = none, vars = none, values = 0, vs = 0, args = 0, hof = Option.None, hs = 0, hl = 0, ap = 0, erased = false, nested = false, again = false, hid_at = 0, hid_valued = 0, hid_inner = 0, hid_payload = false, lost = none, lost_deep = none, read = none, read_deep = none, free = none, bases = none, unrolled = false)
+  CaptWalk(site = site, na = na, src = src, scope = none, every = none, flat = none, own_run = none, valued = 0, inner = 0, fs = fs, fl = fl, calls = none, met = none, vars = none, values = 0, vs = 0, args = 0, hof = Option.None, hs = 0, hl = 0, ap = 0, erased = false, nested = false, again = false, hid = none, frame = 0, depth = 0, own = false, held = none, left = none, ended = none, far = none, lost = Option.None, lost_top = Option.None, free = none, bases = none, typed = false, unrolled = false)
 }
 bind_name := fn(in out w : CaptWalk, s : usize, n : usize, payload : bool) {
-  if w.fl != 0 and str_at((w.src + s), n) == str_at((w.src + w.fs), w.fl) { hide_closure(w, s, n, payload) }
+  if w.fl != 0 and str_at((w.src + s), n) == str_at((w.src + w.fs), w.fl) {
+    hide_name(w, s, payload)
+    if w.depth == 0 { w.again = true }
+  }
   push_name(w.scope, w.na, s, n)
   push_name(w.every, w.na, s, n)
-  if w.valued == 0 { push_name(w.flat, w.na, s, n) }
+  if not payload { if w.valued == 0 { push_name(w.flat, w.na, s, n) } else { push_name(w.own_run, w.na, s, n) } }
 }
-## The binding at `[s, s+n)` hides the closure, and the variable that hid it so far.
-hide_closure := fn(in out w : CaptWalk, s : usize, n : usize, payload : bool) {
-  if not is_unhidden(w, s, n) and not payload and w.hid_inner == w.inner {
-    if w.valued == 0 or (w.valued > w.hid_valued and not w.hid_payload) { push_name(w.lost, w.na, w.hid_at, s) }
-    else if w.valued > w.hid_valued { push_name(w.lost_deep, w.na, w.hid_at, s) }
+## The binding at `s` is a variable of the name looked for. The legacy paths give a name one slot in a frame, and a
+## frame of its own to a `loop` used as a value, so the binding takes the slot of the variable it hides there (#432).
+## A `match` payload has a slot of its own, which a binding inside its arm takes in turn, except in a `loop` used as
+## a value. A slot is named by the place of the binding that opens it.
+hide_name := fn(in out w : CaptWalk, s : usize, payload : bool) {
+  n := rt::vec_len(w.hid)
+  mut slot := s
+  if not payload and n != 0 and rt::vec_get(w.hid, n - HID_W + 2) == w.frame and (w.valued == 0 or rt::vec_get(w.hid, n - 1) == 0) {
+    slot = rt::vec_get(w.hid, n - HID_W + 1)
   }
-  w.hid_at = s
-  w.hid_valued = w.valued
-  w.hid_inner = w.inner
-  w.hid_payload = payload
+  push_grow(w.hid, w.na, s)
+  push_grow(w.hid, w.na, slot)
+  push_grow(w.hid, w.na, w.frame)
+  push_grow(w.hid, w.na, w.depth)
+  push_grow(w.hid, w.na, usize(payload))
+  fill_slot(w, slot, s)
+}
+## The slot `slot` holds the variable bound at `s`, and no other.
+fill_slot := fn(in out w : CaptWalk, slot : usize, s : usize) {
+  mut v := rt::vec_cap(deref(w.na), rt::vec_len(w.held) + 2)
+  mut i : usize = 0
+  while i < rt::vec_len(w.held) {
+    if rt::vec_get(w.held, i) != slot { push_pair(v, w.na, rt::vec_get(w.held, i), rt::vec_get(w.held, i + 1)) }
+    i = i + 2
+  }
+  push_pair(v, w.na, slot, s)
+  w.held = v
+}
+## The variable that has the name looked for here is read, and must still be in its slot.
+read_slot := fn(in out w : CaptWalk) {
+  n := rt::vec_len(w.hid)
+  if n == 0 { return }
+  at := rt::vec_get(w.hid, n - HID_W)
+  slot := rt::vec_get(w.hid, n - HID_W + 1)
+  mut i : usize = 0
+  while i < rt::vec_len(w.held) {
+    by := rt::vec_get(w.held, i + 1)
+    if rt::vec_get(w.held, i) == slot and by != at {
+      w.lost = Option.Some(by)
+      if rt::vec_get(w.hid, n - HID_W + 3) == 0 { w.lost_top = Option.Some(by) }
+      return
+    }
+    i = i + 2
+  }
+}
+## Assign the variable that has the name looked for here: its slot holds it again.
+write_slot := fn(in out w : CaptWalk) {
+  n := rt::vec_len(w.hid)
+  if n != 0 { fill_slot(w, rt::vec_get(w.hid, n - HID_W + 1), rt::vec_get(w.hid, n - HID_W)) }
+}
+push_pair := fn(in out v : rt::Vec, na : ptr(mut rt::Arena), a : usize, b : usize) {
+  push_grow(v, na, a)
+  push_grow(v, na, b)
+}
+## The pairs that are in `a` or in `b`. The vector is a new one: a walk goes on from `a` more than once.
+joined := fn(a : rt::Vec, b : rt::Vec, na : ptr(mut rt::Arena)) -> rt::Vec {
+  mut v := rt::vec_cap(deref(na), rt::vec_len(a) + rt::vec_len(b))
+  mut i : usize = 0
+  while i < rt::vec_len(a) { rt::vec_push(v, rt::vec_get(a, i)); i = i + 1 }
+  i = 0
+  while i < rt::vec_len(b) {
+    mut has := false
+    mut k : usize = 0
+    while k < rt::vec_len(a) {
+      if rt::vec_get(a, k) == rt::vec_get(b, i) and rt::vec_get(a, k + 1) == rt::vec_get(b, i + 1) { has = true }
+      k = k + 2
+    }
+    if not has { push_pair(v, na, rt::vec_get(b, i), rt::vec_get(b, i + 1)) }
+    i = i + 2
+  }
+  v
 }
 bind_params := fn(ph : Option(ptr(mut Param)), in out w : CaptWalk) {
   mut p := ph
@@ -132,18 +208,17 @@ bind_params := fn(ph : Option(ptr(mut Param)), in out w : CaptWalk) {
     }
   }
 }
-## What was visible when a scope opened: the names, and the variable that hid the closure.
-Mark := struct { len : usize, hid_at : usize, hid_valued : usize, hid_inner : usize, hid_payload : bool }
-enter_scope := fn(w : CaptWalk) -> Mark {
-  Mark(len = rt::vec_len(w.scope), hid_at = w.hid_at, hid_valued = w.hid_valued, hid_inner = w.hid_inner, hid_payload = w.hid_payload)
+## What was visible when a scope opened: how many names, and how many words of `hid`.
+Mark := struct { scope : usize, hid : usize }
+enter_scope := fn(in out w : CaptWalk) -> Mark {
+  w.depth += 1
+  Mark(scope = rt::vec_len(w.scope), hid = rt::vec_len(w.hid))
 }
 ## The scope opened at `mark` ends: what was visible then is again all there is.
 leave_scope := fn(in out w : CaptWalk, mark : Mark) {
-  w.scope.len = mark.len
-  w.hid_at = mark.hid_at
-  w.hid_valued = mark.hid_valued
-  w.hid_inner = mark.hid_inner
-  w.hid_payload = mark.hid_payload
+  w.depth -= 1
+  w.scope.len = mark.scope
+  w.hid.len = mark.hid
 }
 
 walk_expr := fn(e : ptr(Expr), in out w : CaptWalk) {
@@ -152,7 +227,15 @@ walk_expr := fn(e : ptr(Expr), in out w : CaptWalk) {
   if w.fl == 0 { meet_free(e, w) } else { meet_use(e, w) }
   match deref(e) {
     Expr::Bin(op, l, r) => { walk_expr(l, w); walk_expr(r, w) }
-    Expr::If(c, th, el) => { walk_expr(c, w); walk_expr(th, w); walk_expr(el, w) }
+    Expr::If(c, th, el) => {
+      walk_expr(c, w)
+      before := w.held
+      walk_expr(th, w)
+      after := w.held
+      w.held = before
+      walk_expr(el, w)
+      w.held = joined(after, w.held, w.na)
+    }
     Expr::Match(sc, ah) => { walk_expr(sc, w); walk_arms(ah, w) }
     Expr::Call(cs, cl, nargs, ah) => { walk_call_args(cs, cl, ah, w) }
     Expr::StructLit(ss, sl, nf, fh) => { walk_args(fh, w) }
@@ -167,14 +250,30 @@ walk_expr := fn(e : ptr(Expr), in out w : CaptWalk) {
     Expr::CompField(b, f) => { walk_expr(b, w) }
     Expr::Unchecked(inner) => { walk_expr(inner, w) }
     Expr::Bitcast(inner, bps, bpl) => { walk_expr(inner, w) }
-    Expr::Loop(b) => { w.valued += 1; walk_block(b, w); w.valued -= 1 }
+    Expr::Loop(b) => {
+      own := w.own
+      w.valued += 1
+      w.frame += 1
+      w.own = false
+      walk_loop(Option.None, false, b, w)
+      w.own = own
+      w.frame -= 1
+      w.valued -= 1
+    }
     Expr::Lambda(fnpos, ph, rts, rtl, bh, val) => {
       mark : Mark = enter_scope(w)
+      held := w.held
+      own := w.own
+      w.own = false
       w.inner += 1
+      w.frame += 1
       bind_params(ph, w)
       walk_stmts(bh, w)
       walk_expr(val, w)
+      w.frame -= 1
       w.inner -= 1
+      w.held = held
+      w.own = own
       leave_scope(w, mark)
     }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::StrLit | Expr::FloatLit | Expr::FnRef => {}
@@ -189,7 +288,8 @@ walk_args := fn(ah : Option(ptr(mut Arg)), in out w : CaptWalk) {
     }
   }
 }
-## The arguments of a call of `[cs, cs+cl)`. One that names a type is no use of a variable (#2570).
+## The arguments of a call of `[cs, cs+cl)`. One the callee takes as a type stands in a type position, with all that
+## is in it (#2570): `size(Slice(u8))`, `pick([u64; 3], a)`.
 walk_call_args := fn(cs : usize, cl : usize, ah : Option(ptr(mut Arg)), in out w : CaptWalk) {
   mut g := ah
   mut i : usize = 0
@@ -197,9 +297,13 @@ walk_call_args := fn(cs : usize, cl : usize, ah : Option(ptr(mut Arg)), in out w
     match g {
       Some(gq) => {
         ga := deref(arg_p(gq))
-        mut names_type := false
-        match w.site { Some(t) => { names_type = d_is_type_arg(cs, cl, i, ga.e, t) }; None => {} }
-        if not names_type { walk_expr(ga.e, w) }
+        around := w.typed
+        match w.site {
+          Some(t) => { if not around { w.typed = d_takes_type(cs, cl, i, deref(t).decls, w.src) } }
+          None => {}
+        }
+        walk_expr(ga.e, w)
+        w.typed = around
         i += 1
         g = ga.next
       }
@@ -209,11 +313,14 @@ walk_call_args := fn(cs : usize, cl : usize, ah : Option(ptr(mut Arg)), in out w
 }
 ## Each arm binds its payload for itself.
 walk_arms := fn(ah : Option(ptr(mut Arm)), in out w : CaptWalk) {
+  before := w.held
+  mut after := rt::vec_cap(deref(w.na), 0)
   mut arm := ah
   loop {
     match arm {
       Some(aq) => {
         am := deref(arm_p(aq))
+        w.held = before
         mark : Mark = enter_scope(w)
         mut b : Option(ptr(mut Bind)) = am.binds_head
         loop {
@@ -222,25 +329,84 @@ walk_arms := fn(ah : Option(ptr(mut Arm)), in out w : CaptWalk) {
             None => { break }
           }
         }
-        walk_stmts(am.body_stmts, w)
+        walk_list(am.body_stmts, w)
         walk_expr(am.body, w)
         leave_scope(w, mark)
+        after = joined(after, w.held, w.na)
         arm = am.next
       }
       None => { break }
     }
   }
+  w.held = after
 }
 walk_block := fn(head : Option(ptr(mut Stmt)), in out w : CaptWalk) {
   mark : Mark = enter_scope(w)
-  walk_stmts(head, w)
+  walk_list(head, w)
   leave_scope(w, mark)
 }
-## The body of a loop over the variable `[vs, vs+vl)`.
-walk_for := fn(vs : usize, vl : usize, body : Option(ptr(mut Stmt)), in out w : CaptWalk) {
+## The statements `head` of a scope. In a `loop` used as a value a nested list that declares a name the list around
+## it declares too has slots of its own (`collect_slots::loop_locals_hide`), so it is a frame.
+walk_list := fn(head : Option(ptr(mut Stmt)), in out w : CaptWalk) {
+  if w.valued == 0 or not declares(w, head) { walk_stmts(head, w); return }
+  own := w.own
+  if own { w.frame += 1 }
+  w.own = true
+  walk_stmts(head, w)
+  w.own = own
+  if own { w.frame -= 1 }
+}
+## Does the list `head` itself declare the name looked for?
+declares := fn(w : CaptWalk, head : Option(ptr(mut Stmt))) -> bool {
+  if w.fl == 0 { return false }
+  mut st := head
+  loop {
+    match st {
+      Some(sq) => {
+        nm := assigned(sq)
+        if nm.n != 0 and str_at((w.src + nm.s), nm.n) == str_at((w.src + w.fs), w.fl) and not ast::assign_is_reassign(w.src, nm.s, nm.n) { return true }
+        st = stmt_next(sq)
+      }
+      None => { break }
+    }
+  }
+  false
+}
+## The branches of an `if`.
+walk_branches := fn(th : Option(ptr(mut Stmt)), el : Option(ptr(mut Stmt)), in out w : CaptWalk) {
+  before := w.held
+  walk_block(th, w)
+  after := w.held
+  w.held = before
+  walk_block(el, w)
+  w.held = joined(after, w.held, w.na)
+}
+## A loop with the condition `c`. What an iteration leaves in the slots is there in the next one, so the body is
+## walked again while that adds a pair. A loop that can end by itself (`ends`) goes on behind it with what stands
+## before an iteration, any loop with what a `break` left it with.
+walk_loop := fn(c : Option(ptr(Expr)), ends : bool, body : Option(ptr(mut Stmt)), in out w : CaptWalk) {
+  left := w.left
+  ended := w.ended
+  w.left = rt::vec_cap(deref(w.na), 0)
+  w.ended = w.left
+  loop {
+    before := w.held
+    match c { Some(ce) => { walk_expr(ce, w) }; None => {} }
+    walk_block(body, w)
+    w.held = joined(before, joined(w.held, joined(w.left, w.far, w.na), w.na), w.na)
+    if rt::vec_len(w.held) == rt::vec_len(before) { break }
+  }
+  after := joined(w.ended, w.far, w.na)
+  if ends { w.held = joined(w.held, after, w.na) } else { w.held = after }
+  w.left = left
+  w.ended = ended
+}
+## A loop over the variable `[vs, vs+vl)`. One over a range counts in the variable: `counts`.
+walk_for := fn(vs : usize, vl : usize, counts : bool, body : Option(ptr(mut Stmt)), in out w : CaptWalk) {
   mark : Mark = enter_scope(w)
   bind_name(w, vs, vl, false)
-  walk_stmts(body, w)
+  walk_loop(Option.None, true, body, w)
+  if counts and w.fl != 0 and str_at((w.src + vs), vl) == str_at((w.src + w.fs), w.fl) { read_slot(w) }
   leave_scope(w, mark)
 }
 walk_stmts := fn(head : Option(ptr(mut Stmt)), in out w : CaptWalk) {
@@ -255,21 +421,26 @@ walk_stmts := fn(head : Option(ptr(mut Stmt)), in out w : CaptWalk) {
             walk_expr(e, w)
             if not ast::assign_is_reassign(w.src, ns, nl) { bind_name(w, ns, nl, false) }
             else if w.fl != 0 and is_closure(w, ns, nl) { w.again = true }
+            else if hides(w, ns, nl) { write_slot(w) }
           }
-          Stmt::Return(e, nx) => { walk_expr(e, w) }
+          Stmt::Return(e, nx) => { walk_expr(e, w); w.held = rt::vec_cap(deref(w.na), 0) }
           Stmt::ExprStmt(e, nx) => { walk_expr(e, w) }
-          Stmt::If(c, th, el, nx) => { walk_expr(c, w); walk_block(th, w); walk_block(el, w) }
-          Stmt::CompIf(c, th, el, nx) => { walk_expr(c, w); walk_block(th, w); walk_block(el, w) }
-          Stmt::While(c, b, nx) => { walk_expr(c, w); walk_block(b, w) }
-          Stmt::For(fns, fnl, lo, hi, b, nx) => { walk_expr(lo, w); walk_expr(hi, w); walk_for(fns, fnl, b, w) }
+          Stmt::If(c, th, el, nx) => { walk_expr(c, w); walk_branches(th, el, w) }
+          Stmt::CompIf(c, th, el, nx) => { walk_expr(c, w); walk_branches(th, el, w) }
+          Stmt::While(c, b, nx) => { walk_loop(Option.Some(c), true, b, w) }
+          Stmt::For(fns, fnl, lo, hi, b, nx) => {
+            walk_expr(lo, w)
+            walk_expr(hi, w)
+            walk_for(fns, fnl, unchecked bitcast(usize, hi) != 0, b, w)   ## null-ok: a loop over a container has a null `hi` (ast.al; not an Option)
+          }
           Stmt::CompForRange(vs, vl, lo, hi, b, nx) => {
             w.unrolled = true
             walk_expr(lo, w)
             walk_expr(hi, w)
-            walk_for(vs, vl, b, w)
+            walk_for(vs, vl, false, b, w)
           }
-          Stmt::CompFor(vs, vl, iv, b, nx) => { w.unrolled = true; walk_for(vs, vl, b, w) }
-          Stmt::Loop(b, nx) => { walk_block(b, w) }
+          Stmt::CompFor(vs, vl, iv, b, nx) => { w.unrolled = true; walk_for(vs, vl, false, b, w) }
+          Stmt::Loop(b, nx) => { walk_loop(Option.None, false, b, w) }
           Stmt::Unchecked(b, nx) => { walk_block(b, w) }
           Stmt::AllocWith(ae, b, nx) => { walk_expr(ae, w); walk_block(b, w) }
           Stmt::Match(sc, ah, nx) => { walk_expr(sc, w); walk_arms(ah, w) }
@@ -281,16 +452,24 @@ walk_stmts := fn(head : Option(ptr(mut Stmt)), in out w : CaptWalk) {
           Stmt::DerefAssign(p, e, nx) => { walk_expr(p, w); walk_expr(e, w) }
           Stmt::IndexAssign(b, ix, e, nx) => { walk_expr(b, w); walk_expr(ix, w); walk_expr(e, w) }
           Stmt::FieldAssign(bns, bnl, fs, fl, e, nx) => { walk_expr(e, w) }
-          Stmt::Break(e, bd, nx) => { walk_expr(e, w) }
+          Stmt::Break(e, bd, nx) => { walk_expr(e, w); leave_loop(w, bd, true) }
           Stmt::FieldPathAssign(pl, e, nx) => { walk_expr(pl, w); walk_expr(e, w) }
           Stmt::IndexFieldAssign(b, ix, fs, fl, e, nx) => { walk_expr(b, w); walk_expr(ix, w); walk_expr(e, w) }
-          Stmt::Continue => {}
+          Stmt::Continue(cd, nx) => { leave_loop(w, cd, false) }
         }
         st = stmt_next(sq)
       }
       None => { break }
     }
   }
+}
+## A `break` (`ends`) or `continue` of the loop `depth` loops further out stands here: nothing goes on to the
+## statement behind it.
+leave_loop := fn(in out w : CaptWalk, depth : usize, ends : bool) {
+  if depth != 0 { w.far = joined(w.far, w.held, w.na) }
+  else if ends { w.ended = joined(w.ended, w.held, w.na) }
+  else { w.left = joined(w.left, w.held, w.na) }
+  w.held = rt::vec_cap(deref(w.na), 0)
 }
 ## The variable `e` is, or an empty span when it is something else.
 var_span := fn(e : ptr(Expr)) -> CSpan {
@@ -346,30 +525,13 @@ meet_use := fn(e : ptr(Expr), in out w : CaptWalk) {
       | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
   }
 }
+## Is `[s, s+n)` a variable that hides the closure here?
+hides := fn(w : CaptWalk, s : usize, n : usize) -> bool {
+  w.fl != 0 and str_at((w.src + s), n) == str_at((w.src + w.fs), w.fl) and not is_unhidden(w, s, n)
+}
 ## Note a read of `[s, s+n)` when that is the variable that hides the closure here.
 meet_hider := fn(in out w : CaptWalk, s : usize, n : usize) {
-  if str_at((w.src + s), n) != str_at((w.src + w.fs), w.fl) or is_unhidden(w, s, n) { return }
-  push_grow(w.read, w.na, w.hid_at)
-  if w.valued > w.hid_valued { push_grow(w.read_deep, w.na, w.hid_at) }
-}
-## The place of a binding of the closure's name that a read variable of that name would be lost to, both hiding the
-## closure. The legacy paths keep one slot for a name in a function, and one more for each value loop, so behind the
-## inner binding the outer variable has its value (#432). A `match` payload has a slot of its own.
-pub rebound := fn(w : CaptWalk) -> Option(usize) {
-  match lost_read(w.lost, w.read) { Some(s) => { return Option.Some(s) }; None => {} }
-  lost_read(w.lost_deep, w.read_deep)
-}
-lost_read := fn(lost : rt::Vec, read : rt::Vec) -> Option(usize) {
-  mut i : usize = 0
-  while i < rt::vec_len(lost) {
-    mut k : usize = 0
-    while k < rt::vec_len(read) {
-      if rt::vec_get(read, k) == rt::vec_get(lost, i) { return Option.Some(rt::vec_get(lost, i + 1)) }
-      k = k + 1
-    }
-    i = i + 2
-  }
-  Option.None
+  if hides(w, s, n) { read_slot(w) }
 }
 ## The arguments `ah` of the call `e` of `[cs, cs+cl)`.
 meet_args := fn(e : ptr(Expr), cs : usize, cl : usize, ah : Option(ptr(mut Arg)), in out w : CaptWalk) {
@@ -493,10 +655,19 @@ rename := fn(h : usize, to : CSpan) {
   ## unchecked-ok: a node handle the walk stored; the AST arena owns the node, rewritten in place as in `append_args`
   deref(unchecked bitcast(ptr(mut Expr), h)) = nv
 }
+## Has the name `[s, s+n)` of the function to be told from another variable the walk met, by a name of its own? Yes
+## where one takes its slot. A variable of a `loop` used as a value takes none, and wasm finds that one only by a
+## name the function has elsewhere too (`wat::name_local_index` answers the function's first local for any other), so
+## then the name stays. Next to a payload alone wasm needs the two names apart.
+is_clashing := fn(w : CaptWalk, s : usize, n : usize) -> bool {
+  if names_have(w.flat, s, n, w.src) { return true }
+  names_have(w.every, s, n, w.src) and not names_have(w.own_run, s, n, w.src)
+}
 ## The name of the closure bound by the statement of the site. It gets one of its own, empty when it keeps the
-## author's, if a scope among its uses `u` binds that again.
+## author's, if it clashes with another variable among its uses `u` (`is_clashing`). Where its own scope binds that
+## name twice it keeps the author's, and sema refuses the second (Declarations §6.2).
 pub closure_name := fn(t : ptr(Site), u : CaptWalk, fnpos : usize) -> CSpan {
-  if u.again or not names_have(u.every, u.fs, u.fl, u.src) { return CSpan(s = 0, n = 0) }
+  if u.again or site_binds(t, u.fs, u.fl) or not is_clashing(u, u.fs, u.fl) { return CSpan(s = 0, n = 0) }
   mut pre := ""
   if ast::local_is_mut(u.src, u.fs) { pre = "mut " }
   to := fresh_name(u.na, u.src, pre, "__clo", fnpos, u.fs)
@@ -542,7 +713,7 @@ pub param_name := fn(ph : Option(ptr(mut Param)), k : usize, u : CaptWalk, fnpos
 meet_free := fn(e : ptr(Expr), in out w : CaptWalk) {
   match deref(e) {
     Expr::Var(s, n) => {
-      if is_unhidden(w, s, n) {
+      if is_unhidden(w, s, n) and not is_type_name(w, s, n) {
         ## unchecked-ok: a node handle kept in a word vector, read back by `own_names`
         push_grow(w.vars, w.na, unchecked bitcast(usize, e))
         push_name(w.free, w.na, s, n)
@@ -557,6 +728,12 @@ meet_free := fn(e : ptr(Expr), in out w : CaptWalk) {
       | Expr::FloatLit | Expr::Unchecked | Expr::Lambda | Expr::FnRef
       | Expr::Bitcast | Expr::Loop => {}
   }
+}
+## Does the free name `[s, s+n)` stand for a type here? In a type position a name is that of a type, unless the
+## function around the lambda binds it: a type parameter, or a comptime value of the type.
+is_type_name := fn(w : CaptWalk, s : usize, n : usize) -> bool {
+  if not w.typed { return false }
+  match w.site { Some(t) => { not site_binds(t, s, n) }; None => { true } }
 }
 meet_base := fn(b : ptr(Expr), in out w : CaptWalk) {
   v := var_span(b)
@@ -623,7 +800,7 @@ is_captured := fn(t : ptr(Site), s : usize, n : usize) -> bool {
 }
 pub Captures := struct {
   names : rt::Vec,
-  ## the free variable nodes of the body, and the names bound in it outside a `loop` used as a value
+  ## the free variable nodes of the body, and the names of captures that clash with a variable of it (`is_clashing`)
   vars : rt::Vec, bound : rt::Vec,
   ## a `.field`, `[index]` or slice is read from a capture whose type is not known
   untyped : bool,
@@ -639,11 +816,14 @@ pub lambda_captures := fn(t : ptr(Site), ph : Option(ptr(mut Param)), bh : Optio
   bind_params(ph, w)
   walk_stmts(bh, w)
   walk_expr(val, w)
-  mut r := Captures(names = none, vars = w.vars, bound = w.flat, untyped = false, unrolled = w.unrolled)
+  mut r := Captures(names = none, vars = w.vars, bound = none, untyped = false, unrolled = w.unrolled)
   mut i : usize = 0
   while i < rt::vec_len(w.free) {
     c := name_at(w.free, i / 2)
-    if not names_have(r.names, c.s, c.n, src) and is_captured(t, c.s, c.n) { push_name(r.names, na, c.s, c.n) }
+    if not names_have(r.names, c.s, c.n, src) and is_captured(t, c.s, c.n) {
+      push_name(r.names, na, c.s, c.n)
+      if is_clashing(w, c.s, c.n) { push_name(r.bound, na, c.s, c.n) }
+    }
     i = i + 2
   }
   i = 0
@@ -655,8 +835,7 @@ pub lambda_captures := fn(t : ptr(Site), ph : Option(ptr(mut Param)), bh : Optio
   r
 }
 ## What the lifted body calls each capture: the author's name, or one of its own where a scope of the body binds that
-## again. A `loop` used as a value has slots of its own, and wasm finds none for a local there whose name the
-## function has nowhere else.
+## again and so takes its slot (`closure_name`).
 pub own_names := fn(c : Captures, fnpos : usize, na : ptr(mut rt::Arena), src : ptr(u8)) -> rt::Vec {
   n := rt::vec_len(c.names) / 2
   mut own := rt::vec_cap(deref(na), n * 2)
@@ -755,6 +934,17 @@ hof_names := fn(t : ptr(Site), u : CaptWalk) -> rt::Vec {
   walk_stmts(hd.body_stmts, w)
   walk_expr(hd.value, w)
   w.every
+}
+## A variable of the body `bh` and the value `val` of a lambda that is bound in the body's outermost scope under the name
+## of a capture of `caps`, and read where a scope inside has taken its slot (#432). The place that took it. Without the
+## capture this program was refused; now it would answer the inner value.
+pub body_lost := fn(caps : rt::Vec, bh : Option(ptr(mut Stmt)), val : ptr(Expr), na : ptr(mut rt::Arena), src : ptr(u8)) -> Option(CSpan) {
+  for k in 0..(rt::vec_len(caps) / 2) {
+    c := name_at(caps, k)
+    w : CaptWalk = closure_uses(bh, val, c.s, c.n, na, src)
+    match w.lost_top { Some(s) => { return Option.Some(CSpan(s = s, n = c.n)) }; None => {} }
+  }
+  Option.None
 }
 ## What the uses `u` of the closure at the site pass for each capture `caps`: the variable, or the copy bound behind
 ## the closure where the variable may have another value at a use, or a scope since binds its name again.

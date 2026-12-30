@@ -2227,7 +2227,7 @@ held_refusal() { # label, line, needle
   local label="$1" d="$T/held_refusal_$1" msg got
   rm -rf "$d"; mkdir -p "$d" && cat > "$d/prog.al" || { echo "FAIL $label: scratch"; fail=1; return; }
   msg="$( cd "$d" && "$CC" -o prog prog.al 2>&1 >/dev/null )"; got=$?
-  if [ "$got" = 1 ] && [ ! -e "$d/prog" ] && case "$msg" in *"$3"*"at line $2,"*) true ;; *) false ;; esac; then
+  if [ "$got" = 1 ] && [ ! -e "$d/prog" ] && case "$msg" in *"$3"*"at line $2"[,\ ]*) true ;; *) false ;; esac; then
     echo "ok   $label: refused at line $2"
   else echo "FAIL $label: rc=$got want a refusal [$3] at line $2, got: $msg"; fail=1; fi
 }
@@ -2622,20 +2622,6 @@ main := fn() -> u64 {
   return r + f(10)
 }
 EOF
-  held_refusal issue2598_other_f_hidden_in_value_loop 7 "a variable with the name of a capturing closure is hidden by another one" <<'EOF'
-O := enum { A(u64), B }
-main := fn() -> u64 {
-  c : u64 = 1
-  o : O = O.A(4)
-  f := fn(n : u64) -> u64 { return n + c }
-  z : u64 = match o { O::A(f) => { q : u64 = loop {
-      f : u64 = f + 7
-      break f
-    }
-    q + f }; O::B => { 0 } }
-  return z + f(10)
-}
-EOF
   ## The same for the parameter the closure arrives in, refused where the closure is handed over.
   held_refusal issue2598_shadow_callee_parameter_twice 16 "a capturing lambda used as a VALUE" <<'EOF'
 ap := fn(g : fn(u64) -> u64, x : u64) -> u64 {
@@ -2686,6 +2672,145 @@ main := fn() -> u64 {
   }
   if s(10) != 18 { return 5 }
   return 42
+}
+EOF
+  ## It is refused only where the outer one is read behind the inner declaration: not one read before it ...
+  held_program issue2598_other_f_read_before 15 x86_64 <<'EOF'
+O := enum { A(u64), B }
+main := fn() -> u64 {
+  c : u64 = 4
+  f := fn(n : u64) -> u64 { return n + c }
+  o : O = O.A(2)
+  mut r : u64 = 0
+  match o { O::A(f) => {
+    r = f
+    if r == 2 {
+      f : u64 = 9
+      r = f
+    }
+  }; O::B => {} }
+  return r + f(2)
+}
+EOF
+  ## ... nor in a loop the `break` leaves before the next turn reads it, but one that the next turn reads.
+  held_program issue2598_other_f_read_once 21 x86_64 <<'EOF'
+O := enum { A(u64), B }
+main := fn() -> u64 {
+  c : u64 = 6
+  f := fn(n : u64) -> u64 { return n + c }
+  o : O = O.A(4)
+  mut r : u64 = 0
+  match o { O::A(f) => {
+    loop {
+      f : u64 = f + 9
+      r = f
+      break
+    }
+  }; O::B => {} }
+  return r + f(2)
+}
+EOF
+  held_refusal issue2598_other_f_read_next_turn 9 "a variable with the name of a capturing closure is hidden by another one" <<'EOF'
+O := enum { A(u64), B }
+main := fn() -> u64 {
+  c : u64 = 6
+  f := fn(n : u64) -> u64 { return n + c }
+  o : O = O.A(4)
+  mut r : u64 = 0
+  match o { O::A(f) => {
+    while r < 20 {
+      f : u64 = f + 9
+      r = r + f
+    }
+  }; O::B => {} }
+  return r + f(2)
+}
+EOF
+  ## In a `loop` used as a value a nested block has slots of its own, so the outer one is there behind it.
+  held_program issue2598_other_f_block_in_value_loop 21 x86_64 <<'EOF'
+main := fn() -> u64 {
+  c : u64 = 6
+  f := fn(n : u64) -> u64 { return n + c }
+  mut r : u64 = 0
+  t : u64 = loop {
+    f : u64 = 4
+    if c == 6 {
+      f : u64 = 9
+      r = f
+    }
+    break r + f
+  }
+  return t + f(2)
+}
+EOF
+  ## A variable of a `loop` used as a value that has the closure's name is not another variable of the function.
+  held_program issue2598_other_f_in_value_loop 6 x86_64 wasm <<'EOF'
+main := fn() -> u64 {
+  c : u64 = 6
+  f := fn(n : u64) -> u64 { return n + c }
+  a : u64 = f(1)
+  d : u64 = loop {
+    f : u64 = 9
+    break 3
+  }
+  return c
+}
+EOF
+  held_program issue2598_other_f_in_value_match 15 x86_64 wasm <<'EOF'
+O := enum { A(u64), B }
+main := fn() -> u64 {
+  c : u64 = 6
+  f := fn(n : u64) -> u64 { return n + c }
+  a : u64 = f(1)
+  o : O = O.A(2)
+  d : u64 = match o { O::A(v) => {
+    f : u64 = 9
+    v + 1
+  }; O::B => { 0 } }
+  return f(d) + c
+}
+EOF
+  ## The closure's own scope still binds its name once (Declarations §6.2).
+  held_refusal issue2598_closure_name_twice 5 "a name already bound in this scope cannot be re-declared" <<'EOF'
+main := fn() -> u64 {
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  a : u64 = f(1)
+  f := fn(n : u64) -> u64 { return n * 10 }
+  return f(a)
+}
+EOF
+  ## A name in a type is no capture, however deep in a type argument it stands.
+  held_program issue2598_body_nested_type_argument 42 x86_64 <<'EOF'
+two := fn(T : type, a : T, b : T) -> u64 { return 2 }
+main := fn() -> u64 {
+  c : u64 = 2
+  f := fn(n : usize) -> usize {
+    r := loop { break n + size(Slice(u8)) }
+    return r
+  }
+  if f(2) != 18 { return 1 }
+  g := fn(n : u64) -> u64 {
+    r : u64 = loop {
+      a : [u64; 3] = [n, 5, c]
+      break two([u64; 3], a, a) + n + c
+    }
+    return r
+  }
+  if g(3) != 7 { return 2 }
+  return 42
+}
+EOF
+  ## A variable of the closure's body may take the name of a captured one, but is not read behind a third one.
+  held_refusal issue2598_body_hidden_twice 5 "a variable of a lambda with the name of a variable it captures is hidden by another one" <<'EOF'
+main := fn() -> u64 {
+  c : u64 = 1
+  f := fn(n : u64) -> u64 {
+    c : u64 = c + 5
+    if n == 1 { c : u64 = 50 }
+    return n + c
+  }
+  return f(1)
 }
 EOF
 }
