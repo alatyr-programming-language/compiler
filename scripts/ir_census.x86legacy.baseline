@@ -359,8 +359,8 @@
 # Merged with main `e6b51a8d`: corpus 1365 (main 1428); src, lib, pilots and refused as on main.
 # With #2575 merged as well, corpus 1376: its lambda fixtures hold eleven functions the IR builder does not
 # take yet (GitHub gate runs: main 1423, main with #2575 1434).
-src=38
+src=37
 lib=247
-corpus=1376
+corpus=1373
 pilots=56
 refused=318
