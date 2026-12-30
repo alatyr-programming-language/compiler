@@ -560,7 +560,7 @@ slice_variadic_callee_idx := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize,
 ## The SURFACE SYMBOL of a binary operator opcode (`""` for a non-routable op — the boolean
 ## short-circuits 40/41 and `not` 42 are control flow, never library operators). Used to match an
 ## `@inline` operator fn whose DECL NAME is the symbol (`@inline + := fn(a, b) { … }`).
-op_symbol := fn(op : i64) -> str {
+pub op_symbol := fn(op : i64) -> str {
   if op == 16 { return "+" }
   if op == 17 { return "-" }
   if op == 18 { return "*" }
@@ -16198,10 +16198,21 @@ ufcs_scope_decl := fn(ans : usize, anl : usize, v : ptr(Expr), ts : usize, tn : 
 ## The local a name is bound to where it stands. `bound` is false for a parameter of the function, for a
 ## module-level name, and for a name that was not found. `fixed`: no binding of the name on the way there is
 ## `mut` or a by-place parameter of a lambda. The type is its annotation, else 0/0, and then `init` is its
-## initialiser, if this reads one.
+## initialiser, if this reads one, or the bound that gives a `for` variable its type.
 pub LocalName := struct { seen : bool, bound : bool, fixed : bool, ts : usize, tn : usize, init : Option(ptr(Expr)) }
 ## Set by `ufcs_scope_decl` and by a lambda's parameters, cleared by `local_name`.
 mut SCOPE_SAW_MUT : bool = false
+## Set around the body of a `for` over a range that binds the name, dropped by any other binding of an unread type.
+mut SCOPE_FOR_BOUND : Option(ptr(Expr)) = Option.None
+## The bound of `lo..hi` that types the loop variable (CF-13): the one that is not a bare literal, or the upper of
+## two literals, which no value of the variable exceeds. Of two others the wider one does, which is not read here.
+for_typing_bound := fn(lo : ptr(Expr), hi : ptr(Expr)) -> Option(ptr(Expr)) {
+  ## null-ok: #1069 — the parser gives a `for` over a container no upper bound
+  if unchecked bitcast(usize, hi) == 0 { return Option(ptr(Expr)).None }
+  if lower_layout::ex_is_num_lit(lo) { return Option(ptr(Expr)).Some(hi) }
+  if lower_layout::ex_is_num_lit(hi) { return Option(ptr(Expr)).Some(lo) }
+  Option(ptr(Expr)).None
+}
 ## What the name `[ts, ts+tn)`, which stands as an `Expr.Var` in the function whose statements are `head` and
 ## whose result is `tail`, is bound to there.
 pub local_name := fn(head : Option(ptr(mut Stmt)), tail : ptr(Expr), ts : usize, tn : usize, src : ptr(u8)) -> LocalName {
@@ -16215,7 +16226,7 @@ pub local_name := fn(head : Option(ptr(mut Stmt)), tail : ptr(Expr), ts : usize,
         UfcsBind::Outer => {}
         UfcsBind::Typed(s, n) => { l.bound = true ; l.ts = s ; l.tn = n }
         UfcsBind::Init(e) => { l.bound = true ; l.init = Option(ptr(Expr)).Some(e) }
-        UfcsBind::Unread => { l.bound = true }
+        UfcsBind::Unread => { l.bound = true ; l.init = SCOPE_FOR_BOUND }
       }
     }
     None => {}
@@ -16283,7 +16294,13 @@ ufcs_scope_stmts := fn(head : Option(ptr(mut Stmt)), ts : usize, tn : usize, cur
           Stmt::For(fns, fnl, lo, hi, fb, _nx) => {
             r = ufcs_scope_expr(lo, ts, tn, cur, src)
             if not ufcs_found(r) { r = ufcs_scope_expr(hi, ts, tn, cur, src) }
-            if not ufcs_found(r) { r = ufcs_scope_stmts(fb, ts, tn, ufcs_scope_hide(fns, fnl, ts, tn, cur, src), src) }
+            if not ufcs_found(r) {
+              was : Option(ptr(Expr)) = SCOPE_FOR_BOUND
+              inner : UfcsBind = ufcs_scope_hide(fns, fnl, ts, tn, cur, src)
+              if lower_ctx::streq(src, fns, fnl, ts, tn) { SCOPE_FOR_BOUND = for_typing_bound(lo, hi) }
+              r = ufcs_scope_stmts(fb, ts, tn, inner, src)
+              if not ufcs_found(r) { SCOPE_FOR_BOUND = was }
+            }
           }
           Stmt::Loop(lb, _nx) => { r = ufcs_scope_stmts(lb, ts, tn, cur, src) }
           Stmt::Unchecked(ub, _nx) => { r = ufcs_scope_stmts(ub, ts, tn, cur, src) }
@@ -16364,7 +16381,7 @@ ufcs_scope_or := fn(r : Option(UfcsBind), blk : Option(ptr(mut Stmt)), ts : usiz
 ## #1230 — the binding inside a scope that binds `[bs, bs+bl)` with a type this does not read (a `for`
 ## or `comptime for` variable): unread when it is the name looked for, else `cur`.
 ufcs_scope_hide := fn(bs : usize, bl : usize, ts : usize, tn : usize, cur : UfcsBind, src : ptr(u8)) -> UfcsBind {
-  if lower_ctx::streq(src, bs, bl, ts, tn) { return UfcsBind.Unread }
+  if lower_ctx::streq(src, bs, bl, ts, tn) { SCOPE_FOR_BOUND = Option(ptr(Expr)).None ; return UfcsBind.Unread }
   cur
 }
 

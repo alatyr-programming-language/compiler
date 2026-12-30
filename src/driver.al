@@ -2177,9 +2177,6 @@ d_rewrite_fwd_expr := fn(e : ptr(Expr), decls : rt::Vec, na : ptr(mut rt::Arena)
     Expr::StructLit(ss, sl, nf, fhead) => {
       mut g : Option(ptr(mut Arg)) = fhead
       loop { match g { Some(gq) => { ga := deref(arg_p(gq)); d_rewrite_fwd_expr(ga.e, decls, na, src); g = ga.next }; None => { break } } }
-      di := d_value_fn_idx(decls, ss, sl, na, src)
-      ## #1914 — a named call `d_elide_alloc_expr` did not reach has no ambient to give an omitted allocator
-      if di != 0 { d_rewrite_named_call(e, ss, sl, nf, fhead, di - 1, decls, na, src, 0) }
     }
     Expr::Unchecked(inner) => { d_rewrite_fwd_expr(inner, decls, na, src) }
     Expr::Try(inner) => { d_rewrite_fwd_expr(inner, decls, na, src) }
@@ -3372,6 +3369,7 @@ d_desugar_index_ops := fn(decls : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8
 d_lift_lambdas := fn(in out decls : rt::Vec, na : ptr(mut rt::Arena), tar : ptr(mut rt::Arena), src : ptr(u8)) {
   mut i : usize = 0
   nmc::nc_begin()
+  nmc::nc_rewrite_defaults(decls, na, src)
   while i < rt::vec_len(decls) {
     d := deref(decl_at(Decl, rt::vec_get(decls, i)))
     nmc::nc_enter(i, d.mod_start, d.mod_len)
@@ -3411,6 +3409,9 @@ d_lift_lambdas := fn(in out decls : rt::Vec, na : ptr(mut rt::Arena), tar : ptr(
       ## expression is NOT part of body_stmts — the parser stores it separately (parser.al line 6724).
       ## Walk it too: a call in `fn(a : ptr(mut Arena)) -> T { callee(x) }` is in d.value, not stmts.
       if s2amb != 0 { d_elide_alloc_expr(d.value, s2amb, decls, na, src) }
+      ## and the named calls it does not enter, wherever they stand
+      nmc::nc_rewrite_stmts(d.body_stmts, decls, na, src)
+      nmc::nc_rewrite_expr(d.value, decls, na, src)
       ## a function made for a named call is a declaration like any other from here on, and is walked in turn
       nmc::nc_drain(decls)
       d_capture_pass(d.body_stmts, d.value, decls, na, d.params_head, src)

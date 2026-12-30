@@ -14890,6 +14890,21 @@ run issue2584_named_arg_quiet 42
 run_a64 issue2584_named_arg_quiet 42
 run_rv64 issue2584_named_arg_quiet 42
 run_wat issue2584_named_arg_quiet 42
+check_accept issue2584_named_arg_operators
+run issue2584_named_arg_operators 42
+run_a64 issue2584_named_arg_operators 42
+run_rv64 issue2584_named_arg_operators 42
+run_wat issue2584_named_arg_operators 42
+check_accept issue2584_named_arg_inside
+run issue2584_named_arg_inside 42
+run_a64 issue2584_named_arg_inside 42
+run_rv64 issue2584_named_arg_inside 42
+run_wat issue2584_named_arg_inside 42
+## the twins trap on an array argument beside a named call (#1194) and on text (#1184): deviation rows
+check_accept issue2584_named_arg_in_array
+run issue2584_named_arg_in_array 42
+check_accept issue2584_named_arg_parts
+run issue2584_named_arg_parts 42
 ## #1913 — FN-16 decides elision from both readings: dk(), g(35), h() and step 2 elide; x86 only,
 ## the twins trap `alloc::with` (#2154) and wasm traps sys_mmap (#1186), rows in known-deviations.tsv;
 ## the ambiguous dk(ptr(mut other)) refusal is judged by its `## expect: reject`
