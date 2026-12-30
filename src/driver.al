@@ -738,14 +738,22 @@ d_is_agg_type_name := fn(decls : rt::Vec, src : ptr(u8), ts : usize, tl : usize)
   r
 }
 
+## The aggregate type that the function called by `v` declares as its result, or 0/0: the local closure of the name, else
+## the function the name is bound to in the calling module, else the last of that name.
 d_call_ret_type_span := fn(v : ptr(Expr), decls : rt::Vec, src : ptr(u8)) -> CSpan {
   mut r := CSpan(s = 0, n = 0)
   match deref(v) {
     Expr::Call(cs, cl, nargs, ah) => {
+      if nmc::nc_local_callee(decls, v, cs, cl, src) {
+        c := nmc::nc_closure_type(v, cs, cl, decls, src)
+        if c.n != 0 and d_is_agg_type_name(decls, src, c.s, c.n) { r = c }
+        return r
+      }
+      bi := nmc::nc_bound_callee(decls, cs, cl, src)
       mut i : usize = 0
       while i < rt::vec_len(decls) {
         d := deref(decl_at(Decl, rt::vec_get(decls, i)))
-        if d.kind == 1 and d.ret_tl != 0 and streq(src, d.name_start, d.name_len, cs, cl) {
+        if d.kind == 1 and d.ret_tl != 0 and streq(src, d.name_start, d.name_len, cs, cl) and nmc::nc_may_run(decls, bi, i, src) {
           if d_is_agg_type_name(decls, src, d.ret_ts, d.ret_tl) { r = CSpan(s = d.ret_ts, n = d.ret_tl) }
         }
         i = i + 1
@@ -852,17 +860,18 @@ d_param_is_type := fn(d : Decl, i : usize, src : ptr(u8)) -> bool {
   false
 }
 ## #2570 — does a call to `[cs,cl)` take a TYPE as argument `i` (`pick(u64, x)`, `size(u8)`)? Not where some function
-## or generic type of the callee's name does not declare that parameter `: type`: the call could still be resolved to
-## that one (#1376), and a type's name is then refused as an unbound value.
+## or generic type the call could still be resolved to (#1376) does not declare that parameter `: type`: a type's name
+## is then refused as an unbound value.
 d_takes_type := fn(cs : usize, cl : usize, i : usize, decls : rt::Vec, src : ptr(u8)) -> bool {
   ## the callee by its last path segment
   t := d_span_tail(src, cs, cl)
   nm := str_at((src + t.s), t.n)
   mut takes := nm == "size" or nm == "align" or nm == "typeinfo" or nm == "ptr"
+  bi := nmc::nc_bound_callee(decls, cs, cl, src)
   mut j : usize = 0
   while j < rt::vec_len(decls) {
     d := deref(decl_at(Decl, rt::vec_get(decls, j)))
-    if str_at((src + d.name_start), d.name_len) == nm {
+    if str_at((src + d.name_start), d.name_len) == nm and nmc::nc_may_run(decls, bi, j, src) {
       if d_param_is_type(d, i, src) { takes = true }
       else if d.is_fn { return false }
     }
@@ -1014,12 +1023,8 @@ d_hof_specialize := fn(u : capt::CaptWalk, site : ptr(capt::Site), fnpos : usize
   mut ok := true
   if u.args != 1 { ok = false }    ## exactly one HOF call carries f
   if u.values != 1 { ok = false }  ## f is used ONLY as that one argument
-  mut di1 := 0
-  if ok {
-    ## the callee the call names from here, not a same-named function of another module
-    bi := nmc::nc_bound_callee(decls, u.hs, u.hl, src)
-    if bi >= 0 { di1 = usize(bi) + 1 } else { di1 = d_find_fn_decl(u.hs, u.hl, decls, src) }
-  }
+  mut di1 : usize = 0
+  if ok { di1 = nmc::nc_callee(decls, u.hs, u.hl, src) }
   if di1 == 0 { ok = false }
   mut gs := 0
   mut gl := 0
@@ -1041,8 +1046,11 @@ d_hof_specialize := fn(u : capt::CaptWalk, site : ptr(capt::Site), fnpos : usize
     if cok == false { ok = false }
     ## the uses of `g` in the clone; one that is no call would hand the closure on without its captures
     if ok {
+      ## the clone stays in the module of `H`, and names there what `H` does
+      was := nmc::nc_swap_module(hd.mod_start, hd.mod_len)
       d_rewrite_fwd_stmts(cbody, decls, na, src)
       if unchecked bitcast(usize, cval) != 0 { d_rewrite_fwd_expr(cval, decls, na, src) }   ## null-ok: a function with no trailing value
+      back := nmc::nc_swap_module(was.s, was.n)
     }
     gu : capt::CaptWalk = capt::closure_uses(cbody, cval, gs, gl, na, src)
     if gu.values != 0 or gu.nested { ok = false }
@@ -1173,10 +1181,11 @@ d_try_capture := fn(at : ptr(mut Stmt), fs : usize, fl : usize, v : ptr(Expr), b
         }
         None => {}
       }
-      lc : Option(CSpan) = capt::layout_clash(ptr(site), c.names, u, fn_val)
+      lc : Option(capt::Clash) = capt::layout_clash(ptr(site), c.names, u, fn_val)
       match lc {
         Some(at3) => {
-          d_named_call_reject(src, at3, "selfhost: FN-6 — a captured name is declared again with another layout, which is unsupported here; rename this one: `", at3, "`", na)
+          if at3.known { d_named_call_reject(src, at3.at, "selfhost: FN-6 — a captured name is declared again with another layout, which is unsupported here; rename this one: `", at3.at, "`", na) }
+          d_named_call_reject(src, at3.at, "selfhost: FN-6 — a captured name is declared again and may have another layout, which is unsupported here; rename this one: `", at3.at, "`", na)
         }
         None => {}
       }
@@ -7045,6 +7054,8 @@ d_entry_aggcmp := fn(decls : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8), em
   while i < cnt {
     d := deref(decl_at(Decl, rt::vec_get(decls, i)))
     if d.kind == 1 and d_mod_seg_eq(src, d.mod_start, d.mod_len, ems, eml) {
+      ## the function a name in it is bound to (`d_call_ret_type_span`)
+      nmc::nc_enter(i, d.mod_start, d.mod_len)
       d_aggcmp_stmts(d.body_stmts, d.body_stmts, decls, na, src)
       if unchecked bitcast(usize, d.value) != 0 { d_aggcmp_expr(d.value, d.body_stmts, decls, na, src) }
     }

@@ -2926,6 +2926,160 @@ main := fn() -> u64 {
   return 0
 }
 EOF
+  ## A function another module has the name of too. Its own `c` hides the capture, so the closure needs a copy.
+  held_program issue2598_callee_name_in_two_modules 57 x86_64 <<'EOF'
+@@ main.al
+two := fn(a : u64, b : u64) -> u64 { return a * 10 + b }
+twice := fn(g : fn(u64) -> u64, x : u64) -> u64 {
+  c : u64 = 7
+  return g(x) + c
+}
+main := fn() -> u64 {
+  c : u64 = 2
+  if other::run() != 12 { return 1 }
+  f := fn(n : u64) -> u64 { return n * 10 + c }
+  g := fn(n : u64) -> u64 { return two(a = n, b = c) }
+  h := fn(n : u64) -> u64 { return n * 10 + c }
+  return twice(f, 1) + twice(g, 1) + twice(x = 1, g = h)
+}
+@@ other.al
+twice := fn(g : u64, x : u64) -> u64 { return g + x }
+pub run := fn() -> u64 { return twice(2, 10) }
+EOF
+  held_program issue2598_capture_result_of_two_modules 35 x86_64 <<'EOF'
+@@ main.al
+P := struct { a : u64, b : u64 }
+mk := fn() -> P { return P(a = 3, b = 4) }
+main := fn() -> u64 {
+  p := mk()
+  f := fn(n : u64) -> u64 { return n + p.b }
+  return f(10) + other::run()
+}
+@@ other.al
+Q := struct { b : u64, z : u64, a : u64 }
+mk := fn() -> Q { return Q(b = 9, z = 1, a = 21) }
+pub run := fn() -> u64 {
+  q := mk()
+  return q.a
+}
+EOF
+  ## A captured name declared again with the layout it has is no reason to refuse, nor is one that is never read.
+  held_program issue2598_capture_hidden_same_layout 74 x86_64 aarch64 riscv64 wasm <<'EOF'
+next := fn(n : u64) -> u64 { return n + 1 }
+of_value := fn(c : u64) -> u64 {
+  f := fn(n : u64) -> u64 { return n + c }
+  r := f(10)
+  if r == 11 {
+    c := r + 1
+    return c
+  }
+  return 0
+}
+of_call := fn(c : u64) -> u64 {
+  f := fn(n : u64) -> u64 { return n + c }
+  r := f(10)
+  if r == 11 {
+    c := next(r)
+    return c + 18
+  }
+  return 0
+}
+of_payload := fn(o : Option(u64)) -> u64 {
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  r := f(10)
+  mut z : u64 = 0
+  match o { Option::Some(c) => { z = r + c }; Option::None => {} }
+  return z
+}
+of_item := fn() -> u64 {
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  a : [u64; 3] = [1, 2, 3]
+  s : Slice(u64) = a[0..3]
+  mut z := f(10)
+  for c in s { z += c }
+  return z
+}
+main := fn() -> u64 {
+  o : Option(u64) = Option.Some(4)
+  return of_value(1) + of_call(1) + of_payload(o) + of_item()
+}
+EOF
+  held_program issue2598_capture_hidden_unread_scalar 46 x86_64 aarch64 riscv64 wasm <<'EOF'
+W := u64
+main := fn() -> u64 {
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  mut r := f(10)
+  if r == 11 { c : f64 = 1.5 }
+  r += f(10)
+  if r == 22 { c : char = 'a' }
+  if r == 22 { c : W = 3 }
+  return r + f(23)
+}
+EOF
+  held_program issue2598_capture_hidden_unread_brand 22 x86_64 <<'EOF'
+M := brand(u64)
+main := fn() -> u64 {
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  r := f(10)
+  if r == 11 { c : M = M(3) }
+  return r + f(10)
+}
+EOF
+  held_refusal issue2598_capture_hidden_pointer 7 "a captured name is declared again and may have another layout" <<'EOF'
+main := fn() -> u64 {
+  c : u64 = 1
+  mut w : u64 = 4
+  f := fn(n : u64) -> u64 { return n + c }
+  r := f(10)
+  if r == 11 {
+    c := ptr(w)
+    return deref(c)
+  }
+  return r
+}
+EOF
+  ## A captured float keeps its type: a written one, an inferred one, a parameter's or an alias's.
+  held_program issue2598_capture_float 42 x86_64 wasm <<'EOF'
+W := f64
+half := fn(x : f64, n : u64) -> u64 { return u64(x * 0.5) + n }
+of_param := fn(c : f64) -> u64 {
+  f := fn(n : u64) -> u64 { return n + u64(c) }
+  return f(2)
+}
+of_alias := fn(c : W) -> u64 {
+  f := fn(n : u64) -> u64 { return n + u64(c) }
+  return f(2)
+}
+main := fn() -> u64 {
+  c := 8.0
+  d := c + 2.0
+  f := fn(n : u64) -> u64 { return n + u64(c) }
+  g := fn(n : u64) -> u64 { return half(n = n, x = d) }
+  return f(1) + g(10) + of_param(8.0) + of_alias(6.0)
+}
+EOF
+  ## In a named call of a generic function the value of a type parameter is a type, not a variable to capture.
+  held_program issue2598_body_named_type_argument 36 x86_64 aarch64 riscv64 wasm <<'EOF'
+pick := fn(T : type, a : T, n : u64) -> u64 { return u64(a) + n }
+main := fn() -> u64 {
+  c : u64 = 11
+  f := fn(n : u64) -> u64 { return pick(T = u64, a = 2, n = n) }
+  g := fn(n : u64) -> u64 { return pick(n = n, a = 2, T = u8) }
+  h := fn(n : u64) -> u64 { return pick(n = n, T = u8, a = u8(c)) }
+  return f(7) + g(7) + h(7)
+}
+EOF
+  held_program issue2598_body_named_type_argument_array 15 x86_64 <<'EOF'
+sz := fn(T : type, n : u64) -> u64 { return n + size(T) }
+main := fn() -> u64 {
+  g := fn(n : u64) -> u64 { return sz(n = n, T = [u8; 8]) }
+  return g(7)
+}
+EOF
 }
 ## #2070: which library functions a program reaches is read from its text. A string runs over newlines to its
 ## closing quote, so a `#` inside one starts no comment, and a quote written as a character opens no string.

@@ -74,9 +74,28 @@ pub nc_bound_callee := fn(decls : rt::Vec, cs : usize, cl : usize, src : ptr(u8)
   else { own = lower::bare_callee_own(ptr(dv), src, cs, cl, NC_MS, NC_ML, ri) }
   if own { ri } else { 0 - 1 }
 }
+## The index + 1 of the function a call of `[cs, cs+cl)` in the calling module is taken to run, or 0. A receiver call
+## and a name bound to nothing here have the last function of the name in the program.
+pub nc_callee := fn(decls : rt::Vec, cs : usize, cl : usize, src : ptr(u8)) -> usize {
+  bi := nc_bound_callee(decls, cs, cl, src)
+  if bi >= 0 { usize(bi) + 1 } else { d_find_fn_decl(cs, cl, decls, src) }
+}
+## May a call whose name is bound to `bi` here (`nc_bound_callee`) run the declaration `j`, one of that name? Only a
+## member of the overload set of `bi`; with nothing bound, any.
+pub nc_may_run := fn(decls : rt::Vec, bi : i64, j : usize, src : ptr(u8)) -> bool {
+  if bi < 0 or usize(bi) == j { return true }
+  nc_is_member(deref(decl_at(Decl, rt::vec_get(decls, j))), deref(decl_at(Decl, rt::vec_get(decls, usize(bi)))), src)
+}
+## Make `[ms, ms+ml)` the calling module and give back the one it was: a body copied from another module names things
+## as that one does.
+pub nc_swap_module := fn(ms : usize, ml : usize) -> CSpan {
+  was := CSpan(s = NC_MS, n = NC_ML)
+  NC_MS = ms
+  NC_ML = ml
+  was
+}
 ## Is the callee `[cs, cs+cl)` of the call at the node `e` a local of the calling function: a parameter or a
-## binding that hides the function of its name (Declarations §6.1)? The search is for an occurrence of the name as
-## a variable, so the node stands as one while it runs.
+## binding that hides the function of its name (Declarations §6.1)?
 pub nc_local_callee := fn(decls : rt::Vec, e : ptr(Expr), cs : usize, cl : usize, src : ptr(u8)) -> bool {
   if NC_IN_DEFAULT or nc_is_receiver_call(src, cs) or d_colon_pos(src, cs, cl) >= 0 { return false }
   d := deref(decl_at(Decl, rt::vec_get(decls, NC_AT)))
@@ -91,13 +110,19 @@ pub nc_local_callee := fn(decls : rt::Vec, e : ptr(Expr), cs : usize, cl : usize
       None => { break }
     }
   }
+  l : lower::LocalName = nc_callee_name(d, e, cs, cl, src)
+  l.bound
+}
+## What the callee `[cs, cs+cl)` of the call at the node `e` is bound to in the body of `d`. The search is for an
+## occurrence of the name as a variable, so the node stands as one while it runs.
+nc_callee_name := fn(d : Decl, e : ptr(Expr), cs : usize, cl : usize, src : ptr(u8)) -> lower::LocalName {
   was : Expr = deref(e)
   ## unchecked-ok: an arena-owned Expr reached through a read-only link, put back below
   deref(unchecked bitcast(ptr(mut Expr), e)) = Expr.Var(cs, cl)
-  l := lower::local_name(d.body_stmts, d.value, cs, cl, src)
+  l : lower::LocalName = lower::local_name(d.body_stmts, d.value, cs, cl, src)
   ## unchecked-ok: the same node
   deref(unchecked bitcast(ptr(mut Expr), e)) = was
-  l.bound
+  l
 }
 ## Does a declaration other than a function bear the name anywhere in the program?
 nc_names_a_type := fn(decls : rt::Vec, cs : usize, cl : usize, src : ptr(u8)) -> bool {
@@ -248,6 +273,17 @@ pub nc_member := fn(decls : rt::Vec, di : usize, w : rt::Vec, amb : usize, na : 
   Member(i = at, several = not one)
 }
 
+## Does the argument of a named call of `di` that is written `[ns, ns+nl) = …` stand for a type: is that parameter
+## declared `: type`?
+pub nc_names_type := fn(decls : rt::Vec, di : usize, nm : CSpan, src : ptr(u8)) -> bool {
+  d := deref(decl_at(Decl, rt::vec_get(decls, di)))
+  for q in 0..d.arity {
+    pm := nc_param_of(d, q)
+    if nc_same_text(src, pm.ns, pm.nl, nm.s, nm.n) { return str_at((src + pm.ts), pm.tl) == "type" }
+  }
+  false
+}
+
 ## What an evaluation can show: nothing (`0`: a constant, a name that cannot change, the address of a name); a read,
 ## whose value depends on when it runs (`1`); an effect (`2`: a call, a `?`, a loop). A trap is not told apart from a
 ## read: two arguments that can only trap may trap in either order.
@@ -259,7 +295,11 @@ nc_wider := fn(a : usize, b : usize) -> usize { if a > b { a } else { b } }
 ## among the module-level names of the module `[ms, ms+ml)`. `raw`: inside `unchecked`, where nothing is checked.
 ## `apart`: what runs beside the expression is a default, which reaches no local of the caller but through a pointer
 ## (a reference passed on does not outlive its call, Memory §5.3).
-Names := struct { decls : rt::Vec, src : ptr(u8), na : ptr(mut rt::Arena), deflt : bool, ms : usize, ml : usize, raw : bool, apart : bool }
+pub Names := struct { decls : rt::Vec, src : ptr(u8), na : ptr(mut rt::Arena), deflt : bool, ms : usize, ml : usize, raw : bool, apart : bool }
+## The names of the function being rewritten.
+pub nc_here := fn(decls : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8)) -> Names {
+  Names(decls = decls, src = src, na = na, deflt = false, ms = NC_MS, ml = NC_ML, raw = false, apart = false)
+}
 ## The module-level names of `[ms, ms+ml)`.
 nc_names_of := fn(at : Names, ms : usize, ml : usize) -> Names {
   Names(decls = at.decls, src = at.src, na = at.na, deflt = true, ms = ms, ml = ml, raw = false, apart = false)
@@ -356,10 +396,16 @@ nc_skip_blank := fn(src : ptr(u8), from : usize, end : usize) -> usize {
   }
   q
 }
-## The whole type of the parameter `pm`. An array's or a tuple's is recorded by its element, so it is read from
-## the source, from the bracket that opens it.
-nc_param_type := fn(pm : Param, src : ptr(u8)) -> CSpan {
-  if not ast::param_is_array(pm) { return CSpan(s = pm.ts, n = pm.tl) }
+## The whole type of the parameter `pm`. An array's or a tuple's is recorded by its element, and one with type
+## arguments (`Option(u64)`) without them, so these are read from the source, up to the bracket that closes them.
+pub nc_param_type := fn(pm : Param, src : ptr(u8)) -> CSpan {
+  if not ast::param_is_array(pm) {
+    e := pm.ts + pm.tl
+    if pm.tl == 0 or e >= ast::src_extent() or str_at((src + e), 1) != "(" or str_at((src + pm.ts), pm.tl) == "ptr" { return CSpan(s = pm.ts, n = pm.tl) }
+    c := nc_closing(src, e)
+    if c == 0 { return CSpan(s = pm.ts, n = pm.tl) }
+    return CSpan(s = pm.ts, n = c - pm.ts)
+  }
   mut i := pm.ns + pm.nl
   loop {
     c := str_at((src + i), 1)
@@ -367,21 +413,27 @@ nc_param_type := fn(pm : Param, src : ptr(u8)) -> CSpan {
     if c != ":" and c != " " and c != "\n" and c != "\t" { return CSpan(s = 0, n = 0) }
     i += 1
   }
-  s := i
+  e := nc_closing(src, i)
+  if e == 0 { return CSpan(s = 0, n = 0) }
+  CSpan(s = i, n = e - i)
+}
+## The place after the bracket that closes the one at `at`, 0 where the text ends before it.
+nc_closing := fn(src : ptr(u8), at : usize) -> usize {
+  mut i := at
   mut depth : usize = 0
   loop {
     c := str_at((src + i), 1)
-    if c == "" { return CSpan(s = 0, n = 0) }
+    if c == "" { return 0 }
     if c == "[" or c == "(" { depth += 1 }
     if c == "]" or c == ")" { depth -= 1 }
     i += 1
     if depth == 0 { break }
   }
-  CSpan(s = s, n = i - s)
+  i
 }
 
 ## What kind of value an expression has, as far as the order of two of them asks.
-Kind := enum {
+pub Kind := enum {
   ## not known, or a type nothing below asks about
   KNone,
   ## a number whose literal takes the type of its place
@@ -444,7 +496,7 @@ nc_elem_type := fn(src : ptr(u8), ts : usize, tn : usize, k : usize) -> CSpan {
   if e <= s { return CSpan(s = 0, n = 0) }
   CSpan(s = s, n = e - s)
 }
-nc_type_kind := fn(ts : usize, tn : usize, at : Names, depth : usize) -> Kind {
+pub nc_type_kind := fn(ts : usize, tn : usize, at : Names, depth : usize) -> Kind {
   if tn == 0 or depth > 8 { return Kind.KNone }
   src := at.src
   nm := str_at((src + ts), tn)
@@ -495,7 +547,7 @@ nc_is_convert := fn(d : Decl, src : ptr(u8)) -> bool {
   d.is_fn and d.name_len != 0 and lower::fn_is_convert(src, d.name_start, d.name_len) and not sema::sema_module_is_lib(src, d.mod_start, d.mod_len)
 }
 ## The kind of the value of `e`. A name is followed to its initialiser, at most `depth` 16 deep.
-nc_kind := fn(e : ptr(Expr), at : Names, depth : usize) -> Kind {
+pub nc_kind := fn(e : ptr(Expr), at : Names, depth : usize) -> Kind {
   if depth > 16 { return Kind.KNone }
   match deref(e) {
     Expr::Num => { Kind.KLit }
@@ -573,7 +625,7 @@ nc_kind := fn(e : ptr(Expr), at : Names, depth : usize) -> Kind {
     Expr::Call(cs, cl, _n, _h) => {
       if nc_is_conversion(e, cs, cl, at) { return nc_type_kind(cs, cl, at, 0) }
       if nc_is_layout_query(cs, cl, at) { return Kind.KInt(8, false) }
-      t := nc_result_type(cs, cl, at)
+      t := nc_call_type(e, cs, cl, at)
       nc_type_kind(t.s, t.n, at, 0)
     }
     Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Deref | Expr::Match | Expr::Try | Expr::Loop => { nc_kind_none() }
@@ -593,13 +645,9 @@ nc_result_type := fn(cs : usize, cl : usize, at : Names) -> CSpan {
   none := CSpan(s = 0, n = 0)
   mut dv := at.decls
   if lower_layout::brand_underlying(ptr(dv), at.src, cs, cl).n != 0 { return CSpan(s = cs, n = cl) }
-  ms := NC_MS
-  ml := NC_ML
-  NC_MS = at.ms
-  NC_ML = at.ml
+  was := nc_swap_module(at.ms, at.ml)
   ci := nc_bound_callee(at.decls, cs, cl, at.src)
-  NC_MS = ms
-  NC_ML = ml
+  back := nc_swap_module(was.s, was.n)
   if ci < 0 { return none }
   d := deref(decl_at(Decl, rt::vec_get(at.decls, usize(ci))))
   if d.is_generic { return none }
@@ -609,6 +657,150 @@ nc_result_type := fn(cs : usize, cl : usize, at : Names) -> CSpan {
     if o.name_len == d.name_len and nc_is_member(o, d, at.src) and not nc_same_text(at.src, o.ret_ts, o.ret_tl, d.ret_ts, d.ret_tl) { return none }
   }
   CSpan(s = d.ret_ts, n = d.ret_tl)
+}
+## The declared result of the call `e` of `[cs, cs+cl)`: of the local closure of that name, where one hides the
+## function (Declarations §6.1), else `nc_result_type`.
+nc_call_type := fn(e : ptr(Expr), cs : usize, cl : usize, at : Names) -> CSpan {
+  if at.deflt or not nc_local_callee(at.decls, e, cs, cl, at.src) { return nc_result_type(cs, cl, at) }
+  nc_closure_type(e, cs, cl, at.decls, at.src)
+}
+## The result type written on the closure that the callee `[cs, cs+cl)` of the call `e`, a local, is bound to, or 0/0.
+pub nc_closure_type := fn(e : ptr(Expr), cs : usize, cl : usize, decls : rt::Vec, src : ptr(u8)) -> CSpan {
+  l : lower::LocalName = nc_callee_name(deref(decl_at(Decl, rt::vec_get(decls, NC_AT))), e, cs, cl, src)
+  match l.init {
+    Some(v) => {
+      match deref(v) {
+        Expr::Lambda(_f, _p, rts, rtl, _b, _v) => { CSpan(s = rts, n = rtl) }
+        Expr::Num | Expr::BoolLit | Expr::StrLit | Expr::FloatLit | Expr::CompField | Expr::FnRef | Expr::Var | Expr::Bin
+          | Expr::If | Expr::Unchecked | Expr::Bitcast | Expr::Field | Expr::Deref | Expr::Index | Expr::Slice | Expr::AddrOf
+          | Expr::StructLit | Expr::EnumLit | Expr::ArrayLit | Expr::Call | Expr::Match | Expr::Try | Expr::Loop => { CSpan(s = 0, n = 0) }
+      }
+    }
+    None => { CSpan(s = 0, n = 0) }
+  }
+}
+## The type of the value of `e` as the program writes it: at the name it is read from, on the function it calls, in
+## its literal (a generic type's without its arguments). 0/0 where no declaration shows it; `nc_kind` may still tell.
+pub nc_written_type := fn(e : ptr(Expr), at : Names, depth : usize) -> CSpan {
+  none := CSpan(s = 0, n = 0)
+  if depth > 16 { return none }
+  match deref(e) {
+    Expr::Var(vs, vl) => {
+      n : Named = nc_name(vs, vl, at)
+      if n.tn != 0 { return CSpan(s = n.ts, n = n.tn) }
+      match n.init {
+        Some(v) => { if n.global { nc_written_type(v, nc_names_of(at, n.ms, n.ml), depth + 1) } else { nc_written_type(v, at, depth + 1) } }
+        None => { none }
+      }
+    }
+    Expr::StructLit(cs, cl, _n, _h) => { if nc_names_a_function(at.decls, cs, cl, at.src) { none } else { CSpan(s = cs, n = cl) } }
+    Expr::EnumLit(es, el, _vs, _vl, _n, _h) => { CSpan(s = es, n = el) }
+    Expr::Call(cs, cl, _n, _h) => { if nc_is_conversion(e, cs, cl, at) { CSpan(s = cs, n = cl) } else { nc_call_type(e, cs, cl, at) } }
+    Expr::Bitcast(_i, ts, tn) => { CSpan(s = ts, n = tn) }
+    Expr::Unchecked(inner) => { nc_written_type(inner, at, depth + 1) }
+    Expr::Index(b, _ix) => { nc_item_type(b, at, depth + 1) }
+    Expr::Field(b, fs, fl) => {
+      t := nc_written_type(b, at, depth + 1)
+      mut dv := at.decls
+      if t.n == 0 or lower_layout::struct_decl_of(ptr(dv), at.src, t.s, t.n) < 0 { return none }
+      f := lower::field_type_span(ptr(dv), at.src, t.s, t.n, fs, fl, deref(at.na))
+      CSpan(s = f.s, n = f.n)
+    }
+    Expr::Num | Expr::BoolLit | Expr::StrLit | Expr::FloatLit | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Bin
+      | Expr::If | Expr::Deref | Expr::Slice | Expr::AddrOf | Expr::ArrayLit | Expr::Match | Expr::Try | Expr::Loop => { none }
+  }
+}
+## The type of the float `e`: the written one that decides its width, or `f64` where only literals do. 0/0 for a value
+## that is no float, or whose width nothing read here tells.
+pub nc_float_type := fn(e : ptr(Expr), at : Names, depth : usize) -> CSpan {
+  none := CSpan(s = 0, n = 0)
+  k : Kind = nc_kind(e, at, depth)
+  match k {
+    Kind::KFloat => {}
+    Kind::KNone | Kind::KLit | Kind::KInt | Kind::KBool | Kind::KWord | Kind::KView | Kind::KType | Kind::KElems => { return none }
+  }
+  w := nc_written_type(e, at, depth)
+  if w.n != 0 { return w }
+  match deref(e) {
+    Expr::FloatLit => {
+      mut n : usize = 0
+      s := parser::synth_fn_name(at.na, unchecked bitcast(usize, at.src), "f", 64, ptr(mut n))
+      CSpan(s = s, n = n)
+    }
+    Expr::Var(vs, vl) => {
+      n : Named = nc_name(vs, vl, at)
+      match n.init {
+        Some(v) => { if n.global { nc_float_type(v, nc_names_of(at, n.ms, n.ml), depth + 1) } else { nc_float_type(v, at, depth + 1) } }
+        None => { none }
+      }
+    }
+    Expr::Unchecked(inner) => { nc_float_type(inner, at, depth + 1) }
+    Expr::Bin(_o, l, r) => {
+      a := nc_float_type(l, at, depth + 1)
+      b := nc_float_type(r, at, depth + 1)
+      if a.n == 0 or b.n == 0 { return none }
+      if str_at((at.src + a.s), a.n) == "f64" { b } else { a }
+    }
+    Expr::Num | Expr::BoolLit | Expr::StrLit | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::If | Expr::Deref
+      | Expr::Slice | Expr::AddrOf | Expr::ArrayLit | Expr::Match | Expr::Try | Expr::Loop | Expr::StructLit
+      | Expr::EnumLit | Expr::Call | Expr::Bitcast | Expr::Index | Expr::Field => { none }
+  }
+}
+## The type of an item of `c`, whose own type is written `[T; N]`, `[T]` or `Slice(T)`; else 0/0.
+pub nc_item_type := fn(c : ptr(Expr), at : Names, depth : usize) -> CSpan {
+  none := CSpan(s = 0, n = 0)
+  w := nc_written_type(c, at, depth)
+  if w.n == 0 { return none }
+  mut dv := at.decls
+  t := lower_layout::targ_unalias(ptr(dv), at.src, w.s, w.n)
+  if str_at((at.src + t.s), 1) == "[" {
+    if nc_length_at(at.src, t.s, t.n) != 0 { return nc_elem_type(at.src, t.s, t.n, 0) }
+    i := lower_layout::targ_trim(at.src, t.s + 1, t.n - 2)
+    return CSpan(s = i.s, n = i.n)
+  }
+  h := lower_layout::base_type_name(at.src, t.s, t.n)
+  if str_at((at.src + h.s), h.n) != "Slice" { return none }
+  e := lower_layout::typearg_at(at.src, h.s, h.n, 0)
+  CSpan(s = e.s, n = e.n)
+}
+## The kind of an item of `c`, where an array literal shows it: its elements have one type.
+pub nc_item_kind := fn(c : ptr(Expr), at : Names) -> Kind {
+  k : Kind = nc_kind(c, at, 0)
+  match k {
+    Kind::KElems(lit, gl, ms, ml) => {
+      el : Option(ptr(Expr)) = nc_elem_of(lit, 0)
+      match el {
+        Some(v) => { if gl { nc_kind(v, nc_names_of(at, ms, ml), 0) } else { nc_kind(v, at, 0) } }
+        None => { nc_kind_none() }
+      }
+    }
+    Kind::KNone | Kind::KLit | Kind::KInt | Kind::KBool | Kind::KFloat | Kind::KWord | Kind::KView | Kind::KType => { nc_kind_none() }
+  }
+}
+## The type of what name `k` of the `nb` names of the arm `[vs, vs+vl)` binds, where the enum matched has the written
+## type `t`; 0/0 where a type parameter that `t` gives no argument for is in it.
+pub nc_payload_type := fn(t0 : CSpan, vs : usize, vl : usize, k : usize, nb : usize, at : Names) -> CSpan {
+  none := CSpan(s = 0, n = 0)
+  if t0.n == 0 { return none }
+  src := at.src
+  mut dv := at.decls
+  t := lower_layout::targ_unalias(ptr(dv), src, t0.s, t0.n)
+  h := lower_layout::base_type_name(src, t.s, t.n)
+  ei := lower_layout::enum_decl_of(ptr(dv), src, h.s, h.n)
+  if ei < 0 { return none }
+  p := lower_layout::variant_payload_span(ptr(dv), src, t.s, t.n, vs, vl, deref(at.na))
+  if p.n == 0 { return none }
+  gen := deref(decl_at(Decl, rt::vec_get(at.decls, usize(ei)))).is_generic
+  if gen and h.n == t.n { return none }
+  many := str_at((src + p.s), 1) == "("
+  if not many or nb == 1 { if gen and many { return none } ; return CSpan(s = p.s, n = p.n) }
+  c := lower_layout::typearg_at(src, p.s, 0, k)
+  if not gen { return CSpan(s = c.s, n = c.n) }
+  pos := lower_layout::param_pos(ptr(dv), usize(ei), src, c.s, c.n, deref(at.na))
+  if pos >= 0 { a := lower_layout::typearg_at(src, h.s, h.n, usize(pos)) ; return CSpan(s = a.s, n = a.n) }
+  ## of a type with arguments, one may be a parameter of the enum
+  if lower_layout::base_type_name(src, c.s, c.n).n != c.n or str_at((src + c.s), 1) == "[" { return none }
+  CSpan(s = c.s, n = c.n)
 }
 nc_elem_of := fn(lit : ptr(Expr), k : usize) -> Option(ptr(Expr)) {
   mut g : Option(ptr(mut Arg)) = d_expr_elems(lit)
