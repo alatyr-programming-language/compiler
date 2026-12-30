@@ -9916,7 +9916,82 @@ $op
 put := fn(T : type, p : ptr(mut Ev(T)), v : T) { deref(p) = Ev(T).A(v) }
 main := fn() -> u64 { mut a : [u64; 4] = [5, 6, 7, 8]; i1 : $ty = $v1; mut g : u64 = a[2]; mut x : Ev($ty) = Ev($ty).B; mut h : u64 = a[3]; put($ty, ptr(mut x), i1); if g != 7 or h != 8 { return 4 }; match x { A(y) => { if $ok { 42 } else { 5 } }; B => { 9 } } }"
   done
+  ## The review of 4fe43e6c: an alias among the type arguments of the pointee is spelled out too.
+  _vps alias_nested_pointee both "P := struct { a : u64, b : u64 }
+Bx := fn(T : type) -> type { struct { v : T, z : u64 } }
+BP := Bx(P)
+BA := Bx(BP)
+put := fn(p : ptr(mut BA)) { deref(p) = Bx(Bx(P))(v = Bx(P)(v = P(a = 5, b = 10), z = 10), z = 17) }
+main := fn() -> u64 { mut x : Bx(Bx(P)) = Bx(Bx(P))(v = Bx(P)(v = P(a = 1, b = 2), z = 3), z = 4); put(ptr(mut x)); x.v.v.a + x.v.v.b + x.v.z + x.z }"
+  _vps alias_nested_literal both "P := struct { a : u64, b : u64 }
+Bx := fn(T : type) -> type { struct { v : T, z : u64 } }
+BP := Bx(P)
+BA := Bx(BP)
+put := fn(p : ptr(mut BA)) { deref(p) = BA(v = Bx(P)(v = P(a = 5, b = 10), z = 10), z = 17) }
+main := fn() -> u64 { mut x : Bx(Bx(P)) = Bx(Bx(P))(v = Bx(P)(v = P(a = 1, b = 2), z = 3), z = 4); put(ptr(mut x)); x.v.v.a + x.v.v.b + x.v.z + x.z }"
+  _vps alias_nested_twice both "P := struct { a : u64, b : u64 }
+Bx := fn(T : type) -> type { struct { v : T, z : u64 } }
+BP := Bx(P)
+BA := Bx(BP)
+put := fn(p : ptr(mut BA)) { deref(p) = Bx(Bx(P))(v = Bx(P)(v = P(a = 5, b = 10), z = 10), z = 17); deref(p) = Bx(Bx(P))(v = Bx(P)(v = P(a = 5, b = 10), z = 10), z = 17) }
+main := fn() -> u64 { mut x : Bx(Bx(P)) = Bx(Bx(P))(v = Bx(P)(v = P(a = 1, b = 2), z = 3), z = 4); put(ptr(mut x)); x.v.v.a + x.v.v.b + x.v.z + x.z }"
+  ## A struct of the program's own named `Slice` is no view when its first field is `ptr` either.
+  _vps own_slice_ptr both "P := struct { a : u64, b : u64 }
+Slice := fn(T : type) -> type { struct { ptr : ptr(T), n : u64 } }
+f := fn(s : Slice(P)) -> u64 { s.n + 2 }
+main := fn() -> u64 { mut k := P(a = 1, b = 5); mut t := Slice(P)(ptr = ptr(k), n = 40); f(t) }"
+  _vps own_slice_ptr_word both "Slice := fn(T : type) -> type { struct { ptr : ptr(T), n : u64 } }
+f := fn(s : Slice(u64)) -> u64 { s.n + 2 }
+main := fn() -> u64 { mut k : u64 = 3; mut t := Slice(u64)(ptr = ptr(k), n = 40); f(t) }"
+  _vps own_slice_ptr_store both "Slice := fn(T : type) -> type { struct { ptr : ptr(T), n : u64 } }
+f := fn(in out s : Slice(u64)) { s.n = 42 }
+main := fn() -> u64 { mut k : u64 = 3; mut t := Slice(u64)(ptr = ptr(k), n = 40); f(t); t.n }"
+  ## An element of one word in a named view, or in a written one of an instance, is copied and stored whole.
+  _vps word_elem_folded_copy both "f := fn(in out s : Slice(Option(ptr(u64)))) { s[0] = s[1] }
+main := fn() -> u64 { mut a : u64 = 7; mut b : u64 = 42; mut r : [Option(ptr(u64)); 2] = [Option(ptr(u64)).Some(ptr(a)), Option(ptr(u64)).Some(ptr(b))]; mut t := r[0..2]; f(t); match r[0] { Some(q) => { deref(q) }; None => { 9 } } }"
+  _vps word_elem_folded_none both "f := fn(in out s : Slice(Option(ptr(u64)))) { s[0] = Option(ptr(u64)).None }
+main := fn() -> u64 { mut a : u64 = 7; mut b : u64 = 42; mut r : [Option(ptr(u64)); 2] = [Option(ptr(u64)).Some(ptr(a)), Option(ptr(u64)).Some(ptr(b))]; mut t := r[0..2]; f(t); match r[0] { Some(q) => { deref(q) }; None => { 42 } } }"
+  _vps word_elem_instance both "Q1 := fn(T : type) -> type { struct { v : T } }
+f := fn(in out s : Slice(Q1(u64))) { x := s[1]; s[0] = x }
+main := fn() -> u64 { mut r : [Q1(u64); 2] = [Q1(u64)(v = 3), Q1(u64)(v = 42)]; mut t := r[0..2]; f(t); r[0].v }"
+  _vps word_elem_enum_alias both "CE := enum { X, Y, W }
+V := Slice(CE)
+f := fn(in out s : V) { s[1] = CE.W }
+main := fn() -> u64 { mut r : [CE; 2] = [CE.X, CE.Y]; mut t := r[0..2]; f(t); match r[1] { X => { 1 }; Y => { 2 }; W => { 42 } } }"
+  _vps word_elem_enum_named both "CE := enum { X, Y, W }
+f := fn(U : type, in out s : U) { s[1] = CE.W }
+main := fn() -> u64 { mut r : [CE; 2] = [CE.X, CE.Y]; mut t := r[0..2]; f(Slice(CE), t); match r[1] { X => { 1 }; Y => { 2 }; W => { 42 } } }"
+  _vps word_elem_enum_field both "CE := enum { X, Y, W }
+H := struct { s : Slice(CE) }
+main := fn() -> u64 { mut r : [CE; 2] = [CE.X, CE.Y]; w := H(s = r[0..2]); mut s := w.s; s[1] = CE.W; match r[1] { X => { 1 }; Y => { 2 }; W => { 42 } } }"
+  _vps word_elem_struct_copy both "W1 := struct { v : u64 }
+f := fn(U : type, in out s : U) { s[1] = s[0] }
+main := fn() -> u64 { mut r : [W1; 2] = [W1(v = 42), W1(v = 2)]; mut t := r[0..2]; f(Slice(W1), t); r[1].v }"
+  _vps annotated_copy_char both "V := Slice(char)
+main := fn() -> u64 { mut a : [char; 2] = ['a', 'b']; mut s : V = a[0..2]; mut z : Slice(char) = s; z[1] = '*'; if a[1] == '*' { 42 } else { 9 } }"
+  _vps annotated_copy_narrow both "V := Slice(u32)
+main := fn() -> u64 { mut a : [u32; 2] = [1, 2]; mut s : V = a[0..2]; mut z : Slice(u32) = s; z[1] = 42; u64(a[1]) }"
   if [ "$bad" = 0 ]; then echo "ok   view place store: $n programs answer 42"; else fail=1; fi
+  ## A literal has no word value to store, `for` does not type its variable, and a field of an element bound with no
+  ## type has no place: 0 or a crash.
+  printf '%s\n' "W1 := struct { v : u64 }
+f := fn(U : type, s : U) { s[1] = W1(v = 42) }
+main := fn() -> u64 { mut r : [W1; 2] = [W1(v = 42), W1(v = 2)]; mut t := r[0..2]; f(Slice(W1), t); r[1].v }" > "$d/view_word_literal.al"
+  printf '%s\n' "W1 := struct { v : u64 }
+f := fn(U : type, in out s : U) { s[1] = W1(v = 42) }
+main := fn() -> u64 { mut r : [W1; 2] = [W1(v = 42), W1(v = 2)]; mut t := r[0..2]; f(Slice(W1), t); r[1].v }" > "$d/view_word_literal_out.al"
+  printf '%s\n' "W1 := struct { v : u64 }
+f := fn(U : type, s : U) -> u64 { mut n : u64 = 0; for e in s { n = n + e.v }
+ n }
+main := fn() -> u64 { mut r : [W1; 2] = [W1(v = 40), W1(v = 2)]; mut t := r[0..2]; f(Slice(W1), t) }" > "$d/view_word_for.al"
+  printf '%s\n' "W1 := struct { v : u64 }
+f := fn(U : type, in out s : U) -> u64 { mut n : u64 = 0; for e in s { n = n + e.v }
+ n }
+main := fn() -> u64 { mut r : [W1; 2] = [W1(v = 40), W1(v = 2)]; mut t := r[0..2]; f(Slice(W1), t) }" > "$d/view_word_for_out.al"
+  printf '%s\n' "W1 := struct { v : u64 }
+f := fn(U : type, in out s : U) -> u64 { mut r : u64 = 0; x := s[1]; r = u64(x.v)
+ r }
+main := fn() -> u64 { mut a : [W1; 2] = [W1(v = 3), W1(v = 42)]; mut t := a[0..2]; n := f(Slice(W1), t); n }" > "$d/view_word_field.al"
   ## Places the emitter cannot write yet are refused, located: the first stored beside the pair, the second crashed.
   printf '%s\n' "cut := fn(p : ptr(mut str)) { p.len = 1 }
 main := fn() -> u64 { mut t := \"abc\"; cut(ptr(mut t)); if t.len == 1 { 42 } else { 7 } }" > "$d/view_store_through_name.al"
@@ -9925,7 +10000,10 @@ mut G : [str; 2] = [\"abc\", \"def\"]
 main := fn() -> u64 { cut(G[1]); q := G[1]; if q.len == 1 { 42 } else { 7 } }" > "$d/view_store_global_element.al"
   printf '%s\n' "E := fn(T : type) -> type { enum { A(u64, T), B } }
 put := fn(T : type, p : ptr(mut E(T)), v : T) { deref(p) = E(T).A(41, v) }
-main := fn() -> u64 { mut x : E(str) = E(str).B; put(str, ptr(mut x), \"abc\"); match x { A(k, y) => { if y.len == 3 { k + 1 } else { 5 } }; B => { 9 } } }" > "$d/variant_wide_beside.al"
+main := fn() -> u64 { mut x : E(str) = E(str).B; put(str, ptr(mut x), \"abc\"); match x { A(k, _) => { k + 1 }; B => { 9 } } }" > "$d/variant_wide_beside.al"
+  printf '%s\n' "P := struct { a : u64, b : u64 }
+E := enum { A(u64, P), B, C(u64) }
+main := fn() -> u64 { x : E = E.C(42); match x { A(n, y) => { y.a + y.b + n }; B => { 6 }; C(c) => { c } } }" > "$d/variant_wide_arm.al"
   ## A type argument written `[u64]` passes the address of the elements: main wrote the word beside the array, `g` here.
   printf '%s\n' "f := fn(U : type, in out s : U) { s.len = 1 }
 main := fn() -> u64 { mut a : [u64; 4] = [10, 42, 30, 40]; mut g : u64 = 5; mut t := a[0..4]; f([u64], t); if g != 5 { 9 } else { 42 } }" > "$d/view_store_bracket_targ.al"
@@ -9944,12 +10022,18 @@ main := fn() -> u64 { mut a : [str; 2] = [\"x\", \"y\"]; mut t := a[0..2]; f(t);
     build_reject_has "view_${form}_read" "an element of a view whose type is an alias or a type argument"
     build_reject_has "view_${form}_narrow" "an \`in out\` view whose type is an alias or a type argument"
   done
+  build_reject_has view_word_literal "a store into an element of a view whose type is an alias or a type argument"
+  build_reject_has view_word_literal_out "a store into an element of a view whose type is an alias or a type argument"
+  build_reject_has view_word_for "\`for\` over a view whose type is an alias or a type argument"
+  build_reject_has view_word_for_out "\`for\` over a view whose type is an alias or a type argument"
+  build_reject_has view_word_field "is off a local the x86_64 emitter holds as one plain word"
   build_reject_has view_named_wide "element of type Slice(T) is supported on x86_64 only for Slice(u8)"
   build_reject_has view_local_str_global "element is supported for a str literal, a range slice or a view local"
   build_reject_has view_store_bracket_targ "a write to \`len\` or \`ptr\` of a parameter whose type argument is written \`[T]\`"
   build_reject_has view_store_through_name "names no field the x86_64 emitter can place"
   build_reject_has view_store_global_element "an element of a module-global \`[str; N]\`"
   build_reject_has variant_wide_beside "a value of more than one word beside another payload value of a variant"
+  build_reject_has variant_wide_arm "is off a local the x86_64 emitter holds as one plain word"
 }
 
 ## #1992: a view's own words, whatever its element is (Types §7): `q.ptr`, `q.len`, stores to both, `ptr(q)`, an `in out`

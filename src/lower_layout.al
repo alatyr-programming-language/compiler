@@ -1840,7 +1840,14 @@ pub is_view_struct := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usi
   match d.fields_head {
     Some(fq) => {
       fd := deref(fld_p(fq))
-      str_at((src + fd.ns), fd.nl) == "ptr"
+      if str_at((src + fd.ns), fd.nl) != "ptr" or fd.tl < 4 or str_at((src + fd.ts), 4) != "ptr(" { return false }
+      match fd.next {
+        Some(lq) => {
+          ld := deref(fld_p(lq))
+          str_at((src + ld.ns), ld.nl) == "len"
+        }
+        None => { false }
+      }
     }
     None => { false }
   }
