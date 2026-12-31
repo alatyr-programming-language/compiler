@@ -11852,7 +11852,7 @@ sema_vty_var := fn(e : ptr(Expr), locals : ptr(LVec), nloc : usize, src : ptr(u8
   if ast::has_free() { sema_free_use(vs.s, lo) }
 }
 ## The variable at `s` is the one declared at `lo`: a use of a capture whose integers have no type written tells that
-## by itself from here on (`sema_free_sign`).
+## by itself from here on (`sema_free_in`).
 sema_free_use := fn(s : usize, lo : Option(u64)) {
   mut f : ast::Free = ast::free_none()
   match lo { Some(dns) => { f = ast::synth_free(usize(dns)) }; None => {} }
@@ -11878,44 +11878,42 @@ sema_free_root := fn(e : ptr(Expr)) -> ast::Free {
       | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { ast::free_none() }
   }
 }
-## Of an expression of numbers that have no type of their own: is a captured variable in it, and can its value be
-## below zero as far as is known? Then its sign is one it has: no unsigned operand gives it another.
-FreeSign := struct { captured : bool, below_zero : bool }
-sema_free_sign := fn(e : ptr(Expr)) -> FreeSign {
+## Is a captured variable in `e`, an expression of numbers that have no type of their own?
+sema_free_in := fn(e : ptr(Expr)) -> bool {
   match deref(e) {
-    Expr::Num(v, _s, _n) => { FreeSign(captured = false, below_zero = v < 0) }
-    Expr::Var(s, _n) => { sema_free_sign_of(ast::synth_free(s)) }
-    Expr::Index => { sema_free_sign_of(sema_free_root(e)) }
-    Expr::Unchecked(i) => { sema_free_sign(i) }
-    Expr::Bin(op, l, r) => {
-      a := sema_free_sign(l)
-      b := sema_free_sign(r)
-      ## `-` alone takes two values of zero or more below it
-      FreeSign(captured = a.captured or b.captured, below_zero = a.below_zero or b.below_zero or op == 17)
-    }
-    Expr::If(_c, t, x) => {
-      a := sema_free_sign(t)
-      b := sema_free_sign(x)
-      FreeSign(captured = a.captured or b.captured, below_zero = a.below_zero or b.below_zero)
-    }
+    Expr::Var(s, _n) => { ast::is_free(ast::synth_free(s)) }
+    Expr::Index => { ast::is_free(sema_free_root(e)) }
+    Expr::Unchecked(i) => { sema_free_in(i) }
+    Expr::Bin(_op, l, r) => { sema_free_in(l) or sema_free_in(r) }
+    Expr::If(_c, t, x) => { sema_free_in(t) or sema_free_in(x) }
+    Expr::Num | Expr::BoolLit | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field | Expr::EnumLit | Expr::AddrOf
+      | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField
+      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { false }
+  }
+}
+## Can the value of such an expression be below zero, as far as is known?
+sema_free_below := fn(e : ptr(Expr)) -> bool {
+  match deref(e) {
+    Expr::Num(v, _s, _n) => { v < 0 }
+    Expr::Var(s, _n) => { not sema_free_from_zero(ast::synth_free(s)) }
+    Expr::Index => { not sema_free_from_zero(sema_free_root(e)) }
+    Expr::Unchecked(i) => { sema_free_below(i) }
+    ## `-` alone takes two values of zero or more below it
+    Expr::Bin(op, l, r) => { op == 17 or sema_free_below(l) or sema_free_below(r) }
+    Expr::If(_c, t, x) => { sema_free_below(t) or sema_free_below(x) }
     Expr::BoolLit | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref
       | Expr::StrLit | Expr::ArrayLit | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Lambda
-      | Expr::FnRef | Expr::Bitcast | Expr::Loop => { FreeSign(captured = false, below_zero = true) }
+      | Expr::FnRef | Expr::Bitcast | Expr::Loop => { true }
   }
 }
-sema_free_sign_of := fn(f : ast::Free) -> FreeSign {
-  match f {
-    ast::Free::No => { FreeSign(captured = false, below_zero = true) }
-    ast::Free::NotNegative => { FreeSign(captured = true, below_zero = false) }
-    ast::Free::AnySign => { FreeSign(captured = true, below_zero = true) }
-  }
+sema_free_from_zero := fn(f : ast::Free) -> bool {
+  match f { ast::Free::NotNegative => { true }; ast::Free::No | ast::Free::AnySign => { false } }
 }
 ## An operand of an operator that asks for the sign: a captured number that may be below zero is the `i64` it was
-## where it was declared (Types §9.1).
+## where it was declared (Types §9.1), and no unsigned operand gives it another sign.
 sema_free_settle := fn(e : ptr(Expr)) {
   if not ir::vty_is_lit(sema_vty_child(e)) { return }
-  f := sema_free_sign(e)
-  if f.captured and f.below_zero { sema_vty_push(e, ir::vty_s(8)) }
+  if sema_free_in(e) and sema_free_below(e) { sema_vty_push(e, ir::vty_s(8)) }
 }
 ## docs/ir.md §3.8 — the records of code `check_expr` does not walk: a value `loop`'s body, and a
 ## lambda's. The checker does not walk a lambda body where it is written
