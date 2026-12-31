@@ -275,7 +275,7 @@ decl_layout := fn(t : ptr(Site), ns : usize, nl : usize, v : ptr(Expr)) -> CaptL
   lt := ast::local_type_span(at.src, ns, nl)
   if lt.n != 0 { return type_layout(CSpan(s = lt.s, n = lt.n), at) }
   if is_text(v) { return CaptLayout.LayStr }
-  wt := nmc::nc_written_type(v, at, 0)
+  wt := nmc::nc_type_as_written(v, at, 0)
   if wt.n != 0 { return type_layout(wt, at) }
   st := nmc::nc_value_type(v, at)
   if st.n != 0 { return type_layout(st, at) }
@@ -296,7 +296,7 @@ item_layout := fn(t : ptr(Site), c : ptr(Expr)) -> CaptLayout {
 ## The layout of what name `k` of the `nb` names of the arm `[vs, vs+vl)` of a `match` over `sc` binds.
 payload_layout := fn(t : ptr(Site), sc : ptr(Expr), vs : usize, vl : usize, k : usize, nb : usize) -> CaptLayout {
   at := names_here(t)
-  p := nmc::nc_payload_type(nmc::nc_written_type(sc, at, 0), vs, vl, k, nb, at)
+  p := nmc::nc_payload_type(nmc::nc_type_as_written(sc, at, 0), vs, vl, k, nb, at)
   if p.n != 0 { return type_layout(p, at) }
   if int_payload(at, vs, vl) { return CaptLayout.LayWord }
   CaptLayout.LayUnshown

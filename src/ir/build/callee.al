@@ -64,11 +64,7 @@ co_takes := fn(bp : ptr(mut IbB), in out a : rt::Arena, d : Decl, ah : Option(pt
         match pp {
           Some(pq) => {
             pm := deref(param_p(pq))
-            mut t := IbSpan(s = 0, n = 0)
-            mut tpar := false
-            po : Option(IbSpan) = co_tparam_arg(bp, ga.e)
-            match po { Some(x) => { t = x; tpar = true }; None => { t = co_agg_type(bp, a, ga.e) } }
-            if not lower::overload_takes(ib_b_src(bp), ga.e, t.s, t.n, pm, tpar) { return false }
+            if not co_takes_one(bp, a, pm, ga.e) { return false }
             pp = pm.next
           }
           None => { return false }
@@ -79,6 +75,213 @@ co_takes := fn(bp : ptr(mut IbB), in out a : rt::Arena, d : Decl, ah : Option(pt
     }
   }
   true
+}
+co_takes_one := fn(bp : ptr(mut IbB), in out a : rt::Arena, pm : Param, e : ptr(Expr)) -> bool {
+  mut t := IbSpan(s = 0, n = 0)
+  mut tpar := false
+  po : Option(IbSpan) = co_tparam_arg(bp, e)
+  match po { Some(x) => { t = x; tpar = true }; None => { t = co_agg_type(bp, a, e) } }
+  lower::overload_takes(ib_b_src(bp), e, t.s, t.n, pm, tpar)
+}
+
+## ── a call that `aarch64-ir` completed before its overload was known ──
+##
+## `driver::named_call::nc_a64_member` chose from the text how the call at `cs` is completed. Does that hold, now
+## that sema's types are at hand and the call is found to mean `ce`? That member must complete the call as it was
+## completed, and no other member that would complete it differently may take the arguments it writes. A call that
+## is no such guess holds. It is asked where the call is built: `ib_callee_of` is asked before that too, when the
+## names the arguments read are not bound yet.
+pub co_call_held := fn(bp : ptr(mut IbB), in out a : rt::Arena, ce : IbCallee, cs : usize, cl : usize, ah : Option(ptr(mut Arg))) -> bool {
+  go : Option(driver::named_call::Guess) = driver::named_call::nc_guess_of(cs)
+  match go {
+    Some(g) => {
+      on : IbCallee = ib_callee(bp, a, cs, cl)
+      match on {
+        CeNo(c) => {
+          ## wildcard-ok: asks for ONE refusal cause among all of `Construct`: a name of several functions
+          match c { ECallOverload => {}; _ => { return true } }
+        }
+        CeFn(_x) => { return true }
+        CeGen(_y) => { return true }
+      }
+      bv : IbB = deref(bp)
+      ri : i64 = lower::resolve_callee_idx(bv.decls, bv.src, cs, cl, bv.mod_s, bv.mod_n)
+      if ri < 0 { return true }
+      mut po : Option(u64) = Option(u64).None
+      match ce { CeFn(m) => { po = Option(u64).Some(m) }; CeGen(_z) => {}; CeNo(_w) => {} }
+      driver::d_ovl_enter(deref(ib_decl_ptr(bv.decls, bv.di)), bv.src)
+      shared := driver::d_ovl_shared_name()
+      r := co_guess_held(bp, a, usize(ri), g, shared, po, ah)
+      driver::d_ovl_leave()
+      if not r { driver::named_call::nc_unsettled(cs, shared) }
+      r
+    }
+    None => { true }
+  }
+}
+co_guess_held := fn(bp : ptr(mut IbB), in out a : rt::Arena, ri : usize, g : driver::named_call::Guess, shared : bool, po : Option(u64), ah : Option(ptr(mut Arg))) -> bool {
+  n := g.written
+  by : driver::named_call::GuessBy = g.by
+  decls := ib_b_decls(bp)
+  src := ib_b_src(bp)
+  mut h : usize = 0
+  match by { AsWritten => {}; By(x) => { h = x }; Unlike => { return false } }
+  ## where the allocator stands that the completed call has and the written one has not
+  mut put : Option(usize) = Option(usize).None
+  if h != 0 { put = co_elided(deref(lower_ctx::decl_at(Decl, h)), n, src) }
+  s : Decl = deref(ib_decl_ptr(decls, ri))
+  cnt := rt::vec_len(deref(decls))
+  for i in 0..cnt {
+    d : Decl = deref(ib_decl_ptr(decls, i))
+    if not driver::named_call::nc_is_member(d, s, src) { continue }
+    mut meant := false
+    match po { Some(m) => { meant = usize(m) == i }; None => {} }
+    mut takes := false
+    mut alike := h != 0 and rt::vec_get(deref(decls), i) == h
+    rd : driver::named_call::Reading = driver::named_call::nc_reading(d, n, src)
+    match rd {
+      Neither => {}
+      Written => { takes = true ; alike = h == 0 }
+      Elided(_k) => {
+        takes = true
+        if h != 0 and not alike { alike = driver::named_call::nc_same_completion(d, deref(lower_ctx::decl_at(Decl, h)), n, src) }
+      }
+    }
+    fits := takes and co_may_mean(bp, a, d, co_elided(d, n, src), put, g, shared, ah)
+    if meant {
+      if not alike or not fits or h == 0 and not co_own_defaults(d, n, ah) { return false }
+    } else if fits and not alike { return false }
+  }
+  true
+}
+## The allocator parameter that `d` finds left out of a call with `n` written arguments.
+co_elided := fn(d : Decl, n : usize, src : ptr(u8)) -> Option(usize) {
+  rd : driver::named_call::Reading = driver::named_call::nc_reading(d, n, src)
+  match rd { Elided(k) => { Option(usize).Some(k) }; Written | Neither => { Option(usize).None } }
+}
+## The position in a list with the allocator at `k` of what is at `i` in the list without it.
+co_past := fn(i : usize, k : Option(usize)) -> usize {
+  match k { Some(x) => { if i < x { i } else { i + 1 } }; None => { i } }
+}
+## Are the arguments past the `n` written ones the defaults of `d`? A number is its value.
+co_own_defaults := fn(d : Decl, n : usize, ah : Option(ptr(mut Arg))) -> bool {
+  mut g : Option(ptr(mut Arg)) = ah
+  mut j : usize = 0
+  loop {
+    match g {
+      Some(gq) => {
+        ga := deref(arg_p(gq))
+        if j >= n {
+          if j >= d.arity { return false }
+          pps := driver::named_call::nc_param_of(d, j).pps
+          ## null-ok: #1069 — a parameter without a default has no expression in `pps`
+          if pps == 0 { return false }
+          ## unchecked-ok: the parser keeps a default's arena-linked `Expr` in `pps` (`lower::fill_call`)
+          own := unchecked bitcast(ptr(Expr), pps)
+          if ga.e != own and not co_same_literal(own, ga.e) { return false }
+        }
+        j = j + 1
+        g = ga.next
+      }
+      None => { break }
+    }
+  }
+  true
+}
+co_same_literal := fn(x : ptr(Expr), y : ptr(Expr)) -> bool {
+  match co_literal(x) {
+    Some(p) => { match co_literal(y) { Some(q) => { p == q }; None => { false } } }
+    None => { false }
+  }
+}
+co_literal := fn(e : ptr(Expr)) -> Option(i64) {
+  match deref(e) {
+    Expr::Num(v, _s, _n) => { Option(i64).Some(v) }
+    Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field | Expr::EnumLit
+      | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice
+      | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { Option(i64).None }
+  }
+}
+## May `d` take the `n` arguments the call writes, its own allocator `own` left out? `put` is where the completed
+## call `ah` has an allocator the author did not write. In a function where a local has the name of a module-level
+## value (`shared`) sema's records say nothing: there the type of the first argument is the one the text gave, and
+## `co_name_type` knows some others.
+co_may_mean := fn(bp : ptr(mut IbB), in out a : rt::Arena, d : Decl, own : Option(usize), put : Option(usize), gs : driver::named_call::Guess, shared : bool, ah : Option(ptr(mut Arg))) -> bool {
+  if d.is_generic { return true }
+  src := ib_b_src(bp)
+  n := gs.written
+  mut g : Option(ptr(mut Arg)) = ah
+  mut j : usize = 0
+  mut i : usize = 0
+  loop {
+    if i >= n { break }
+    match g {
+      Some(gq) => {
+        ga := deref(arg_p(gq))
+        if j == co_past(i, put) {
+          q := co_past(i, own)
+          ## past the parameters are the arguments of a variadic rest
+          if q >= d.arity { return true }
+          pm := driver::named_call::nc_param_of(d, q)
+          if shared {
+            if i == 0 and driver::named_call::nc_other_type(deref(ib_b_decls(bp)), src, pm, gs.ts, gs.tn) { return false }
+            t : IbSpan = co_name_type(bp, ga.e)
+            if t.n != 0 and not lower::overload_takes(src, ga.e, t.s, t.n, pm, false) { return false }
+          }
+          if not co_takes_one(bp, a, pm, ga.e) or co_other_pointee(bp, a, pm, ga.e) { return false }
+          ## a call among the arguments asked for its own callee, which ends what is published here
+          if shared and not driver::d_ovl_shared_name() { bv : IbB = deref(bp) ; driver::d_ovl_enter(deref(ib_decl_ptr(bv.decls, bv.di)), bv.src) }
+          i = i + 1
+        }
+        j = j + 1
+        g = ga.next
+      }
+      None => { break }
+    }
+  }
+  true
+}
+## The declared type of the name `e`, or an empty span: of one the function binds once and no module-level value has.
+## A type parameter is the type this instance gives it.
+co_name_type := fn(bp : ptr(mut IbB), e : ptr(Expr)) -> IbSpan {
+  src := ib_b_src(bp)
+  vs := driver::d_var_span(e)
+  if vs.n == 0 or lower::module_value_named(src, vs.s, vs.n) { return IbSpan(s = 0, n = 0) }
+  t := driver::d_ovl_walk_type(e, src)
+  co_instance_type(bp, IbSpan(s = t.s, n = t.n))
+}
+## The type `t`, or the type the instance being built gives it where the generic function itself writes `t` and it is
+## one of its type parameters. A type of the parameter's name that is written elsewhere is that type.
+co_instance_type := fn(bp : ptr(mut IbB), t : IbSpan) -> IbSpan {
+  bv : IbB = deref(bp)
+  match bv.gen {
+    Some(gp) => {
+      g : IbGenSub = deref(gp)
+      ao : Option(IbSpan) = ib_tparam_arg(bv.src, g, t.s, t.n)
+      match ao { Some(x) => { if co_writes(bp, t.s) { return x } }; None => {} }
+    }
+    None => {}
+  }
+  t
+}
+## Does the text at `s` stand in the function being built: is that the last declaration whose name is before it?
+co_writes := fn(bp : ptr(mut IbB), s : usize) -> bool {
+  bv : IbB = deref(bp)
+  own := deref(ib_decl_ptr(bv.decls, bv.di)).name_start
+  if own > s { return false }
+  cnt := rt::vec_len(deref(bv.decls))
+  for i in 0..cnt {
+    o := deref(ib_decl_ptr(bv.decls, i)).name_start
+    if o > own and o <= s { return false }
+  }
+  true
+}
+## Is `e` a pointer to another type than the pointer parameter `pm` takes?
+co_other_pointee := fn(bp : ptr(mut IbB), in out a : rt::Arena, pm : Param, e : ptr(Expr)) -> bool {
+  src := ib_b_src(bp)
+  if pm.ppl == 0 or str_at((src + pm.ts), pm.tl) != "ptr" or driver::d_ovl_shared_name() { return false }
+  to : Option(IbSpan) = ib_store_pointee(bp, a, e)
+  match to { Some(t) => { co_heads_differ(ib_b_decls(bp), src, co_instance_type(bp, t), IbSpan(s = pm.pps, n = pm.ppl)) }; None => { false } }
 }
 ## The name of the struct or enum the argument `e` holds, or an empty span.
 co_agg_type := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> IbSpan {
@@ -215,14 +418,19 @@ co_differs := fn(bp : ptr(mut IbB), in out a : rt::Arena, pm : Param, e : ptr(Ex
   st : IbSpan = co_agg_type(bp, a, e)
   if st.n != 0 {
     if p_ptr { return true }
-    au := lower_layout::targ_unalias(decls, src, st.s, st.n)
-    ab := lower_layout::base_type_name(src, au.s, au.n)
-    pb := lower_layout::base_type_name(src, pu.s, pu.n)
-    al : IbSpan = ib_last_segment(src, ab.s, ab.n)
-    pl : IbSpan = ib_last_segment(src, pb.s, pb.n)
-    return not streq(src, al.s, al.n, pl.s, pl.n)
+    return co_heads_differ(decls, src, st, IbSpan(s = pu.s, n = pu.n))
   }
   t : VTy = sty_get_cur(e)
   ko : Option(IbKS) = ib_vty_ks(t)
   match ko { Some(ks) => { vty_is_ptr(t) != p_ptr }; None => { false } }
+}
+## Do two types have different names, read through their aliases and without their paths?
+co_heads_differ := fn(decls : ptr(rt::Vec), src : ptr(u8), x : IbSpan, y : IbSpan) -> bool {
+  xu := lower_layout::targ_unalias(decls, src, x.s, x.n)
+  yu := lower_layout::targ_unalias(decls, src, y.s, y.n)
+  xb := lower_layout::base_type_name(src, xu.s, xu.n)
+  yb := lower_layout::base_type_name(src, yu.s, yu.n)
+  xl : IbSpan = ib_last_segment(src, xb.s, xb.n)
+  yl : IbSpan = ib_last_segment(src, yb.s, yb.n)
+  not streq(src, xl.s, xl.n, yl.s, yl.n)
 }

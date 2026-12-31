@@ -35679,8 +35679,9 @@ emit_syscall_fn := fn(d : Decl, src : ptr(u8), in out sb : strbuf::StrBuf) {
   push_str(sb, "  syscall\n  ret\n")
 }
 
-## The module of the function being lowered, and the module that declares the default written into it.
-DefaultAt := struct { ms : usize, ml : usize, ds : usize, dl : usize }
+## The module of the function being lowered, and the module that declares the default written into it. `values`:
+## a value's name is as good as a literal where both read the same declaration.
+DefaultAt := struct { ms : usize, ml : usize, ds : usize, dl : usize, values : bool }
 ## Is the function that a default calls as `[cs, cs+cl)` the same one from the caller's module as from the
 ## default's own? A local or a module-level value of that name would be called instead (Declarations §6.1).
 default_call_same := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, at : DefaultAt) -> bool {
@@ -35688,6 +35689,31 @@ default_call_same := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : us
   if driver::d_ovl_bind_count(cs, cl, src) != 0 or walk_module_value(decls, src, CSpan(s = cs, n = cl)) { return false }
   own := callee_decl_idx(decls, src, cs, cl, at.ds, at.dl)
   own >= 0 and own == callee_decl_idx(decls, src, cs, cl, at.ms, at.ml)
+}
+## Does the value name `[vs, vs+vl)` of a default mean the same module-level value in the function being lowered?
+## It does in the default's own module, unless the function binds the name (Declarations §6.1). A name of no
+## module-level value is a parameter of the callee.
+default_value_same := fn(decls : ptr(rt::Vec), src : ptr(u8), vs : usize, vl : usize, at : DefaultAt) -> bool {
+  if not at.values or driver::d_colon_pos(src, vs, vl) >= 0 or driver::d_ovl_bind_count(vs, vl, src) != 0 { return false }
+  if not lower_ctx::streq(src, at.ms, at.ml, at.ds, at.dl) { return false }
+  nv : NamedValue = named_value(decls, src, vs, vl, at.ms, at.ml, 0)
+  match nv { NamedValue::NvAt(_i) => { true }; NamedValue::NvNone | NamedValue::NvMany => { false } }
+}
+## Does the default `e` mean in the function `d`, which has it as an argument, what it means where it is written?
+pub default_same_in := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool {
+  driver::d_ovl_enter(d, src)
+  same := default_closed(e, decls, src, DefaultAt(ms = d.mod_start, ml = d.mod_len, ds = 0, dl = 0, values = true))
+  driver::d_ovl_leave()
+  same
+}
+## `at` for the name at `s` of a default: a default can hold another function's, so with `values` the module is the
+## one whose text spells the name.
+default_home := fn(at : DefaultAt, src : ptr(u8), s : usize) -> DefaultAt {
+  if not at.values { return at }
+  match lower_layout::spelling_module_at(src, s) {
+    Some(m) => { DefaultAt(ms = at.ms, ml = at.ml, ds = m.s, dl = m.l, values = true) }
+    None => { DefaultAt(ms = at.ms, ml = at.ml, ds = at.ds, dl = at.dl, values = false) }
+  }
 }
 ## Does the default `e` mean the same in every module: a literal, or operators, conversions to an integer
 ## type and constructors over such values? A type name is resolved where it is spelled (#1829); a value or a
@@ -35699,11 +35725,12 @@ default_closed := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), at : De
     Expr::Bin(op, l, r) => { default_closed(l, decls, src, at) and default_closed(r, decls, src, at) }
     Expr::Unchecked(inner) => { default_closed(inner, decls, src, at) }
     Expr::Bitcast(inner, ts, tl) => { default_closed(inner, decls, src, at) }
-    Expr::Call(cs, cl, na, ah) => { (lower_layout::scalar_name_is_int_conv(str_at((src + cs), cl)) or default_call_same(decls, src, cs, cl, at)) and default_args_closed(ah, decls, src, at) }
+    Expr::Call(cs, cl, na, ah) => { (lower_layout::scalar_name_is_int_conv(str_at((src + cs), cl)) or default_call_same(decls, src, cs, cl, default_home(at, src, cs))) and default_args_closed(ah, decls, src, at) }
     Expr::StructLit(cs, cl, nf, fh) => { default_args_closed(fh, decls, src, at) }
     Expr::EnumLit(es, el, vs, vl, np, ph) => { default_args_closed(ph, decls, src, at) }
     Expr::ArrayLit(ne, eh) => { default_args_closed(eh, decls, src, at) }
-    Expr::Var | Expr::If | Expr::Match | Expr::Field | Expr::AddrOf | Expr::Deref | Expr::Index | Expr::Try
+    Expr::Var(vs, vl) => { default_value_same(decls, src, vs, vl, default_home(at, src, vs)) }
+    Expr::If | Expr::Match | Expr::Field | Expr::AddrOf | Expr::Deref | Expr::Index | Expr::Try
       | Expr::Slice | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Loop => { false }
   }
 }
@@ -35798,9 +35825,9 @@ fill_call := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), ms : usize, 
                 pm := deref(param_p(ppq))
                 ## an omitted (index >= nargs) NON-pointer value param with a stored default (`pps != 0`).
                 if k >= nargs and str_at((src + pm.ts), pm.tl) != "ptr" and pm.pps != 0 {
-                  defp := unchecked bitcast(ptr(Expr), pm.pps)
+                  defp := driver::named_call::nc_take_default(deref(decls), unchecked bitcast(ptr(Expr), pm.pps), cs)
                   if driver::d_colon_pos(src, cs, cl) >= 0 {
-                    at := DefaultAt(ms = ms, ml = ml, ds = cd.mod_start, dl = cd.mod_len)
+                    at := DefaultAt(ms = ms, ml = ml, ds = cd.mod_start, dl = cd.mod_len, values = false)
                     if not default_closed(defp, decls, src, at) { reject_default_scope(src, cs, cl, pm) }
                   }
                   h := mk_arg(deref(mar), Arg(e = defp, next = Option.None))
@@ -36153,6 +36180,7 @@ pub fill_program := fn(decls : ptr(rt::Vec), src : ptr(u8), mar : ptr(mut rt::Ar
   cnt := rt::vec_len(deref(decls))
   for i in 0..cnt {
     d := deref(lower_ctx::decl_get(decls, i))
+    driver::named_call::nc_enter(i, d.mod_start, d.mod_len)
     if d.kind == 1 or d.kind == 5 {
       driver::d_ovl_enter(d, src)
       FILL_FN_BODY = d.body_stmts
