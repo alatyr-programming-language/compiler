@@ -44,11 +44,147 @@ mut NC_DONE : usize = 0
 pub nc_begin := fn() {
   NC_N = 0
   NC_DONE = 0
+  NC_TOOK_N = 0
+  NC_LENT_N = 0
+  NC_GUESS_N = 0
 }
 pub nc_enter := fn(at : usize, ms : usize, ml : usize) {
   NC_AT = at
   NC_MS = ms
   NC_ML = ml
+}
+## The defaults written into calls, three words each: the calling declaration's handle, the default's expression
+## and where the call stands. A call that takes a default gets the expression ITSELF, one node for the callee and
+## every caller, so its names are read, and its type is recorded, in the caller's scope, not in the callee's as
+## Functions §5.1 says (#2422).
+mut NC_TOOK : rt::WTab = rt::WTab(0)
+mut NC_TOOK_CAP : rt::Words = rt::Words(0)
+mut NC_TOOK_N : usize = 0
+## The default `e`, as it is written into the call at `cs` of the declaration `nc_enter` named. A literal reads no
+## name and is not kept; a default written into another default is judged with the one that holds it.
+pub nc_take_default := fn(decls : rt::Vec, e : ptr(Expr), cs : usize) -> ptr(Expr) {
+  if NC_IN_DEFAULT { return e }
+  match deref(e) {
+    Expr::Num | Expr::BoolLit | Expr::StrLit | Expr::FloatLit => { return e }
+    Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field | Expr::EnumLit | Expr::AddrOf
+      | Expr::Deref | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::Slice | Expr::CompField | Expr::Unchecked
+      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
+  }
+  mut b := NC_TOOK
+  mut c := NC_TOOK_CAP
+  rt::wtab_reserve(b, c, rt::wtab_words(NC_TOOK_N, 3), rt::wtab_words(NC_TOOK_N + 1, 3))
+  NC_TOOK = b
+  NC_TOOK_CAP = c
+  rt::wtab_set(NC_TOOK, rt::wtab_at(NC_TOOK_N, 3, 0), rt::vec_get(decls, NC_AT))
+  ## unchecked-ok: the node's address, compared with others and read back below
+  rt::wtab_set(NC_TOOK, rt::wtab_at(NC_TOOK_N, 3, 1), unchecked bitcast(usize, e))
+  rt::wtab_set(NC_TOOK, rt::wtab_at(NC_TOOK_N, 3, 2), cs)
+  NC_TOOK_N = NC_TOOK_N + 1
+  e
+}
+## Where the declaration `at` calls with a default that may mean something else there than in its callee, or, being
+## one node, may have been typed by another caller where it does.
+pub nc_open_default := fn(decls : rt::Vec, at : usize, src : ptr(u8)) -> Option(usize) {
+  h := rt::vec_get(decls, at)
+  for k in 0..NC_TOOK_N {
+    if rt::wtab_get(NC_TOOK, rt::wtab_at(k, 3, 0)) == h {
+      e := rt::wtab_get(NC_TOOK, rt::wtab_at(k, 3, 1))
+      for j in 0..NC_TOOK_N {
+        if rt::wtab_get(NC_TOOK, rt::wtab_at(j, 3, 1)) == e {
+          d := deref(decl_at(Decl, rt::wtab_get(NC_TOOK, rt::wtab_at(j, 3, 0))))
+          mut dv := decls
+          ## unchecked-ok: the address `nc_take_default` kept
+          if not lower::default_same_in(unchecked bitcast(ptr(Expr), e), ptr(dv), src, d) { return Option(usize).Some(rt::wtab_get(NC_TOOK, rt::wtab_at(k, 3, 2))) }
+        }
+      }
+    }
+  }
+  Option(usize).None
+}
+## The calls that `aarch64-ir` completed by the parameter list of a function they may not run, two words each: the
+## calling declaration's handle and where the call stands.
+mut NC_LENT : rt::WTab = rt::WTab(0)
+mut NC_LENT_CAP : rt::Words = rt::Words(0)
+mut NC_LENT_N : usize = 0
+pub nc_lent := fn(decls : rt::Vec, cs : usize) {
+  mut b := NC_LENT
+  mut c := NC_LENT_CAP
+  rt::wtab_reserve(b, c, rt::wtab_words(NC_LENT_N, 2), rt::wtab_words(NC_LENT_N + 1, 2))
+  NC_LENT = b
+  NC_LENT_CAP = c
+  rt::wtab_set(NC_LENT, rt::wtab_at(NC_LENT_N, 2, 0), rt::vec_get(decls, NC_AT))
+  rt::wtab_set(NC_LENT, rt::wtab_at(NC_LENT_N, 2, 1), cs)
+  NC_LENT_N = NC_LENT_N + 1
+}
+## Where the declaration `at` makes such a call.
+pub nc_open_callee := fn(decls : rt::Vec, at : usize) -> Option(usize) {
+  h := rt::vec_get(decls, at)
+  for k in 0..NC_LENT_N {
+    if rt::wtab_get(NC_LENT, rt::wtab_at(k, 2, 0)) == h { return Option(usize).Some(rt::wtab_get(NC_LENT, rt::wtab_at(k, 2, 1))) }
+  }
+  Option(usize).None
+}
+## The calls whose callee `aarch64-ir` took from the text, before sema, out of an overload set whose members do not
+## all complete the call alike. The IR builder, which has sema's types, holds each to the member it finds
+## (`ir::build::callee`). Five words each: where the call stands, how many arguments it writes, the handle of
+## the member that completed it: 0 when it was left as written, 1 when copies of it were completed differently;
+## and the type of its first argument (`nc_type_name`), 0/0 when the text does not show it.
+mut NC_GUESS : rt::WTab = rt::WTab(0)
+mut NC_GUESS_CAP : rt::Words = rt::Words(0)
+mut NC_GUESS_N : usize = 0
+pub Guess := struct { written : usize, by : GuessBy, ts : usize, tn : usize }
+pub GuessBy := enum { AsWritten, By(usize), Unlike }
+nc_guess := fn(cs : usize, written : usize, by : usize, t : CSpan) {
+  for k in 0..NC_GUESS_N {
+    if rt::wtab_get(NC_GUESS, rt::wtab_at(k, 5, 0)) == cs {
+      if rt::wtab_get(NC_GUESS, rt::wtab_at(k, 5, 1)) != written or rt::wtab_get(NC_GUESS, rt::wtab_at(k, 5, 2)) != by { rt::wtab_set(NC_GUESS, rt::wtab_at(k, 5, 2), 1) }
+      return
+    }
+  }
+  mut b := NC_GUESS
+  mut c := NC_GUESS_CAP
+  rt::wtab_reserve(b, c, rt::wtab_words(NC_GUESS_N, 5), rt::wtab_words(NC_GUESS_N + 1, 5))
+  NC_GUESS = b
+  NC_GUESS_CAP = c
+  rt::wtab_set(NC_GUESS, rt::wtab_at(NC_GUESS_N, 5, 0), cs)
+  rt::wtab_set(NC_GUESS, rt::wtab_at(NC_GUESS_N, 5, 1), written)
+  rt::wtab_set(NC_GUESS, rt::wtab_at(NC_GUESS_N, 5, 2), by)
+  rt::wtab_set(NC_GUESS, rt::wtab_at(NC_GUESS_N, 5, 3), t.s)
+  rt::wtab_set(NC_GUESS, rt::wtab_at(NC_GUESS_N, 5, 4), t.n)
+  NC_GUESS_N = NC_GUESS_N + 1
+}
+pub nc_guess_of := fn(cs : usize) -> Option(Guess) {
+  for k in 0..NC_GUESS_N {
+    if rt::wtab_get(NC_GUESS, rt::wtab_at(k, 5, 0)) == cs {
+      w := rt::wtab_get(NC_GUESS, rt::wtab_at(k, 5, 1))
+      h := rt::wtab_get(NC_GUESS, rt::wtab_at(k, 5, 2))
+      mut by : GuessBy = GuessBy.By(h)
+      if h == 0 { by = GuessBy.AsWritten }
+      if h == 1 { by = GuessBy.Unlike }
+      return Option(Guess).Some(Guess(written = w, by = by, ts = rt::wtab_get(NC_GUESS, rt::wtab_at(k, 5, 3)), tn = rt::wtab_get(NC_GUESS, rt::wtab_at(k, 5, 4))))
+    }
+  }
+  Option(Guess).None
+}
+## Where the function now being built makes a call that such a guess does not settle, and whether that is a function
+## where a local has the name of a module-level value (`d_ovl_shared_name`).
+mut NC_UNSETTLED : bool = false
+mut NC_UNSETTLED_AT : usize = 0
+mut NC_UNSETTLED_SHARED : bool = false
+pub nc_unsettled_begin := fn() { NC_UNSETTLED = false }
+pub nc_unsettled := fn(cs : usize, shared : bool) {
+  NC_UNSETTLED = true
+  NC_UNSETTLED_AT = cs
+  NC_UNSETTLED_SHARED = shared
+}
+pub nc_unsettled_at := fn() -> Option(usize) { if NC_UNSETTLED { Option(usize).Some(NC_UNSETTLED_AT) } else { Option(usize).None } }
+pub nc_unsettled_shared := fn() -> bool { NC_UNSETTLED and NC_UNSETTLED_SHARED }
+## The source position of the call whose name is at `cs`, written in `d`: of the operator, when a rewrite made the
+## name (`driver::d_idxop_call`), and of `d` itself when nothing says where that is.
+pub nc_place := fn(d : Decl, cs : usize) -> usize {
+  mut at := cs
+  for _k in 0..4 { at = ast::span_origin(at) }
+  if ast::span_is_synthetic(at) { d.name_start } else { at }
 }
 ## Hand the functions made since the last call over to the program.
 pub nc_drain := fn(in out decls : rt::Vec) {
@@ -66,6 +202,10 @@ nc_is_receiver_call := fn(src : ptr(u8), cs : usize) -> bool {
 ## -1 when the name is bound to nothing there (the resolver's guess over all modules is not an answer).
 pub nc_bound_callee := fn(decls : rt::Vec, cs : usize, cl : usize, src : ptr(u8)) -> i64 {
   if nc_is_receiver_call(src, cs) { return 0 - 1 }
+  nc_bound_name(decls, cs, cl, src)
+}
+## `nc_bound_callee` of the name alone, whether or not a receiver stands before it.
+nc_bound_name := fn(decls : rt::Vec, cs : usize, cl : usize, src : ptr(u8)) -> i64 {
   mut dv := decls
   ri := lower::resolve_callee_idx(ptr(dv), src, cs, cl, NC_MS, NC_ML)
   if ri < 0 { return ri }
@@ -175,7 +315,7 @@ pub nc_written_at := fn(w : rt::Vec, ns : usize, nl : usize, src : ptr(u8)) -> u
   0
 }
 
-nc_param_of := fn(d : Decl, q : usize) -> Param {
+pub nc_param_of := fn(d : Decl, q : usize) -> Param {
   mut ph := d.params_head
   mut i : usize = 0
   while i < q {
@@ -221,13 +361,14 @@ nc_same_params := fn(a : Decl, b : Decl, types : bool, src : ptr(u8)) -> bool {
   true
 }
 ## Is `d` a member of the overload set of `r` (Functions §1.4): a function of its name in its module?
-nc_is_member := fn(d : Decl, r : Decl, src : ptr(u8)) -> bool {
+pub nc_is_member := fn(d : Decl, r : Decl, src : ptr(u8)) -> bool {
   nc_is_value_fn(d, src) and nc_same_text(src, d.name_start, d.name_len, r.name_start, r.name_len) and d_mod_seg_eq(src, d.mod_start, d.mod_len, r.mod_start, r.mod_len)
 }
 ## The member of the overload set of `di` that takes the written names (Functions §5.2). None does: `di`, whose
 ## refusal says why. Several do: any of them when they take the same names in the same order and the call
 ## writes them all, since the positional call is then one and its types choose; else `several` is true.
-pub Member := struct { i : usize, several : bool }
+## `sure`: no other function can be the one the call runs, or each other one is completed alike.
+pub Member := struct { i : usize, several : bool, sure : bool }
 pub nc_member := fn(decls : rt::Vec, di : usize, w : rt::Vec, amb : usize, na : ptr(mut rt::Arena), src : ptr(u8)) -> Member {
   r := deref(decl_at(Decl, rt::vec_get(decls, di)))
   mut n : usize = 0
@@ -245,7 +386,7 @@ pub nc_member := fn(decls : rt::Vec, di : usize, w : rt::Vec, amb : usize, na : 
       n += 1
     }
   }
-  Member(i = at, several = not one)
+  Member(i = at, several = not one, sure = true)
 }
 
 ## What an evaluation can show: nothing (`0`: a constant, a name that cannot change, the address of a name); a read,
@@ -1353,31 +1494,232 @@ pub nc_forward := fn(decls : rt::Vec, di : usize, ord : rt::Vec, ss : usize, na 
 
 ## The index + 1 of the function whose allocator parameter the positional call of `callee` with `nargs`
 ## arguments may omit (Functions §5.5), or 0. `last` is the last function of that name in the program with such a
-## parameter: the answer for a receiver call and for a name bound to nothing here. Otherwise it is the member of
-## the callee's overload set that FN-16 reads as eliding; `several` when two of them would be completed
-## differently.
-pub nc_alloc_callee := fn(decls : rt::Vec, callee : CSpan, nargs : usize, last : usize, na : ptr(mut rt::Arena), src : ptr(u8)) -> Member {
-  ri := nc_bound_callee(decls, callee.s, callee.n, src)
-  if ri < 0 { return Member(i = last, several = false) }
+## parameter: the answer for a name bound to nothing here, and for a receiver call (but see `nc_a64_callee`).
+## Otherwise it is the member of the callee's overload set that FN-16 reads as eliding; `several` when two of them
+## would be completed differently. `aarch64-ir` chooses among several members by `nc_a64_member`.
+pub nc_alloc_callee := fn(decls : rt::Vec, callee : CSpan, nargs : usize, ah : Option(ptr(mut Arg)), last : usize, na : ptr(mut rt::Arena), src : ptr(u8)) -> Member {
+  mut ri := nc_bound_callee(decls, callee.s, callee.n, src)
+  here := ri >= 0
+  if not here and D_A64_IR { ri = nc_a64_callee(decls, callee.s, callee.n, src) }
+  if ri < 0 { return Member(i = last, several = false, sure = nc_named_once(decls, callee.s, callee.n, src)) }
   r := deref(decl_at(Decl, rt::vec_get(decls, usize(ri))))
   mut at : usize = 0
   mut one := true
+  mut set : usize = 0
   cnt := rt::vec_len(decls)
   for i in 0..cnt {
     d := deref(decl_at(Decl, rt::vec_get(decls, i)))
-    if nc_is_member(d, r, src) and d_arena_param_idx(decls, i, na, src) >= 0 and sema::fn16_splices(d, nargs, src) {
-      if at != 0 and not nc_same_completion(decls, at - 1, i, nargs, na, src) { one = false }
+    if not nc_is_member(d, r, src) { continue }
+    set += 1
+    if d_arena_param_idx(decls, i, na, src) >= 0 and sema::fn16_splices(d, nargs, src) {
+      if at != 0 and not nc_same_completion(deref(decl_at(Decl, rt::vec_get(decls, at - 1))), d, nargs, src) { one = false }
       at = i + 1
     }
   }
-  Member(i = at, several = not one)
+  if D_A64_IR and set > 1 and (one or not here) { at = nc_a64_member(decls, r, callee.s, nargs, ah, na, src) }
+  ## a call that only `nc_a64_callee` answers is refused where it is reached, not for being in the program
+  Member(i = at, several = here and not one, sure = true)
+}
+## How the function `d` may take a call of `nargs` positional arguments (Functions §5.5): as written, its other
+## parameters having defaults; without its allocator, which is the parameter `k`; or not at all.
+pub Reading := enum { Written, Elided(usize), Neither }
+pub nc_reading := fn(d : Decl, nargs : usize, src : ptr(u8)) -> Reading {
+  mut full := nargs <= d.arity
+  for q in 0..d.arity {
+    pm := nc_param_of(d, q)
+    if nc_is_rest(pm, src) and nargs >= q { return Reading.Written }
+    if q >= nargs and not ast::param_has_default(pm, src) { full = false }
+  }
+  if full { return Reading.Written }
+  k := d_arena_param_of(d, src)
+  if k >= 0 and sema::fn16_splices(d, nargs, src) { return Reading.Elided(usize(k)) }
+  Reading.Neither
+}
+## The index + 1 of the member of `r`'s overload set by which the call at `cs` with the arguments `ah` is completed,
+## or 0 to leave it as written, as it is wherever a member takes it so. The members whose first parameter has the
+## type of the first argument go before the others. Where the others would complete the call differently, the choice
+## is kept for the IR builder to check.
+nc_a64_member := fn(decls : rt::Vec, r : Decl, cs : usize, nargs : usize, ah : Option(ptr(mut Arg)), na : ptr(mut rt::Arena), src : ptr(u8)) -> usize {
+  at := Names(decls = decls, src = src, na = na, deflt = NC_IN_DEFAULT, ms = NC_MS, ml = NC_ML, raw = false, apart = false)
+  mut rt0 := CSpan(s = 0, n = 0)
+  if nargs != 0 { rt0 = nc_type_name(nc_type_of(d_arg_e_at(ah, 0, na), at, 0), at) }
+  mut written := false
+  mut last : usize = 0
+  ## does every member complete the call as the last one does?
+  mut alike := true
+  ## the same among the members of the receiver's type
+  mut own_written := false
+  mut own_last : usize = 0
+  cnt := rt::vec_len(decls)
+  for i in 0..cnt {
+    d := deref(decl_at(Decl, rt::vec_get(decls, i)))
+    if not nc_is_member(d, r, src) { continue }
+    mut p : usize = 0
+    mut el := false
+    rd : Reading = nc_reading(d, nargs, src)
+    match rd {
+      Reading::Neither => { alike = false ; continue }
+      Reading::Written => { alike = false }
+      Reading::Elided(k) => { el = true ; if k == 0 { p = 1 } }
+    }
+    mut own := false
+    if rt0.n != 0 and p < d.arity {
+      pm := nc_param_of(d, p)
+      pt := nc_type_name(CSpan(s = pm.ts, n = pm.tl), at)
+      own = pt.n != 0 and d_ovl_norm_type(src, pt.s, pt.n) == d_ovl_norm_type(src, rt0.s, rt0.n)
+    }
+    if el {
+      if last != 0 and not nc_same_completion(deref(decl_at(Decl, rt::vec_get(decls, last - 1))), d, nargs, src) { alike = false }
+      last = i + 1
+      if own { own_last = i + 1 }
+    } else {
+      written = true
+      if own { own_written = true }
+    }
+  }
+  if last == 0 { return 0 }
+  mut by := last
+  if own_written { by = 0 }
+  else if own_last != 0 { by = own_last }
+  else if written { by = 0 }
+  if not alike {
+    mut h : usize = 0
+    if by != 0 { h = rt::vec_get(decls, by - 1) }
+    nc_guess(cs, nargs, h, rt0)
+  }
+  by
+}
+## The type of `e` as the program writes it, or 0/0 where it is not plain from the text. Sema has not run yet.
+nc_type_of := fn(e : ptr(Expr), at : Names, depth : usize) -> CSpan {
+  none := CSpan(s = 0, n = 0)
+  if depth > 8 { return none }
+  match deref(e) {
+    Expr::Var(vs, vl) => {
+      n : Named = nc_name(vs, vl, at)
+      if n.tn != 0 { return if n.global { CSpan(s = n.ts, n = n.tn) } else { nc_written_type(CSpan(s = n.ts, n = n.tn), at) } }
+      match n.init {
+        Some(v) => { if n.global { nc_type_of(v, nc_names_of(at, n.ms, n.ml), depth + 1) } else { nc_type_of(v, at, depth + 1) } }
+        None => { none }
+      }
+    }
+    Expr::Field(b, fs, fl) => {
+      t := nc_type_name(nc_type_of(b, at, depth + 1), at)
+      mut dv := at.decls
+      if t.n == 0 or lower_layout::struct_decl_of(ptr(dv), at.src, t.s, t.n) < 0 { return none }
+      f := lower::field_type_span(ptr(dv), at.src, t.s, t.n, fs, fl, deref(at.na))
+      CSpan(s = f.s, n = f.n)
+    }
+    Expr::StructLit(cs, cl, _n, _h) => { if nc_names_a_function(at.decls, cs, cl, at.src) { none } else { nc_written_type(CSpan(s = cs, n = cl), at) } }
+    Expr::EnumLit(es, el, _vs, _vl, _n, _h) => { nc_written_type(CSpan(s = es, n = el), at) }
+    ## `nc_type_name` reads a pointer as what it points to
+    Expr::AddrOf(p) => { nc_type_of(p, at, depth + 1) }
+    Expr::Deref(p) => { nc_type_of(p, at, depth + 1) }
+    Expr::Unchecked(p) => { nc_type_of(p, at, depth + 1) }
+    Expr::Bitcast(_p, ts, tn) => { nc_written_type(CSpan(s = ts, n = tn), at) }
+    Expr::Call(cs, cl, n, ah) => {
+      if nc_written_type(CSpan(s = cs, n = cl), at).n == 0 { return none }
+      if nc_is_conversion(e, cs, cl, at) { return CSpan(s = cs, n = cl) }
+      if nc_is_layout_query(cs, cl, at) { return none }
+      if n != 0 and nc_is_receiver_call(at.src, cs) { return nc_method_result(cs, cl, nc_type_name(nc_type_of(d_arg_e_at(ah, 0, at.na), at, depth + 1), at), at) }
+      nc_result_type(cs, cl, at)
+    }
+    Expr::Num | Expr::BoolLit | Expr::StrLit | Expr::FloatLit | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Bin
+      | Expr::If | Expr::Index | Expr::Slice | Expr::ArrayLit | Expr::Match | Expr::Try | Expr::Loop => { none }
+  }
+}
+## The type `t` as the calling function writes it, or 0/0 where that is one of its type parameters or a pointer to
+## one: a declared type of the same name is not meant there (Declarations §6), and the instance is not known yet.
+nc_written_type := fn(t : CSpan, at : Names) -> CSpan {
+  if at.deflt { return t }
+  b := nc_type_head(t, at.src)
+  if d_colon_pos(at.src, t.s, t.n) >= 0 { return t }
+  f := deref(decl_at(Decl, rt::vec_get(at.decls, NC_AT)))
+  for q in 0..f.arity {
+    pm := nc_param_of(f, q)
+    if str_at((at.src + pm.ts), pm.tl) == "type" and nc_same_text(at.src, pm.ns, pm.nl, b.s, b.n) { return CSpan(s = 0, n = 0) }
+  }
+  t
+}
+## The one result type of the methods `[cs, cs+cl)` that take a receiver of the type `t` first, or 0/0.
+nc_method_result := fn(cs : usize, cl : usize, t : CSpan, at : Names) -> CSpan {
+  none := CSpan(s = 0, n = 0)
+  mut res := none
+  ri := nc_bound_name(at.decls, cs, cl, at.src)
+  if t.n == 0 or ri < 0 { return none }
+  r := deref(decl_at(Decl, rt::vec_get(at.decls, usize(ri))))
+  cnt := rt::vec_len(at.decls)
+  for i in 0..cnt {
+    d := deref(decl_at(Decl, rt::vec_get(at.decls, i)))
+    if not nc_is_member(d, r, at.src) or d.arity == 0 { continue }
+    if d.is_generic { return none }
+    pm := nc_param_of(d, 0)
+    pt := nc_type_name(CSpan(s = pm.ts, n = pm.tl), at)
+    if pt.n == 0 or d_ovl_norm_type(at.src, pt.s, pt.n) != d_ovl_norm_type(at.src, t.s, t.n) { continue }
+    if res.n != 0 and not nc_same_text(at.src, res.s, res.n, d.ret_ts, d.ret_tl) { return none }
+    res = CSpan(s = d.ret_ts, n = d.ret_tl)
+  }
+  res
+}
+## Is the parameter `pm` of another type than `[ts, ts+tn)`, a name `nc_type_name` gave? A type and a pointer to it
+## are not told apart: a receiver is passed for either (Functions §1.4).
+pub nc_other_type := fn(decls : rt::Vec, src : ptr(u8), pm : Param, ts : usize, tn : usize) -> bool {
+  if tn == 0 { return false }
+  ## unchecked-ok: `D_QUAL_NA` holds the node arena's address as a word, as `d_ovl_walk_type` reads it.
+  at := Names(decls = decls, src = src, na = unchecked bitcast(ptr(mut rt::Arena), D_QUAL_NA), deflt = true, ms = 0, ml = 0, raw = false, apart = false)
+  pt := nc_type_name(CSpan(s = pm.ts, n = pm.tl), at)
+  pt.n != 0 and d_ovl_norm_type(src, pt.s, pt.n) != d_ovl_norm_type(src, ts, tn)
+}
+## The head of the type `[t.s, t.s+t.n)`, or of what it points to, without its path.
+nc_type_head := fn(t : CSpan, src : ptr(u8)) -> CSpan {
+  mut b := d_type_base_span(src, t.s, t.n)
+  if b.n != 0 and str_at((src + b.s), b.n) == "ptr" {
+    mut pe := d_type_arg0_span(src, b.s, b.n)
+    if pe.n > 4 and str_at((src + pe.s), 4) == "mut " { pe = DSpan(s = pe.s + 4, n = pe.n - 4) }
+    b = d_type_base_span(src, pe.s, pe.n)
+  }
+  CSpan(s = b.s, n = b.n)
+}
+## The name of the type `[t.s, t.s+t.n)`, or of what it points to, without its path and through its aliases. 0/0
+## when it names no built-in scalar and no declared type, as a type parameter does.
+nc_type_name := fn(t : CSpan, at : Names) -> CSpan {
+  none := CSpan(s = 0, n = 0)
+  src := at.src
+  mut b := nc_type_head(t, src)
+  if b.n == 0 { return none }
+  mut dv := at.decls
+  u := lower_layout::targ_unalias(ptr(dv), src, b.s, b.n)
+  ub := d_type_base_span(src, u.s, u.n)
+  b = CSpan(s = ub.s, n = ub.n)
+  if b.n == 0 { return none }
+  nm := str_at((src + b.s), b.n)
+  if nm != "str" and nm != "bool" and nm != "char" and nm != "f32" and nm != "f64" and not lower_layout::scalar_name_is_int_conv(nm)
+    and lower_layout::struct_decl_of(ptr(dv), src, b.s, b.n) < 0 and lower_layout::enum_decl_of(ptr(dv), src, b.s, b.n) < 0
+    and lower_layout::brand_underlying(ptr(dv), src, b.s, b.n).n == 0 { return none }
+  CSpan(s = b.s, n = b.n)
+}
+## What `aarch64-ir` runs for a call that `nc_bound_callee` does not answer, or -1. The builder reads `x.f(…)` as
+## `f(x, …)` whatever the receiver (Grammar §3.4), so a method is the function its bare name is bound to here, and
+## it follows a path through a type or a re-export (`ir::build::ib_callee`).
+nc_a64_callee := fn(decls : rt::Vec, cs : usize, cl : usize, src : ptr(u8)) -> i64 {
+  if nc_is_receiver_call(src, cs) { return nc_bound_name(decls, cs, cl, src) }
+  mut dv := decls
+  lower::qual_callee_by_hop(ptr(dv), src, cs, cl, NC_MS, NC_ML)
+}
+## Does the program hold one function of the name `[cs, cs+cl)`, read without its path?
+pub nc_named_once := fn(decls : rt::Vec, cs : usize, cl : usize, src : ptr(u8)) -> bool {
+  t := d_span_tail(src, cs, cl)
+  mut n : usize = 0
+  cnt := rt::vec_len(decls)
+  for i in 0..cnt {
+    d := deref(decl_at(Decl, rt::vec_get(decls, i)))
+    if d.is_fn and nc_same_text(src, d.name_start, d.name_len, t.s, t.n) { n += 1 }
+  }
+  n == 1
 }
 ## Are the calls of `a` and `b` with `nargs` positional arguments completed alike: the allocator in the same place,
 ## and no default written into either?
-nc_same_completion := fn(decls : rt::Vec, a : usize, b : usize, nargs : usize, na : ptr(mut rt::Arena), src : ptr(u8)) -> bool {
-  x := deref(decl_at(Decl, rt::vec_get(decls, a)))
-  y := deref(decl_at(Decl, rt::vec_get(decls, b)))
-  x.arity == nargs + 1 and y.arity == nargs + 1 and d_arena_param_idx(decls, a, na, src) == d_arena_param_idx(decls, b, na, src)
+pub nc_same_completion := fn(a : Decl, b : Decl, nargs : usize, src : ptr(u8)) -> bool {
+  a.arity == nargs + 1 and b.arity == nargs + 1 and d_arena_param_of(a, src) == d_arena_param_of(b, src)
 }
 
 ## Every named call of the program is rewritten here or in `d_elide_alloc_expr`, which goes first and gives the
