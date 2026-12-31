@@ -349,10 +349,16 @@ ap64_fn := fn(w : Ap64Reach, decls : ptr(rt::Vec), e : usize, d : Decl, in out s
   vf := ir::verify_failures()
   driver::named_call::nc_unsettled_begin()
   r : A64Sel = a64_isel_ir(p, decls, ap64_decl(w, e), inst, sb, src, fa, why)
-  uo : Option(usize) = driver::named_call::nc_unsettled_at()
+  uo : Option(driver::named_call::Unsettled) = driver::named_call::nc_unsettled_at()
   match uo {
-    Some(cs) => {
-      ap64_refuse_open(eb, src, d, inst, cs, "this call may leave out arguments, and more than one function may be the one it calls (Functions §1.4), which is not supported yet")
+    Some(u) => {
+      if u.shared {
+        ap64_refuse_head(eb, src, d, inst)
+        ap64_put(eb, "more than one function may be the one this call means, and a local that has the name of a module-level value leaves the types here uncertain (#432); give the local another name and pass every argument")
+        ap64_refuse_tail(eb, src, driver::named_call::nc_place(d, u.at))
+      } else {
+        ap64_refuse_open(eb, src, d, inst, u.at, "this call may leave out arguments, and more than one function may be the one it calls (Functions §1.4), which is not supported yet")
+      }
       return
     }
     None => {}

@@ -27,12 +27,7 @@ pub ib_callee_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl :
   ## (`driver::d_ovl_shared_name`): the query answers for the function published here.
   driver::d_ovl_enter(deref(ib_decl_ptr(bv.decls, bv.di)), bv.src)
   po : Option(u64) = co_pick(bp, a, usize(ri), na, ah)
-  sure := co_guess_held(bp, a, usize(ri), cs, po, ah)
   driver::d_ovl_leave()
-  if not sure {
-    driver::named_call::nc_unsettled(cs)
-    return ce
-  }
   match po { Some(m) => { IbCallee.CeFn(m) }; None => { ce } }
 }
 ## The one member of the overload set of declaration `ri` that takes the arguments. `None` when several may,
@@ -92,14 +87,41 @@ co_takes_one := fn(bp : ptr(mut IbB), in out a : rt::Arena, pm : Param, e : ptr(
 ## ── a call that `aarch64-ir` completed before its overload was known ──
 ##
 ## `driver::named_call::nc_a64_member` chose from the text how the call at `cs` is completed. Does that hold, now
-## that sema's types are at hand and the call is found to mean `po`? That member must complete the call as it was
+## that sema's types are at hand and the call is found to mean `ce`? That member must complete the call as it was
 ## completed, and no other member that would complete it differently may take the arguments it writes. A call that
-## is no such guess holds.
-co_guess_held := fn(bp : ptr(mut IbB), in out a : rt::Arena, ri : usize, cs : usize, po : Option(u64), ah : Option(ptr(mut Arg))) -> bool {
+## is no such guess holds. It is asked where the call is built: `ib_callee_of` is asked before that too, when the
+## names the arguments read are not bound yet.
+pub co_call_held := fn(bp : ptr(mut IbB), in out a : rt::Arena, ce : IbCallee, cs : usize, cl : usize, ah : Option(ptr(mut Arg))) -> bool {
   go : Option(driver::named_call::Guess) = driver::named_call::nc_guess_of(cs)
-  mut n : usize = 0
-  mut by : driver::named_call::GuessBy = driver::named_call::GuessBy.AsWritten
-  match go { Some(g) => { n = g.written ; by = g.by }; None => { return true } }
+  match go {
+    Some(g) => {
+      on : IbCallee = ib_callee(bp, a, cs, cl)
+      match on {
+        CeNo(c) => {
+          ## wildcard-ok: asks for ONE refusal cause among all of `Construct`: a name of several functions
+          match c { ECallOverload => {}; _ => { return true } }
+        }
+        CeFn(_x) => { return true }
+        CeGen(_y) => { return true }
+      }
+      bv : IbB = deref(bp)
+      ri : i64 = lower::resolve_callee_idx(bv.decls, bv.src, cs, cl, bv.mod_s, bv.mod_n)
+      if ri < 0 { return true }
+      mut po : Option(u64) = Option(u64).None
+      match ce { CeFn(m) => { po = Option(u64).Some(m) }; CeGen(_z) => {}; CeNo(_w) => {} }
+      driver::d_ovl_enter(deref(ib_decl_ptr(bv.decls, bv.di)), bv.src)
+      shared := driver::d_ovl_shared_name()
+      r := co_guess_held(bp, a, usize(ri), g, shared, po, ah)
+      driver::d_ovl_leave()
+      if not r { driver::named_call::nc_unsettled(cs, shared) }
+      r
+    }
+    None => { true }
+  }
+}
+co_guess_held := fn(bp : ptr(mut IbB), in out a : rt::Arena, ri : usize, g : driver::named_call::Guess, shared : bool, po : Option(u64), ah : Option(ptr(mut Arg))) -> bool {
+  n := g.written
+  by : driver::named_call::GuessBy = g.by
   decls := ib_b_decls(bp)
   src := ib_b_src(bp)
   mut h : usize = 0
@@ -125,7 +147,7 @@ co_guess_held := fn(bp : ptr(mut IbB), in out a : rt::Arena, ri : usize, cs : us
         if h != 0 and not alike { alike = driver::named_call::nc_same_completion(d, deref(lower_ctx::decl_at(Decl, h)), n, src) }
       }
     }
-    fits := takes and co_may_mean(bp, a, d, co_elided(d, n, src), put, n, ah)
+    fits := takes and co_may_mean(bp, a, d, co_elided(d, n, src), put, g, shared, ah)
     if meant {
       if not alike or not fits or h == 0 and not co_own_defaults(d, n, ah) { return false }
     } else if fits and not alike { return false }
@@ -181,9 +203,13 @@ co_literal := fn(e : ptr(Expr)) -> Option(i64) {
   }
 }
 ## May `d` take the `n` arguments the call writes, its own allocator `own` left out? `put` is where the completed
-## call `ah` has an allocator the author did not write.
-co_may_mean := fn(bp : ptr(mut IbB), in out a : rt::Arena, d : Decl, own : Option(usize), put : Option(usize), n : usize, ah : Option(ptr(mut Arg))) -> bool {
+## call `ah` has an allocator the author did not write. In a function where a local has the name of a module-level
+## value (`shared`) sema's records say nothing: there the type of the first argument is the one the text gave, and
+## `co_name_type` knows some others.
+co_may_mean := fn(bp : ptr(mut IbB), in out a : rt::Arena, d : Decl, own : Option(usize), put : Option(usize), gs : driver::named_call::Guess, shared : bool, ah : Option(ptr(mut Arg))) -> bool {
   if d.is_generic { return true }
+  src := ib_b_src(bp)
+  n := gs.written
   mut g : Option(ptr(mut Arg)) = ah
   mut j : usize = 0
   mut i : usize = 0
@@ -197,7 +223,14 @@ co_may_mean := fn(bp : ptr(mut IbB), in out a : rt::Arena, d : Decl, own : Optio
           ## past the parameters are the arguments of a variadic rest
           if q >= d.arity { return true }
           pm := driver::named_call::nc_param_of(d, q)
+          if shared {
+            if i == 0 and driver::named_call::nc_other_type(deref(ib_b_decls(bp)), src, pm, gs.ts, gs.tn) { return false }
+            t : IbSpan = co_name_type(bp, ga.e)
+            if t.n != 0 and not lower::overload_takes(src, ga.e, t.s, t.n, pm, false) { return false }
+          }
           if not co_takes_one(bp, a, pm, ga.e) or co_other_pointee(bp, a, pm, ga.e) { return false }
+          ## a call among the arguments asked for its own callee, which ends what is published here
+          if shared and not driver::d_ovl_shared_name() { bv : IbB = deref(bp) ; driver::d_ovl_enter(deref(ib_decl_ptr(bv.decls, bv.di)), bv.src) }
           i = i + 1
         }
         j = j + 1
@@ -207,6 +240,14 @@ co_may_mean := fn(bp : ptr(mut IbB), in out a : rt::Arena, d : Decl, own : Optio
     }
   }
   true
+}
+## The declared type of the name `e`, or an empty span: of one the function binds once and no module-level value has.
+co_name_type := fn(bp : ptr(mut IbB), e : ptr(Expr)) -> IbSpan {
+  src := ib_b_src(bp)
+  vs := driver::d_var_span(e)
+  if vs.n == 0 or lower::module_value_named(src, vs.s, vs.n) { return IbSpan(s = 0, n = 0) }
+  t := driver::d_ovl_walk_type(e, src)
+  IbSpan(s = t.s, n = t.n)
 }
 ## Is `e` a pointer to another type than the pointer parameter `pm` takes?
 co_other_pointee := fn(bp : ptr(mut IbB), in out a : rt::Arena, pm : Param, e : ptr(Expr)) -> bool {

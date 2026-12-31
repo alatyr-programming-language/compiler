@@ -126,52 +126,62 @@ pub nc_open_callee := fn(decls : rt::Vec, at : usize) -> Option(usize) {
 }
 ## The calls whose callee `aarch64-ir` took from the text, before sema, out of an overload set whose members do not
 ## all complete the call alike. The IR builder, which has sema's types, holds each to the member it finds
-## (`ir::build::callee`). Three words each: where the call stands, how many arguments it writes, and the handle of
-## the member that completed it: 0 when it was left as written, 1 when copies of it were completed differently.
+## (`ir::build::callee`). Five words each: where the call stands, how many arguments it writes, the handle of
+## the member that completed it: 0 when it was left as written, 1 when copies of it were completed differently;
+## and the type of its first argument (`nc_type_name`), 0/0 when the text does not show it.
 mut NC_GUESS : rt::WTab = rt::WTab(0)
 mut NC_GUESS_CAP : rt::Words = rt::Words(0)
 mut NC_GUESS_N : usize = 0
-pub Guess := struct { written : usize, by : GuessBy }
+pub Guess := struct { written : usize, by : GuessBy, ts : usize, tn : usize }
 pub GuessBy := enum { AsWritten, By(usize), Unlike }
-nc_guess := fn(cs : usize, written : usize, by : usize) {
+nc_guess := fn(cs : usize, written : usize, by : usize, t : CSpan) {
   for k in 0..NC_GUESS_N {
-    if rt::wtab_get(NC_GUESS, rt::wtab_at(k, 3, 0)) == cs {
-      if rt::wtab_get(NC_GUESS, rt::wtab_at(k, 3, 1)) != written or rt::wtab_get(NC_GUESS, rt::wtab_at(k, 3, 2)) != by { rt::wtab_set(NC_GUESS, rt::wtab_at(k, 3, 2), 1) }
+    if rt::wtab_get(NC_GUESS, rt::wtab_at(k, 5, 0)) == cs {
+      if rt::wtab_get(NC_GUESS, rt::wtab_at(k, 5, 1)) != written or rt::wtab_get(NC_GUESS, rt::wtab_at(k, 5, 2)) != by { rt::wtab_set(NC_GUESS, rt::wtab_at(k, 5, 2), 1) }
       return
     }
   }
   mut b := NC_GUESS
   mut c := NC_GUESS_CAP
-  rt::wtab_reserve(b, c, rt::wtab_words(NC_GUESS_N, 3), rt::wtab_words(NC_GUESS_N + 1, 3))
+  rt::wtab_reserve(b, c, rt::wtab_words(NC_GUESS_N, 5), rt::wtab_words(NC_GUESS_N + 1, 5))
   NC_GUESS = b
   NC_GUESS_CAP = c
-  rt::wtab_set(NC_GUESS, rt::wtab_at(NC_GUESS_N, 3, 0), cs)
-  rt::wtab_set(NC_GUESS, rt::wtab_at(NC_GUESS_N, 3, 1), written)
-  rt::wtab_set(NC_GUESS, rt::wtab_at(NC_GUESS_N, 3, 2), by)
+  rt::wtab_set(NC_GUESS, rt::wtab_at(NC_GUESS_N, 5, 0), cs)
+  rt::wtab_set(NC_GUESS, rt::wtab_at(NC_GUESS_N, 5, 1), written)
+  rt::wtab_set(NC_GUESS, rt::wtab_at(NC_GUESS_N, 5, 2), by)
+  rt::wtab_set(NC_GUESS, rt::wtab_at(NC_GUESS_N, 5, 3), t.s)
+  rt::wtab_set(NC_GUESS, rt::wtab_at(NC_GUESS_N, 5, 4), t.n)
   NC_GUESS_N = NC_GUESS_N + 1
 }
 pub nc_guess_of := fn(cs : usize) -> Option(Guess) {
   for k in 0..NC_GUESS_N {
-    if rt::wtab_get(NC_GUESS, rt::wtab_at(k, 3, 0)) == cs {
-      w := rt::wtab_get(NC_GUESS, rt::wtab_at(k, 3, 1))
-      h := rt::wtab_get(NC_GUESS, rt::wtab_at(k, 3, 2))
+    if rt::wtab_get(NC_GUESS, rt::wtab_at(k, 5, 0)) == cs {
+      w := rt::wtab_get(NC_GUESS, rt::wtab_at(k, 5, 1))
+      h := rt::wtab_get(NC_GUESS, rt::wtab_at(k, 5, 2))
       mut by : GuessBy = GuessBy.By(h)
       if h == 0 { by = GuessBy.AsWritten }
       if h == 1 { by = GuessBy.Unlike }
-      return Option(Guess).Some(Guess(written = w, by = by))
+      return Option(Guess).Some(Guess(written = w, by = by, ts = rt::wtab_get(NC_GUESS, rt::wtab_at(k, 5, 3)), tn = rt::wtab_get(NC_GUESS, rt::wtab_at(k, 5, 4))))
     }
   }
   Option(Guess).None
 }
-## Where the function now being built makes a call that such a guess does not settle.
+## Where the function now being built makes a call that such a guess does not settle, and whether that is a function
+## where a local has the name of a module-level value (`d_ovl_shared_name`).
 mut NC_UNSETTLED : bool = false
 mut NC_UNSETTLED_AT : usize = 0
+mut NC_UNSETTLED_SHARED : bool = false
+pub Unsettled := struct { at : usize, shared : bool }
 pub nc_unsettled_begin := fn() { NC_UNSETTLED = false }
-pub nc_unsettled := fn(cs : usize) {
+pub nc_unsettled := fn(cs : usize, shared : bool) {
   NC_UNSETTLED = true
   NC_UNSETTLED_AT = cs
+  NC_UNSETTLED_SHARED = shared
 }
-pub nc_unsettled_at := fn() -> Option(usize) { if NC_UNSETTLED { Option(usize).Some(NC_UNSETTLED_AT) } else { Option(usize).None } }
+pub nc_unsettled_at := fn() -> Option(Unsettled) {
+  if not NC_UNSETTLED { return Option(Unsettled).None }
+  Option(Unsettled).Some(Unsettled(at = NC_UNSETTLED_AT, shared = NC_UNSETTLED_SHARED))
+}
 ## The source position of the call whose name is at `cs`, written in `d`: of the operator, when a rewrite made the
 ## name (`driver::d_idxop_call`), and of `d` itself when nothing says where that is.
 pub nc_place := fn(d : Decl, cs : usize) -> usize {
@@ -1578,7 +1588,7 @@ nc_a64_member := fn(decls : rt::Vec, r : Decl, cs : usize, nargs : usize, ah : O
   if not alike {
     mut h : usize = 0
     if by != 0 { h = rt::vec_get(decls, by - 1) }
-    nc_guess(cs, nargs, h)
+    nc_guess(cs, nargs, h, rt0)
   }
   by
 }
@@ -1638,6 +1648,15 @@ nc_method_result := fn(cs : usize, cl : usize, t : CSpan, at : Names) -> CSpan {
     res = CSpan(s = d.ret_ts, n = d.ret_tl)
   }
   res
+}
+## Is the parameter `pm` of another type than `[ts, ts+tn)`, a name `nc_type_name` gave? A type and a pointer to it
+## are not told apart: a receiver is passed for either (Functions §1.4).
+pub nc_other_type := fn(decls : rt::Vec, src : ptr(u8), pm : Param, ts : usize, tn : usize) -> bool {
+  if tn == 0 { return false }
+  ## unchecked-ok: `D_QUAL_NA` holds the node arena's address as a word, as `d_ovl_walk_type` reads it.
+  at := Names(decls = decls, src = src, na = unchecked bitcast(ptr(mut rt::Arena), D_QUAL_NA), deflt = true, ms = 0, ml = 0, raw = false, apart = false)
+  pt := nc_type_name(CSpan(s = pm.ts, n = pm.tl), at)
+  pt.n != 0 and d_ovl_norm_type(src, pt.s, pt.n) != d_ovl_norm_type(src, ts, tn)
 }
 ## The name of the type `[t.s, t.s+t.n)`, or of what it points to, without its path and through its aliases. 0/0
 ## when it names no built-in scalar and no declared type, as a type parameter does.

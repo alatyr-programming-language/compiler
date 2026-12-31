@@ -2080,8 +2080,8 @@ EOF
 ir_a64_call_module_held_test() {
   local d="$T/ir_a64_call_module_held_test" p rc
   rm -rf "$d"
-  mkdir -p "$d/elided/src" "$d/held/src" "$d/methods/src" || { echo "FAIL ir_a64_call_module: scratch"; fail=1; return; }
-  for p in elided held methods; do
+  mkdir -p "$d/elided/src" "$d/held/src" "$d/methods/src" "$d/shared/src" || { echo "FAIL ir_a64_call_module: scratch"; fail=1; return; }
+  for p in elided held methods shared; do
     cat > "$d/$p/package.al" <<'EOF'
 app := Package(
   version = "0.1.0",
@@ -2265,6 +2265,140 @@ main := fn() -> u64 {
   run(ptr(mut ar))
 }
 EOF
+  # the calling function has a local with the name of a module-level value, where the records of the check are not
+  # read (#432): the call is held to its method where it is built, when its locals are known. The value is in the
+  # module of the call, then private to another one; and the methods in the other order, and a method called
+  # with its allocator left out
+  cat > "$d/method_shared.al" <<'EOF'
+A := struct { v : u64 }
+B := struct { v : u64 }
+W := struct { q : u64, f : B }
+x : u64 = 5
+n : u64 = 5
+w : u64 = 5
+put := fn(self : A, ar : ptr(mut Arena), k : u64) -> u64 { self.v + k }
+put := fn(self : B, ar : ptr(mut Arena)) -> u64 { self.v + 2 }
+num := fn(self : u8, ar : ptr(mut Arena), k : u64) -> u64 { u64(self) + k }
+num := fn(self : u64, ar : ptr(mut Arena)) -> u64 { self + 2 }
+local := fn(ar : ptr(mut Arena)) -> u64 {
+  x := B(v = 40)
+  x.put(ar)
+}
+annotated := fn(ar : ptr(mut Arena)) -> u64 {
+  x : B = B(v = 40)
+  x.put(ar)
+}
+other := fn(ar : ptr(mut Arena)) -> u64 {
+  n : u64 = 1
+  z := B(v = 39 + n)
+  z.put(ar)
+}
+field := fn(ar : ptr(mut Arena)) -> u64 {
+  w := W(q = 1, f = B(v = 40))
+  w.f.put(ar)
+}
+payload := fn(ar : ptr(mut Arena), o : Option(B)) -> u64 { match o { Some(x) => { x.put(ar) }; None => { 1 } } }
+inner := fn(ar : ptr(mut Arena)) -> u64 {
+  mut r : u64 = 0
+  if ar.cap == 0 {
+    x := B(v = 40)
+    r = x.put(ar)
+  }
+  r
+}
+counted := fn(ar : ptr(mut Arena)) -> u64 {
+  mut r : u64 = 0
+  for x in u64(40)..u64(41) { r = x.num(ar) }
+  r
+}
+run := fn(ar : ptr(mut Arena)) -> u64 {
+  if local(ar) != 42 { return 1 }
+  if annotated(ar) != 42 { return 2 }
+  if other(ar) != 42 { return 3 }
+  if field(ar) != 42 { return 4 }
+  if payload(ar, Option(B).Some(B(v = 40))) != 42 { return 5 }
+  if inner(ar) != 42 { return 6 }
+  if counted(ar) != 42 { return 7 }
+  42
+}
+main := fn() -> u64 {
+  mut ar := Arena(base = unchecked bitcast(ptr(mut bits8), usize(4096)), cap = 0, off = 0)
+  run(ptr(mut ar))
+}
+EOF
+  cat > "$d/method_shared_reversed.al" <<'EOF'
+A := struct { v : u64 }
+B := struct { v : u64 }
+x : u64 = 5
+n : u64 = 5
+put := fn(self : B, ar : ptr(mut Arena)) -> u64 { self.v + 2 }
+put := fn(self : A, ar : ptr(mut Arena), k : u64) -> u64 { self.v + k }
+add := fn(self : A, ar : ptr(mut Arena), k : u64) -> u64 { self.v + k }
+add := fn(self : B, k : u64) -> u64 { self.v + k }
+local := fn(ar : ptr(mut Arena)) -> u64 {
+  x := B(v = 40)
+  x.put(ar)
+}
+annotated := fn(ar : ptr(mut Arena)) -> u64 {
+  x : B = B(v = 40)
+  x.put(ar)
+}
+other := fn(ar : ptr(mut Arena)) -> u64 {
+  n : u64 = 1
+  z := B(v = 39 + n)
+  z.put(ar)
+}
+literal := fn(ar : ptr(mut Arena)) -> u64 {
+  x := B(v = 40)
+  x.add(2)
+}
+run := fn(ar : ptr(mut Arena)) -> u64 {
+  if local(ar) != 42 { return 1 }
+  if annotated(ar) != 42 { return 2 }
+  if other(ar) != 42 { return 3 }
+  if literal(ar) != 42 { return 4 }
+  42
+}
+main := fn() -> u64 {
+  mut ar := Arena(base = unchecked bitcast(ptr(mut bits8), usize(4096)), cap = 0, off = 0)
+  run(ptr(mut ar))
+}
+EOF
+  cat > "$d/shared/src/other.al" <<'EOF'
+x : u64 = 5
+n : u64 = 5
+pub sum := fn() -> u64 { x + n }
+EOF
+  cat > "$d/shared/src/main.al" <<'EOF'
+A := struct { v : u64 }
+B := struct { v : u64 }
+put := fn(self : A, ar : ptr(mut Arena), k : u64) -> u64 { self.v + k }
+put := fn(self : B, ar : ptr(mut Arena)) -> u64 { self.v + 2 }
+local := fn(ar : ptr(mut Arena)) -> u64 {
+  x := B(v = 40)
+  x.put(ar)
+}
+annotated := fn(ar : ptr(mut Arena)) -> u64 {
+  x : B = B(v = 40)
+  x.put(ar)
+}
+beside := fn(ar : ptr(mut Arena)) -> u64 {
+  n : u64 = 1
+  z := B(v = 39 + n)
+  z.put(ar)
+}
+run := fn(ar : ptr(mut Arena)) -> u64 {
+  if local(ar) != 42 { return 1 }
+  if annotated(ar) != 42 { return 2 }
+  if beside(ar) != 42 { return 3 }
+  if other::sum() != 10 { return 4 }
+  42
+}
+main := fn() -> u64 {
+  mut ar := Arena(base = unchecked bitcast(ptr(mut bits8), usize(4096)), cap = 0, off = 0)
+  run(ptr(mut ar))
+}
+EOF
   local E2E_TEST="$d"
   run_a64_ir elided/package 42
   run_a64_ir methods/package 42
@@ -2272,6 +2406,9 @@ EOF
   run_a64_ir index_two 42
   run_a64_ir method_written 42
   run_a64_ir method_elided 42
+  run_a64_ir method_shared 42
+  run_a64_ir method_shared_reversed 42
+  run_a64_ir shared/package 42
 }
 
 # Issue #41 / Modules §6.1–§7.2 — a qualified AArch64 call must execute and its named, non-generic
@@ -23000,6 +23137,7 @@ check_a64_ir_refusal default_param 'this call takes a default .*(#2422).*' 'f :=
 check_a64_ir_refusal method_same 'this call may leave out arguments, and more than one function may be the one it calls (Functions §1.4).* pass every argument' 'A := struct { v : u64 }\nB := struct { v : u64 }\nput := fn(self : A, ar : ptr(mut Arena)) -> u64 { self.v }\nput := fn(self : A, k : u64, ar : ptr(mut Arena)) -> u64 { self.v + k }\ng := fn(ar : ptr(mut Arena)) -> u64 {\n  x := A(v = 40)\n  x.put(2)\n}\nmain := fn() -> u64 {\n  mut ar := Arena(base = unchecked bitcast(ptr(mut bits8), usize(4096)), cap = 0, off = 0)\n  g(ptr(mut ar))\n}\n'
 check_a64_ir_refusal method_branch 'this call may leave out arguments, and more than one function may be the one it calls (Functions §1.4).* pass every argument' 'A := struct { v : u64 }\nB := struct { v : u64 }\nput := fn(self : A, ar : ptr(mut Arena), y : u64 = 2) -> u64 { self.v + y }\nput := fn(self : B, ar : ptr(mut Arena), y : u64 = 9) -> u64 { self.v + y }\ng := fn(ar : ptr(mut Arena)) -> u64 {\n  x := if true { A(v = 40) } else { A(v = 1) }\n  x.put()\n}\nmain := fn() -> u64 {\n  mut ar := Arena(base = unchecked bitcast(ptr(mut bits8), usize(4096)), cap = 0, off = 0)\n  g(ptr(mut ar))\n}\n'
 check_a64_ir_refusal method_generic 'this call may leave out arguments, and more than one function may be the one it calls (Functions §1.4).* pass every argument' 'A := struct { v : u64 }\nB := struct { v : u64 }\nput := fn(self : A, ar : ptr(mut Arena), y : u64 = 2) -> u64 { self.v + y }\nput := fn(self : B, ar : ptr(mut Arena), y : u64 = 9) -> u64 { self.v + y }\nh := fn(T : type, x : T, ar : ptr(mut Arena)) -> u64 { x.put() }\ng := fn(ar : ptr(mut Arena)) -> u64 {\n  x := A(v = 40)\n  h(A, x, ar)\n}\nmain := fn() -> u64 {\n  mut ar := Arena(base = unchecked bitcast(ptr(mut bits8), usize(4096)), cap = 0, off = 0)\n  g(ptr(mut ar))\n}\n'
+check_a64_ir_refusal method_shared 'more than one function may be the one this call means, and a local that has the name of a module-level value .*(#432); .* pass every argument' 'A := struct { v : u64 }\nB := struct { v : u64 }\nx : u64 = 5\nput := fn(self : A, ar : ptr(mut Arena), y : u64 = 2) -> u64 { self.v + y }\nput := fn(self : B, ar : ptr(mut Arena), y : u64 = 9) -> u64 { self.v + y }\ng := fn(ar : ptr(mut Arena), o : Option(A)) -> u64 { match o { Some(x) => { x.put() }; None => { 1 } } }\nmain := fn() -> u64 {\n  mut ar := Arena(base = unchecked bitcast(ptr(mut bits8), usize(4096)), cap = 0, off = 0)\n  g(ptr(mut ar), Option(A).Some(A(v = 40)))\n}\n'
 check_a64_ir_refusal method_free 'this call may leave out arguments, and more than one function may be the one it calls (Functions §1.4).* pass every argument' 'A := struct { v : u64 }\nB := struct { v : u64 }\nf := fn(ar : ptr(mut Arena), a : u64, b : u64 = 2) -> u64 { a + b }\nf := fn(a : str) -> u64 { 1 }\ng := fn(ar : ptr(mut Arena)) -> u64 { f(40) }\nmain := fn() -> u64 {\n  mut ar := Arena(base = unchecked bitcast(ptr(mut bits8), usize(4096)), cap = 0, off = 0)\n  g(ptr(mut ar))\n}\n'
 ## an operator that a rewrite made a call is refused where it stands in the source
 check_a64_ir_refusal default_at 'this call takes a default .*(#2422).* by its name, with every argument' 'K : u64 = 2\nA := struct { x : u64 }\nat := fn(self : A, i : usize, k : u64 = K) -> u64 { self.x + u64(i) * k }\nmain := fn() -> u64 {\n  K : u64 = 9\n  if K != 9 { return 1 }\n  a := A(x = 40)\n  a[1]\n}\n'
