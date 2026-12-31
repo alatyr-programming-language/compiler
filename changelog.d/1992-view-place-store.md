@@ -29,8 +29,10 @@
   `match` of its own. A parameter `s : U` of an instance whose `U` is given as `[T]`, in brackets or by a name, is held
   as one word too: an `in out` one passed on to a parameter over `[T]` gives the address of the elements. To a view
   parameter it is refused when it is `in out`, when it is one branch of an `if` or `match`, and when it is read through
-  a pointer that comes from a call, a field or a payload. A call through a function value that passes no view is not
-  affected.
+  a pointer that comes from a call, a field or a payload, in a function that takes `ptr(s)`. To a parameter over
+  `[T]`, an `if` or `match` with a pair as its first branch and a slice as another is refused; it crashed when the
+  slice was taken. An `if`, a `match` or `unchecked` of a call given to `in out s : T` is no place and is refused.
+  A call through a function value that passes no view is not affected.
 - **A `match` on an `Option(ptr(T))` whose arms give a struct or a view takes the right arm (#1992).** Its one word was
   read as a tag, so `z := match o { Some(q) => { S(x = 0, y = deref(q)) }; ... }` gave zeros on x86_64. Under
   `x86-legacy` a `match` on an `Option` that a call returned still takes the `None` arm (#2519).

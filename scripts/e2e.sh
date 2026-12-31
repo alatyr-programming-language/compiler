@@ -11561,6 +11561,59 @@ f := fn(U : type, in out s : U) -> u64 { rh([u64], s) }"
 f := fn(U : type, s : U) -> u64 { rv(deref(id(ptr(s)))) }"
   _vps targ_on_payload both "${tapre}f(V, t) }
 f := fn(U : type, s : U) -> u64 { o := Option(ptr(V)).Some(ptr(s)); match o { Some(q) => { rv(deref(id(q))) }; None => { 0 } } }"
+  ## A place given to `in out s : T` with `T = [u64]` passes the address of the elements, also behind `deref` and
+  ## `unchecked`; so do an `in out` pair of this function, a copy of it and a pointer to either.
+  local taH='h := H(v = t, n = 1); ' taHd='H := struct { v : V, n : u64 }'
+  _vps targ_out_field both "${tapre}${taH}rh([u64], h.v) }
+$taHd"
+  _vps targ_out_field_ptr both "${tapre}${taH}p := ptr(h); rh([u64], p.v) }
+$taHd"
+  _vps targ_out_field_elem both "${tapre}${taH}hs : [H; 2] = [H(v = t, n = 1), H(v = t, n = 1)]; rh([u64], hs[1].v) }
+$taHd"
+  _vps targ_out_deref both "${tapre}q := ptr(t); rh([u64], deref(q)) }"
+  _vps targ_out_unchecked both "${tapre}rh([u64], unchecked t) }"
+  _vps targ_out_deref_unchecked both "${tapre}q := ptr(t); rh([u64], unchecked deref(q)) }"
+  _vps targ_on_place_copy both "${tapre}f(V, t) }
+f := fn(U : type, in out s : U) -> u64 { z := s; rg([u64], z) }"
+  _vps targ_on_place_copy_out both "${tapre}f(Slice(u64), t) }
+f := fn(U : type, in out s : U) -> u64 { mut z := s; rh([u64], z) }"
+  _vps targ_on_place_ptr both "${tapre}f(V, t) }
+f := fn(U : type, in out s : U) -> u64 { q := ptr(s); rg([u64], deref(q)) }"
+  _vps targ_on_place_copy_ptr both "${tapre}f(V, t) }
+f := fn(U : type, in out s : U) -> u64 { z := s; q := ptr(z); rg([u64], deref(q)) }"
+  _vps targ_word_ptr_out both "${tapre}f(W, t) }
+rl := fn(in out s : Slice(u64)) -> u64 { if s.len == 4 { s[1] } else { 9 } }
+f := fn(U : type, s : U) -> u64 { q := ptr(s); rl(deref(q)) }"
+  _vps targ_word_copy both "${tapre}f(W, t) }
+rl := fn(s : Slice(u64)) -> u64 { if s.len == 4 { s[1] } else { 9 } }
+f := fn(U : type, s : U) -> u64 { z := s; rl(z) }"
+  _vps targ_word_copy_bracket both "${tapre}f([u64], t) }
+rl := fn(in out s : Slice(u64)) -> u64 { if s.len == 4 { s[1] } else { 9 } }
+f := fn(U : type, s : U) -> u64 { mut z := s; q := ptr(z); rl(deref(q)) }"
+  ## A pointer to another name does not make a pointer read out of a call suspect: the name is a longer one, in a
+  ## comment or in another function.
+  _vps targ_other_pointer both "${tapre}f(W, t, t) }
+f := fn(U : type, s : U, s2 : V) -> u64 {
+  ## not ptr(s)
+  if s2[0] == 10 { rv(deref(id(ptr(s2)))) } else { 0 } }
+g := fn(s : u64) -> u64 { deref(ptr(s)) }"
+  ## A pair first and a call after it; a slice after a pair is refused below.
+  _vps targ_pair_or_call both "${tapre}rg([u64], if a[0] == 10 { t } else { rm(t) }) }
+rm := fn(s : V) -> V { s }"
+  _vps targ_pair_or_call_taken both "${tapre}rg([u64], if a[0] == 11 { t } else { rm(t) }) }
+rm := fn(s : V) -> V { s }"
+  ## A function value of unknown signature takes a pointee, an `if` and a `loop` that is no view.
+  _vps fnval_float_deref both "${fvpre}fs := [k1, k1]; f := fs[1]; x := 1.5; q := ptr(x); f(deref(q)) }
+k1 := fn(e : f64) -> u64 { if e > 1.0 { 42 } else { 0 } }"
+  _vps fnval_function_if both "${fvpre}fs := [c1, c1]; f := fs[1]; f(if k == 1 { i1 } else { i2 }) }
+i1 := fn(y : u64) -> u64 { y + 1 }
+i2 := fn(y : u64) -> u64 { y }"
+  _vps fnval_function_loop both "${fvpre}fs := [c1, c1]; f := fs[1]; f(loop { break i1 }) }
+i1 := fn(y : u64) -> u64 { y + 1 }"
+  printf '%s\n' "${tapre}fs := [rv, rv]; f := fs[1]; vs : [V; 2] = [t, t]; z := vs[1]; f(z) }" > "$d/view_word_fnval_unknown.al"
+  printf '%s\n' "${tapre}rg([u64], if a[0] == 10 { t } else { a[0..2] }) }" > "$d/view_word_targ_slice_after.al"
+  printf '%s\n' "${tapre}f([u64], t) }
+f := fn(U : type, in out s : U) -> u64 { z := s; rv(z) }" > "$d/view_word_targ_place_copy.al"
   printf '%s\n' "${tapre}f([u64], t) }
 f := fn(U : type, in out s : U) -> u64 { rv(s) }" > "$d/view_word_targ_place.al"
   printf '%s\n' "${tapre}f(W, t) }
@@ -11669,7 +11722,8 @@ main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut w 
     deref_array deref_array_local deref_tuple deref_if deref_word deref_word_unchecked deref_word_copy call_arm loop_local unchecked_local view_of_views \
     fnval_elem fnval_local fnval_tuple fnval_field fnval_lambda fnval_typed \
     generic_block generic_arm_block generic_loop generic_return \
-    targ_place targ_deref_call targ_payload targ_fnval targ_copy targ_mixed; do
+    targ_place targ_deref_call targ_payload targ_fnval targ_copy targ_mixed \
+    targ_slice_after targ_place_copy fnval_unknown; do
     build_reject_has "view_word_$vw" "is held on x86_64 as the address of its elements with no length"
   done
   build_reject_has view_word_if_field "is off a local the x86_64 emitter holds as one plain word"

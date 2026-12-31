@@ -835,6 +835,7 @@ scalar_ty_text := fn(s : usize, n : usize, cx : ptr(LCtx)) -> bool {
 ## Sema's record says so by the class of the value (a number, `bool`, a pointer) or by its written type; a `str`
 ## is no `Slice(T)`. A value with no record that names a type is not known.
 pub known_no_view := fn(e : ptr(Expr), cx : ptr(LCtx)) -> bool {
+  match view_answer(e, cx, 0) { View => { return false }; Other => { return true }; Unknown => {} }
   if known_scalar(e, cx, 0) { return true }
   x := value_of(e)
   if fnref_info(x).is_r or if_info(x).is_if and (known_no_view(if_info(x).then_e, cx) or known_no_view(if_info(x).else_e, cx)) { return true }
@@ -848,6 +849,164 @@ pub known_no_view := fn(e : ptr(Expr), cx : ptr(LCtx)) -> bool {
   v := var_name_span(x)
   if v.n == 0 or not stmt_any(EMIT_BODY) { return false }
   binds_fn(v, cx, 0)
+}
+## Is a value a view `Slice(T)` or `[T]`, by the way it is written?
+ViewAnswer := enum { View, Other, Unknown }
+## The answer for `e`: from the branches of an `if`, a `match`, a `loop` or a block, from what a name is bound to, and
+## from what a pointer bound by `q := ptr(name)` points at. Sema's class of such a value is no proof: a view of one
+## word has the class of an integer.
+view_answer := fn(e : ptr(Expr), cx : ptr(LCtx), depth : usize) -> ViewAnswer {
+  if depth > 8 { return ViewAnswer.Unknown }
+  match deref(e) {
+    Expr::Num | Expr::BoolLit | Expr::FloatLit | Expr::StrLit | Expr::EnumLit | Expr::AddrOf | Expr::Lambda
+      | Expr::FnRef => { ViewAnswer.Other }
+    Expr::Unchecked(x) => { view_answer(x, cx, depth + 1) }
+    Expr::If(_c, x, y) => { either_view(view_answer(x, cx, depth + 1), view_answer(y, cx, depth + 1)) }
+    Expr::Match(_sc, head) => {
+      mut r := ViewAnswer.Unknown
+      mut p := head
+      loop {
+        match p {
+          Some(h) => {
+            am := deref(ast::arm_p(h))
+            r = either_view(r, view_answer(am.body, cx, depth + 1))
+            p = am.next
+          }
+          None => { break }
+        }
+      }
+      r
+    }
+    Expr::Loop(b) => { breaks_view(b, cx, depth + 1) }
+    Expr::Var(s, n) => { name_view(CSpan(s = s, n = n), false, cx, depth) }
+    Expr::Index(b, _i) => { name_view(var_name_span(b), true, cx, depth) }
+    Expr::Deref(p) => {
+      match same_value(e) { Some(x) => { return view_answer(x, cx, depth + 1) }; None => {} }
+      q := var_name_span(value_of(p))
+      if q.n == 0 { return ViewAnswer.Unknown }
+      name_view(declared_target(q, cx, 0), false, cx, depth)
+    }
+    Expr::Slice => { if ir::spell_bytes_view(ir::sty_spell_get_cur(e)) { ViewAnswer.Other } else { ViewAnswer.View } }
+    Expr::Bin | Expr::Call | Expr::StructLit | Expr::Field | Expr::ArrayLit | Expr::Try
+      | Expr::CompField | Expr::Bitcast => { ViewAnswer.Unknown }
+  }
+}
+either_view := fn(x : ViewAnswer, y : ViewAnswer) -> ViewAnswer {
+  match x {
+    View => { x }
+    Unknown => { y }
+    Other => { match y { View => { y }; Other | Unknown => { x } } }
+  }
+}
+## The answer for the values the `break`s of a `loop` or a block carry.
+breaks_view := fn(body : Option(ptr(mut Stmt)), cx : ptr(LCtx), depth : usize) -> ViewAnswer {
+  mut r := ViewAnswer.Unknown
+  mut s := body
+  loop {
+    match s {
+      Some(sq) => {
+        match deref(stmt_p(Stmt, sq)) {
+          Stmt::Break(v, _d, _nx) => { if ir::expr_present(v) { r = either_view(r, view_answer(v, cx, depth)) } }
+          Stmt::If(_c, th, el, _nx) => { r = either_view(r, either_view(breaks_view(th, cx, depth), breaks_view(el, cx, depth))) }
+          Stmt::Assign | Stmt::While | Stmt::FieldAssign | Stmt::Return | Stmt::Match | Stmt::For
+            | Stmt::DerefAssign | Stmt::IndexAssign | Stmt::IndexFieldAssign | Stmt::FieldPathAssign
+            | Stmt::Loop | Stmt::Continue | Stmt::ExprStmt | Stmt::CompIf | Stmt::CompFor
+            | Stmt::CompMatch | Stmt::CompForRange | Stmt::Unchecked | Stmt::AllocWith => {}
+        }
+        s = stmt_next(sq)
+      }
+      None => { break }
+    }
+  }
+  r
+}
+## The answer for the name `v`, or with `elem` for its elements: by its declared type, else by its binding.
+name_view := fn(v : CSpan, elem : bool, cx : ptr(LCtx), depth : usize) -> ViewAnswer {
+  if v.n == 0 { return ViewAnswer.Unknown }
+  if names_param(v, cx) {
+    p := param_ty_of(v, cx)
+    return type_view(p.s, p.n, elem, cx)
+  }
+  at := local_name_at(v, cx)
+  if at.n == 0 {
+    if not elem and fn_decl_named(v, cx) { return ViewAnswer.Other }
+    return ViewAnswer.Unknown
+  }
+  if not elem and names_view_pair(v, cx) { return ViewAnswer.View }
+  t := local_type_span(cx.src, at.s, at.n)
+  if t.n != 0 { return type_view(t.s, t.n, elem, cx) }
+  b : Option(ptr(Expr)) = binding_at(EMIT_BODY, at.s)
+  match b {
+    Some(x) => {
+      if not elem { return view_answer(x, cx, depth + 1) }
+      li := array_lit_info(x)
+      match li.ehead { Some(h) => { return view_answer(deref(ast::arg_p(h)).e, cx, depth + 1) }; None => {} }
+    }
+    None => {}
+  }
+  ViewAnswer.Unknown
+}
+## Where the local `v` is declared: its name there, empty for no local.
+local_name_at := fn(v : CSpan, cx : ptr(LCtx)) -> CSpan {
+  match local_entry(cx.slots, cx.src, v.s, v.n) {
+    Some(i) => {
+      ent := deref(svec_at(SlotEntry, cx.slots, usize(i)))
+      CSpan(s = ent.ns, n = ent.nl)
+    }
+    None => { CSpan(s = 0, n = 0) }
+  }
+}
+type_view := fn(s : usize, n : usize, elem : bool, cx : ptr(LCtx)) -> ViewAnswer {
+  if n == 0 { return ViewAnswer.Unknown }
+  mut t := CSpan(s = s, n = n)
+  if elem { t = array_elem_span(cx.src, s, n) }
+  if t.n == 0 { return ViewAnswer.Unknown }
+  if no_view_ty(t.s, t.n, cx) { ViewAnswer.Other } else { ViewAnswer.View }
+}
+## The value of the binding whose name stands at the source offset `at`, in the statements `head` or a body in them.
+binding_at := fn(head : Option(ptr(mut Stmt)), at : usize) -> Option(ptr(Expr)) {
+  mut s := head
+  mut r : Option(ptr(Expr)) = Option.None
+  loop {
+    match s {
+      Some(sq) => {
+        match deref(stmt_p(Stmt, sq)) {
+          Stmt::Assign(ns, _nl, v, _nx) => { if ns == at { return Option.Some(v) } }
+          Stmt::While(_c, b, _nx) => { r = binding_at(b, at) }
+          Stmt::If(_c, b, el, _nx) => {
+            r = binding_at(b, at)
+            match r { Some(_x) => { return r }; None => {} }
+            r = binding_at(el, at)
+          }
+          Stmt::For(_s, _n, _lo, _hi, b, _nx) => { r = binding_at(b, at) }
+          Stmt::Loop(b, _nx) => { r = binding_at(b, at) }
+          Stmt::Unchecked(b, _nx) => { r = binding_at(b, at) }
+          Stmt::AllocWith(_a, b, _nx) => { r = binding_at(b, at) }
+          Stmt::Match(_sc, arms, _nx) => {
+            mut p := arms
+            loop {
+              match p {
+                Some(h) => {
+                  am := deref(ast::arm_p(h))
+                  r = binding_at(am.body_stmts, at)
+                  match r { Some(_x) => { return r }; None => {} }
+                  p = am.next
+                }
+                None => { break }
+              }
+            }
+          }
+          Stmt::FieldAssign | Stmt::Return | Stmt::DerefAssign | Stmt::IndexAssign | Stmt::IndexFieldAssign
+            | Stmt::FieldPathAssign | Stmt::Break | Stmt::Continue | Stmt::ExprStmt | Stmt::CompIf
+            | Stmt::CompFor | Stmt::CompMatch | Stmt::CompForRange => {}
+        }
+        match r { Some(_x) => { return r }; None => {} }
+        s = stmt_next(sq)
+      }
+      None => { break }
+    }
+  }
+  r
 }
 ## Is the local `v` bound from a lambda, a named function or a copy of such a local?
 binds_fn := fn(v : CSpan, cx : ptr(LCtx), depth : usize) -> bool {

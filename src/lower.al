@@ -7125,7 +7125,8 @@ names_word_view_param := fn(v : CSpan, cx : ptr(LCtx)) -> bool {
 is_word_view_ty := fn(s : usize, n : usize, cx : ptr(LCtx)) -> bool {
   w := call_targ_span(cx, s, n)
   u := lower_layout::targ_unalias(cx.decls, cx.src, w.s, w.n)
-  if u.n == 0 { return false }
+  ## A `str` is a pair wherever it is passed.
+  if u.n == 0 or str_at((cx.src + u.s), u.n) == "str" { return false }
   if is_view_type(cx.src, u.s, u.n) { return true }
   ## `W := [T]` is recorded as an array literal of one element, not as an alias.
   ki := lower_layout::targ_kind0_decl(cx.decls, cx.src, u.s, u.n)
@@ -7141,7 +7142,7 @@ addresses_word_view := fn(cx : ptr(LCtx)) -> bool {
     match p {
       Some(h) => {
         pm := deref(param_p(h))
-        if lower_layout::var_addr_taken(cx.src, pm.ns, pm.nl) and names_word_view_param(CSpan(s = pm.ns, n = pm.nl), cx) { return true }
+        if name_addr_taken(pm.ns, pm.nl, cx) and names_word_view_param(CSpan(s = pm.ns, n = pm.nl), cx) { return true }
         p = pm.next
       }
       None => { break }
@@ -7150,12 +7151,52 @@ addresses_word_view := fn(cx : ptr(LCtx)) -> bool {
   for i in 0..svec_len(cx.slots) {
     ent := deref(svec_at(SlotEntry, cx.slots, i))
     ## kind-literal-ok: `SlotEntry.ek` is an integer kind until it becomes an enum
-    if ent.ek == 0 and not ent.is_param and ent.nl != 0 and lower_layout::var_addr_taken(cx.src, ent.ns, ent.nl) {
+    if ent.ek == 0 and not ent.is_param and ent.nl != 0 and name_addr_taken(ent.ns, ent.nl, cx) {
       t := copied_from(CSpan(s = ent.ns, n = ent.nl), cx, 0)
       if t.n != 0 and names_word_view_param(t, cx) { return true }
     }
   }
   false
+}
+## Does the text from the name `[s, s+n)` to the next function write `ptr(name)` or `ptr(mut name)`, outside a comment
+## and a string? A name of the same spelling in the same function answers for it too.
+name_addr_taken := fn(s : usize, n : usize, cx : ptr(LCtx)) -> bool {
+  src := cx.src
+  end := next_decl_after(s, cx)
+  if n == 0 or s >= end or n > end - s { return false }
+  mut p := s + n
+  while p < end {
+    c := str_at((src + p), 1)
+    if c == "#" {
+      while p < end and str_at((src + p), 1) != "\n" { p += 1 }
+    } else if c == "\"" {
+      p += 1
+      while p < end and str_at((src + p), 1) != "\"" { p += if str_at((src + p), 1) == "\\" { 2 } else { 1 } }
+    } else if lower_ctx::slice_scan_has(src, end, p, "ptr(") {
+      mut q := skip_to_value(src, p + 4)
+      if lower_ctx::slice_scan_has(src, end, q, "mut ") { q = skip_to_value(src, q + 4) }
+      if lower_ctx::slice_scan_has(src, end, q, str_at((src + s), n)) and not lower_layout::ll_ident_byte(src, q + n) { return true }
+    }
+    p += 1
+  }
+  false
+}
+## The offset of the first declaration that starts a line after the one `at` stands on; the end of the source for none.
+next_decl_after := fn(at : usize, cx : ptr(LCtx)) -> usize {
+  src := cx.src
+  mut r := LOWER_SRC_N
+  mut eol := at
+  while eol < r and str_at((src + eol), 1) != "\n" { eol += 1 }
+  for i in 0..rt::vec_len(deref(cx.decls)) {
+    ns := deref(lower_ctx::decl_get(cx.decls, i)).name_start
+    if ns > eol and ns < r {
+      mut b := ns
+      while b > eol and str_at((src + b - 1), 1) != "\n" { b -= 1 }
+      c := str_at((src + b), 1)
+      if c != " " and c != "\t" { r = ns }
+    }
+  }
+  r
 }
 ## The parameter the local `v` is a copy of, `z := s` or a copy of such a copy; empty for any other local.
 copied_from := fn(v : CSpan, cx : ptr(LCtx), depth : usize) -> CSpan {
@@ -7167,6 +7208,13 @@ copied_from := fn(v : CSpan, cx : ptr(LCtx), depth : usize) -> CSpan {
   if q.n == 0 or lower_ctx::streq(cx.src, q.s, q.n, v.s, v.n) { return none }
   if names_param(q, cx) { q } else { copied_from(q, cx, depth + 1) }
 }
+## Is the local `v` a copy of a parameter of such a type held by value? Its word is the address of the caller's pair.
+copies_word_view := fn(v : CSpan, cx : ptr(LCtx)) -> bool {
+  t := copied_from(v, cx, 0)
+  if t.n == 0 or param_by_place_of(t, cx) { return false }
+  p := param_ty_of(t, cx)
+  p.n != 0 and is_word_view_ty(p.s, p.n, cx)
+}
 ## Does `e` read such a parameter through a local, `deref(q)` for `q := ptr(s)`? The scalar path loads it for an
 ## argument of its own; a branch of an `if` or a `match` is copied as a pair.
 derefs_word_view := fn(e : ptr(Expr), cx : ptr(LCtx)) -> bool {
@@ -7175,7 +7223,7 @@ derefs_word_view := fn(e : ptr(Expr), cx : ptr(LCtx)) -> bool {
   q := var_name_span(value_of(deref_inner_expr(v)))
   if q.n == 0 { return false }
   t := declared_target(q, cx, 0)
-  t.n != 0 and names_word_view_param(t, cx)
+  t.n != 0 and (names_word_view_param(t, cx) or copies_word_view(t, cx))
 }
 ## Is the pointer `p` a parameter, or a local bound from the address of a named place?
 pointer_traced := fn(p : ptr(Expr), cx : ptr(LCtx)) -> bool {
@@ -7195,7 +7243,7 @@ pointee_unproven := fn(p : ptr(Expr), cx : ptr(LCtx)) -> bool {
       ## kind-literal-ok: `SlotEntry.ek` is an integer kind until it becomes an enum
       if ent.ek != 0 or ent.is_param { return false }
       t := declared_target(q, cx, 0)
-      t.n == 0 or not (names_view_pair(t, cx) or names_param(t, cx))
+      t.n == 0 or not (names_view_pair(t, cx) or names_param(t, cx) or copies_word_view(t, cx))
     }
     None => { false }
   }
@@ -7268,7 +7316,7 @@ view_unproven := fn(e : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> bool {
   match deref(e) {
     Expr::Var(s, n) => {
       v := CSpan(s = s, n = n)
-      names_one_word(v, cx) or param_by_place_of(v, cx) and names_word_view_param(v, cx)
+      names_one_word(v, cx) and not copies_word_view(v, cx) or param_by_place_of(v, cx) and names_word_view_param(v, cx)
     }
     Expr::Index => { true }
     Expr::Unchecked(inner) => { view_unproven(inner, cx, a) }
@@ -7318,6 +7366,35 @@ places_views := fn(e : ptr(Expr), calls : bool) -> bool {
       | Expr::FloatLit | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { false }
   }
 }
+## Is the first branch of the `if` / `match` `e`, and the first in it, neither a call nor a slice?
+first_is_place := fn(e : ptr(Expr)) -> bool {
+  v := value_of(e)
+  if if_info(v).is_if { return first_is_place(if_info(v).then_e) }
+  if match_info(v).is_m {
+    mut first := Option(ptr(mut Arm)).None
+    first = match_info(v).head
+    match first { Some(h) => { return first_is_place(deref(arm_p(h)).body) }; None => {} }
+  }
+  places_views(v, false)
+}
+## Is a branch of the `if` / `match` `e` a slice `a[lo..hi]`?
+has_slice_branch := fn(e : ptr(Expr)) -> bool {
+  v := value_of(e)
+  if if_info(v).is_if { return has_slice_branch(if_info(v).then_e) or has_slice_branch(if_info(v).else_e) }
+  mut p := Option(ptr(mut Arm)).None
+  p = match_info(v).head
+  loop {
+    match p {
+      Some(h) => {
+        am := deref(arm_p(h))
+        if has_slice_branch(am.body) { return true }
+        p = am.next
+      }
+      None => { break }
+    }
+  }
+  is_slice_expr(v)
+}
 ## Refuse `e` as the argument of a view parameter, at its line, or at the line of another argument of the call
 ## when `e` keeps no offset.
 refuse_view_arg := fn(e : ptr(Expr), args_head : Option(ptr(mut Arg)), cx : ptr(LCtx)) {
@@ -7340,6 +7417,16 @@ refuse_view_arg := fn(e : ptr(Expr), args_head : Option(ptr(mut Arg)), cx : ptr(
     }
   }
   panic("selfhost: this argument of a view parameter (the source line above) is held on x86_64 as the address of its elements with no length, or cannot be told from one that is — an element of an array or of a view of views, a component of a tuple, a local bound from one or from an `if`, `match`, `loop` or `unchecked`, a parameter of a type argument given as `[T]`, a branch that is a block, a `return` or a `loop`, an arm of a `match` on a call, or what a pointer bound other than by `q := ptr(name)` points at; pass the slice `a[lo..hi]` or the local bound from it")
+}
+## Is `e` a field, a component, or a place behind `deref` or `unchecked`?
+reads_word := fn(e : ptr(Expr)) -> bool {
+  match deref(e) {
+    Expr::Field | Expr::Deref | Expr::CompField => { true }
+    Expr::Unchecked(inner) => { places_views(inner, false) }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::EnumLit | Expr::AddrOf | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit
+      | Expr::Slice | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { false }
+  }
 }
 ## Is `e` a `loop`, or a component `x.0` of a tuple?
 loop_or_component := fn(e : ptr(Expr), cx : ptr(LCtx)) -> bool {
@@ -7388,35 +7475,60 @@ emit_param_arg := fn(e : ptr(Expr), cidx : i64, pidx : usize, iv : ViewParam, ar
       if if_info(e).is_if or match_info(e).is_m or loop_or_component(e, cx) { refuse_view_arg(e, args_head, cx) }
     }
   }
-  ## The parameter of an instance over `[T]` takes the address of the elements; an `in out` view parameter of this
-  ## function holds the address of the caller's pair, whose first word that is. One held by value and passed by its
-  ## name, or as `unchecked` of it when its own type is over `[T]`, goes on as the address of its pair: the callee
-  ## reads its length right and its elements wrong (#2519).
-  if may_need_pair(e) and callee_param_word_view(cidx, pidx, args_head, skip, skip2, skip3, cx, a) {
+  ## The parameter of an instance over `[T]` takes the address of the elements, as `emit_arg` answers it for a place
+  ## behind `unchecked` or `deref` and for one passed to an `in out` parameter. An `in out` view parameter of this
+  ## function holds the address of the caller's pair, whose first word that is; so does a copy of one, a pair of its
+  ## own. A view held by value and passed by its name goes on as the address of its pair: the callee reads its
+  ## length right and its elements wrong (#2519).
+  word_view := may_need_pair(e) and callee_param_word_view(cidx, pidx, args_head, skip, skip2, skip3, cx, a)
+  if word_view {
     mut whole := e
     match same_value(e) {
       Some(x) => { whole = x }
       None => {}
     }
     pv := var_name_span(whole)
-    pt := param_ty_of(pv, cx)
-    if pv.n != 0 and names_param(pv, cx) and names_view_pair(pv, cx) and (param_by_place_of(pv, cx) or whole != e and (parser::expr_is_deref(value_of(e)) or not is_word_view_ty(pt.s, pt.n, cx))) {
-      emit_view_pair_addr(whole, sb, cx, a, nl)
-      push_str(sb, "  popq %rax\n  movq (%rax), %rax\n  pushq %rax\n")
-      return
+    mut from := pv
+    if not names_param(pv, cx) { from = copied_from(pv, cx, 0) }
+    if from.n != 0 and names_view_pair(pv, cx) {
+      pt := param_ty_of(from, cx)
+      if param_by_place_of(from, cx) or whole != e and (parser::expr_is_deref(value_of(e)) or not is_word_view_ty(pt.s, pt.n, cx)) {
+        emit_view_pair_addr(whole, sb, cx, a, nl)
+        push_str(sb, "  popq %rax\n  movq (%rax), %rax\n  pushq %rax\n")
+        return
+      }
+      if whole != e and names_param(pv, cx) { emit_param_arg(whole, cidx, pidx, iv, args_head, skip, skip2, skip3, tmp_off, sb, cx, a, nl); return }
     }
-    if whole != e { emit_param_arg(whole, cidx, pidx, iv, args_head, skip, skip2, skip3, tmp_off, sb, cx, a, nl); return }
-    ## A pair in one branch and the value of a call in the other have no shape in common here.
-    if (if_info(e).is_if or match_info(e).is_m) and gives_view_pair(e, cx, a) and places_views(e, true) and not places_views(e, false) { refuse_view_arg(e, args_head, cx) }
+    ## `deref(q)` for `q := ptr(s)` or `q := ptr(z)`: the pointer is the address of the pair.
+    if from.n == 0 and parser::expr_is_deref(value_of(e)) {
+      qi := deref_inner_expr(value_of(e))
+      qn := var_name_span(value_of(qi))
+      mut qt := CSpan(s = 0, n = 0)
+      if qn.n != 0 { qt = declared_target(qn, cx, 0) }
+      mut qf := qt
+      if qt.n != 0 and not names_param(qt, cx) { qf = copied_from(qt, cx, 0) }
+      if qf.n != 0 and param_by_place_of(qf, cx) and names_view_pair(qt, cx) {
+        emit_gas(qi, sb, cx, a, nl)
+        push_str(sb, "  popq %rax\n  movq (%rax), %rax\n  pushq %rax\n")
+        return
+      }
+    }
+    ## The value of a call or a slice where a pair is expected first, and a slice after one, have no shape in
+    ## common with it here.
+    if (if_info(e).is_if or match_info(e).is_m) and gives_view_pair(e, cx, a) and places_views(e, true) and (not first_is_place(e) or has_slice_branch(e)) { refuse_view_arg(e, args_head, cx) }
   }
-  if callee_param_by_place(cx.decls, cidx, pidx) and emit_view_place_arg(e, callee_param_is_view(cidx, pidx, cx), sb, cx, a, nl) { return }
+  word_place := reads_word(e) and derefs_word_view(e, cx) and callee_param_by_place(cx.decls, cidx, pidx)
+  if word_place { emit_gas(e, sb, cx, a, nl); return }
+  if not word_view and callee_param_by_place(cx.decls, cidx, pidx) and emit_view_place_arg(e, callee_param_is_view(cidx, pidx, cx), sb, cx, a, nl) { return }
   if callee_param_is_fixed_array(cx.decls, cidx, pidx) { refuse_array_arg_stride(e, cx, a) }
   if callee_out_scalar(cx.decls, cx.src, a, cidx, pidx) {
+    ## The word a view is held as is the address the callee reads its elements at.
+    if word_view and reads_word(e) { emit_gas(e, sb, cx, a, nl); return }
     opts := callee_param_ty_span(cx.decls, cidx, pidx)
     emit_out_scalar_arg(e, byte_type_eek(cx.src, opts.s, opts.n) != 0, sb, cx, a, nl)
   } else if callee_folded_arg(e, cidx, pidx, cx, a) {
     emit_folded_arg(e, sb, cx, a, nl)
-  } else if callee_param_holds_ptr(cidx, pidx, cx, a) {
+  } else if word_view or callee_param_holds_ptr(cidx, pidx, cx, a) {
     emit_arg(e, sb, cx, a, nl, tmp_off)
   } else if cidx >= 0 and callee_param_is_out(cx.decls, cidx, pidx) and (expr_is_place_path(e) or names_mut_global(e, cx)) {
     emit_out_place_arg(e, sb, cx, a, nl)
