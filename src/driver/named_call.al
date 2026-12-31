@@ -1596,7 +1596,7 @@ nc_type_of := fn(e : ptr(Expr), at : Names, depth : usize) -> CSpan {
   match deref(e) {
     Expr::Var(vs, vl) => {
       n : Named = nc_name(vs, vl, at)
-      if n.tn != 0 { return CSpan(s = n.ts, n = n.tn) }
+      if n.tn != 0 { return if n.global { CSpan(s = n.ts, n = n.tn) } else { nc_written_type(CSpan(s = n.ts, n = n.tn), at) } }
       match n.init {
         Some(v) => { if n.global { nc_type_of(v, nc_names_of(at, n.ms, n.ml), depth + 1) } else { nc_type_of(v, at, depth + 1) } }
         None => { none }
@@ -1609,14 +1609,15 @@ nc_type_of := fn(e : ptr(Expr), at : Names, depth : usize) -> CSpan {
       f := lower::field_type_span(ptr(dv), at.src, t.s, t.n, fs, fl, deref(at.na))
       CSpan(s = f.s, n = f.n)
     }
-    Expr::StructLit(cs, cl, _n, _h) => { if nc_names_a_function(at.decls, cs, cl, at.src) { none } else { CSpan(s = cs, n = cl) } }
-    Expr::EnumLit(es, el, _vs, _vl, _n, _h) => { CSpan(s = es, n = el) }
+    Expr::StructLit(cs, cl, _n, _h) => { if nc_names_a_function(at.decls, cs, cl, at.src) { none } else { nc_written_type(CSpan(s = cs, n = cl), at) } }
+    Expr::EnumLit(es, el, _vs, _vl, _n, _h) => { nc_written_type(CSpan(s = es, n = el), at) }
     ## `nc_type_name` reads a pointer as what it points to
     Expr::AddrOf(p) => { nc_type_of(p, at, depth + 1) }
     Expr::Deref(p) => { nc_type_of(p, at, depth + 1) }
     Expr::Unchecked(p) => { nc_type_of(p, at, depth + 1) }
-    Expr::Bitcast(_p, ts, tn) => { CSpan(s = ts, n = tn) }
+    Expr::Bitcast(_p, ts, tn) => { nc_written_type(CSpan(s = ts, n = tn), at) }
     Expr::Call(cs, cl, n, ah) => {
+      if nc_written_type(CSpan(s = cs, n = cl), at).n == 0 { return none }
       if nc_is_conversion(e, cs, cl, at) { return CSpan(s = cs, n = cl) }
       if nc_is_layout_query(cs, cl, at) { return none }
       if n != 0 and nc_is_receiver_call(at.src, cs) { return nc_method_result(cs, cl, nc_type_name(nc_type_of(d_arg_e_at(ah, 0, at.na), at, depth + 1), at), at) }
@@ -1625,6 +1626,19 @@ nc_type_of := fn(e : ptr(Expr), at : Names, depth : usize) -> CSpan {
     Expr::Num | Expr::BoolLit | Expr::StrLit | Expr::FloatLit | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Bin
       | Expr::If | Expr::Index | Expr::Slice | Expr::ArrayLit | Expr::Match | Expr::Try | Expr::Loop => { none }
   }
+}
+## The type `t` as the calling function writes it, or 0/0 where that is one of its type parameters or a pointer to
+## one: a declared type of the same name is not meant there (Declarations §6), and the instance is not known yet.
+nc_written_type := fn(t : CSpan, at : Names) -> CSpan {
+  if at.deflt { return t }
+  b := nc_type_head(t, at.src)
+  if d_colon_pos(at.src, t.s, t.n) >= 0 { return t }
+  f := deref(decl_at(Decl, rt::vec_get(at.decls, NC_AT)))
+  for q in 0..f.arity {
+    pm := nc_param_of(f, q)
+    if str_at((at.src + pm.ts), pm.tl) == "type" and nc_same_text(at.src, pm.ns, pm.nl, b.s, b.n) { return CSpan(s = 0, n = 0) }
+  }
+  t
 }
 ## The one result type of the methods `[cs, cs+cl)` that take a receiver of the type `t` first, or 0/0.
 nc_method_result := fn(cs : usize, cl : usize, t : CSpan, at : Names) -> CSpan {
@@ -1655,22 +1669,27 @@ pub nc_other_type := fn(decls : rt::Vec, src : ptr(u8), pm : Param, ts : usize, 
   pt := nc_type_name(CSpan(s = pm.ts, n = pm.tl), at)
   pt.n != 0 and d_ovl_norm_type(src, pt.s, pt.n) != d_ovl_norm_type(src, ts, tn)
 }
+## The head of the type `[t.s, t.s+t.n)`, or of what it points to, without its path.
+nc_type_head := fn(t : CSpan, src : ptr(u8)) -> CSpan {
+  mut b := d_type_base_span(src, t.s, t.n)
+  if b.n != 0 and str_at((src + b.s), b.n) == "ptr" {
+    mut pe := d_type_arg0_span(src, b.s, b.n)
+    if pe.n > 4 and str_at((src + pe.s), 4) == "mut " { pe = DSpan(s = pe.s + 4, n = pe.n - 4) }
+    b = d_type_base_span(src, pe.s, pe.n)
+  }
+  CSpan(s = b.s, n = b.n)
+}
 ## The name of the type `[t.s, t.s+t.n)`, or of what it points to, without its path and through its aliases. 0/0
 ## when it names no built-in scalar and no declared type, as a type parameter does.
 nc_type_name := fn(t : CSpan, at : Names) -> CSpan {
   none := CSpan(s = 0, n = 0)
   src := at.src
-  mut b := d_type_base_span(src, t.s, t.n)
+  mut b := nc_type_head(t, src)
   if b.n == 0 { return none }
-  if str_at((src + b.s), b.n) == "ptr" {
-    mut pe := d_type_arg0_span(src, b.s, b.n)
-    if pe.n > 4 and str_at((src + pe.s), 4) == "mut " { pe = DSpan(s = pe.s + 4, n = pe.n - 4) }
-    b = d_type_base_span(src, pe.s, pe.n)
-    if b.n == 0 { return none }
-  }
   mut dv := at.decls
   u := lower_layout::targ_unalias(ptr(dv), src, b.s, b.n)
-  b = d_type_base_span(src, u.s, u.n)
+  ub := d_type_base_span(src, u.s, u.n)
+  b = CSpan(s = ub.s, n = ub.n)
   if b.n == 0 { return none }
   nm := str_at((src + b.s), b.n)
   if nm != "str" and nm != "bool" and nm != "char" and nm != "f32" and nm != "f64" and not lower_layout::scalar_name_is_int_conv(nm)

@@ -242,11 +242,21 @@ co_may_mean := fn(bp : ptr(mut IbB), in out a : rt::Arena, d : Decl, own : Optio
   true
 }
 ## The declared type of the name `e`, or an empty span: of one the function binds once and no module-level value has.
+## A type parameter is the type this instance gives it.
 co_name_type := fn(bp : ptr(mut IbB), e : ptr(Expr)) -> IbSpan {
   src := ib_b_src(bp)
   vs := driver::d_var_span(e)
   if vs.n == 0 or lower::module_value_named(src, vs.s, vs.n) { return IbSpan(s = 0, n = 0) }
   t := driver::d_ovl_walk_type(e, src)
+  bv : IbB = deref(bp)
+  match bv.gen {
+    Some(gp) => {
+      g : IbGenSub = deref(gp)
+      ao : Option(IbSpan) = ib_tparam_arg(src, g, t.s, t.n)
+      match ao { Some(x) => { return x }; None => {} }
+    }
+    None => {}
+  }
   IbSpan(s = t.s, n = t.n)
 }
 ## Is `e` a pointer to another type than the pointer parameter `pm` takes?

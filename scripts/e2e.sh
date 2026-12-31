@@ -2387,11 +2387,93 @@ beside := fn(ar : ptr(mut Arena)) -> u64 {
   z := B(v = 39 + n)
   z.put(ar)
 }
+generic := fn(T : type, x : T, ar : ptr(mut Arena)) -> u64 {
+  n : u64 = 1
+  x.put(ar) + n - 1
+}
 run := fn(ar : ptr(mut Arena)) -> u64 {
   if local(ar) != 42 { return 1 }
   if annotated(ar) != 42 { return 2 }
   if beside(ar) != 42 { return 3 }
   if other::sum() != 10 { return 4 }
+  if generic(B, B(v = 40), ar) != 42 { return 5 }
+  42
+}
+main := fn() -> u64 {
+  mut ar := Arena(base = unchecked bitcast(ptr(mut bits8), usize(4096)), cap = 0, off = 0)
+  run(ptr(mut ar))
+}
+EOF
+  # the same in a generic body, where the type of `x : T` is the one the instance gives; and with a type parameter
+  # that has the name of a struct, which its `x : A` then does not mean
+  cat > "$d/method_shared_generic.al" <<'EOF'
+A := struct { v : u64 }
+B := struct { v : u64 }
+n : u64 = 5
+put := fn(self : A, ar : ptr(mut Arena), k : u64) -> u64 { self.v + k }
+put := fn(self : B, ar : ptr(mut Arena)) -> u64 { self.v + 2 }
+low := fn(self : B, ar : ptr(mut Arena)) -> u64 { self.v + 2 }
+low := fn(self : A, ar : ptr(mut Arena), k : u64) -> u64 { self.v + k }
+sum := fn(self : A, ar : ptr(mut Arena), y : u64 = 9) -> u64 { self.v + y }
+sum := fn(self : B, ar : ptr(mut Arena), y : u64 = 2) -> u64 { self.v + y }
+one := fn(T : type, x : T, ar : ptr(mut Arena)) -> u64 {
+  n : u64 = 1
+  x.put(ar) + n - 1
+}
+two := fn(T : type, x : T, ar : ptr(mut Arena)) -> u64 {
+  n : u64 = 1
+  x.low(ar) + n - 1
+}
+three := fn(T : type, x : T, ar : ptr(mut Arena)) -> u64 {
+  n : u64 = 1
+  put(x, ar) + n - 1
+}
+four := fn(T : type, x : T, ar : ptr(mut Arena)) -> u64 {
+  n : u64 = 1
+  x.sum() + n - 1
+}
+run := fn(ar : ptr(mut Arena)) -> u64 {
+  if one(B, B(v = 40), ar) != 42 { return 1 }
+  if two(B, B(v = 40), ar) != 42 { return 2 }
+  if three(B, B(v = 40), ar) != 42 { return 3 }
+  if four(B, B(v = 40), ar) != 42 { return 4 }
+  42
+}
+main := fn() -> u64 {
+  mut ar := Arena(base = unchecked bitcast(ptr(mut bits8), usize(4096)), cap = 0, off = 0)
+  run(ptr(mut ar))
+}
+EOF
+  cat > "$d/method_type_param.al" <<'EOF'
+A := struct { v : u64 }
+B := struct { v : u64 }
+put := fn(self : A, ar : ptr(mut Arena), k : u64) -> u64 { self.v + k }
+put := fn(self : B, ar : ptr(mut Arena)) -> u64 { self.v + 2 }
+low := fn(self : B, ar : ptr(mut Arena)) -> u64 { self.v + 2 }
+low := fn(self : A, ar : ptr(mut Arena), k : u64) -> u64 { self.v + k }
+sum := fn(self : A, ar : ptr(mut Arena), y : u64 = 9) -> u64 { self.v + y }
+sum := fn(self : B, ar : ptr(mut Arena), y : u64 = 2) -> u64 { self.v + y }
+one := fn(A : type, x : A, ar : ptr(mut Arena)) -> u64 {
+  n : u64 = 1
+  x.put(ar) + n - 1
+}
+two := fn(A : type, x : A, ar : ptr(mut Arena)) -> u64 {
+  n : u64 = 1
+  x.low(ar) + n - 1
+}
+three := fn(A : type, x : A, ar : ptr(mut Arena)) -> u64 {
+  n : u64 = 1
+  put(x, ar) + n - 1
+}
+four := fn(A : type, x : A, ar : ptr(mut Arena)) -> u64 {
+  n : u64 = 1
+  x.sum() + n - 1
+}
+run := fn(ar : ptr(mut Arena)) -> u64 {
+  if one(B, B(v = 40), ar) != 42 { return 1 }
+  if two(B, B(v = 40), ar) != 42 { return 2 }
+  if three(B, B(v = 40), ar) != 42 { return 3 }
+  if four(B, B(v = 40), ar) != 42 { return 4 }
   42
 }
 main := fn() -> u64 {
@@ -2409,6 +2491,8 @@ EOF
   run_a64_ir method_shared 42
   run_a64_ir method_shared_reversed 42
   run_a64_ir shared/package 42
+  run_a64_ir method_shared_generic 42
+  run_a64_ir method_type_param 42
 }
 
 # Issue #41 / Modules §6.1–§7.2 — a qualified AArch64 call must execute and its named, non-generic
