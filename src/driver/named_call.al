@@ -838,6 +838,8 @@ nc_shown := fn(e : ptr(Expr), at : Names, depth : usize) -> Shown {
       if nc_is_compare(op) or nc_is_logic(op) { return Shown.ShType(nc_spelled("bool", at)) }
       a : Shown = nc_shown(l, at, d)
       b : Shown = nc_shown(r, at, d)
+      ## `-x` is read as `0 - x`, whose type is that of `x`
+      if op == 17 and nc_is_zero(l) and sh_is_number(b, at) { return b }
       t : Shown = sh_both(a, b, at)
       if sh_is_number(t, at) { t } else { sh_none() }
     }
@@ -886,6 +888,15 @@ nc_shown := fn(e : ptr(Expr), at : Names, depth : usize) -> Shown {
       nc_generic_shown(e, cs, cl, ah, at, d)
     }
     Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Slice | Expr::AddrOf | Expr::ArrayLit => { sh_none() }
+  }
+}
+nc_is_zero := fn(e : ptr(Expr)) -> bool {
+  match deref(e) {
+    Expr::Num(v, _s, _n) => { v == 0 }
+    Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
+      | Expr::Bitcast | Expr::Loop => { false }
   }
 }
 ## The written type of a struct or an enum literal. Not of a generic one, whose type arguments are not in it.

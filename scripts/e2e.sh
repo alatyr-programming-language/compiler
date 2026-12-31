@@ -2224,11 +2224,11 @@ held_program() { # label, want, target...  (sources on stdin)
   done
 }
 ## The same for a program (on stdin) whose build must stop with the diagnostic `needle` at `line`.
-held_refusal() { # label, line, needle
+held_refusal() { # label, line (- where the refusal names none), needle
   local label="$1" d="$T/held_refusal_$1" msg got
   rm -rf "$d"; mkdir -p "$d" && cat > "$d/prog.al" || { echo "FAIL $label: scratch"; fail=1; return; }
   msg="$( cd "$d" && "$CC" -o prog prog.al 2>&1 >/dev/null )"; got=$?
-  if [ "$got" = 1 ] && [ ! -e "$d/prog" ] && case "$msg" in *"$3"*"at line $2"[,\ ]*) true ;; *) false ;; esac; then
+  if [ "$got" = 1 ] && [ ! -e "$d/prog" ] && case "$2:$msg" in -:*"$3"*|[0-9]*:*"$3"*"at line $2"[,\ ]*) true ;; *) false ;; esac; then
     echo "ok   $label: refused at line $2"
   else echo "FAIL $label: rc=$got want a refusal [$3] at line $2, got: $msg"; fail=1; fi
 }
@@ -3504,9 +3504,9 @@ main := fn() -> u64 {
   return 42
 }
 EOF
-  ## The length of a slice needs the library's `Slice` where its elements are no words, and no name in this program
-  ## loads that. It was 0.
-  held_refusal issue2598_capture_narrow_slice_inferred 5 "capturing a non-scalar local whose type is not a directly-bound struct/enum literal is unsupported" <<'EOF'
+  ## A slice whose elements are no words keeps its name and is passed as it always was, so the later `c` still gives it
+  ## its type here. The length was 0.
+  held_refusal issue2598_capture_narrow_slice_inferred 5 "type mismatch" <<'EOF'
 main := fn() -> u64 {
   one : u64 = 1
   xs : [u8; 4] = [1, 2, 3, 4]
@@ -3576,6 +3576,96 @@ main := fn() -> u64 {
   c -= 5
   f := fn(n : u64) -> bool { return c < n }
   if one == 1 { c : bool = true }
+  if f(10) { return 13 }
+  return 1
+}
+EOF
+  ## A capture whose elements are no words, or whose type only another variable shows, keeps its name and is passed
+  ## as before: its own element type cannot be stated as a parameter. These read 0 for the element, or trapped.
+  held_program issue2598_capture_kept 42 x86_64 <<'EOF'
+P := struct { x : u64, y : u64 }
+array := fn(one : u64) -> u64 {
+  if one == 1 { c := P(x = 9, y = 9) }
+  x : u8 = 3
+  c := [x, 3]
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+tuple := fn(one : u64) -> u64 {
+  if one == 1 { c := P(x = 9, y = 9) }
+  x : u8 = 3
+  c := (x, 3)
+  f := fn(n : u64) -> u64 { return n + c.1 }
+  return f(10)
+}
+slice := fn(one : u64) -> u64 {
+  if one == 1 { c : str = "zz" }
+  xs : [u8; 3] = [1, 2, 3]
+  c := xs[0..3]
+  f := fn(n : u64) -> u64 { return n + c.len }
+  return f(10)
+}
+main := fn() -> u64 {
+  if array(1) != 13 { return 1 }
+  if tuple(1) != 13 { return 2 }
+  if slice(1) != 13 { return 3 }
+  return 42
+}
+EOF
+  ## A changed tuple with an element wider than a word is no word per element, and neither is an array that came from
+  ## another variable a literal of its own. Both are refused as before; they read another element, or crashed.
+  held_refusal issue2598_capture_wide_tuple_struct - "indexing a SCALAR local/param" <<'EOF'
+P := struct { x : u64, y : u64 }
+main := fn() -> u64 {
+  mut c : (P, u64) = (P(x = 1, y = 3), 3)
+  f := fn(n : u64) -> u64 { return n + c.1 }
+  return f(10)
+}
+EOF
+  held_refusal issue2598_capture_wide_tuple_last_struct - "mixed-kind tuple PARAM field access" <<'EOF'
+P := struct { x : u64, y : u64 }
+main := fn() -> u64 {
+  mut c : (u64, P) = (3, P(x = 1, y = 3))
+  f := fn(n : u64) -> u64 { return n + c.1.y }
+  return f(10)
+}
+EOF
+  held_refusal issue2598_capture_wide_tuple_option - "indexing a SCALAR local/param" <<'EOF'
+P := struct { x : u64, y : u64 }
+main := fn() -> u64 {
+  mut c : (Option(u64), u64) = (Option(u64).Some(4), 3)
+  f := fn(n : u64) -> u64 { return n + c.1 }
+  return f(10)
+}
+EOF
+  held_refusal issue2598_capture_wide_tuple_slice - "indexing a SCALAR local/param" <<'EOF'
+P := struct { x : u64, y : u64 }
+main := fn() -> u64 {
+  xs : [u64; 3] = [1, 2, 3]
+  mut c : (Slice(u64), u64) = (xs[0..2], 3)
+  f := fn(n : u64) -> u64 { return n + c.1 }
+  return f(10)
+}
+EOF
+  held_refusal issue2598_capture_copied_array - "indexing a SCALAR local/param" <<'EOF'
+main := fn() -> u64 {
+  one : u64 = 1
+  a : [u64; 2] = [1, 3]
+  c := a
+  f := fn(n : u64) -> u64 { return n + c[1] }
+  if one == 1 { c : u64 = 9 }
+  return f(10)
+}
+EOF
+  ## The value came through a variable that is below zero by then. It compared as unsigned.
+  held_refusal issue2598_capture_below_zero_copied 6 "implicit signed/unsigned conversion" <<'EOF'
+main := fn() -> u64 {
+  one : u64 = 1
+  mut a := 3
+  a = 0 - 5
+  c := a
+  f := fn(n : u64) -> bool { return c < n }
+  if one == 1 { c : u64 = 9 }
   if f(10) { return 13 }
   return 1
 }

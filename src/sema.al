@@ -12690,7 +12690,8 @@ sema_vty_op_is_bool := fn(op : u8) -> bool {
 ## A binary operator: a literal operand takes the other operand's integer type (Types §2.3); an
 ## arithmetic result has the operands' type, a comparison's is `bool`.
 sema_vty_bin := fn(op : u8, l : ptr(Expr), r : ptr(Expr)) -> ir::VTy {
-  if ir::sign_op_followed(op) { sema_free_settle(l); sema_free_settle(r) }
+  ## of two numbers without a type, a captured one below zero gives the result its sign too
+  if ir::sign_op_followed(op) or ast::has_free() and ir::vty_is_lit(sema_vty_child(l)) and ir::vty_is_lit(sema_vty_child(r)) { sema_free_settle(l); sema_free_settle(r) }
   lt : ir::VTy = sema_vty_child(l)
   rt0 : ir::VTy = sema_vty_child(r)
   mut res : ir::VTy = ir::vty_unknown()

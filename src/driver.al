@@ -1146,10 +1146,14 @@ d_escape_reject := fn(u : capt::CaptWalk, fs : usize, fl : usize) {
   if u.values != 0 { at = CSpan(s = u.vs, n = fl) }
   d_named_call_reject(u.src, at, "selfhost: FN-6 — a capturing lambda used as a VALUE (escaping its defining scope) is unsupported; call it directly: `", at, "`", u.na)
 }
+## Refuse the capture `x`, whose parts the lifted function could not read.
+d_untyped_reject := fn(x : CSpan, na : ptr(mut rt::Arena), src : ptr(u8)) {
+  d_named_call_reject(src, x, "selfhost: FN-6 — capturing a non-scalar local whose type is not a directly-bound struct/enum literal is unsupported: `", x, "`", na)
+}
 d_try_capture := fn(at : ptr(mut Stmt), fs : usize, fl : usize, v : ptr(Expr), body : Option(ptr(mut Stmt)), fn_val : ptr(Expr), in out decls : rt::Vec, na : ptr(mut rt::Arena), eph : Option(ptr(mut Param)), src : ptr(u8)) {
   match deref(v) {
     Expr::Lambda(fnpos, lph, rts, rtl, bh, lval) => {
-      from := capt::Site(at = at, body = body, eph = eph, decls = decls, na = na, src = src, found = decls)
+      from := capt::Site(at = at, body = body, eph = eph, decls = decls, na = na, src = src, found = decls, parts = decls, whole = decls)
       mut c : capt::Captures = capt::lambda_captures(ptr(from), lph, bh, lval)
       if rt::vec_len(c.names) == 0 { return }
       ## A NON-SCALAR capture (field/index-accessed) whose type could NOT be resolved from its enclosing
@@ -1157,8 +1161,7 @@ d_try_capture := fn(at : ptr(mut Stmt), fs : usize, fl : usize, v : ptr(Expr), b
       ## non-scalar capture whose type DID resolve is given a typed by-ref param and works — see
       ## d_append_cap_params.)
       if rt::vec_len(c.untyped) != 0 {
-        x := capt::name_at(c.untyped, 0)
-        d_named_call_reject(src, x, "selfhost: FN-6 — capturing a non-scalar local whose type is not a directly-bound struct/enum literal is unsupported: `", x, "`", na)
+        d_untyped_reject(capt::name_at(c.untyped, 0), na, src)
       }
       ## A comptime-for / comptime-match body that CAPTURES is unrolled → reject fail-loud rather than lift
       ## with a capture the unrolled copies do not all resolve.
@@ -1181,12 +1184,12 @@ d_try_capture := fn(at : ptr(mut Stmt), fs : usize, fl : usize, v : ptr(Expr), b
         }
         None => {}
       }
-      met := capt::Site(at = at, body = body, eph = eph, decls = decls, na = na, src = src, found = c.found)
+      met := capt::Site(at = at, body = body, eph = eph, decls = decls, na = na, src = src, found = c.found, parts = c.parts, whole = c.whole)
       if not u.erased and capt::own_variables(ptr(met), c.names, fn_val, fnpos) {
         c = capt::lambda_captures(ptr(from), lph, bh, lval)
         u = capt::closure_uses_of(stmt_next(at), fn_val, fs, fl, c.names, na, src)
       }
-      site := capt::Site(at = at, body = body, eph = eph, decls = decls, na = na, src = src, found = c.found)
+      site := capt::Site(at = at, body = body, eph = eph, decls = decls, na = na, src = src, found = c.found, parts = c.parts, whole = c.whole)
       ut : Option(CSpan) = capt::unshown(ptr(site))
       match ut {
         Some(x) => {
@@ -1206,6 +1209,8 @@ d_try_capture := fn(at : ptr(mut Stmt), fs : usize, fl : usize, v : ptr(Expr), b
         }
         None => {}
       }
+      uc : Option(CSpan) = capt::unpassed(ptr(site), c.names)
+      match uc { Some(x) => { d_untyped_reject(x, na, src) }; None => {} }
       ## What the uses of `f` pass for each capture, and what the lifted body calls it. `dyn_over` finds what to
       ## put in its environment by the author's name.
       passed := capt::closure_copies(ptr(site), c.names, u, fnpos)

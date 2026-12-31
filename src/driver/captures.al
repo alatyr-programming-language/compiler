@@ -65,6 +65,10 @@ pub Site := struct {
   decls : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8),
   ## of what the lambda captures, the names the capture pass once did not find (`Captures.found`)
   found : rt::Vec,
+  ## of what the lambda captures, the names a `.field`, `[index]` or slice is read from (`Captures.parts`)
+  parts : rt::Vec,
+  ## and those that are read as a whole (`Captures.whole`)
+  whole : rt::Vec,
 }
 ## The walk. With a name to look for (`fl != 0`) it collects the uses of the closure `[fs, fs+fl)`, without one
 ## the free names of a lambda's body.
@@ -1225,8 +1229,21 @@ pub Captures := struct {
   vars : rt::Vec, bound : rt::Vec,
   ## the captures of a type not known a `.field`, `[index]` or slice is read from
   untyped : rt::Vec,
+  ## the captures a `.field`, `[index]` or slice is read from
+  parts : rt::Vec,
+  ## the captures a use of which reads the variable as a whole
+  whole : rt::Vec,
   ## the body has a `comptime for` or `comptime match`
   unrolled : bool,
+}
+## How many times the name `c` is in `v`.
+times_in := fn(v : rt::Vec, c : CSpan, src : ptr(u8)) -> usize {
+  mut r : usize = 0
+  for i in 0..(rt::vec_len(v) / 2) {
+    x := name_at(v, i)
+    if str_at((src + x.s), x.n) == str_at((src + c.s), c.n) { r += 1 }
+  }
+  r
 }
 ## What the lambda of the site captures, whose parameters are `ph` and whose body is `bh` and the value `val`.
 pub lambda_captures := fn(t : ptr(Site), ph : Option(ptr(mut Param)), bh : Option(ptr(mut Stmt)), val : ptr(Expr)) -> Captures {
@@ -1237,7 +1254,7 @@ pub lambda_captures := fn(t : ptr(Site), ph : Option(ptr(mut Param)), bh : Optio
   bind_params(ph, w)
   walk_stmts(bh, w)
   walk_expr(val, w)
-  mut r := Captures(names = none, found = none, mixed = none, vars = w.vars, bound = none, untyped = none, unrolled = w.unrolled)
+  mut r := Captures(names = none, found = none, mixed = none, vars = w.vars, bound = none, untyped = none, parts = none, whole = none, unrolled = w.unrolled)
   mut i : usize = 0
   while i < rt::vec_len(w.free) {
     c := name_at(w.free, i / 2)
@@ -1254,8 +1271,17 @@ pub lambda_captures := fn(t : ptr(Site), ph : Option(ptr(mut Param)), bh : Optio
   i = 0
   while i < rt::vec_len(w.bases) {
     c := name_at(w.bases, i / 2)
-    if is_captured(t, c.s, c.n) and local_type(t, c.s, c.n).n == 0 and not shows_parts(t, c.s, c.n) { push_name(r.untyped, na, c.s, c.n) }
+    if is_captured(t, c.s, c.n) { push_name(r.parts, na, c.s, c.n) }
     i = i + 2
+  }
+  for k in 0..(rt::vec_len(r.names) / 2) {
+    c := name_at(r.names, k)
+    if times_in(w.free, c, src) > times_in(w.bases, c, src) { push_name(r.whole, na, c.s, c.n) }
+  }
+  at := Site(at = deref(t).at, body = deref(t).body, eph = deref(t).eph, decls = deref(t).decls, na = na, src = src, found = r.found, parts = r.parts, whole = r.whole)
+  for k in 0..(rt::vec_len(r.parts) / 2) {
+    c := name_at(r.parts, k)
+    if local_type(t, c.s, c.n).n == 0 and not shows_parts(t, c.s, c.n) and not (is_kept(ptr(at), c.s, c.n) and others_type(t, c.s, c.n).n != 0) { push_name(r.untyped, na, c.s, c.n) }
   }
   r
 }
@@ -1335,7 +1361,16 @@ inferred := fn(t : ptr(Site), s : usize, n : usize) -> Option(ptr(Expr)) {
 ## The type of a capture whose declaration writes none, 0/0 where its initializer does not show one.
 shown_type := fn(t : ptr(Site), s : usize, n : usize) -> CSpan {
   v : Option(ptr(Expr)) = inferred(t, s, n)
-  match v { Some(e) => { scalar_type(nmc::nc_value_type(e, names_here(t)), names_here(t)) }; None => { CSpan(s = 0, n = 0) } }
+  match v { Some(e) => { held_type(e, names_here(t)) }; None => { CSpan(s = 0, n = 0) } }
+}
+## The type of a variable initialized with `e`, 0/0 where that is not certain. An array or a tuple that is no literal is
+## not: the emitters do not know the layout of a variable that is a copy of one, and crash where its parts are read.
+held_type := fn(e : ptr(Expr), at : nmc::Names) -> CSpan {
+  ty := scalar_type(nmc::nc_value_type(e, at), at)
+  r := stands_for(ty, at)
+  c := str_at((at.src + r.s), 1)
+  if ty.n != 0 and (c == "[" or c == "(") { return CSpan(s = 0, n = 0) }
+  ty
 }
 ## Is a value of the type `ty` neither a float nor a `str`, which an untyped parameter does not hold?
 is_one_word := fn(ty : CSpan, at : nmc::Names) -> bool {
@@ -1404,7 +1439,15 @@ value_own := fn(t : ptr(Site), e : ptr(Expr), depth : usize) -> OwnType {
   match deref(e) {
     Expr::ArrayLit(_n, h) => { return built_own(t, h, depth) }
     Expr::Slice(b, _lo, _hi) => {
-      o : OwnType = value_own(t, b, depth + 1)
+      mut o := own_none()
+      match deref(b) {
+        ## the slice points into the variable, whose elements lie as its own literal put them
+        Expr::Var(s, n) => { v : Option(ptr(Expr)) = inferred(t, s, n) ; match v { Some(x) => { o = value_own(t, x, depth + 1) ; if not o.built { return own_none() } }; None => {} } }
+        Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
+          | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+          | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
+          | Expr::Bitcast | Expr::Loop => { o = value_own(t, b, depth + 1) }
+      }
       mut it := slice_type(e, at)
       if it.n != 0 {
         if not is_view_of(it, nmc::nc_item_in(it, at), at) { return own_none() }
@@ -1418,13 +1461,26 @@ value_own := fn(t : ptr(Site), e : ptr(Expr), depth : usize) -> OwnType {
     }
     Expr::Var(s, n) => {
       v : Option(ptr(Expr)) = inferred(t, s, n)
-      match v { Some(x) => { return value_own(t, x, depth + 1) }; None => {} }
+      match v {
+        Some(x) => {
+          mut o : OwnType = value_own(t, x, depth + 1)
+          ## the emitters do not know the layout of an array or a tuple read from a variable
+          if o.built { return own_none() }
+          ## the variable may hold another value by now than the one it was declared with
+          if varies(t, s, n) and may_be_below(t, s, n) { o.below_zero = true }
+          return o
+        }
+        None => {}
+      }
     }
     Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
       | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::Index | Expr::Try | Expr::FloatLit
       | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
   }
-  ty := scalar_type(nmc::nc_value_type(e, at), at)
+  mut ty := held_type(e, at)
+  ## the literal or the result of a generic type, whose arguments are not read
+  if ty.n == 0 { ty = d_lit_type_span(e, at.src) }
+  if ty.n == 0 { ty = d_call_ret_type_span(e, at.decls, at.src) }
   if ty.n == 0 { return own_none() }
   OwnType(ty = ty, free = is_i64(ty, at), below_zero = not is_from_zero(e, CSpan(s = 0, n = 0), at.src), built = false, len = 0)
 }
@@ -1446,8 +1502,19 @@ is_from_zero := fn(e : ptr(Expr), own : CSpan, src : ptr(u8)) -> bool {
     ## of the operators only `-` takes two numbers of 0 or more below it
     Expr::Bin(op, l, r) => { op != 17 and is_from_zero(l, own, src) and is_from_zero(r, own, src) }
     Expr::Var(s, n) => { own.n != 0 and str_at((src + s), n) == str_at((src + own.s), own.n) }
+    ## an array or a tuple of such ones
+    Expr::ArrayLit(_n, h) => {
+      mut g : Option(ptr(mut Arg)) = h
+      loop {
+        match g {
+          Some(gq) => { ga := deref(arg_p(gq)) ; if not is_from_zero(ga.e, own, src) { return false } ; g = ga.next }
+          None => { return true }
+        }
+      }
+      true
+    }
     Expr::BoolLit | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
-      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::Index | Expr::Try
       | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
       | Expr::Bitcast | Expr::Loop => { false }
   }
@@ -1459,8 +1526,14 @@ around := fn(a : str, ty : CSpan, b : str, at : nmc::Names) -> CSpan {
   n := rt::push_str(sb, b)
   spelled(rt::strbuf_base(sb).str_at(n), at)
 }
+## Is `ty` an integer or a float of a whole word? A literal gives each of its elements a word, and `[u8; 2]` or
+## `(u8, u64)` written on a parameter a narrow one less, so only a literal of whole words has the type it seems to.
+fills_word := fn(ty : CSpan, at : nmc::Names) -> bool {
+  r := stands_for(ty, at)
+  is_scalar(ty, at) and word_bytes(ty, at) == 8 and str_at((at.src + r.s), r.n) != "f32"
+}
 ## The type `[T; N]` or `(A, B)` of the literal of the elements `h`. The elements of an array have one type, which one
-## that has a type gives the numbers. An element that is an array or a tuple itself shows none here.
+## that has a type gives the numbers. An element that is no whole word (`fills_word`) shows none here.
 built_own := fn(t : ptr(Site), h : Option(ptr(mut Arg)), depth : usize) -> OwnType {
   at := names_here(t)
   square : bool = sema::sema_arraylit_is_array(h, at.src)
@@ -1476,11 +1549,11 @@ built_own := fn(t : ptr(Site), h : Option(ptr(mut Arg)), depth : usize) -> OwnTy
       Some(gq) => {
         ga := deref(arg_p(gq))
         o : OwnType = value_own(t, ga.e, depth + 1)
-        if o.ty.n == 0 or o.built or rt::buf_len(sb) + o.ty.n > 4000 { return own_none() }
+        if o.ty.n == 0 or o.built or not fills_word(o.ty, at) or rt::buf_len(sb) + o.ty.n > 4000 { return own_none() }
         if cnt != 0 { rt::push_str(sb, ", ") }
         rt::push_str(sb, str_at((at.src + o.ty.s), o.ty.n))
         if o.free { free = true }
-        if o.below_zero { below = true }
+        if o.free and o.below_zero { below = true }
         if cnt == 0 or one.free and not o.free { one = o }
         cnt += 1
         g = ga.next
@@ -1539,8 +1612,114 @@ others_type := fn(t : ptr(Site), s : usize, n : usize) -> CSpan {
 ## a type? Only then its parts can be read without a type written: the parameter gets its type (`capture_type`).
 shows_parts := fn(t : ptr(Site), s : usize, n : usize) -> bool {
   if others_type(t, s, n).n == 0 { return false }
-  o : OwnType = own_type(t, s, n)
-  o.ty.n != 0 and not is_scalar(o.ty, names_here(t))
+  ty := known_type(t, s, n)
+  ty.n != 0 and not is_scalar(ty, names_here(t))
+}
+## ---- the captures the pass does not touch ----
+## A renamed or copied capture must keep the type and the layout of its own declaration, so what is not known for certain
+## keeps its name, is not copied, and is passed with the type main gave it (`main_type`).
+## The type the declaration of the captured variable writes or shows, 0/0 where it is not certain.
+known_type := fn(t : ptr(Site), s : usize, n : usize) -> CSpan {
+  b : Bound = bound_at(t, s, n)
+  match b.stmt {
+    Some(q) => {
+      ty := d_assign_type_span(q, deref(t).decls, deref(t).src)
+      if ty.n != 0 { return ty }
+      o : OwnType = own_type(t, s, n)
+      return o.ty
+    }
+    None => {}
+  }
+  match b.param { Some(pq) => { nmc::nc_param_type(deref(param_p(pq)), deref(t).src) }; None => { CSpan(s = 0, n = 0) } }
+}
+is_many := fn(ty : CSpan, at : nmc::Names) -> bool {
+  r := stands_for(ty, at)
+  c := str_at((at.src + r.s), 1)
+  ty.n != 0 and (c == "[" or c == "(")
+}
+## Is the variable `[s, s+n)`, whose type `known_type` does not tell, an array or a tuple all the same?
+seems_many := fn(t : ptr(Site), s : usize, n : usize) -> bool {
+  at := names_here(t)
+  v : Option(ptr(Expr)) = inferred(t, s, n)
+  match v {
+    Some(e) => {
+      if is_many(nmc::nc_value_type(e, at), at) { return true }
+      k : nmc::Kind = nmc::nc_kind(e, at, 0)
+      match k {
+        nmc::Kind::KElems(_h, _g, _s, _n) => { true }
+        nmc::Kind::KNone | nmc::Kind::KLit | nmc::Kind::KInt | nmc::Kind::KBool | nmc::Kind::KFloat | nmc::Kind::KWord
+          | nmc::Kind::KView | nmc::Kind::KType => { false }
+      }
+    }
+    None => { false }
+  }
+}
+## Is each element of the array or tuple type `ty` a whole word or a `bool`? Those of the others lie in a literal, in a
+## copy and in a parameter in different ways.
+fits_words := fn(ty : CSpan, at : nmc::Names) -> bool {
+  r := stands_for(ty, at)
+  if not is_many(ty, at) { return false }
+  mut i : usize = 0
+  loop {
+    e := nmc::nc_elem_type(at.src, r.s, r.n, i)
+    if e.n == 0 { return i != 0 }
+    l := stands_for(e, at)
+    if not fills_word(e, at) and str_at((at.src + l.s), l.n) != "bool" { return false }
+    i += 1
+    ## an array has one type for all of its elements
+    if str_at((at.src + r.s), 1) == "[" { return true }
+  }
+  false
+}
+## Is the captured variable `[s, s+n)` written again, or may it be, behind the closure?
+is_changed := fn(t : ptr(Site), s : usize, n : usize) -> bool {
+  if not varies(t, s, n) { return false }
+  b : Bound = bound_at(t, s, n)
+  mut head := deref(t).body
+  match b.stmt { Some(q) => { head = stmt_next(q) }; None => {} }
+  all : CaptWalk = closure_uses(head, unchecked bitcast(ptr(Expr), 0), s, n, deref(t).na, deref(t).src)   ## null-ok: no trailing value
+  u : CaptWalk = closure_uses(stmt_next(deref(t).at), unchecked bitcast(ptr(Expr), 0), s, n, deref(t).na, deref(t).src)   ## null-ok: no trailing value
+  all.aimed or rt::vec_len(u.given) != 0 or rt::vec_len(u.sets) != 0
+}
+## Is the capture `[s, s+n)` one the pass leaves as main has it? One of `t.found` is not: main refused it.
+is_kept := fn(t : ptr(Site), s : usize, n : usize) -> bool {
+  at := names_here(t)
+  if names_have(deref(t).found, s, n, at.src) { return false }
+  ty := known_type(t, s, n)
+  if ty.n == 0 { return names_have(deref(t).parts, s, n, at.src) or seems_many(t, s, n) }
+  if is_many(ty, at) {
+    if not fits_words(ty, at) or is_param(t, CSpan(s = s, n = n)) { return true }
+    ## read as a whole it is the address of its first element, which a copy without a type written has none of
+    return names_have(deref(t).whole, s, n, at.src) and not (written_type(t, s, n).n != 0 and is_changed(t, s, n))
+  }
+  r := stands_for(ty, at)
+  if r.n < 6 or str_at((at.src + r.s), 6) != "Slice(" { return false }
+  ## of the slices of narrow elements the x86_64 emitters read only that of `u8`
+  e := nmc::nc_item_in(r, at)
+  l := stands_for(e, at)
+  not is_view_of(r, e, at) or is_scalar(e, at) and not fills_word(e, at) and str_at((at.src + l.s), l.n) != "u8"
+}
+## The type main gave the parameter for the capture `[s, s+n)`: the last one a declaration of its name in the function has.
+main_type := fn(t : ptr(Site), s : usize, n : usize) -> CSpan {
+  ty := others_type(t, s, n)
+  if ty.n != 0 { return ty }
+  was := ast::synth_stands_for(s, n)
+  d_param_type_span(deref(t).eph, was.s, was.n, deref(t).decls, deref(t).src)
+}
+## A capture of `caps` that can be passed neither as main did it nor by its type: one left as it is (`is_kept`) that is
+## written behind the closure, whose value main read at the call, and an array or a tuple main refused to capture.
+pub unpassed := fn(t : ptr(Site), caps : rt::Vec) -> Option(CSpan) {
+  at := names_here(t)
+  for k in 0..(rt::vec_len(caps) / 2) {
+    c := name_at(caps, k)
+    if is_kept(t, c.s, c.n) {
+      if is_changed(t, c.s, c.n) { return Option.Some(c) }
+    } else if names_have(deref(t).found, c.s, c.n, at.src) {
+      ty := known_type(t, c.s, c.n)
+      if is_many(ty, at) and not fits_words(ty, at) { return Option.Some(c) }
+    }
+  }
+  Option.None
 }
 ## The type the lifted function's parameter for the capture `[s, s+n)` is declared with, 0/0 for none: an untyped
 ## parameter is a word. It is the one the variable's own declaration writes or shows. One that is not written is
@@ -1550,6 +1729,7 @@ shows_parts := fn(t : ptr(Site), s : usize, n : usize) -> bool {
 ## them has no written type.
 pub capture_type := fn(t : ptr(Site), s : usize, n : usize) -> CSpan {
   at := names_here(t)
+  if is_kept(t, s, n) { return main_type(t, s, n) }
   b : Bound = bound_at(t, s, n)
   match b.stmt {
     Some(_q) => {
@@ -1566,15 +1746,15 @@ pub capture_type := fn(t : ptr(Site), s : usize, n : usize) -> CSpan {
       match b.param {
         Some(pq) => {
           ## a scalar parameter gives its capture its type too: the twins build no call that passes an untyped one, and
-          ## a float is no word
+          ## a float or a `str` is no word
           pt := nmc::nc_param_type(deref(param_p(pq)), at.src)
-          if is_scalar(pt, at) { return scalar_type(pt, at) }
+          if is_scalar(pt, at) or not is_one_word(pt, at) { return scalar_type(pt, at) }
           if is_pointer(pt, at) and not names_have(deref(t).found, s, n, at.src) {
             x := lent_type(t, s, n)
             if x.n != 0 { return x }
           }
           ty := d_param_type_span(deref(t).eph, s, n, deref(t).decls, at.src)
-          if ty.n == 0 and names_have(deref(t).found, s, n, at.src) { return pt }
+          if ty.n == 0 and (names_have(deref(t).found, s, n, at.src) or others_type(t, s, n).n != 0) { return pt }
           return ty
         }
         None => {}
@@ -1587,6 +1767,7 @@ pub capture_type := fn(t : ptr(Site), s : usize, n : usize) -> CSpan {
 pub capture_param := fn(t : ptr(Site), c : CSpan, ns : usize, nn : usize) -> Param {
   at := names_here(t)
   ty := capture_type(t, c.s, c.n)
+  if is_kept(t, c.s, c.n) { return Param(ns = ns, nl = nn, next = Option.None, ts = ty.s, tl = ty.n, pmode = 0, pps = 0, ppl = 0) }
   mut nm := CSpan(s = ns, n = nn)
   mut ts := ty.s
   mut tn := ty.n
@@ -1756,7 +1937,7 @@ pub own_variables := fn(t : ptr(Site), caps : rt::Vec, val : ptr(Expr), fnpos : 
     c := name_at(caps, k)
     b : Bound = bound_at(t, c.s, c.n)
     d := declared_at(b)
-    if d.n != 0 and shares_name(all, d.s, d.n) and not ast::binding_is_comptime(src, d.s) and not is_length(t, d.s, d.n) and not lends_layout(t, all, c, d.s) {
+    if d.n != 0 and not is_kept(t, c.s, c.n) and shares_name(all, d.s, d.n) and not ast::binding_is_comptime(src, d.s) and not is_length(t, d.s, d.n) and not lends_layout(t, all, c, d.s) {
       mut head := deref(t).body
       match b.stmt { Some(q) => { head = stmt_next(q) }; None => {} }
       u : CaptWalk = closure_uses(head, val, d.s, d.n, deref(t).na, src)
@@ -1937,7 +2118,7 @@ pub layout_clash := fn(t : ptr(Site), caps : rt::Vec, u : CaptWalk, val : ptr(Ex
   at := names_here(t)
   for k in 0..(rt::vec_len(caps) / 2) {
     c := name_at(caps, k)
-    if names_have(u.every, c.s, c.n, src) {
+    if names_have(u.every, c.s, c.n, src) and not is_kept(t, c.s, c.n) {
       l : CaptLayout = capture_layout(t, c)
       own := bound_name(t, c)
       is_read := names_have(u.under, c.s, c.n, src)
@@ -2001,7 +2182,7 @@ pub closure_copies := fn(t : ptr(Site), caps : rt::Vec, u : CaptWalk, fnpos : us
   mut last := deref(t).at
   for k in 0..n {
     c := name_at(caps, k)
-    if varies(t, c.s, c.n) or names_have(u.every, c.s, c.n, src) or names_have(taken, c.s, c.n, src) {
+    if not is_kept(t, c.s, c.n) and (varies(t, c.s, c.n) or names_have(u.every, c.s, c.n, src) or names_have(taken, c.s, c.n, src)) {
       ## `fnpos` makes the name one of this closure, `k` one of this capture (`d_try_capture` takes 32 at most)
       to := fresh_name(na, src, "", "__cap", fnpos * 32 + k, c.s)
       ty := copy_type(t, c)

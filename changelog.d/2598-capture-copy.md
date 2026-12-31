@@ -17,8 +17,8 @@
   §9.4, #2598), even when it is assigned before the first call: the capture reads it there.
 - **A captured variable has a place of its own where another variable of the function takes its name** (#432, #2598).
   A variable's place is found by its name, so `s := S(...)`, captured, then `s : u64 = 3` in an inner block and `f(s)`
-  gave a wrong value or trapped. A captured variable that another one hides is now told apart from it, whatever the
-  two types are. Four kinds are not, and there a further declaration of another layout is still refused where it is
+  gave a wrong value or trapped. A captured variable of a certain type that another one hides is now told apart from it.
+  Four kinds are not, and there a further declaration of another layout is still refused where it is
   read ("declared again with another layout", or "may have another layout" where it cannot be told): a variable
   that gives an array type its length or that `dyn_over` puts in an environment, one a lambda with a call by that
   name reads, and one that an inner variable of the same struct, `str` or float type hides too. Some programs the
@@ -33,12 +33,19 @@
   overload set that has a generic member.
 - **A captured parameter keeps its type** (#2598): an `f64` one, or an alias of it, was read as an integer, and an
   integer one was not passed on aarch64 and riscv64.
-- **A captured variable that another one of its name hides keeps the type its own declaration shows** (#2598), also a
-  slice, an array or a tuple. A captured number has the type the program gives it, not the one the closure returns: in
-  a closure that returns `u64`, `c := -3` is below zero.
+- **A captured variable that another one of its name hides keeps the type its own declaration shows** (#2598), where
+  that type and its layout are certain: a number, `bool`, `char`, float, `str`, struct, enum, a slice of words, `str` or
+  `u8`, and a local array or tuple whose elements are all of a whole word or `bool` and that the closure reads by its
+  parts. A captured number has the type the program gives it, not the one the closure returns: in a closure that
+  returns `u64`, `c := -3` is below zero.
+- **Any other capture is passed as before, not copied** (#2598): an array or a tuple with narrower or wider elements,
+  one that is a parameter or a copy of another variable, one read as a whole, and a variable whose type its
+  declaration does not show. It has the type another variable of its name lends it, and is refused where it was. If it
+  is written again behind the closure, the program is refused ("capturing a non-scalar local").
 - **A closure that mixes a captured `i64` with a `u64` is refused** ("implicit signed/unsigned conversion", #2598), as
-  the same mix is outside a closure: a captured parameter, and a hidden variable whose value is an `i64` or a number
-  that may be below zero.
+  the same mix is outside a closure: a captured parameter, and a hidden variable whose value is signed or a number that
+  may be below zero, also through another variable (`mut a := 3`, `a = 0 - 5`, `c := a`), and a signed capture returned
+  where a `u64` is due.
 - **A closure given to a function whose name another module has too** (#2598) is checked and copied for against the
   function the call reaches, no longer against the first one of that name.
 - **A closure whose only capture stands in a value `if` with statements can no longer be handed to a function**
