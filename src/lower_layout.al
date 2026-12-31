@@ -1439,6 +1439,12 @@ type_decl_in_module := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : 
   }
   res
 }
+## The first offset at or after `from` that is not a space.
+pub ll_skip_blanks := fn(src : ptr(u8), from : usize) -> usize {
+  mut p := from
+  while str_at((src + p), 1) == " " { p += 1 }
+  p
+}
 
 ## Is byte `i` an identifier byte? (the projection-list scan below needs it)
 pub ll_ident_byte := fn(src : ptr(u8), i : usize) -> bool {

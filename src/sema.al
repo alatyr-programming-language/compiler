@@ -7192,12 +7192,12 @@ sema_deref_array_span := fn(v : ptr(Expr), src : ptr(u8), locals : ptr(LVec), nl
     if streq(src, l.ns, l.nl, vs.s, vs.n) { at = l.ns + l.nl }
   }
   if at == 0 { return Option(VSpan).None }
-  p := sema_skip_blank(src, at)
+  p := lower_layout::ll_skip_blanks(src, at)
   if str_at((src + p), 1) != ":" { return Option(VSpan).None }
-  q := sema_skip_blank(src, p + 1)
+  q := lower_layout::ll_skip_blanks(src, p + 1)
   if str_at((src + q), 4) != "ptr(" { return Option(VSpan).None }
-  mut t := sema_skip_blank(src, q + 4)
-  if str_at((src + t), 4) == "mut " { t = sema_skip_blank(src, t + 4) }
+  mut t := lower_layout::ll_skip_blanks(src, q + 4)
+  if str_at((src + t), 4) == "mut " { t = lower_layout::ll_skip_blanks(src, t + 4) }
   if str_at((src + t), 1) != "[" { return Option(VSpan).None }
   mut e := t
   mut depth : usize = 0
@@ -7212,11 +7212,6 @@ sema_deref_array_span := fn(v : ptr(Expr), src : ptr(u8), locals : ptr(LVec), nl
     }
   }
   Option(VSpan).Some(VSpan(s = t, n = e - t))
-}
-sema_skip_blank := fn(src : ptr(u8), from : usize) -> usize {
-  mut p := from
-  while str_at((src + p), 1) == " " { p += 1 }
-  p
 }
 ## The fixed-array type a value certainly has: the recorded type of a local, or what `deref(p)` reads.
 sema_value_array_span := fn(v : ptr(Expr), src : ptr(u8), locals : ptr(LVec), nloc : usize) -> Option(VSpan) {

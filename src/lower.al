@@ -6953,19 +6953,14 @@ is_annotated_copy := fn(e : ptr(Expr), cx : ptr(LCtx)) -> bool {
   if ent.is_param or not (str_at((cx.src + lt.s), 1) == "[" or slice_ann_elem_span(cx.src, ent.ns, ent.nl).n != 0) { return false }
   mut p := lt.s
   while p < LOWER_SRC_N and str_at((cx.src + p), 1) != "=" { p += 1 }
-  p = skip_blanks(cx.src, p + 1)
+  p = lower_layout::ll_skip_blanks(cx.src, p + 1)
   from := p
   while p < LOWER_SRC_N and lower_layout::ll_ident_byte(cx.src, p) { p += 1 }
   if p == from or slot_of(cx.slots, cx.src, from, p - from) < 0 { return false }
-  c := str_at((cx.src + skip_blanks(cx.src, p)), 1)
+  c := str_at((cx.src + lower_layout::ll_skip_blanks(cx.src, p)), 1)
   if c != ";" and c != "\n" and c != "}" { return false }
   of := deref(svec_at(SlotEntry, cx.slots, entry_of(cx.slots, cx.src, from, p - from)))
-  ent.eek == 2 or ent.eek == 3 or str_at((cx.src + skip_blanks(cx.src, of.ns + of.nl)), 1) == ":"
-}
-skip_blanks := fn(src : ptr(u8), from : usize) -> usize {
-  mut p := from
-  while str_at((src + p), 1) == " " { p += 1 }
-  p
+  ent.eek == 2 or ent.eek == 3 or str_at((cx.src + lower_layout::ll_skip_blanks(cx.src, of.ns + of.nl)), 1) == ":"
 }
 
 ## Is `[s, n)` a `mut` module global whose initial value is a `str` literal?
@@ -6980,13 +6975,15 @@ is_mut_str_global := fn(s : usize, n : usize, cx : ptr(LCtx)) -> bool {
 ## argument the shape-driven `emit_arg`.
 emit_param_arg := fn(e : ptr(Expr), cidx : i64, pidx : usize, vb : ViewBy, tmp_off : i64, in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) {
   reject_scalar_str_elem_arg(e, cx, cidx, pidx)
+  named := match vb { VbNone => { false }; VbWritten => { true }; VbElems => { true } }
+  by_elems := match vb { VbNone => { false }; VbWritten => { false }; VbElems => { true } }
   view := callee_param_by_place(cx.decls, cidx, pidx) and callee_param_is_view(cidx, pidx, cx)
   if view {
     if instance_binds_elems(cx) and derefs_untyped_ptr(e, cx) { emit_arg(e, sb, cx, a, nl, tmp_off); return }
     if emit_view_place_arg(e, sb, cx, a, nl) { return }
   }
   if callee_param_is_fixed_array(cx.decls, cidx, pidx) { refuse_array_arg_stride(e, cx, a) }
-  if callee_out_scalar(cx.decls, cx.src, a, cidx, pidx) and (holds_a_view(e, cx, a) or (vb != ViewBy.VbNone and is_no_name_place(e))) {
+  if callee_out_scalar(cx.decls, cx.src, a, cidx, pidx) and (holds_a_view(e, cx, a) or (named and is_no_name_place(e))) {
     emit_gas(e, sb, cx, a, nl)
   } else if callee_out_scalar(cx.decls, cx.src, a, cidx, pidx) {
     opts := callee_param_ty_span(cx.decls, cidx, pidx)
@@ -7010,7 +7007,7 @@ emit_param_arg := fn(e : ptr(Expr), cidx : i64, pidx : usize, vb : ViewBy, tmp_o
     emit_place_value_arg(e, sb, cx, a, nl)
   } else if array_lit_info(e).is_a and cx.agg_tmp >= 0 and is_byte_array_eek(callee_byte_array_param_eek(cidx, pidx, cx)) {
     emit_byte_array_lit_arg(e, sb, cx, a, nl)
-  } else if vb == ViewBy.VbElems and not callee_param_is_out(cx.decls, cidx, pidx) and is_annotated_copy(e, cx) {
+  } else if by_elems and not callee_param_is_out(cx.decls, cidx, pidx) and is_annotated_copy(e, cx) {
     emit_arg(e, sb, cx, a, nl, tmp_off)
     push_str(sb, "  popq %rax\n  movq (%rax), %rax\n  pushq %rax\n")
   } else {
