@@ -195,7 +195,7 @@ pub nc_drain := fn(in out decls : rt::Vec) {
 }
 
 ## A receiver call `v.f(…)`: its callee is found by the receiver's type, which is not known here.
-nc_is_receiver_call := fn(src : ptr(u8), cs : usize) -> bool {
+pub nc_is_receiver_call := fn(src : ptr(u8), cs : usize) -> bool {
   cs > 1 and str_at((src + cs - 1), 1) == "." and str_at((src + cs - 2), 1) != "."
 }
 ## The declaration the callee `[cs, cs+cl)` is bound to in the calling module, bare or through a module path, or
@@ -213,6 +213,70 @@ nc_bound_name := fn(decls : rt::Vec, cs : usize, cl : usize, src : ptr(u8)) -> i
   if d_colon_pos(src, cs, cl) >= 0 { own = lower::qual_callee_in_head(ptr(dv), src, cs, cl, NC_MS, NC_ML, ri) }
   else { own = lower::bare_callee_own(ptr(dv), src, cs, cl, NC_MS, NC_ML, ri) }
   if own { ri } else { 0 - 1 }
+}
+## The function a call of `[cs, cs+cl)` in the calling module runs, one member of its overload set, or -1 when the name
+## is no function's: what the name is bound to, else what a path through a type or a re-export leads to, else the
+## prelude's function of the name, as the emitters resolve it.
+pub nc_run_by_name := fn(decls : rt::Vec, cs : usize, cl : usize, src : ptr(u8)) -> i64 {
+  bi := nc_bound_name(decls, cs, cl, src)
+  if bi >= 0 { return bi }
+  mut dv := decls
+  hi := lower::qual_callee_by_hop(ptr(dv), src, cs, cl, NC_MS, NC_ML)
+  if hi >= 0 { return hi }
+  if d_colon_pos(src, cs, cl) < 0 and nc_names_value(decls, cs, cl, src) >= 0 { return 0 - 1 }
+  ri := lower::resolve_callee_idx(ptr(dv), src, cs, cl, NC_MS, NC_ML)
+  if ri >= 0 and d_colon_pos(src, cs, cl) < 0 and lower::callee_shadowed(ptr(dv), src, cs, cl, NC_MS, NC_ML, ri) { return 0 - 1 }
+  ri
+}
+## The module-level value, or other name of a function, that `[cs, cs+cl)` is in the calling module, or -1.
+pub nc_names_value := fn(decls : rt::Vec, cs : usize, cl : usize, src : ptr(u8)) -> i64 {
+  t := d_span_tail(src, cs, cl)
+  c := d_colon_pos(src, cs, cl)
+  mut best : i64 = 0 - 1
+  mut at : i64 = 0 - 1
+  for i in 0..rt::vec_len(decls) {
+    d := deref(decl_at(Decl, rt::vec_get(decls, i)))
+    ## null-ok: a declaration of a type or an import has no value
+    if not d.is_fn and unchecked bitcast(usize, d.value) != 0 and nc_same_text(src, d.name_start, d.name_len, t.s, t.n) {
+      mut r : i64 = 0 - 1
+      if c < 0 { r = lower::mod_anc_rank_from(src, d.mod_start, d.mod_len, NC_MS, NC_ML) }
+      else if d_mod_seg_eq(src, d.mod_start, d.mod_len, cs, usize(c)) { r = 0 }
+      if r > best { best = r ; at = i64(i) }
+    }
+  }
+  at
+}
+## The declaration the driver is reading.
+pub nc_here_decl := fn(decls : rt::Vec) -> Decl { deref(decl_at(Decl, rt::vec_get(decls, NC_AT))) }
+## Make the declaration `at` the one the driver is reading and give back the one it was.
+pub nc_go := fn(decls : rt::Vec, at : usize) -> usize {
+  was := NC_AT
+  d := deref(decl_at(Decl, rt::vec_get(decls, at)))
+  nc_enter(at, d.mod_start, d.mod_len)
+  was
+}
+## A local or a parameter of the calling function that a call names: its written type, 0/0 for none, its initializer,
+## and does it keep the value it was made with?
+pub LocalCallee := struct { ty : CSpan, init : Option(ptr(Expr)), fixed : bool }
+## The one the callee `[cs, cs+cl)` of the call at the node `e` names.
+pub nc_local_called := fn(decls : rt::Vec, e : ptr(Expr), cs : usize, cl : usize, src : ptr(u8)) -> Option(LocalCallee) {
+  if not nc_local_callee(decls, e, cs, cl, src) { return Option(LocalCallee).None }
+  d := deref(decl_at(Decl, rt::vec_get(decls, NC_AT)))
+  l : lower::LocalName = nc_callee_name(d, e, cs, cl, src)
+  if l.bound { return Option(LocalCallee).Some(LocalCallee(ty = CSpan(s = l.ts, n = l.tn), init = l.init, fixed = l.fixed)) }
+  mut ty := CSpan(s = 0, n = 0)
+  mut ph := d.params_head
+  loop {
+    match ph {
+      Some(pq) => {
+        pm := deref(param_p(pq))
+        if nc_same_text(src, pm.ns, pm.nl, cs, cl) { ty = nc_param_type(pm, src) }
+        ph = pm.next
+      }
+      None => { break }
+    }
+  }
+  Option(LocalCallee).Some(LocalCallee(ty = ty, init = Option(ptr(Expr)).None, fixed = false))
 }
 ## The index + 1 of the function a call of `[cs, cs+cl)` in the calling module is taken to run, or 0. A receiver call
 ## and a name bound to nothing here have the last function of the name in the program.
@@ -358,7 +422,7 @@ pub nc_param_of := fn(d : Decl, q : usize) -> Param {
 nc_is_static := fn(pm : Param, src : ptr(u8)) -> bool {
   str_at((src + pm.ts), pm.tl) == "type" or param_is_comptime(src, pm.ns)
 }
-nc_is_rest := fn(pm : Param, src : ptr(u8)) -> bool { pm.pmode == 3 or type_is_variadic_rest(src, pm.ts, pm.tl) }
+pub nc_is_rest := fn(pm : Param, src : ptr(u8)) -> bool { pm.pmode == 3 or type_is_variadic_rest(src, pm.ts, pm.tl) }
 
 ## Does the function `i` take the written names, with everything they leave out bound (Functions §5.1, §5.5)?
 nc_fits := fn(decls : rt::Vec, i : usize, w : rt::Vec, amb : usize, na : ptr(mut rt::Arena), src : ptr(u8)) -> bool {
@@ -545,7 +609,7 @@ nc_addr_taken := fn(at : Names, vs : usize, vl : usize) -> bool {
   }
   false
 }
-nc_skip_blank := fn(src : ptr(u8), from : usize, end : usize) -> usize {
+pub nc_skip_blank := fn(src : ptr(u8), from : usize, end : usize) -> usize {
   mut q := from
   loop {
     if lower_ctx::slice_scan_ws(src, end, q) { q += 1 }

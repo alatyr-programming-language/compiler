@@ -144,6 +144,11 @@ pub CaptWalk := struct {
   given : rt::Vec, aimed : bool, asks : Option(ptr(Site)),
   ## the walk is of what stands before the closure, where only an address that is still there behind it counts
   early : bool,
+  ## the name looked for is a pointer to the variable, and it is asked whether the address gets out (`body_keeps`):
+  ## what is read or written behind it is not counted
+  through : bool,
+  ## the parameters whose functions are being asked that already, by the place of their name
+  asked : rt::Vec,
   ## how often it is named other than as `deref(p)`, the depth of places whose address is taken or handed on, and
   ## whether this is the operand of a `deref`
   bare : usize, pinned : usize, in_deref : bool,
@@ -152,7 +157,7 @@ pub CaptWalk := struct {
 }
 walk_new := fn(site : Option(ptr(Site)), fs : usize, fl : usize, na : ptr(mut rt::Arena), src : ptr(u8)) -> CaptWalk {
   none := rt::vec_cap(deref(na), 0)
-  CaptWalk(site = site, na = na, src = src, scope = none, every = none, flat = none, own_run = none, valued = 0, inner = 0, fs = fs, fl = fl, calls = none, met = none, vars = none, values = 0, vs = 0, args = 0, hof = Option.None, hs = 0, hl = 0, ap = 0, erased = false, nested = false, again = false, hid = none, frame = 0, depth = 0, own = false, held = none, left = none, ended = none, far = none, lost = Option.None, lost_top = Option.None, free = none, bases = none, typed = false, unrolled = false, caps = none, under = none, layouts = none, laid = false, newly = 0, seen = none, mine = none, mixed = 0, chosen = none, sets = none, rebound = false, dynamic = false, pays = none, given = none, aimed = false, asks = Option.None, early = false, bare = 0, pinned = 0, in_deref = false, stop = Option.None)
+  CaptWalk(site = site, na = na, src = src, scope = none, every = none, flat = none, own_run = none, valued = 0, inner = 0, fs = fs, fl = fl, calls = none, met = none, vars = none, values = 0, vs = 0, args = 0, hof = Option.None, hs = 0, hl = 0, ap = 0, erased = false, nested = false, again = false, hid = none, frame = 0, depth = 0, own = false, held = none, left = none, ended = none, far = none, lost = Option.None, lost_top = Option.None, free = none, bases = none, typed = false, unrolled = false, caps = none, under = none, layouts = none, laid = false, newly = 0, seen = none, mine = none, mixed = 0, chosen = none, sets = none, rebound = false, dynamic = false, pays = none, given = none, aimed = false, asks = Option.None, early = false, through = false, asked = none, bare = 0, pinned = 0, in_deref = false, stop = Option.None)
 }
 ## ---- the layout a binding has ----
 ## The legacy paths take the layout of a variable by its NAME in a function, so a further binding of a captured name
@@ -566,14 +571,14 @@ walk_parts := fn(e : ptr(Expr), in out w : CaptWalk) {
       w.held = joined(after, w.held, w.na)
     }
     Expr::Match(sc, ah) => { walk_expr(sc, w); walk_arms(sc, ah, w) }
-    Expr::Call(cs, cl, nargs, ah) => { walk_call_args(cs, cl, ah, w) }
-    Expr::StructLit(ss, sl, nf, fh) => { walk_fields(ss, sl, fh, w) }
-    Expr::EnumLit(es, el, vs, vl, np, ph) => { walk_args(0, 0, ph, w) }
-    Expr::ArrayLit(n, eh) => { walk_args(0, 0, eh, w) }
-    Expr::Field(b, fs, fl) => { walk_expr(b, w) }
+    Expr::Call(cs, cl, nargs, ah) => { walk_call_args(e, cs, cl, ah, w) }
+    Expr::StructLit(ss, sl, nf, fh) => { walk_fields(e, ss, sl, fh, w) }
+    Expr::EnumLit(es, el, vs, vl, np, ph) => { walk_args(e, 0, 0, ph, w) }
+    Expr::ArrayLit(n, eh) => { walk_args(e, 0, 0, eh, w) }
+    Expr::Field(b, fs, fl) => { walk_base(b, w) }
     Expr::AddrOf(p) => { aim(p, w); walk_pinned(p, w) }
     Expr::Deref(p) => { walk_pointed(p, w) }
-    Expr::Index(b, ix) => { walk_expr(b, w); walk_expr(ix, w) }
+    Expr::Index(b, ix) => { walk_base(b, w); walk_expr(ix, w) }
     Expr::Slice(b, lo, hi) => { aim(b, w); walk_pinned(b, w); walk_expr(lo, w); walk_expr(hi, w) }
     Expr::Try(inner) => { walk_expr(inner, w) }
     Expr::CompField(b, f) => { walk_expr(b, w) }
@@ -615,6 +620,8 @@ walk_pointed := fn(p : ptr(Expr), in out w : CaptWalk) {
   walk_expr(p, w)
   w.in_deref = false
 }
+## The base `b` of a `.field` or an `[index]`: of a pointer, that is a place behind it.
+walk_base := fn(b : ptr(Expr), in out w : CaptWalk) { if w.through and var_span(b).n != 0 { walk_pointed(b, w) } else { walk_expr(b, w) } }
 ## `e` in a statement the capture pass once did not look into.
 walk_newly := fn(e : ptr(Expr), in out w : CaptWalk) {
   w.newly += 1
@@ -646,35 +653,46 @@ walk_pinned := fn(e : ptr(Expr), in out w : CaptWalk) {
   walk_expr(e, w)
   w.pinned -= 1
 }
-## The argument `e`, number `k` of the `ah` of a call of `[cs, cs+cl)`. It is a way to write the variable looked for
-## where the call takes its place. Before the closure that ends with the call when the callee keeps no address.
-walk_arg := fn(cs : usize, cl : usize, ah : Option(ptr(mut Arg)), k : usize, e : ptr(Expr), in out w : CaptWalk) {
-  mut place := false
+## Is `e` a place of the variable looked for, or one behind it when that is a pointer?
+is_reached := fn(w : CaptWalk, e : ptr(Expr)) -> bool {
+  if not w.through { return is_of(w, e) }
+  v := var_span(pointee(e))
+  w.inner == 0 and v.n != 0 and is_closure(w, v.s, v.n)
+}
+## The argument `e`, number `k` of the call `c`. It is a way to write the variable looked for where the call takes its
+## place. Before the closure that ends with the call when the callee keeps no address.
+walk_arg := fn(c : CalledAt, k : usize, e : ptr(Expr), in out w : CaptWalk) {
   match w.asks {
     Some(t) => {
       a : Option(ptr(Expr)) = address_of(e)
       match a {
-        Some(x) => { if w.early and is_of(w, x) and keeps_out(t, cs, cl, ah, k, true) { walk_pinned(x, w); return } }
+        Some(x) => { if w.early and is_reached(w, x) and keeps_out(t, w, c, k, true) { if w.through { walk_expr(x, w) } else { walk_pinned(x, w) } ; return } }
         None => {
-          r := sema::sema_place_root_var(pointee(e))
-          place = r.n != 0 and takes_place(t, w, cs, cl, ah, k)
-          if place and not (w.early and is_of(w, e) and keeps_out(t, cs, cl, ah, k, false)) { aim(e, w) }
+          v := var_span(e)
+          if w.through and w.inner == 0 and is_closure(w, v.s, v.n) and keeps_out(t, w, c, k, true) { return }
+          if sema::sema_place_root_var(pointee(e)).n != 0 and takes_place(t, c, k) {
+            if w.early and is_reached(w, e) and keeps_out(t, w, c, k, false) { walk_expr(e, w) ; return }
+            aim(e, w)
+            walk_pinned(e, w)
+            return
+          }
         }
       }
     }
     None => {}
   }
-  if place { walk_pinned(e, w) } else { walk_expr(e, w) }
+  walk_expr(e, w)
 }
-## The values `ah` of a literal, or of a call or a struct literal of the name `[cs, cs+cl)`.
-walk_args := fn(cs : usize, cl : usize, ah : Option(ptr(mut Arg)), in out w : CaptWalk) {
+## The values `ah` of the literal `e`, or of the call or the struct literal `e` of the name `[cs, cs+cl)`.
+walk_args := fn(e : ptr(Expr), cs : usize, cl : usize, ah : Option(ptr(mut Arg)), in out w : CaptWalk) {
+  c := CalledAt(e = e, cs = cs, cl = cl, ah = ah, named = true)
   mut g := ah
   mut k : usize = 0
   loop {
     match g {
       Some(gq) => {
         ga := deref(arg_p(gq))
-        if cl != 0 { walk_arg(cs, cl, ah, k, ga.e, w) } else { walk_expr(ga.e, w) }
+        if cl != 0 { walk_arg(c, k, ga.e, w) } else { walk_expr(ga.e, w) }
         k += 1
         g = ga.next
       }
@@ -684,10 +702,10 @@ walk_args := fn(cs : usize, cl : usize, ah : Option(ptr(mut Arg)), in out w : Ca
 }
 ## The values `fh` of `Name(field = value, …)`, whose head is `[ss, ss+sl)`. Of a named call, which is still written so
 ## inside a lambda, one that names a type parameter stands in a type position.
-walk_fields := fn(ss : usize, sl : usize, fh : Option(ptr(mut Arg)), in out w : CaptWalk) {
+walk_fields := fn(e : ptr(Expr), ss : usize, sl : usize, fh : Option(ptr(mut Arg)), in out w : CaptWalk) {
   mut di : usize = 0
   match w.site { Some(t) => { if not w.typed { di = d_value_fn_idx(deref(t).decls, ss, sl, w.na, w.src) } }; None => {} }
-  if di == 0 { walk_args(ss, sl, fh, w) ; return }
+  if di == 0 { walk_args(e, ss, sl, fh, w) ; return }
   match w.site {
     Some(t) => {
       decls := deref(t).decls
@@ -707,7 +725,8 @@ walk_fields := fn(ss : usize, sl : usize, fh : Option(ptr(mut Arg)), in out w : 
 }
 ## The arguments of a call of `[cs, cs+cl)`. One the callee takes as a type stands in a type position, with all that
 ## is in it (#2570): `size(Slice(u8))`, `pick([u64; 3], a)`.
-walk_call_args := fn(cs : usize, cl : usize, ah : Option(ptr(mut Arg)), in out w : CaptWalk) {
+walk_call_args := fn(e : ptr(Expr), cs : usize, cl : usize, ah : Option(ptr(mut Arg)), in out w : CaptWalk) {
+  c := CalledAt(e = e, cs = cs, cl = cl, ah = ah, named = false)
   mut g := ah
   mut i : usize = 0
   loop {
@@ -719,7 +738,7 @@ walk_call_args := fn(cs : usize, cl : usize, ah : Option(ptr(mut Arg)), in out w
           Some(t) => { if not around { w.typed = d_takes_type(cs, cl, i, deref(t).decls, w.src) } }
           None => {}
         }
-        walk_arg(cs, cl, ah, i, ga.e, w)
+        walk_arg(c, i, ga.e, w)
         w.typed = around
         i += 1
         g = ga.next
@@ -902,11 +921,11 @@ walk_stmts := fn(head : Option(ptr(mut Stmt)), in out w : CaptWalk) {
             w.newly -= 1
           }
           Stmt::DerefAssign(p, e, nx) => { walk_pointed(p, w); walk_expr(e, w) }
-          Stmt::IndexAssign(b, ix, e, nx) => { r := sema::sema_place_root_var(b); give(CSpan(s = r.s, n = r.n), e, w); walk_expr(b, w); walk_expr(ix, w); walk_expr(e, w) }
-          Stmt::FieldAssign(bns, bnl, fs, fl, e, nx) => { walk_expr(e, w); if is_closure(w, bns, bnl) { meet_set(sq, w) } }
+          Stmt::IndexAssign(b, ix, e, nx) => { r := sema::sema_place_root_var(b); give(CSpan(s = r.s, n = r.n), e, w); walk_base(b, w); walk_expr(ix, w); walk_expr(e, w) }
+          Stmt::FieldAssign(bns, bnl, fs, fl, e, nx) => { walk_expr(e, w); if is_closure(w, bns, bnl) and not w.through { meet_set(sq, w) } }
           Stmt::Break(e, bd, nx) => { walk_newly(e, w); leave_loop(w, bd, true) }
           Stmt::FieldPathAssign(pl, e, nx) => { r := sema::sema_place_root_var(pl); give(CSpan(s = r.s, n = r.n), e, w); walk_newly(pl, w); walk_newly(e, w) }
-          Stmt::IndexFieldAssign(b, ix, fs, fl, e, nx) => { r := sema::sema_place_root_var(b); give(CSpan(s = r.s, n = r.n), e, w); walk_newly(b, w); walk_newly(ix, w); walk_newly(e, w) }
+          Stmt::IndexFieldAssign(b, ix, fs, fl, e, nx) => { r := sema::sema_place_root_var(b); give(CSpan(s = r.s, n = r.n), e, w); w.newly += 1; walk_base(b, w); w.newly -= 1; walk_newly(ix, w); walk_newly(e, w) }
           Stmt::Continue(cd, nx) => { leave_loop(w, cd, false) }
         }
         st = stmt_next(sq)
@@ -917,9 +936,17 @@ walk_stmts := fn(head : Option(ptr(mut Stmt)), in out w : CaptWalk) {
 }
 ## The value `e` the statement `sq` assigns. Before the closure an address ends with a pointer only dereferenced there.
 walk_bound := fn(sq : ptr(mut Stmt), e : ptr(Expr), in out w : CaptWalk) {
-  if w.early {
-    a : Option(ptr(Expr)) = address_of(e)
-    match a { Some(x) => { if is_of(w, x) { match w.asks { Some(t) => { if only_pointed(t, sq) { walk_pinned(x, w); return } }; None => {} } } }; None => {} }
+  match w.asks {
+    Some(t) => {
+      if w.early {
+        a : Option(ptr(Expr)) = address_of(e)
+        match a {
+          Some(x) => { if is_reached(w, x) and only_pointed(t, w, sq) { if w.through { walk_expr(x, w) } else { walk_pinned(x, w) } ; return } }
+          None => { v := var_span(e) ; if w.through and w.inner == 0 and is_closure(w, v.s, v.n) and only_pointed(t, w, sq) { return } }
+        }
+      }
+    }
+    None => {}
   }
   walk_expr(e, w)
 }
@@ -1776,22 +1803,31 @@ pointee := fn(e : ptr(Expr)) -> ptr(Expr) {
       | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { e }
   }
 }
-## Is the pointer the statement `sq` binds only dereferenced before the closure, and not named from it on?
-only_pointed := fn(t : ptr(Site), sq : ptr(mut Stmt)) -> bool {
+## Is the pointer the statement `sq` binds only dereferenced before the closure, and not named from it on? In a
+## function called before the closure (`site_in`), that is up to its end.
+only_pointed := fn(t : ptr(Site), from : CaptWalk, sq : ptr(mut Stmt)) -> bool {
   p := assigned(sq)
   if ast::assign_is_reassign(deref(t).src, p.s, p.n) { return false }
   mut w := walk_new(Option.None, p.s, p.n, deref(t).na, deref(t).src)
   w.asks = Option.Some(t)
-  w.stop = Option.Some(deref(t).at)
+  w.early = true
+  w.through = true
+  w.asked = from.asked
+  ## null-ok: `site_in` has no statement to stop at
+  whole := unchecked bitcast(usize, deref(t).at) == 0
+  if not whole { w.stop = Option.Some(deref(t).at) }
   walk_stmts(stmt_next(sq), w)
-  if w.bare != 0 or rt::vec_len(w.calls) != 0 or rt::vec_len(w.sets) != 0 { return false }
+  if whole { walk_expr(deref(t).val, w) ; return gets_nowhere(w) }
+  if not gets_nowhere(w) { return false }
   u : CaptWalk = closure_uses(Option.Some(deref(t).at), deref(t).val, p.s, p.n, deref(t).na, deref(t).src)
   rt::vec_len(u.vars) == 0 and rt::vec_len(u.calls) == 0 and rt::vec_len(u.sets) == 0
 }
-## The function with the parameters `ph` and the statements `body`, as a site that stands behind all of them.
-site_in := fn(t : ptr(Site), body : Option(ptr(mut Stmt)), ph : Option(ptr(mut Param))) -> Site {
+## Did the walk `w` for a pointer (`through`) meet nothing that keeps it?
+gets_nowhere := fn(w : CaptWalk) -> bool { w.bare == 0 and not w.nested and rt::vec_len(w.calls) == 0 and rt::vec_len(w.sets) == 0 }
+## The function with the parameters `ph`, the statements `body` and the value `val`, as a site that stands behind all.
+site_in := fn(t : ptr(Site), body : Option(ptr(mut Stmt)), ph : Option(ptr(mut Param)), val : ptr(Expr)) -> Site {
   ## null-ok: no statement of the function is the one looked for
-  Site(at = unchecked bitcast(ptr(mut Stmt), 0), body = body, eph = ph, decls = deref(t).decls, na = deref(t).na, src = deref(t).src, found = deref(t).found, parts = deref(t).parts, whole = deref(t).whole, val = deref(t).val)
+  Site(at = unchecked bitcast(ptr(mut Stmt), 0), body = body, eph = ph, decls = deref(t).decls, na = deref(t).na, src = deref(t).src, found = deref(t).found, parts = deref(t).parts, whole = deref(t).whole, val = val)
 }
 args_len := fn(ah : Option(ptr(mut Arg))) -> usize {
   mut n : usize = 0
@@ -1810,113 +1846,448 @@ param_at := fn(ph : Option(ptr(mut Param)), k : usize) -> Option(ptr(mut Param))
   }
   Option.None
 }
-## Does a parameter of `ph` take argument `k` of `n` by its place: is it `out` or `in out`, or a pointer, for which the
-## place of its pointee can stand (Types §4.5)? An `in` one is a copy its callee cannot write (Functions §2.1). Where the
-## call leaves an argument out, any of them may be the one.
-place_param := fn(ph : Option(ptr(mut Param)), n : usize, k : usize, at : nmc::Names) -> bool {
-  mut i : usize = 0
-  mut hit := false
-  mut any := false
-  mut p := ph
+
+## ---- which function a call runs ----
+## The call at the node `e` of the name `[cs, cs+cl)` with the arguments `ah`. `named`: it is still written
+## `f(b = x)`, as in a body the driver has not come to yet, or is a struct literal.
+CalledAt := struct { e : ptr(Expr), cs : usize, cl : usize, ah : Option(ptr(mut Arg)), named : bool }
+## How the function a call runs takes its arguments: `fits` them, with its type parameters left out (`open`), and with
+## its allocator, the parameter `elided` - 1, left out (Functions §5.5).
+Taking := struct { fits : bool, open : bool, elided : usize }
+is_type_param := fn(pm : Param, src : ptr(u8)) -> bool { str_at((src + pm.ts), pm.tl) == "type" }
+## Is `e` a value, and not a type, where a call may pass either?
+is_value := fn(e : ptr(Expr), at : nmc::Names) -> bool {
+  match address_of(e) { Some(_x) => { return true }; None => {} }
+  nmc::nc_value_type(e, at).n != 0 or nmc::nc_is_literal(e, at)
+}
+taking := fn(d : Decl, c : CalledAt, at : nmc::Names) -> Taking {
+  mut r := Taking(fits = true, open = false, elided = 0)
+  if c.named { return r }
+  n := args_len(c.ah)
+  mut types : usize = 0
+  mut need : usize = 0
+  mut all : usize = 0
+  mut rest := false
+  mut p := d.params_head
   loop {
     match p {
       Some(pq) => {
         pm := deref(param_p(pq))
-        if ast::param_by_place(pm) or ast::param_array_by_place(pm) or is_pointer(nmc::nc_param_type(pm, at.src), at) {
-          any = true
-          if i == k { hit = true }
-        }
-        i += 1
+        all += 1
+        if nmc::nc_is_rest(pm, at.src) { rest = true }
+        else if is_type_param(pm, at.src) { types += 1 }
+        else if not ast::param_has_default(pm, at.src) { need += 1 }
         p = pm.next
       }
       None => { break }
     }
   }
-  if i == n { hit } else { any }
+  match c.ah { Some(gq) => { r.open = types != 0 and is_value(deref(arg_p(gq)).e, at) }; None => {} }
+  if rest { return r }
+  mut has := n
+  if r.open { has += types }
+  if has > all { r.fits = false }
+  if has < need + types {
+    k := d_arena_param_of(d, at.src)
+    if k >= 0 and has + 1 >= need + types { r.elided = usize(k) + 1 } else { r.fits = false }
+  }
+  r
 }
-## The same for the functions of the name `[cs, cs+cl)`, and those it is another name of. A name of none is a conversion
-## or a constructor, which take values.
-place_fn := fn(cs : usize, cl : usize, n : usize, k : usize, at : nmc::Names, depth : usize) -> bool {
-  c := d_colon_pos(at.src, cs, cl)
-  mut s := cs
-  mut m := cl
-  if c >= 0 { s = cs + usize(c) + 2; m = cl - usize(c) - 2 }
-  for i in 0..rt::vec_len(at.decls) {
-    d := deref(decl_at(Decl, rt::vec_get(at.decls, i)))
-    if str_at((at.src + d.name_start), d.name_len) == str_at((at.src + s), m) {
-      if d.is_fn { if place_param(d.params_head, n, k, at) { return true } }
-      else if unchecked bitcast(usize, d.value) != 0 and depth < 8 {   ## null-ok: a declaration of a type has no value
-        v := var_span(d.value)
-        if v.n != 0 and place_fn(v.s, v.n, n, k, at, depth + 1) { return true }
+## The parameter of `d` that takes argument `k` of the call `c`.
+param_for := fn(d : Decl, c : CalledAt, k : usize, at : nmc::Names) -> Option(ptr(mut Param)) {
+  if c.named {
+    wr := nmc::nc_written(c.cs, c.ah, at.na)
+    e := d_arg_e_at(c.ah, k, at.na)
+    for j in 0..nmc::nc_written_len(wr) {
+      ## unchecked-ok: two nodes' addresses, only compared
+      if unchecked bitcast(usize, nmc::nc_written_value(wr, j)) == unchecked bitcast(usize, e) {
+        nm := nmc::nc_written_name(wr, j)
+        for q in 0..d.arity {
+          pm := nmc::nc_param_of(d, q)
+          if str_at((at.src + pm.ns), pm.nl) == str_at((at.src + nm.s), nm.n) { return param_at(d.params_head, q) }
+        }
       }
+    }
+    return Option.None
+  }
+  h : Taking = taking(d, c, at)
+  mut p := d.params_head
+  mut i : usize = 0
+  mut q : usize = 0
+  loop {
+    match p {
+      Some(pq) => {
+        pm := deref(param_p(pq))
+        q += 1
+        if not (h.open and is_type_param(pm, at.src)) and h.elided != q {
+          if i == k { return p }
+          i += 1
+        }
+        p = pm.next
+      }
+      None => { return Option.None }
+    }
+  }
+  Option.None
+}
+## How sure it is that a value of the type `a` is one of the type `b`: 2 when they are one type, 1 when that is not
+## known, 0 when they are two.
+same_type := fn(a : CSpan, b : CSpan, at : nmc::Names) -> usize {
+  mut dv := at.decls
+  if a.n == 0 or b.n == 0 { return 1 }
+  x := lower_layout::targ_unalias(ptr(dv), at.src, a.s, a.n)
+  y := lower_layout::targ_unalias(ptr(dv), at.src, b.s, b.n)
+  xt := str_at((at.src + x.s), x.n)
+  yt := str_at((at.src + y.s), y.n)
+  if xt == yt or word_name(xt) == word_name(yt) { return 2 }
+  xc := str_at((at.src + x.s), 1)
+  yc := str_at((at.src + y.s), 1)
+  if xc == "[" or xc == "(" or yc == "[" or yc == "(" {
+    if xc != yc { return if xc == "[" and is_known(CSpan(s = y.s, n = y.n), at) and str_at((at.src + y.s), y.n) != "str" and lower_layout::base_type_name(at.src, y.s, y.n).n == y.n { 0 } else { 1 } }
+    if xc == "(" { return 1 }
+    return same_type(nmc::nc_item_in(CSpan(s = x.s, n = x.n), at), nmc::nc_item_in(CSpan(s = y.s, n = y.n), at), at)
+  }
+  xh := lower_layout::base_type_name(at.src, x.s, x.n)
+  yh := lower_layout::base_type_name(at.src, y.s, y.n)
+  if not is_known(CSpan(s = x.s, n = x.n), at) or not is_known(CSpan(s = y.s, n = y.n), at) { return 1 }
+  if str_at((at.src + xh.s), xh.n) == str_at((at.src + yh.s), yh.n) { return 1 }
+  ## a type written with its path
+  sx := lower_layout::struct_decl_of(ptr(dv), at.src, xh.s, xh.n)
+  if sx >= 0 and sx == lower_layout::struct_decl_of(ptr(dv), at.src, yh.s, yh.n) { return 1 }
+  ex := lower_layout::enum_decl_of(ptr(dv), at.src, xh.s, xh.n)
+  if ex >= 0 and ex == lower_layout::enum_decl_of(ptr(dv), at.src, yh.s, yh.n) { return 1 }
+  0
+}
+word_name := fn(t : str) -> str {
+  if t == "usize" { return "u64" }
+  if t == "isize" { return "i64" }
+  t
+}
+## Does the type written `ty` name a built-in type or a declared one, and not a type parameter?
+is_known := fn(ty : CSpan, at : nmc::Names) -> bool {
+  mut dv := at.decls
+  if is_scalar(ty, at) or is_pointer(ty, at) or str_at((at.src + ty.s), ty.n) == "str" { return true }
+  h := lower_layout::base_type_name(at.src, ty.s, ty.n)
+  lower_layout::struct_decl_of(ptr(dv), at.src, h.s, h.n) >= 0 or lower_layout::enum_decl_of(ptr(dv), at.src, h.s, h.n) >= 0
+    or lower_layout::brand_underlying(ptr(dv), at.src, h.s, h.n).n != 0
+}
+## How sure it is that the parameter `pm` of the function `d` takes the argument `e` (`same_type`). A pointer takes a
+## place of its pointee too, less surely than a parameter of the argument's own type.
+arg_fit := fn(e : ptr(Expr), d : Decl, pm : Param, at : nmc::Names) -> usize {
+  if is_type_param(pm, at.src) { return 2 }
+  pt := nmc::nc_param_type(pm, at.src)
+  aims := is_pointer(pt, at)
+  a : Option(ptr(Expr)) = address_of(e)
+  match a {
+    Some(x) => { if not aims { return if is_known(pt, at) { 0 } else { 1 } } ; return same_type(nmc::nc_value_type(x, at), CSpan(s = pm.pps, n = pm.ppl), at) }
+    None => {}
+  }
+  if nmc::nc_is_literal(e, at) {
+    if not is_known(pt, at) { return 1 }
+    r := stands_for(pt, at)
+    k : nmc::Kind = nmc::nc_type_kind(r.s, r.n, at, 0)
+    match k {
+      nmc::Kind::KInt(_b, _g) => { return 2 }
+      nmc::Kind::KNone | nmc::Kind::KLit | nmc::Kind::KBool | nmc::Kind::KFloat | nmc::Kind::KWord | nmc::Kind::KView
+        | nmc::Kind::KType | nmc::Kind::KElems => { return 0 }
+    }
+  }
+  ty := nmc::nc_value_type(e, at)
+  if ty.n == 0 { return 2 }
+  if not aims { return same_type(ty, pt, at) }
+  if is_pointer(ty, at) { return 2 }
+  if same_type(ty, CSpan(s = pm.pps, n = pm.ppl), at) == 0 { 0 } else { 1 }
+}
+## How sure it is that the function `d` takes the arguments of the call `c`; 0 when it does not.
+call_fit := fn(d : Decl, c : CalledAt, at : nmc::Names) -> usize {
+  h : Taking = taking(d, c, at)
+  if not h.fits { return 0 }
+  mut best : usize = 2
+  mut g := c.ah
+  mut k : usize = 0
+  loop {
+    match g {
+      Some(gq) => {
+        ga := deref(arg_p(gq))
+        p : Option(ptr(mut Param)) = param_for(d, c, k, at)
+        match p {
+          Some(pq) => { f := arg_fit(ga.e, d, deref(param_p(pq)), at) ; if f < best { best = f } }
+          None => { if c.named { return 0 } }
+        }
+        k += 1
+        g = ga.next
+      }
+      None => { break }
+    }
+  }
+  best
+}
+## What the call `c` may run, two words each: 0 and the index of a declaration, or 1 and the node of a lambda. `of`: only
+## the overload set of that declaration, or -1 for any function of the name.
+push_fns := fn(in out v : rt::Vec, of : i64, c : CalledAt, at : nmc::Names) {
+  t := d_span_tail(at.src, c.cs, c.cl)
+  mut best : usize = 0
+  for pass in 0..2 {
+    for i in 0..rt::vec_len(at.decls) {
+      d := deref(decl_at(Decl, rt::vec_get(at.decls, i)))
+      mut one := false
+      if of < 0 { one = d.is_fn and str_at((at.src + d.name_start), d.name_len) == str_at((at.src + t.s), t.n) }
+      else {
+        r := deref(decl_at(Decl, rt::vec_get(at.decls, usize(of))))
+        one = nmc::nc_is_member(d, r, at.src)
+      }
+      if one {
+        f := call_fit(d, c, at)
+        if pass == 0 { if f > best { best = f } } else if f == best and f != 0 { push_name(v, at.na, 0, i) }
+      }
+    }
+  }
+}
+## The functions the name of `c` is one of in the module the driver is in; when it is `called`, those of its overload set
+## that take the arguments. The answer says whether nothing else can be run.
+fns_named := fn(in out v : rt::Vec, c : CalledAt, called : bool, at : nmc::Names, depth : usize) -> bool {
+  if depth > 8 { return false }
+  cs := c.cs
+  cl := c.cl
+  ri := nmc::nc_run_by_name(at.decls, cs, cl, at.src)
+  if ri >= 0 {
+    r := deref(decl_at(Decl, rt::vec_get(at.decls, usize(ri))))
+    if called {
+      push_fns(v, ri, c, at)
+      if rt::vec_len(v) != 0 { return true }
+      ## a method of another module, by the type of its receiver
+      if nmc::nc_is_receiver_call(at.src, cs) { push_fns(v, 0 - 1, c, at) ; return rt::vec_len(v) != 0 }
+      ## the only function of a name is run whatever is read here of its arguments, unless nothing binds the name
+      if nmc::nc_bound_callee(at.decls, cs, cl, at.src) < 0 { return false }
+    }
+    for i in 0..rt::vec_len(at.decls) {
+      d := deref(decl_at(Decl, rt::vec_get(at.decls, i)))
+      mut one := i == usize(ri)
+      if not one { one = nmc::nc_is_member(d, r, at.src) }
+      if one { push_name(v, at.na, 0, i) }
+    }
+    return true
+  }
+  vi := nmc::nc_names_value(at.decls, cs, cl, at.src)
+  if vi < 0 { return false }
+  d := deref(decl_at(Decl, rt::vec_get(at.decls, usize(vi))))
+  was := nmc::nc_go(at.decls, usize(vi))
+  known := fns_valued(v, d.value, nmc::nc_here(at.decls, at.na, at.src), depth + 1)
+  nmc::nc_go(at.decls, was)
+  known and not ast::local_is_mut(at.src, d.name_start)
+}
+## The same for the functions the value `e` can be.
+fns_valued := fn(in out v : rt::Vec, e : ptr(Expr), at : nmc::Names, depth : usize) -> bool {
+  if depth > 8 { return false }
+  match deref(e) {
+    Expr::Var(s, n) => {
+      l : Option(nmc::LocalCallee) = nmc::nc_local_called(at.decls, e, s, n, at.src)
+      match l { Some(x) => { fns_held(v, x, s, n, at, depth + 1) }; None => { fns_named(v, CalledAt(e = e, cs = s, cl = n, ah = Option.None, named = true), false, at, depth + 1) } }
+    }
+    ## unchecked-ok: a node handle kept in a word vector, read back by `keeps_out`
+    Expr::Lambda => { push_name(v, at.na, 1, unchecked bitcast(usize, e)) ; true }
+    Expr::If(_c, th, el) => { a := fns_valued(v, th, at, depth + 1) ; b := fns_valued(v, el, at, depth + 1) ; a and b }
+    Expr::Unchecked(x) => { fns_valued(v, x, at, depth + 1) }
+    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field | Expr::EnumLit
+      | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit
+      | Expr::Slice | Expr::CompField | Expr::FnRef | Expr::Bitcast | Expr::Loop => { false }
+  }
+}
+## The same for the local `l`, called as `[cs, cs+cl)`.
+fns_held := fn(in out v : rt::Vec, l : nmc::LocalCallee, cs : usize, cl : usize, at : nmc::Names, depth : usize) -> bool {
+  match l.init { Some(x) => { return fns_valued(v, x, at, depth) and l.fixed }; None => {} }
+  if l.ty.n == 0 { return false }
+  ## its initializer stands behind the type
+  d := nmc::nc_here_decl(at.decls)
+  mut st : Option(ptr(mut Stmt)) = d.body_stmts
+  loop {
+    match st {
+      Some(sq) => {
+        nm := assigned(sq)
+        if nm.n != 0 and str_at((at.src + nm.s), nm.n) == str_at((at.src + cs), cl) and not ast::local_is_uninit(at.src, nm.s, nm.n) and ast::local_type_span(at.src, nm.s, nm.n).s == l.ty.s {
+          match deref(stmt_p(Stmt, sq)) {
+            Stmt::Assign(_ns, _nl, x, _nx) => { return fns_valued(v, x, at, depth) and l.fixed }
+            Stmt::While | Stmt::FieldAssign | Stmt::Return | Stmt::If | Stmt::Match | Stmt::For | Stmt::DerefAssign
+              | Stmt::IndexAssign | Stmt::IndexFieldAssign | Stmt::FieldPathAssign | Stmt::Loop | Stmt::Break
+              | Stmt::Continue | Stmt::ExprStmt | Stmt::CompIf | Stmt::CompFor | Stmt::CompMatch | Stmt::CompForRange
+              | Stmt::Unchecked | Stmt::AllocWith => {}
+          }
+        }
+        st = stmt_next(sq)
+      }
+      None => { return false }
     }
   }
   false
 }
-## Does a call of `[cs, cs+cl)`, where the walk `w` is, take its argument `k` by its place?
-takes_place := fn(t : ptr(Site), w : CaptWalk, cs : usize, cl : usize, ah : Option(ptr(mut Arg)), k : usize) -> bool {
+## Does the parameter `pm` take its argument by its place: is it `out` or `in out`, or a pointer, for which the place of
+## its pointee can stand (Types §4.5)? An `in` one is a copy its callee cannot write (Functions §2.1).
+place_param := fn(pm : Param, at : nmc::Names) -> bool {
+  ast::param_by_place(pm) or ast::param_array_by_place(pm) or is_pointer(nmc::nc_param_type(pm, at.src), at)
+}
+## The same for parameter `k` of the function type written `ty`: 2 when it does, 1 when not, 0 when `ty` is none.
+place_in_type := fn(ty : CSpan, k : usize, at : nmc::Names) -> usize {
+  r := stands_for(ty, at)
+  src := at.src
+  if ty.n == 0 or str_at((src + r.s), 2) != "fn" or lower_layout::ll_ident_byte(src, r.s + 2) { return 0 }
+  mut i := r.s + 2
+  while str_at((src + i), 1) != "(" { if i >= ast::src_extent() { return 0 } ; i += 1 }
+  i += 1
+  mut from := i
+  mut depth : usize = 0
+  mut q : usize = 0
+  mut out := false
+  while i < ast::src_extent() {
+    x := str_at((src + i), 1)
+    if depth == 0 and (x == "," or x == ")") {
+      if q == k {
+        while from < i and (str_at((src + from), 1) == " " or str_at((src + from), 1) == "\n") { from += 1 }
+        if from == i { return 0 }
+        return if out or is_out(src, from, i) or is_pointer(CSpan(s = from, n = i - from), at) { 2 } else { 1 }
+      }
+      if x == ")" { return 0 }
+      q += 1
+      from = i + 1
+      out = false
+    }
+    ## the grammar has no name here (Grammar §3.6), the parser takes one: the mode stands before it
+    else if x == ":" and depth == 0 and str_at((src + i + 1), 1) != ":" and str_at((src + i - 1), 1) != ":" { out = is_out(src, from, i) ; from = i + 1 }
+    else if x == "(" or x == "[" { depth += 1 }
+    else if x == ")" or x == "]" { depth -= 1 }
+    i += 1
+  }
+  0
+}
+## Does the parameter written at `at`, before `end`, start with the mode `out` or `in out`?
+is_out := fn(src : ptr(u8), at : usize, end : usize) -> bool {
+  mut i := nmc::nc_skip_blank(src, at, end)
+  if str_at((src + i), 3) == "in " { i = nmc::nc_skip_blank(src, i + 3, end) }
+  i + 4 <= end and str_at((src + i), 4) == "out "
+}
+## Do all the functions `v` take argument `k` of the call `c` by its place? Not known of any, the argument is read.
+all_place := fn(v : rt::Vec, c : CalledAt, k : usize, at : nmc::Names) -> bool {
+  for i in 0..(rt::vec_len(v) / 2) {
+    x := name_at(v, i)
+    mut p : Option(ptr(mut Param)) = Option.None
+    if x.s == 0 { p = param_for(deref(decl_at(Decl, rt::vec_get(at.decls, x.n))), c, k, at) }
+    else { p = param_at(lambda_params(x.n), k) }
+    match p { Some(pq) => { if not place_param(deref(param_p(pq)), at) { return false } }; None => { return false } }
+  }
+  rt::vec_len(v) != 0
+}
+lambda_params := fn(h : usize) -> Option(ptr(mut Param)) {
+  ## unchecked-ok: a node handle `fns_valued` stored
+  match deref(unchecked bitcast(ptr(Expr), h)) {
+    Expr::Lambda(_p, ph, _rs, _rl, _bh, _val) => { ph }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index
+      | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::FnRef | Expr::Bitcast
+      | Expr::Loop => { Option.None }
+  }
+}
+## The functions the call `c` may run, and whether nothing else can be run. A call of an expression (`fs[0](c)`) has that
+## as its argument 0 (`ast::ecallee_mark`).
+fns_called := fn(in out v : rt::Vec, c : CalledAt, at : nmc::Names) -> bool {
+  if ast::ecallee_is(c.cs) { return fns_valued(v, d_arg_e_at(c.ah, 0, at.na), at, 0) }
+  l : Option(nmc::LocalCallee) = local_called(c, at)
+  match l { Some(x) => { fns_held(v, x, c.cs, c.cl, at, 0) }; None => { fns_named(v, c, true, at, 0) } }
+}
+local_called := fn(c : CalledAt, at : nmc::Names) -> Option(nmc::LocalCallee) {
+  if c.named { return Option(nmc::LocalCallee).None }
+  nmc::nc_local_called(at.decls, c.e, c.cs, c.cl, at.src)
+}
+## Does the call `c` take its argument `k` by its place? A function value tells by its type.
+takes_place := fn(t : ptr(Site), c : CalledAt, k : usize) -> bool {
   at := names_here(t)
-  n := args_len(ah)
-  all := site_in(t, deref(t).body, deref(t).eph)
-  b : Bound = bound_at(ptr(all), cs, cl)
-  if not is_bound(b) { return names_have(w.scope, cs, cl, at.src) or place_fn(cs, cl, n, k, at, 0) }
-  v : Option(ptr(Expr)) = inferred(ptr(all), cs, cl)
-  match v {
-    Some(e) => {
-      match deref(e) {
-        Expr::Lambda(_p, ph, _rs, _rl, _bh, _val) => { return place_param(ph, n, k, at) }
-        Expr::Var(s, m) => { return place_fn(s, m, n, k, at, 0) }
-        Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
-          | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
-          | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::FnRef | Expr::Bitcast
-          | Expr::Loop => { return true }
+  mut ty := CSpan(s = 0, n = 0)
+  mut j := k
+  if ast::ecallee_is(c.cs) {
+    if k == 0 { return false }
+    j = k - 1
+    ty = nmc::nc_value_type(d_arg_e_at(c.ah, 0, at.na), at)
+  } else {
+    l : Option(nmc::LocalCallee) = local_called(c, at)
+    match l {
+      Some(x) => {
+        ty = x.ty
+        if ty.n == 0 { match x.init { Some(e) => { ty = nmc::nc_value_type(e, at) }; None => {} } }
+      }
+      None => {
+        if nmc::nc_run_by_name(at.decls, c.cs, c.cl, at.src) < 0 {
+          vi := nmc::nc_names_value(at.decls, c.cs, c.cl, at.src)
+          if vi >= 0 { d := deref(decl_at(Decl, rt::vec_get(at.decls, usize(vi)))) ; lt := ast::local_type_span(at.src, d.name_start, d.name_len) ; ty = CSpan(s = lt.s, n = lt.n) }
+        }
       }
     }
-    None => {}
   }
-  ## a function value with its type written
-  match b.param {
-    Some(pq) => {
-      ty := nmc::nc_param_type(deref(param_p(pq)), at.src)
-      for i in 0..ty.n { if i + 3 <= ty.n and (str_at((at.src + ty.s + i), 3) == "out" or str_at((at.src + ty.s + i), 3) == "ptr") { return true } }
-      return ty.n < 3 or str_at((at.src + ty.s), 3) != "fn("
+  known := place_in_type(ty, j, at)
+  if known != 0 { return known == 2 }
+  mut v := rt::vec_cap(deref(at.na), 4)
+  fns_called(v, c, at)
+  all_place(v, c, j, at)
+}
+## Does the call `c` leave no address of its argument `k` behind (`addr`: the argument is one)? Each function it may run
+## is asked, in its own module; one that is being asked already keeps none if the rest of it does not.
+keeps_out := fn(t : ptr(Site), w : CaptWalk, c : CalledAt, k : usize, addr : bool) -> bool {
+  at := names_here(t)
+  mut j := k
+  if ast::ecallee_is(c.cs) { if k == 0 { return false } ; j = k - 1 }
+  mut v := rt::vec_cap(deref(at.na), 4)
+  if not fns_called(v, c, at) or rt::vec_len(v) == 0 or rt::vec_len(w.asked) > 24 { return false }
+  for i in 0..(rt::vec_len(v) / 2) {
+    x := name_at(v, i)
+    mut ok := false
+    if x.s == 0 {
+      d := deref(decl_at(Decl, rt::vec_get(at.decls, x.n)))
+      p : Option(ptr(mut Param)) = param_for(d, c, j, at)
+      ## null-ok: a function with no statements and no trailing value has no body here
+      if stmt_any(d.body_stmts) or unchecked bitcast(usize, d.value) != 0 {
+        match p {
+          Some(pq) => {
+            was := nmc::nc_go(at.decls, x.n)
+            site := site_in(t, d.body_stmts, d.params_head, d.value)
+            ok = body_keeps_out(ptr(site), w, deref(param_p(pq)), addr)
+            nmc::nc_go(at.decls, was)
+          }
+          None => {}
+        }
+      }
+    } else {
+      ## unchecked-ok: a node handle `fns_valued` stored
+      match deref(unchecked bitcast(ptr(Expr), x.n)) {
+        Expr::Lambda(_p, ph, _rs, _rl, bh, val) => {
+          site := site_in(t, bh, ph, val)
+          match param_at(ph, j) { Some(pq) => { ok = body_keeps_out(ptr(site), w, deref(param_p(pq)), addr) }; None => {} }
+        }
+        Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+          | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index
+          | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::FnRef | Expr::Bitcast
+          | Expr::Loop => {}
+      }
     }
-    None => {}
+    if not ok { return false }
   }
   true
 }
-## Does the function called with the arguments `ah` leave no address of argument `k` behind: a pointer it only
-## dereferences (`addr`: the argument is one), or a place of which it takes no address? Only a function of one name in
-## the program is asked.
-keeps_out := fn(t : ptr(Site), cs : usize, cl : usize, ah : Option(ptr(mut Arg)), k : usize, addr : bool) -> bool {
-  src := deref(t).src
-  at := names_here(t)
-  if d_colon_pos(src, cs, cl) >= 0 or is_bound(bound_at(t, cs, cl)) { return false }
-  di := nmc::nc_callee(deref(t).decls, cs, cl, src)
-  if di == 0 { return false }
-  hd := deref(decl_at(Decl, rt::vec_get(deref(t).decls, di - 1)))
-  if not hd.is_fn or hd.is_generic { return false }
-  mut named : usize = 0
-  for i in 0..rt::vec_len(deref(t).decls) {
-    d := deref(decl_at(Decl, rt::vec_get(deref(t).decls, i)))
-    if str_at((src + d.name_start), d.name_len) == str_at((src + cs), cl) { named += 1 }
-  }
-  n := args_len(ah)
-  last : Option(ptr(mut Param)) = param_at(hd.params_head, n)
-  match last { Some(_q) => { return false }; None => {} }
-  found : Option(ptr(mut Param)) = param_at(hd.params_head, k)
-  ## null-ok: a function with no statements and no trailing value has no body here
-  if named != 1 or not stmt_any(hd.body_stmts) and unchecked bitcast(usize, hd.value) == 0 { return false }
-  match found {
-    Some(pq) => {
-      pm := deref(param_p(pq))
-      callee := site_in(t, hd.body_stmts, hd.params_head)
-      w : CaptWalk = writes_of(ptr(callee), hd.body_stmts, hd.value, pm.ns, pm.nl)
-      if is_pointer(nmc::nc_param_type(pm, src), at) { pm.pmode == 0 and w.bare == 0 and rt::vec_len(w.calls) == 0 and rt::vec_len(w.sets) == 0 }
-      else { not addr and not w.aimed }
-    }
-    None => { false }
-  }
+## The same for the parameter `pm` of the function `t`: a pointer it only dereferences, or a place of which it keeps no
+## address.
+body_keeps_out := fn(t : ptr(Site), from : CaptWalk, pm : Param, addr : bool) -> bool {
+  if names_at(from.asked, pm.ns) { return true }
+  aims := is_pointer(nmc::nc_param_type(pm, deref(t).src), names_here(t))
+  if aims and pm.pmode != 0 or addr and not aims { return false }
+  mut w := walk_new(Option.None, pm.ns, pm.nl, deref(t).na, deref(t).src)
+  w.asks = Option.Some(t)
+  w.early = true
+  w.through = aims
+  w.asked = joined(from.asked, rt::vec_cap(deref(deref(t).na), 0), deref(t).na)
+  push_name(w.asked, w.na, pm.ns, pm.nl)
+  walk_stmts(deref(t).body, w)
+  walk_expr(deref(t).val, w)
+  if aims { gets_nowhere(w) } else { not w.aimed }
+}
+names_at := fn(v : rt::Vec, s : usize) -> bool {
+  for i in 0..(rt::vec_len(v) / 2) { if rt::vec_get(v, i * 2) == s { return true } }
+  false
 }
 ## Is the capture `[s, s+n)` one the pass leaves as main has it? One of `t.found` is not: main refused it.
 is_kept := fn(t : ptr(Site), s : usize, n : usize) -> bool {

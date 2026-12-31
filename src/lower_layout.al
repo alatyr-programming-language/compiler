@@ -447,7 +447,8 @@ pub name_tail := fn(src : ptr(u8), s : usize, n : usize) -> LSpan {
     ## `rt::addr` (address arithmetic), not a checked integer `+` (I11 / CG-8).
     c := str_at(((src + s) + i), 1)
     if c == "(" and cp >= 0 { i = n }
-    else if c == ":" { cp = i64(i); i = i + 2 }
+    ## a lone `:` at the end, of a parameter that is no declaration (`$T : type`), is no path
+    else if c == ":" and i + 1 < n { cp = i64(i); i = i + 2 }
     else { i = i + 1 }
   }
   if cp >= 0 {

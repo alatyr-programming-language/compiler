@@ -41,7 +41,8 @@
 - **Any other capture is passed as before, not copied** (#2598): an array or a tuple with narrower or wider elements,
   one that is a parameter or a copy of another variable, one read as a whole, and a variable whose type its
   declaration does not show. It has the type another variable of its name lends it, and is refused where it was. If it
-  is written again behind the closure, the program is refused ("capturing a non-scalar local").
+  is written again behind the closure, the program is refused ("capturing a non-scalar local"). A by-value
+  argument is no write, and neither is a call before the closure whose function keeps no address of the variable.
 - **A closure that mixes a captured `i64` with a `u64` is refused** ("implicit signed/unsigned conversion", #2598), as
   the same mix is outside a closure: a captured parameter, and a hidden variable whose value is signed or a number that
   may be below zero, also through another variable (`mut a := 3`, `a = 0 - 5`, `c := a`), and a signed capture returned

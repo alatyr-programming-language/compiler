@@ -2535,7 +2535,7 @@ mod_anc_rank := fn(src : ptr(u8), ms : usize, ml : usize) -> i64 {
 ## lowered. Every declaration kind other than a module global is checked from a site that knows its
 ## naming module outright (the declaration whose signature or body spells the reference), so the
 ## ranking rule lives here once and `mod_anc_rank` is the published-module wrapper over it.
-mod_anc_rank_from := fn(src : ptr(u8), ms : usize, ml : usize, cs : usize, cl : usize) -> i64 {
+pub mod_anc_rank_from := fn(src : ptr(u8), ms : usize, ml : usize, cs : usize, cl : usize) -> i64 {
   if ml == cl and mod_seg_eq(src, ms, ml, cs, cl) { return i64(ml) }
   if is_root_mod(ms, ml) { return 0 }
   if ml == 0 { return -1 }

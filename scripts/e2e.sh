@@ -4231,12 +4231,277 @@ main := fn() -> u64 {
   return converted() + in_call() + in_condition() + added() + constructed() + field() + behind() + behind_condition() + behind_constructed()
 }
 EOF
+  ## A by-value argument is a read whatever function the call runs, found as the call itself finds it: a function
+  ## value by its type, an overload by its argument types, also with a pointer or `in out` parameter in another
+  ## member of the set. Right on main.
+  held_program issue2598_capture_read_callee 91 x86_64 <<'EOF'
+total := fn(q : [u8; 2]) -> u64 { return u64(q[0]) + u64(q[1]) }
+one := fn(q : u8) -> u64 { return u64(q) }
+pick := fn(q : u8) -> u64 { return u64(q) }
+pick := fn(p : ptr(u64)) -> u64 { return deref(p) }
+typed := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  g : fn([u8; 2]) -> u64 = total
+  z := g(c)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+typed_behind := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  g : fn([u8; 2]) -> u64 = total
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  z := g(c)
+  return f(10)
+}
+changeable := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  mut g : fn([u8; 2]) -> u64 = total
+  z := g(c)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+item := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  g : fn(u8) -> u64 = one
+  z := g(c[0])
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+chosen := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  g := if c[0] == 1 { total } else { total }
+  z := g(c)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+overload := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  z := pick(c[0])
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+overload_behind := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  z := pick(c[0])
+  return f(10)
+}
+main := fn() -> u64 {
+  return typed() + typed_behind() + changeable() + item() + chosen() + overload() + overload_behind()
+}
+EOF
+  ## The same where another module has a function of the name that takes a place.
+  held_program issue2598_capture_read_other_module 52 x86_64 <<'EOF'
+@@ main.al
+total := fn(q : [u8; 2]) -> u64 { return u64(q[0]) + u64(q[1]) }
+first := fn(in out p : u64) -> u64 { p = 1 ; return 1 }
+own := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  z := total(c)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+own_behind := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  z := total(c)
+  return f(10)
+}
+theirs := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  z := oth::first(c)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+theirs_behind := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  z := oth::first(c)
+  return f(10)
+}
+main := fn() -> u64 { return own() + own_behind() + theirs() + theirs_behind() }
+@@ oth.al
+P := struct { x : u64, y : u64 }
+total := fn(in out p : P) -> u64 { p.x = 1 ; return p.x }
+pub first := fn(q : [u8; 2]) -> u64 { return u64(q[0]) }
+EOF
+  ## And where the library has one: a program with a `Vec` in it has functions `len`, `get` and `set` of its own.
+  held_program issue2598_capture_read_library_name 39 x86_64 <<'EOF'
+vec := alloc::vec
+len := fn(q : [u8; 2]) -> u64 { return 2 }
+get := fn(q : [u8; 2]) -> u64 { return u64(q[1]) }
+set := fn(q : u8) -> u64 { return u64(q) }
+used := fn() -> usize { mut v : vec::Vec(u64) = vec::new(u64); return vec::len(u64, v) }
+length := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  z := len(c)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+got := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  z := get(c)
+  return f(10)
+}
+put_in := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  z := set(c[0])
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+main := fn() -> u64 { return length() + got() + put_in() }
+EOF
+  ## A write that is over before the closure is in the value it is made with, whatever way its function is called: by
+  ## another name of it, with a default left out, a generic one, one of a set, one that calls itself. Right on main.
+  held_program issue2598_capture_written_callee 76 x86_64 <<'EOF'
+put := fn(p : ptr(mut u8)) { deref(p) = 9 }
+set := fn(in out q : [u8; 2]) { q[1] = 9 }
+also := set
+left := fn(in out q : [u8; 2], v : u8 = 9) { q[1] = v }
+left_at := fn(p : ptr(mut u8), v : u8 = 9) { deref(p) = v }
+any := fn(T : type, p : ptr(mut T), v : T) { deref(p) = v }
+P := struct { x : u64, y : u64 }
+one_of := fn(p : ptr(mut u8)) { deref(p) = 9 }
+one_of := fn(p : P) -> u64 { return p.x }
+again := fn(in out q : [u8; 2], n : u64) { if n > 0 { again(q, n - 1) } else { q[1] = 9 } }
+again_at := fn(p : ptr(mut u8), n : u64) { if n > 0 { again_at(p, n - 1) } else { deref(p) = 9 } }
+named := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  also(c)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+named_here := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  st := set
+  st(c)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+defaulted := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  left(c)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+defaulted_at := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  left_at(ptr(mut c[1]))
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+generic := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  any(u8, ptr(mut c[1]), 9)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+of_a_set := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  one_of(ptr(mut c[1]))
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+recursive := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  again(c, 2)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+recursive_at := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  again_at(ptr(mut c[1]), 2)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+main := fn() -> u64 {
+  if named() + named_here() + defaulted() + defaulted_at() != 76 { return 1 }
+  return generic() + of_a_set() + recursive() + recursive_at()
+}
+EOF
+  ## The same for a function of another module, and for one whose name another module has too.
+  held_program issue2598_capture_written_other_module 95 x86_64 <<'EOF'
+@@ main.al
+put := fn(p : ptr(mut u8)) { deref(p) = 9 }
+theirs := oth::set
+own := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  put(ptr(mut c[1]))
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+there := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  oth::set(c)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+there_at := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  oth::write(ptr(mut c[1]))
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+by_name := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  theirs(c)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+through := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  oth::on(ptr(mut c[1]))
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+main := fn() -> u64 { return own() + there() + there_at() + by_name() + through() }
+@@ oth.al
+P := struct { mut x : u64, y : u64 }
+put := fn(in out p : P) { p.x = 1 }
+pub set := fn(in out q : [u8; 2]) { q[1] = 9 }
+pub write := fn(p : ptr(mut u8)) { deref(p) = 9 }
+pub on := fn(p : ptr(mut u8)) { write(p) }
+EOF
   ## A callee that gives the address back keeps it alive: the write behind the closure would be lost.
   held_refusal issue2598_capture_address_handed_on 5 "capturing a non-scalar local whose type is not a directly-bound" <<'EOF'
 same := fn(p : ptr(mut u8)) -> ptr(mut u8) { return p }
 main := fn() -> u64 {
   mut c : [u8; 2] = [1, 3]
   p := same(ptr(mut c[1]))
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  deref(p) = 9
+  return f(10)
+}
+EOF
+  ## So does one called by another name, one that calls itself, and one known only by a function type.
+  held_refusal issue2598_capture_kept_by_alias 6 "capturing a non-scalar local whose type is not a directly-bound" <<'EOF'
+same := fn(p : ptr(mut u8)) -> ptr(mut u8) { return p }
+also := same
+main := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  p := also(ptr(mut c[1]))
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  deref(p) = 9
+  return f(10)
+}
+EOF
+  held_refusal issue2598_capture_kept_recursive 5 "capturing a non-scalar local whose type is not a directly-bound" <<'EOF'
+same := fn(p : ptr(mut u8), n : u64) -> ptr(mut u8) { if n > 0 { return same(p, n - 1) }; return p }
+main := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  p := same(ptr(mut c[1]), 2)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  deref(p) = 9
+  return f(10)
+}
+EOF
+  held_refusal issue2598_capture_kept_by_type 6 "capturing a non-scalar local whose type is not a directly-bound" <<'EOF'
+at := fn(in out q : [u8; 2]) -> ptr(mut u8) { return ptr(mut q[1]) }
+main := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  g : fn(in out [u8; 2]) -> ptr(mut u8) = at
+  p := g(c)
   f := fn(n : u64) -> u64 { return n + u64(c[1]) }
   deref(p) = 9
   return f(10)
