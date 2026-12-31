@@ -1153,7 +1153,7 @@ d_untyped_reject := fn(x : CSpan, na : ptr(mut rt::Arena), src : ptr(u8)) {
 d_try_capture := fn(at : ptr(mut Stmt), fs : usize, fl : usize, v : ptr(Expr), body : Option(ptr(mut Stmt)), fn_val : ptr(Expr), in out decls : rt::Vec, na : ptr(mut rt::Arena), eph : Option(ptr(mut Param)), src : ptr(u8)) {
   match deref(v) {
     Expr::Lambda(fnpos, lph, rts, rtl, bh, lval) => {
-      from := capt::Site(at = at, body = body, eph = eph, decls = decls, na = na, src = src, found = decls, parts = decls, whole = decls)
+      from := capt::Site(at = at, body = body, eph = eph, decls = decls, na = na, src = src, found = decls, parts = decls, whole = decls, val = fn_val)
       mut c : capt::Captures = capt::lambda_captures(ptr(from), lph, bh, lval)
       if rt::vec_len(c.names) == 0 { return }
       ## A NON-SCALAR capture (field/index-accessed) whose type could NOT be resolved from its enclosing
@@ -1184,12 +1184,12 @@ d_try_capture := fn(at : ptr(mut Stmt), fs : usize, fl : usize, v : ptr(Expr), b
         }
         None => {}
       }
-      met := capt::Site(at = at, body = body, eph = eph, decls = decls, na = na, src = src, found = c.found, parts = c.parts, whole = c.whole)
+      met := capt::Site(at = at, body = body, eph = eph, decls = decls, na = na, src = src, found = c.found, parts = c.parts, whole = c.whole, val = fn_val)
       if not u.erased and capt::own_variables(ptr(met), c.names, fn_val, fnpos) {
         c = capt::lambda_captures(ptr(from), lph, bh, lval)
         u = capt::closure_uses_of(stmt_next(at), fn_val, fs, fl, c.names, na, src)
       }
-      site := capt::Site(at = at, body = body, eph = eph, decls = decls, na = na, src = src, found = c.found, parts = c.parts, whole = c.whole)
+      site := capt::Site(at = at, body = body, eph = eph, decls = decls, na = na, src = src, found = c.found, parts = c.parts, whole = c.whole, val = fn_val)
       ut : Option(CSpan) = capt::unshown(ptr(site))
       match ut {
         Some(x) => {

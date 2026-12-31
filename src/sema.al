@@ -11898,8 +11898,9 @@ sema_free_below := fn(e : ptr(Expr)) -> bool {
     Expr::Var(s, _n) => { not sema_free_from_zero(ast::synth_free(s)) }
     Expr::Index => { not sema_free_from_zero(sema_free_root(e)) }
     Expr::Unchecked(i) => { sema_free_below(i) }
-    ## `-` alone takes two values of zero or more below it
-    Expr::Bin(op, l, r) => { op == 17 or sema_free_below(l) or sema_free_below(r) }
+    ## only an operand that is below zero makes the sign matter: `c - 1` of a literal `c` stays a literal,
+    ## as it is without a variable that hides `c`
+    Expr::Bin(_op, l, r) => { sema_free_below(l) or sema_free_below(r) }
     Expr::If(_c, t, x) => { sema_free_below(t) or sema_free_below(x) }
     Expr::BoolLit | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref
       | Expr::StrLit | Expr::ArrayLit | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Lambda

@@ -69,6 +69,8 @@ pub Site := struct {
   parts : rt::Vec,
   ## and those that are read as a whole (`Captures.whole`)
   whole : rt::Vec,
+  ## the trailing value of the function
+  val : ptr(Expr),
 }
 ## The walk. With a name to look for (`fl != 0`) it collects the uses of the closure `[fs, fs+fl)`, without one
 ## the free names of a lambda's body.
@@ -140,10 +142,15 @@ pub CaptWalk := struct {
   ## the values assigned to the variable looked for or to an element of it, and whether it may be written another way:
   ## through a pointer, a slice, a path or an argument
   given : rt::Vec, aimed : bool,
+  ## how often it may be written that way, how often it is named other than as `deref(p)`, the depth of places
+  ## whose address is taken or handed on, and whether this is the operand of a `deref`
+  aims : usize, bare : usize, pinned : usize, in_deref : bool,
+  ## the statement of the outermost list walked the walk ends before
+  stop : Option(ptr(mut Stmt)),
 }
 walk_new := fn(site : Option(ptr(Site)), fs : usize, fl : usize, na : ptr(mut rt::Arena), src : ptr(u8)) -> CaptWalk {
   none := rt::vec_cap(deref(na), 0)
-  CaptWalk(site = site, na = na, src = src, scope = none, every = none, flat = none, own_run = none, valued = 0, inner = 0, fs = fs, fl = fl, calls = none, met = none, vars = none, values = 0, vs = 0, args = 0, hof = Option.None, hs = 0, hl = 0, ap = 0, erased = false, nested = false, again = false, hid = none, frame = 0, depth = 0, own = false, held = none, left = none, ended = none, far = none, lost = Option.None, lost_top = Option.None, free = none, bases = none, typed = false, unrolled = false, caps = none, under = none, layouts = none, laid = false, newly = 0, seen = none, mine = none, mixed = 0, chosen = none, sets = none, rebound = false, dynamic = false, pays = none, given = none, aimed = false)
+  CaptWalk(site = site, na = na, src = src, scope = none, every = none, flat = none, own_run = none, valued = 0, inner = 0, fs = fs, fl = fl, calls = none, met = none, vars = none, values = 0, vs = 0, args = 0, hof = Option.None, hs = 0, hl = 0, ap = 0, erased = false, nested = false, again = false, hid = none, frame = 0, depth = 0, own = false, held = none, left = none, ended = none, far = none, lost = Option.None, lost_top = Option.None, free = none, bases = none, typed = false, unrolled = false, caps = none, under = none, layouts = none, laid = false, newly = 0, seen = none, mine = none, mixed = 0, chosen = none, sets = none, rebound = false, dynamic = false, pays = none, given = none, aimed = false, aims = 0, bare = 0, pinned = 0, in_deref = false, stop = Option.None)
 }
 ## ---- the layout a binding has ----
 ## The legacy paths take the layout of a variable by its NAME in a function, so a further binding of a captured name
@@ -562,10 +569,10 @@ walk_parts := fn(e : ptr(Expr), in out w : CaptWalk) {
     Expr::EnumLit(es, el, vs, vl, np, ph) => { walk_args(ph, true, w) }
     Expr::ArrayLit(n, eh) => { walk_args(eh, false, w) }
     Expr::Field(b, fs, fl) => { walk_expr(b, w) }
-    Expr::AddrOf(p) => { aim(p, w); walk_expr(p, w) }
-    Expr::Deref(p) => { walk_expr(p, w) }
+    Expr::AddrOf(p) => { aim(p, w); w.pinned += 1; walk_expr(p, w); w.pinned -= 1 }
+    Expr::Deref(p) => { walk_pointed(p, w) }
     Expr::Index(b, ix) => { walk_expr(b, w); walk_expr(ix, w) }
-    Expr::Slice(b, lo, hi) => { aim(b, w); walk_expr(b, w); walk_expr(lo, w); walk_expr(hi, w) }
+    Expr::Slice(b, lo, hi) => { aim(b, w); w.pinned += 1; walk_expr(b, w); w.pinned -= 1; walk_expr(lo, w); walk_expr(hi, w) }
     Expr::Try(inner) => { walk_expr(inner, w) }
     Expr::CompField(b, f) => { walk_expr(b, w) }
     Expr::Unchecked(inner) => { walk_expr(inner, w) }
@@ -599,6 +606,13 @@ walk_parts := fn(e : ptr(Expr), in out w : CaptWalk) {
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::StrLit | Expr::FloatLit | Expr::FnRef => {}
   }
 }
+## The operand `p` of a `deref`.
+walk_pointed := fn(p : ptr(Expr), in out w : CaptWalk) {
+  v := var_span(p)
+  w.in_deref = w.pinned == 0 and v.n != 0
+  walk_expr(p, w)
+  w.in_deref = false
+}
 ## `e` in a statement the capture pass once did not look into.
 walk_newly := fn(e : ptr(Expr), in out w : CaptWalk) {
   w.newly += 1
@@ -620,14 +634,20 @@ give := fn(place : CSpan, e : ptr(Expr), in out w : CaptWalk) {
 aim := fn(e : ptr(Expr), in out w : CaptWalk) {
   if w.fl == 0 or w.inner != 0 { return }
   r := sema::sema_place_root_var(e)
-  if is_closure(w, r.s, r.n) { w.aimed = true }
+  if is_closure(w, r.s, r.n) { w.aimed = true; w.aims += 1 }
 }
 ## `called`: these may be the arguments of a call, which may write them.
 walk_args := fn(ah : Option(ptr(mut Arg)), called : bool, in out w : CaptWalk) {
   mut g := ah
   loop {
     match g {
-      Some(gq) => { ga := deref(arg_p(gq)); if called { aim(ga.e, w) }; walk_expr(ga.e, w); g = ga.next }
+      Some(gq) => {
+        ga := deref(arg_p(gq))
+        if called { aim(ga.e, w); w.pinned += 1 }
+        walk_expr(ga.e, w)
+        if called { w.pinned -= 1 }
+        g = ga.next
+      }
       None => { break }
     }
   }
@@ -670,7 +690,9 @@ walk_call_args := fn(cs : usize, cl : usize, ah : Option(ptr(mut Arg)), in out w
           None => {}
         }
         aim(ga.e, w)
+        w.pinned += 1
         walk_expr(ga.e, w)
+        w.pinned -= 1
         w.typed = around
         i += 1
         g = ga.next
@@ -811,6 +833,7 @@ walk_stmts := fn(head : Option(ptr(mut Stmt)), in out w : CaptWalk) {
   loop {
     match st {
       Some(sq) => {
+        match w.stop { Some(end) => { if end == sq { break } }; None => {} }
         x := deref(stmt_p(Stmt, sq))
         match x {
           ## a name is visible behind its declaration, so the initializer still means the outer one
@@ -851,7 +874,7 @@ walk_stmts := fn(head : Option(ptr(mut Stmt)), in out w : CaptWalk) {
             walk_arms(sc, ah, w)
             w.newly -= 1
           }
-          Stmt::DerefAssign(p, e, nx) => { walk_expr(p, w); walk_expr(e, w) }
+          Stmt::DerefAssign(p, e, nx) => { walk_pointed(p, w); walk_expr(e, w) }
           Stmt::IndexAssign(b, ix, e, nx) => { r := sema::sema_place_root_var(b); give(CSpan(s = r.s, n = r.n), e, w); walk_expr(b, w); walk_expr(ix, w); walk_expr(e, w) }
           Stmt::FieldAssign(bns, bnl, fs, fl, e, nx) => { walk_expr(e, w); if is_closure(w, bns, bnl) { meet_set(sq, w) } }
           Stmt::Break(e, bd, nx) => { walk_newly(e, w); leave_loop(w, bd, true) }
@@ -913,6 +936,7 @@ meet_use := fn(e : ptr(Expr), in out w : CaptWalk) {
       meet_read(w, vs, vn)
       if is_closure(w, vs, vn) {
         if w.inner != 0 { w.nested = true }
+        if not w.in_deref { w.bare += 1 }
         ## unchecked-ok: a node handle kept in a word vector, read back by `rename`
         h := unchecked bitcast(usize, e)
         if first_met(w, h) { w.values += 1; w.vs = vs; push_grow(w.vars, w.na, h) }
@@ -1278,7 +1302,7 @@ pub lambda_captures := fn(t : ptr(Site), ph : Option(ptr(mut Param)), bh : Optio
     c := name_at(r.names, k)
     if times_in(w.free, c, src) > times_in(w.bases, c, src) { push_name(r.whole, na, c.s, c.n) }
   }
-  at := Site(at = deref(t).at, body = deref(t).body, eph = deref(t).eph, decls = deref(t).decls, na = na, src = src, found = r.found, parts = r.parts, whole = r.whole)
+  at := Site(at = deref(t).at, body = deref(t).body, eph = deref(t).eph, decls = deref(t).decls, na = na, src = src, found = r.found, parts = r.parts, whole = r.whole, val = deref(t).val)
   for k in 0..(rt::vec_len(r.parts) / 2) {
     c := name_at(r.parts, k)
     if local_type(t, c.s, c.n).n == 0 and not shows_parts(t, c.s, c.n) and not (is_kept(ptr(at), c.s, c.n) and others_type(t, c.s, c.n).n != 0) { push_name(r.untyped, na, c.s, c.n) }
@@ -1674,12 +1698,143 @@ fits_words := fn(ty : CSpan, at : nmc::Names) -> bool {
 ## Is the captured variable `[s, s+n)` written again, or may it be, behind the closure?
 is_changed := fn(t : ptr(Site), s : usize, n : usize) -> bool {
   if not varies(t, s, n) { return false }
-  b : Bound = bound_at(t, s, n)
-  mut head := deref(t).body
-  match b.stmt { Some(q) => { head = stmt_next(q) }; None => {} }
-  all : CaptWalk = closure_uses(head, unchecked bitcast(ptr(Expr), 0), s, n, deref(t).na, deref(t).src)   ## null-ok: no trailing value
   u : CaptWalk = closure_uses(stmt_next(deref(t).at), unchecked bitcast(ptr(Expr), 0), s, n, deref(t).na, deref(t).src)   ## null-ok: no trailing value
-  all.aimed or rt::vec_len(u.given) != 0 or rt::vec_len(u.sets) != 0
+  u.aimed or rt::vec_len(u.given) != 0 or rt::vec_len(u.sets) != 0 or escapes_before(t, s, n)
+}
+## May an address of the variable `[s, s+n)`, taken before the closure is made, be written behind it? A write
+## made before is in the value the closure is made with. An address stays before the closure where it is bound to
+## a local that is only dereferenced there, or handed to a function that only dereferences it or does not take
+## an address of its `in out` parameter. Any other way of taking one is taken to stay.
+escapes_before := fn(t : ptr(Site), s : usize, n : usize) -> bool {
+  b : Bound = bound_at(t, s, n)
+  mut st := deref(t).body
+  match b.stmt { Some(q) => { st = stmt_next(q) }; None => {} }
+  loop {
+    match st {
+      Some(sq) => {
+        if sq == deref(t).at { break }
+        mut w := walk_new(Option.None, s, n, deref(t).na, deref(t).src)
+        w.stop = stmt_next(sq)
+        walk_stmts(Option.Some(sq), w)
+        if w.aimed and not stays_before(t, sq, s, n, w.aims) { return true }
+        st = stmt_next(sq)
+      }
+      None => { break }
+    }
+  }
+  false
+}
+rooted_at := fn(e : ptr(Expr), s : usize, n : usize, src : ptr(u8)) -> bool {
+  r := sema::sema_place_root_var(e)
+  r.n != 0 and str_at((src + r.s), r.n) == str_at((src + s), n)
+}
+## The operand of `ptr(e)`, else `e` itself.
+address_of := fn(e : ptr(Expr)) -> Option(ptr(Expr)) {
+  match deref(e) {
+    Expr::AddrOf(inner) => { Option.Some(inner) }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
+      | Expr::StructLit | Expr::Field | Expr::EnumLit | Expr::Deref | Expr::StrLit | Expr::ArrayLit
+      | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
+      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { Option.None }
+  }
+}
+## Do all the `aims` ways the statement `sq` takes to write `[s, s+n)` end before the closure?
+stays_before := fn(t : ptr(Site), sq : ptr(mut Stmt), s : usize, n : usize, aims : usize) -> bool {
+  src := deref(t).src
+  match deref(stmt_p(Stmt, sq)) {
+    Stmt::Assign(ns, nl, e, nx) => {
+      if aims != 1 or ast::assign_is_reassign(src, ns, nl) { return false }
+      a : Option(ptr(Expr)) = address_of(e)
+      match a { Some(x) => { return rooted_at(x, s, n, src) and only_pointed(t, sq, ns, nl) }; None => {} }
+    }
+    Stmt::ExprStmt(e, nx) => {
+      match deref(e) {
+        Expr::Call(cs, cl, nargs, ah) => {
+          mut g := ah
+          mut k : usize = 0
+          mut kept : usize = 0
+          loop {
+            match g {
+              Some(gq) => {
+                ga := deref(arg_p(gq))
+                a : Option(ptr(Expr)) = address_of(ga.e)
+                match a {
+                  Some(x) => { if rooted_at(x, s, n, src) { if not keeps_out(t, cs, cl, ah, k, true) { return false } ; kept += 1 } }
+                  None => { if rooted_at(ga.e, s, n, src) { if not keeps_out(t, cs, cl, ah, k, false) { return false } ; kept += 1 } }
+                }
+                k += 1
+                g = ga.next
+              }
+              None => { break }
+            }
+          }
+          return kept == aims
+        }
+        Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::StructLit | Expr::Field
+          | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+          | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
+          | Expr::Bitcast | Expr::Loop => {}
+      }
+    }
+    Stmt::While | Stmt::FieldAssign | Stmt::Return | Stmt::If | Stmt::Match | Stmt::For | Stmt::DerefAssign
+      | Stmt::IndexAssign | Stmt::IndexFieldAssign | Stmt::FieldPathAssign | Stmt::Loop | Stmt::Break
+      | Stmt::Continue | Stmt::CompIf | Stmt::CompFor | Stmt::CompMatch | Stmt::CompForRange
+      | Stmt::Unchecked | Stmt::AllocWith => {}
+  }
+  false
+}
+## Is the pointer `[s, s+n)`, bound by `sq`, only dereferenced before the closure, and not named from it on?
+only_pointed := fn(t : ptr(Site), sq : ptr(mut Stmt), s : usize, n : usize) -> bool {
+  mut w := walk_new(Option.None, s, n, deref(t).na, deref(t).src)
+  w.stop = Option.Some(deref(t).at)
+  walk_stmts(stmt_next(sq), w)
+  if w.bare != 0 or rt::vec_len(w.calls) != 0 or rt::vec_len(w.sets) != 0 { return false }
+  u : CaptWalk = closure_uses(Option.Some(deref(t).at), deref(t).val, s, n, deref(t).na, deref(t).src)
+  rt::vec_len(u.vars) == 0 and rt::vec_len(u.calls) == 0 and rt::vec_len(u.sets) == 0
+}
+## Does the function called with the arguments `ah` leave no address of argument `k` behind: a pointer it only
+## dereferences (`by_addr`), or a place bound to a parameter it takes none of? Only a function of one name in the
+## program is asked.
+keeps_out := fn(t : ptr(Site), cs : usize, cl : usize, ah : Option(ptr(mut Arg)), k : usize, by_addr : bool) -> bool {
+  src := deref(t).src
+  if nmc::nc_is_receiver_call(src, cs) or d_colon_pos(src, cs, cl) >= 0 { return false }
+  if is_bound(bound_at(t, cs, cl)) { return false }
+  di := nmc::nc_callee(deref(t).decls, cs, cl, src)
+  if di == 0 { return false }
+  hd := deref(decl_at(Decl, rt::vec_get(deref(t).decls, di - 1)))
+  if not hd.is_fn or hd.is_generic { return false }
+  mut named : usize = 0
+  for i in 0..rt::vec_len(deref(t).decls) {
+    d := deref(decl_at(Decl, rt::vec_get(deref(t).decls, i)))
+    if str_at((src + d.name_start), d.name_len) == str_at((src + cs), cl) { named += 1 }
+  }
+  if named != 1 { return false }
+  mut args : usize = 0
+  mut g := ah
+  loop { match g { Some(gq) => { args += 1; g = deref(arg_p(gq)).next }; None => { break } } }
+  mut p := hd.params_head
+  mut i : usize = 0
+  mut found : Option(ptr(mut Param)) = Option.None
+  loop {
+    match p {
+      Some(pq) => { if i == k { found = Option.Some(pq) } ; i += 1 ; p = deref(param_p(pq)).next }
+      None => { break }
+    }
+  }
+  if i != args { return false }
+  match found {
+    Some(pq) => {
+      pm := deref(param_p(pq))
+      if by_addr and pm.pmode != 0 { return false }
+      if not by_addr and pm.pmode == 0 { return true }
+      ## null-ok: a function with no statements and no trailing value has no body here
+      if not stmt_any(hd.body_stmts) and unchecked bitcast(usize, hd.value) == 0 { return false }
+      w : CaptWalk = closure_uses(hd.body_stmts, hd.value, pm.ns, pm.nl, deref(t).na, src)
+      if by_addr { w.bare == 0 and rt::vec_len(w.calls) == 0 and rt::vec_len(w.sets) == 0 }
+      else { not w.aimed }
+    }
+    None => { false }
+  }
 }
 ## Is the capture `[s, s+n)` one the pass leaves as main has it? One of `t.found` is not: main refused it.
 is_kept := fn(t : ptr(Site), s : usize, n : usize) -> bool {
@@ -1737,8 +1892,10 @@ pub capture_type := fn(t : ptr(Site), s : usize, n : usize) -> CSpan {
       if ty.n != 0 { return scalar_type(ty, at) }
       x := shown_type(t, s, n)
       if x.n != 0 and not is_one_word(x, at) or names_have(deref(t).found, s, n, at.src) { return x }
-      if others_type(t, s, n).n == 0 { return CSpan(s = 0, n = 0) }
       o : OwnType = own_type(t, s, n)
+      ## hidden, and a number that may be below zero: the `i64` it was declared as, whatever hides it
+      renamed := ast::synth_stands_for(s, n).s != s
+      if others_type(t, s, n).n == 0 and not (renamed and o.free and o.below_zero) { return CSpan(s = 0, n = 0) }
       if o.ty.n != 0 { return o.ty }
       return lent_type(t, s, n)
     }

@@ -4108,6 +4108,125 @@ main := fn() -> u64 {
   return 1
 }
 EOF
+  ## A write made before the closure is in the value the closure is made with: through a pointer only dereferenced
+  ## there, through a pointer handed to a function that only dereferences it, and as an `in out` argument. Right
+  ## on main (13 each).
+  held_program issue2598_capture_written_before 39 x86_64 <<'EOF'
+put := fn(p : ptr(mut u8)) { deref(p) = 3 }
+set := fn(in out a : [u8; 2]) { a[1] = 3 }
+pointer := fn() -> u64 {
+  mut c : [u8; 2] = [1, 2]
+  p := ptr(mut c[1])
+  deref(p) = 3
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+handed := fn() -> u64 {
+  mut c : [u8; 2] = [1, 2]
+  put(ptr(mut c[1]))
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+passed := fn() -> u64 {
+  mut c : [u8; 2] = [1, 2]
+  set(c)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+main := fn() -> u64 {
+  return pointer() + handed() + passed()
+}
+EOF
+  ## The same pointer written behind the closure: the value would be the older one.
+  held_refusal issue2598_capture_written_through_pointer_behind 4 "capturing a non-scalar local whose type is not a directly-bound" <<'EOF'
+main := fn() -> u64 {
+  mut c : [u8; 2] = [1, 2]
+  p := ptr(mut c[1])
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  deref(p) = 3
+  return f(10)
+}
+EOF
+  ## A hidden literal below zero is the `i64` it was declared as, so comparing it with a `u64` stays the mixed
+  ## comparison it is when nothing hides it, whatever the inner variable is.
+  held_refusal issue2598_capture_hidden_below_zero_word 4 "implicit signed/unsigned conversion" <<'EOF'
+main := fn() -> u64 {
+  one : u64 = 1
+  c := -3
+  f := fn(n : u64) -> bool { return c < n }
+  if one == 1 { c := 9 }
+  if f(10) { return 13 }
+  return 7
+}
+EOF
+  held_refusal issue2598_capture_hidden_below_zero_bool 4 "implicit signed/unsigned conversion" <<'EOF'
+main := fn() -> u64 {
+  one : u64 = 1
+  c := -3
+  f := fn(n : u64) -> bool { return c < n }
+  if one == 1 { c := true }
+  if f(10) { return 13 }
+  return 7
+}
+EOF
+  held_refusal issue2598_capture_hidden_below_zero_computed 5 "implicit signed/unsigned conversion" <<'EOF'
+hi := fn(k : i64) -> i64 { return k }
+main := fn() -> u64 {
+  one : u64 = 1
+  c := hi(0 - 3)
+  f := fn(n : u64) -> bool { return c < n }
+  if one == 1 { c := 9 }
+  if f(10) { return 13 }
+  return 7
+}
+EOF
+  ## A hidden literal stays a literal inside `+` and `-` and nested operators, so it takes the `u64` beside it.
+  held_program issue2598_capture_hidden_literal_in_arithmetic 26 x86_64 aarch64 riscv64 wasm <<'EOF'
+minus := fn(one : u64) -> u64 {
+  c := 3
+  f := fn(n : u64) -> bool { return n > c - 1 }
+  if one == 1 { c : u64 = 9 }
+  if f(11) { return 13 }
+  return 7
+}
+nested := fn(one : u64) -> u64 {
+  c := 3
+  f := fn(n : u64) -> bool { return n > 10 + c - 3 }
+  if one == 1 { c : u64 = 9 }
+  if f(11) { return 13 }
+  return 7
+}
+main := fn() -> u64 {
+  return minus(1) + nested(1)
+}
+EOF
+  ## A hidden literal below zero passed beside an inner `bool`, `char` or `f64` is still the `i64` it is.
+  held_program issue2598_capture_hidden_below_zero_other_kind 60 x86_64 aarch64 riscv64 wasm <<'EOF'
+beside_bool := fn(one : u64) -> u64 {
+  c := -2
+  f := fn() -> bool { return (c + 5) == 5 }
+  if one == 1 { c := true }
+  if f() { return 21 }
+  return 20
+}
+beside_char := fn(one : u64) -> u64 {
+  c := -2
+  f := fn() -> bool { return (c + 5) == 5 }
+  if one == 1 { c := 'x' }
+  if f() { return 21 }
+  return 20
+}
+beside_float := fn(one : u64) -> u64 {
+  c := -2
+  f := fn() -> bool { return (c + 5) == 5 }
+  if one == 1 { c := 2.5 }
+  if f() { return 21 }
+  return 20
+}
+main := fn() -> u64 {
+  return beside_bool(1) + beside_char(1) + beside_float(1)
+}
+EOF
 }
 ## #2070: which library functions a program reaches is read from its text. A string runs over newlines to its
 ## closing quote, so a `#` inside one starts no comment, and a quote written as a character opens no string.

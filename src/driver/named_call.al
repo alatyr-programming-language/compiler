@@ -195,7 +195,7 @@ pub nc_drain := fn(in out decls : rt::Vec) {
 }
 
 ## A receiver call `v.f(…)`: its callee is found by the receiver's type, which is not known here.
-nc_is_receiver_call := fn(src : ptr(u8), cs : usize) -> bool {
+pub nc_is_receiver_call := fn(src : ptr(u8), cs : usize) -> bool {
   cs > 1 and str_at((src + cs - 1), 1) == "." and str_at((src + cs - 2), 1) != "."
 }
 ## The declaration the callee `[cs, cs+cl)` is bound to in the calling module, bare or through a module path, or
