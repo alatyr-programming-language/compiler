@@ -738,16 +738,15 @@ sh_type := fn(t : CSpan, at : Names) -> Shown {
 }
 ## Does the type written `t` name a type parameter of the function being rewritten?
 pub nc_is_open := fn(t : CSpan, at : Names) -> bool { nc_mentions(deref(decl_at(Decl, rt::vec_get(at.decls, NC_AT))), t, at.src) }
-is_name_byte := fn(c : str) -> bool { c == "_" or c >= "a" and c <= "z" or c >= "A" and c <= "Z" or c >= "0" and c <= "9" }
 ## Is a type parameter of the function `d` in the type written `t`?
 nc_mentions := fn(d : Decl, t : CSpan, src : ptr(u8)) -> bool {
   mut i := t.s
   e := t.s + t.n
   while i < e {
-    if not is_name_byte(str_at((src + i), 1)) { i += 1 }
+    if not lower_layout::ll_ident_byte(src, i) { i += 1 }
     else {
       s := i
-      while i < e and is_name_byte(str_at((src + i), 1)) { i += 1 }
+      while i < e and lower_layout::ll_ident_byte(src, i) { i += 1 }
       for q in 0..d.arity {
         pm := nc_param_of(d, q)
         if str_at((src + pm.ts), pm.tl) == "type" and nc_same_text(src, pm.ns, pm.nl, s, i - s) { return true }

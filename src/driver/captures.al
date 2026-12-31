@@ -243,6 +243,25 @@ is_text := fn(v : ptr(Expr)) -> bool {
       | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { false }
   }
 }
+## The type of a slice taken of an array or a slice, `Slice(T)`; 0/0 for another value.
+slice_type := fn(v : ptr(Expr), at : nmc::Names) -> CSpan {
+  match deref(v) {
+    Expr::Slice(b, _lo, _hi) => {
+      it := nmc::nc_item_type(b, at, 0)
+      if it.n != 0 {
+        mut sb := rt::strbuf(deref(at.na), 16 + it.n)
+        rt::push_str(sb, "Slice(")
+        rt::push_str(sb, str_at((at.src + it.s), it.n))
+        n := rt::push_str(sb, ")")
+        return nmc::nc_spelled(rt::strbuf_base(sb).str_at(n), at)
+      }
+    }
+    Expr::Num | Expr::BoolLit | Expr::StructLit | Expr::EnumLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match
+      | Expr::Call | Expr::Field | Expr::AddrOf | Expr::Deref | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit
+      | Expr::StrLit | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
+  }
+  CSpan(s = 0, n = 0)
+}
 ## The layout of a declaration of `[ns, ns+nl)` with the value `v`: of the written type, else of the value's.
 decl_layout := fn(t : ptr(Site), ns : usize, nl : usize, v : ptr(Expr)) -> CaptLayout {
   at := names_here(t)
@@ -253,6 +272,8 @@ decl_layout := fn(t : ptr(Site), ns : usize, nl : usize, v : ptr(Expr)) -> CaptL
   if wt.n != 0 { return type_layout(wt, at) }
   st := nmc::nc_value_type(v, at)
   if st.n != 0 { return type_layout(st, at) }
+  sl := slice_type(v, at)
+  if sl.n != 0 { return type_layout(sl, at) }
   ## the result of a generic function, whose type arguments are not read
   ct := d_call_ret_type_span(v, at.decls, at.src)
   if ct.n != 0 { return CaptLayout.LayOpen(ct) }
@@ -323,6 +344,13 @@ is_struct := fn(l : CaptLayout, at : nmc::Names) -> bool {
   mut dv := at.decls
   h := lower_layout::base_type_name(at.src, t.s, t.n)
   lower_layout::struct_decl_of(ptr(dv), at.src, h.s, h.n) >= 0
+}
+is_enum := fn(l : CaptLayout, at : nmc::Names) -> bool {
+  t := layout_type(l)
+  if t.n == 0 { return false }
+  mut dv := at.decls
+  h := lower_layout::base_type_name(at.src, t.s, t.n)
+  lower_layout::enum_decl_of(ptr(dv), at.src, h.s, h.n) >= 0
 }
 ## How two layouts compare, as far as they are read. `Unsure`: not known to be the same, nor to differ.
 LayMatch := enum { Same, Other, Unsure }
@@ -1514,13 +1542,18 @@ own_name := fn(t : ptr(Site), num : usize, s : usize, n : usize, at_decl : bool)
   ast::synth_for_mark(to, was.s, was.n)
   CSpan(s = to, n = len)
 }
+is_param := fn(t : ptr(Site), c : CSpan) -> bool {
+  b : Bound = bound_at(t, c.s, c.n)
+  match b.param { Some(_pq) => { true }; None => { false } }
+}
 ## Is the layout of the capture `c`, declared at `own`, no word and also that of another variable of its name? The text
 ## backend finds the layout of a variable of an inner block by the outer one of its name, so the inner one keeps it;
-## it knows that of a payload, whose slot an outer variable of that name would take. A
-## capture of `t.found` gets its own name all the same: no program with one was accepted before.
+## it knows that of a payload, whose slot an outer variable of that name would take, and that of an enum behind a
+## parameter, which it does not copy. A capture of `t.found` gets its own name all the same: no program with one was accepted before.
 lends_layout := fn(t : ptr(Site), w : CaptWalk, c : CSpan, own : usize) -> bool {
   l : CaptLayout = capture_layout(t, c)
   if is_word(l) or names_have(deref(t).found, c.s, c.n, w.src) or names_have(w.pays, c.s, c.n, w.src) { return false }
+  if is_enum(l, names_here(t)) and is_param(t, c) { return false }
   mut i : usize = 0
   mut lent := false
   while i < rt::vec_len(w.layouts) {

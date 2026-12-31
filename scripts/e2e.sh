@@ -2927,6 +2927,37 @@ main := fn() -> u64 {
   return r
 }
 EOF
+  ## An enum behind a parameter, which the text backend does not copy, and a slice hidden by an inferred one.
+  held_program issue2598_capture_hidden_enum_parameter 18 wasm <<'EOF'
+E := enum { A(u64), B }
+ev := fn(x : E) -> u64 { match x { E::A(v) => { return v }; E::B => { return 0 } } }
+w := fn(c : E, one : u64) -> u64 {
+  f := fn(n : u64) -> u64 { match c { E::A(v) => { return n + v }; E::B => { return n } } }
+  mut r : u64 = 0
+  if one == 1 {
+    c : E = E.A(6)
+    r = ev(c)
+  }
+  return r + f(10)
+}
+main := fn() -> u64 {
+  q : E = E.A(2)
+  return w(q, 1)
+}
+EOF
+  held_program issue2598_capture_hidden_slice_inferred 15 x86_64 wasm <<'EOF'
+main := fn() -> u64 {
+  a : [u64; 3] = [1, 5, 7]
+  c : Slice(u64) = a[0..3]
+  f := fn(n : u64) -> u64 { return n + c.len }
+  mut r := f(10)
+  if r == 13 {
+    c := a[0..2]
+    r = r + c.len
+  }
+  return r
+}
+EOF
   ## A captured scalar and one hidden by a variable that is never read: an array, a tuple, an `Option`.
   held_program issue2598_capture_scalar_hidden_unread 60 x86_64 aarch64 riscv64 wasm <<'EOF'
 by_array := fn(one : u64) -> u64 {
