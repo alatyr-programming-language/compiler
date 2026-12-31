@@ -31,6 +31,8 @@ streq := lower_ctx::streq
 (ib_bs_agarr_copy_decl, ib_agarr_field_at, ib_agarr_field_ty, ib_agarr_pure_field, ib_arr_pure_field, ib_deep_agarr, ib_deep_agarr_ty, ib_deep_arr, ib_place_steps, ib_roots_global) := deep
 ## Views of structs, enums and views; view fields; array parameters of such elements (`src/ir/build/views.al`).
 (ib_view_ty_el, ib_vel_mem, ib_pair_inner, ib_mark_st_slice_run, ib_mark_view, ib_cross_view, ib_call_view, IbVF, ib_vf_el, ib_view_fld, ib_view_fty, ib_view_fld_crosses, ib_view_fld_of, ib_view_fld_value, ib_ref_view_value, ib_st_view_el, ib_is_st_view, ib_st_view_value, ib_st_elem_view_value, ib_bs_view_fld_store, ib_view_expr_el, ib_view_el, ib_pair_elem, ib_pair_elem_value, ib_view_agg_place, ib_view_agg_type, ib_place_in_view, ib_agarr_param_of) := views
+## Whether a callee passes a view on as the address of its elements (`src/ir/build/handon.al`).
+(ib_wants_elems) := handon
 ## Raw unions (`src/ir/build/unions.al`).
 (ib_union_named, ib_st_is_union, ib_union_lit_into, ib_union_store_ok) := unions
 ## Tuples and fixed arrays across a call, and unannotated literals (`src/ir/build/tuples.al`).
@@ -3338,10 +3340,13 @@ ib_call_generic := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs
                   pao : Option(IbSpan) = ib_inst_agg_arg(decls, src, g, d.mod_start, d.mod_len, pm.ts, pm.tl, a)
                   match pao {
                     Some(pa) => {
+                      if pm.pmode != 0 and ib_pair_local(bp, av.e) and ib_names_pair(bp, a, pa) and ib_wants_elems(bp, a, d, pa.s, pa.n) { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallArgMode); return CallOut.CoRefused }
                       mut ps : Param = pm
                       ps.ts = pa.s
                       ps.tl = pa.n
-                      ao : Option(VRegId) = ib_arg(bp, a, e, d, ps, av.e)
+                      ## the legacy instance reads a local view of `str`s from its pair, as it does a struct's address
+                      mut ao : Option(VRegId) = if pm.pmode != 0 { ib_str_view_arg(bp, a, pa, av.e) } else { Option(VRegId).None }
+                      match ao { Some(sa) => {}; None => { ao = ib_arg(bp, a, e, d, ps, av.e) } }
                       match ao { Some(v) => { k2 := wb_push(args, a, usize(v)) }; None => { return CallOut.CoRefused } }
                     }
                     None => {
@@ -3982,9 +3987,9 @@ ib_arg := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cd : Decl, 
             wpo : Option(IbVEl) = ib_view_ty_el(bp, a, pm.ts, pm.tl)
             match wpo {
               Some(wel) => {
-                ## where the package names an alias of a view, the callee may hand the parameter on as the address of
-                ## the elements (`lower::package_names_view_alias`): the call stays with the legacy emitter
-                if ib_vel_by_ref(ib_b_src(bp), wel) and lower::package_names_view_alias(ib_b_decls(bp), ib_b_src(bp)) { return ib_no_call(bp, e, Construct.ECallArgMode) }
+                ## the callee may hand the parameter on as the address of the elements (`handon`): the call stays with
+                ## the legacy emitter
+                if ib_pair_local(bp, ae) and ib_vel_by_ref(ib_b_src(bp), wel) and ib_wants_elems(bp, a, cd, pm.ts, pm.tl) { return ib_no_call(bp, e, Construct.ECallArgMode) }
                 if ib_vel_same(vel, wel) and ib_vel_by_ref(ib_b_src(bp), wel) { ib_cross_view(bp, vel); return Option(VRegId).Some(ib_addr_obj(bp, a, vp.fr)) }
                 ## the callee is a legacy one that keeps the parameter's new pair to itself: its caller stays legacy too
                 if ib_vel_legacy_copy(ib_b_src(bp), wel) { return ib_no_call(bp, e, Construct.ECallArgMode) }
@@ -10062,6 +10067,53 @@ ib_view_type_elem := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Aren
   if sp.n == 0 { return Option(IbVEl).None }
   ib_view_elem_in(decls, src, a, sp.s, sp.n)
 }
+## Is `e` a view local bound as a pair of its own, not as the library's struct `Slice(T)`? `ib_by_place_arg` names no
+## place for such a one.
+ib_pair_local := fn(bp : ptr(mut IbB), e : ptr(Expr)) -> bool {
+  match deref(e) {
+    Expr::Var(s, n) => {
+      if ib_names_global(bp, s, n) { return false }
+      bd : IbBind = ib_lookup(bp, s, n)
+      match bd {
+        BdView(wf, wes, wen) => { true }
+        BdStr(sf) => { true }
+        BdAgg(fr, sd, ts, tn) => { false }
+        BdArr(af, ats, atn) => { false }
+        BdArrI(xf, xn, xes, xen) => { false }
+        BdArrRef(qv, qn, qes, qel) => { false }
+        BdRef(rv, rsd, rts, rtn) => { false }
+        BdVal(v, vts, vtn) => { false }
+        BdMem(mf, mns) => { false }
+        BdMemRef(mrv, mrn) => { false }
+        BdNone => { false }
+      }
+    }
+    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
+      | Expr::Loop => { false }
+  }
+}
+## The address of the local view of `str`s `e` for an `out` / `in out` parameter bound to the type argument `t`.
+ib_str_view_arg := fn(bp : ptr(mut IbB), in out a : rt::Arena, t : IbSpan, e : ptr(Expr)) -> Option(VRegId) {
+  if not ib_pair_local(bp, e) { return Option(VRegId).None }
+  wo : Option(IbView) = ib_view_place(bp, a, e)
+  to : Option(IbVEl) = ib_view_ty_el(bp, a, t.s, t.n)
+  match wo {
+    Some(w) => {
+      match to {
+        Some(el) => {
+          if el.utf8 or el.en != 3 or not ib_vel_same(ib_view_el(w), el) or not ib_spells_str(ib_b_src(bp), el.es, el.en) { return Option(VRegId).None }
+          ib_cross_view(bp, el)
+          return Option(VRegId).Some(ib_addr_obj(bp, a, w.fr))
+        }
+        None => {}
+      }
+    }
+    None => {}
+  }
+  Option(VRegId).None
+}
 ## The view local an index or field base names (`s[i]`, `s.len`). Answers `None` without refusing.
 ib_view_place := fn(bp : ptr(mut IbB), in out a : rt::Arena, b : ptr(Expr)) -> Option(IbView) {
   match deref(b) {
@@ -15348,6 +15400,7 @@ ib_build_inst := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), gi : usize,
               pao : Option(IbSpan) = ib_inst_agg_arg(decls, src, g, d.mod_start, d.mod_len, pm.ts, pm.tl, a)
               match pao {
                 Some(pa) => {
+                  if pm.pmode != 0 and ib_names_pair(bp, a, pa) { why.c = Construct.ECallArgMode; return BuildOut.Refused }
                   mut ps : Param = pm
                   ps.ts = pa.s
                   ps.tl = pa.n
@@ -15415,6 +15468,12 @@ ib_targ_agg := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> 
     return not ed.is_generic
   }
   false
+}
+## Is the type argument `t` a view? A legacy caller may give an `in out s : T` bound to one the address of the elements,
+## and the instance built here would read a pair there: such an instance stays with the legacy emitter (#2519).
+ib_names_pair := fn(bp : ptr(mut IbB), in out a : rt::Arena, t : IbSpan) -> bool {
+  vo : Option(IbVEl) = ib_view_ty_el(bp, a, t.s, t.n)
+  match vo { Some(v) => { true }; None => { false } }
 }
 ## Slice 20: whether the written type argument `[s, s+n)` is the built-in `str`: a `{ptr, len}` pair of two
 ## words, with the same layout and the same convention on both sides of a call to legacy code.

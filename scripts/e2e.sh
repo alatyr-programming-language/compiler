@@ -12224,6 +12224,80 @@ H := struct { v : V }
 G := struct { h : H }
 rgi := fn(T : type, in out s : T) -> u64 { s[1] }
 main := fn() -> u64 { mut a : [u64; 3] = [10, 42, 30]; mut t := a[0..3]; mut g := G(h = H(v = t)); rgi(W, g.h.v) }'
+  ## A view reached another way than by its own name, given to `in out s : T`, and a view handed on to `[T]`.
+  _vps view_deref_of_address both 'ri := fn(T : type, in out s : T) -> u64 { s[1] }
+main := fn() -> u64 { mut a : [u64; 4] = [7, 42, 7, 7]; mut t := a[0..4]; ri([u64], deref(ptr(t))) }'
+  _vps view_deref_pointer_copy both 'ri := fn(T : type, in out s : T) -> u64 { s[1] }
+main := fn() -> u64 { mut a : [u64; 4] = [7, 42, 7, 7]; mut t := a[0..4]; q := ptr(t); q2 := q; ri([u64], deref(q2)) }'
+  _vps view_deref_pointer_element both 'ri := fn(T : type, in out s : T) -> u64 { s[1] }
+main := fn() -> u64 { mut a : [u64; 4] = [7, 42, 7, 7]; mut t := a[0..4]; qs := [ptr(t), ptr(t)]; ri([u64], deref(qs[1])) }'
+  _vps view_deref_copy_store both 'V := Slice(u64)
+sg := fn(T : type, in out s : T) { s[1] = 9 }
+main := fn() -> u64 { mut a : [u64; 4] = [7, 42, 7, 7]; mut t := a[0..4]; q := ptr(t); q2 := q; sg(V, deref(q2)); a[1] + 33 }'
+  _vps view_unchecked_param both 'ri := fn(T : type, in out s : T) -> u64 { s[1] }
+f := fn(U : type, in out s : U) -> u64 { ri([u64], unchecked s) }
+main := fn() -> u64 { mut a : [u64; 4] = [7, 42, 7, 7]; mut t := a[0..4]; f([u64], t) }'
+  _vps view_unchecked_param_by_value both 'rg := fn(T : type, s : T) -> u64 { s[1] }
+f := fn(U : type, in out s : U) -> u64 { rg(U, unchecked s) }
+main := fn() -> u64 { mut a : [u64; 4] = [7, 42, 7, 7]; mut t := a[0..4]; f([u64], t) }'
+  _vps view_tuple_part_assigned both 'g := fn(s : Slice(u64)) -> u64 { s.len + 38 }
+f := fn(U : type, in out s : U, w : U) -> u64 { x := (s, 1); mut z := w; z = x.0; g(z) }
+main := fn() -> u64 { mut a : [u64; 4] = [7, 42, 7, 7]; mut t := a[0..4]; f(Slice(u64), t, t) }'
+  _vps view_structs_to_bracket both 'P := struct { a : u64, b : u64 }
+rp := fn(T : type, s : T) -> u64 { s[1].b }
+f := fn(U : type, in out s : U) -> u64 { rp([P], s) }
+main := fn() -> u64 { mut a : [P; 2] = [P(a = 1, b = 2), P(a = 3, b = 42)]; mut t := a[0..2]; f(Slice(P), t) }'
+  _vps view_unused_alias_deref default 'X := Slice(u16)
+P := struct { a : u64, b : u64 }
+g := fn(in out s : Slice(P)) -> u64 { s[1].b }
+f := fn(s : Slice(P)) -> u64 { q := ptr(s); mut z := deref(q); g(z) }
+main := fn() -> u64 { mut a : [P; 2] = [P(a = 1, b = 2), P(a = 3, b = 42)]; mut t := a[0..2]; f(t) }'
+  _vps view_unused_alias_if default 'X := Slice(u16)
+P := struct { a : u64, b : u64 }
+g := fn(in out s : Slice(P)) -> u64 { s[1].b }
+f := fn(s : Slice(P), w : Slice(P), k : u64) -> u64 { e := s; mut z := if k == 1 { e } else { w }; g(z) }
+main := fn() -> u64 { mut a : [P; 2] = [P(a = 1, b = 2), P(a = 3, b = 42)]; mut t := a[0..2]; f(t, t, 1) }'
+  _vps view_if_of_params_generic default 'P := struct { a : u64, b : u64 }
+g := fn(T : type, in out s : T) -> u64 { x := s[1]; x.a + x.b }
+f := fn(s : Slice(P), w : Slice(P), k : u64) -> u64 { mut z := if k == 1 { s } else { w }; g(Slice(P), z) }
+main := fn() -> u64 { mut a : [P; 2] = [P(a = 1, b = 10), P(a = 40, b = 2)]; mut t := a[0..2]; mut u := t; f(t, u, 1) }'
+  _vps view_unchecked_copy_str default 'g := fn(T : type, in out s : T) -> u64 { s.len + 39 }
+f := fn(U : type, s : U) -> u64 { mut z := unchecked s; g(Slice(str), z) }
+main := fn() -> u64 { mut a : [str; 3] = ["q", "abcd", "q"]; mut t := a[0..3]; f(Slice(str), t) }'
+  _vps view_if_len default 'P := struct { a : u64, b : u64 }
+g := fn(T : type, in out s : T) -> u64 { s.len + 39 }
+f := fn(s : Slice(P), w : Slice(P), k : u64) -> u64 { mut z := if k == 1 { s } else { w }; g(Slice(P), z) }
+main := fn() -> u64 { mut a : [P; 3] = [P(a = 1, b = 9), P(a = 40, b = 2), P(a = 1, b = 9)]; mut c : [P; 3] = [P(a = 1, b = 9), P(a = 1, b = 9), P(a = 1, b = 9)]; mut t := a[0..3]; mut u := c[0..3]; f(t, u, 1) }'
+  _vps view_if_read default 'P := struct { a : u64, b : u64 }
+g := fn(T : type, in out s : T) -> u64 { x := s[1]; x.a + x.b }
+f := fn(s : Slice(P), w : Slice(P), k : u64) -> u64 { mut z := if k == 1 { s } else { w }; g(Slice(P), z) }
+main := fn() -> u64 { mut a : [P; 3] = [P(a = 1, b = 9), P(a = 40, b = 2), P(a = 1, b = 9)]; mut c : [P; 3] = [P(a = 1, b = 9), P(a = 1, b = 9), P(a = 1, b = 9)]; mut t := a[0..3]; mut u := c[0..3]; f(t, u, 1) }'
+  ## An annotated copy of a view, given by value to a parameter that takes the elements.
+  _vps view_annotated_copy_bracket both 'rg := fn(T : type, s : T) -> u64 { x := s[1]; x }
+main := fn() -> u64 { k : u64 = 1; mut a : [u64; 4] = [7, 42, 7, 7]; mut c : [u64; 4] = [7, 7, 7, 7]; mut t := a[0..3]; mut w := c[0..3]; z : Slice(u64) = t; rg([u64], z) }'
+  _vps view_annotated_bracket_copy both 'rg := fn(T : type, s : T) -> u64 { x := s[1]; x }
+main := fn() -> u64 { k : u64 = 1; mut a : [u64; 4] = [7, 42, 7, 7]; mut c : [u64; 4] = [7, 7, 7, 7]; mut t := a[0..3]; mut w := c[0..3]; z : [u64] = t; rg([u64], z) }'
+  _vps view_annotated_copy_alias both 'V := Slice(u64)
+H := struct { v : Slice(u64), n : u64 }
+mk := fn(s : Slice(u64)) -> Slice(u64) { s }
+g := fn(s : V) -> u64 { x := s[1]; x }
+main := fn() -> u64 { k : u64 = 1; mut a : [u64; 4] = [7, 42, 7, 7]; mut c : [u64; 4] = [7, 7, 7, 7]; mut t := a[0..3]; mut w := c[0..3]; z : Slice(u64) = t; g(z) }'
+  _vps view_annotated_copy_alias_targ both 'V := Slice(u64)
+H := struct { v : Slice(u64), n : u64 }
+mk := fn(s : Slice(u64)) -> Slice(u64) { s }
+g := fn(T : type, s : T) -> u64 { x := s[1]; x }
+main := fn() -> u64 { k : u64 = 1; mut a : [u64; 4] = [7, 42, 7, 7]; mut c : [u64; 4] = [7, 7, 7, 7]; mut t := a[0..3]; mut w := c[0..3]; z : Slice(u64) = t; g(V, z) }'
+  _vps view_annotated_copy_structs both 'P := struct { a : u64, b : u64 }
+rp := fn(T : type, s : T) -> u64 { x := s[1]; x.a + x.b }
+main := fn() -> u64 { k : u64 = 1; mut a : [P; 4] = [P(a = 1, b = 9), P(a = 40, b = 2), P(a = 1, b = 9), P(a = 1, b = 9)]; mut c : [P; 4] = [P(a = 1, b = 9), P(a = 1, b = 9), P(a = 1, b = 9), P(a = 1, b = 9)]; mut t := a[0..3]; mut w := c[0..3]; z : Slice(P) = t; rp([P], z) }'
+  _vps view_annotated_payload_structs both 'P := struct { a : u64, b : u64 }
+rp := fn(T : type, s : T) -> u64 { x := s[1]; x.a + x.b }
+EV := enum { A(Slice(P)), B }
+main := fn() -> u64 { k : u64 = 1; mut a : [P; 4] = [P(a = 1, b = 9), P(a = 40, b = 2), P(a = 1, b = 9), P(a = 1, b = 9)]; mut c : [P; 4] = [P(a = 1, b = 9), P(a = 1, b = 9), P(a = 1, b = 9), P(a = 1, b = 9)]; mut t := a[0..3]; mut w := c[0..3]; o := EV.A(t); match o { A(y) => { mut z : Slice(P) = y; rp([P], z) }; B => { 0 } } }'
+  _vps view_annotated_payload_len both 'H := struct { v : Slice(u64), n : u64 }
+mk := fn(s : Slice(u64)) -> Slice(u64) { s }
+g := fn(T : type, s : T) -> u64 { u64(s.len) + 39 }
+main := fn() -> u64 { k : u64 = 1; mut a : [u64; 4] = [7, 42, 7, 7]; mut c : [u64; 4] = [7, 7, 7, 7]; mut t := a[0..3]; mut w := c[0..3]; o := Option(Slice(u64)).Some(t); match o { Some(y) => { z : Slice(u64) = y; g([u64], z) }; None => { 0 } } }'
   printf '%s\n' "mut G := \"abcdef\"
 f := fn(in out s : Slice(str)) { mut z : Slice(str) = s; z[1] = G }
 main := fn() -> u64 { mut a : [str; 2] = [\"x\", \"y\"]; mut t := a[0..2]; f(t); u64(a[1].len) + 36 }" > "$d/view_local_str_global.al"
