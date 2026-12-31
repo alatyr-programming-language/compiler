@@ -724,7 +724,7 @@ pub field_read_agg := fn(v : ptr(Expr), slots : ptr(SVec), decls : ptr(rt::Vec),
         nwp := word_field_path(v, slots, decls, src, a)
         ## The ENUM leaf is #447's shape; a STRUCT leaf (#1992, `l := v.w.s`) kept its first word alone, in a
         ## scalar slot. A `str` leaf keeps its own routes.
-        if nwp.kind == 3 or nwp.kind == 2 { r = nwp }   ## kind-literal-ok: `FieldAgg.kind` is a slot's `ek`, 2 a struct and 3 an enum; it has no named form yet
+        if nwp.kind == 3 or (nwp.kind == 2 and not names_a_view(decls, src, nwp.s, nwp.n)) { r = nwp }   ## kind-literal-ok: `FieldAgg.kind` is a slot's `ek`, 2 a struct and 3 an enum; it has no named form yet
       }
     }
   }

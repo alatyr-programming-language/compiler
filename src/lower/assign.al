@@ -889,7 +889,7 @@ pub emit_struct_assign := fn(v : ptr(Expr), base : i64, in out sb : strbuf::StrB
               ## whose `_ => {}` stored NOTHING — `b.v.len` read 0, a SILENT MISCOMPILE. Store the pair
               ## exactly like a slice LOCAL binding (ptr at word 0, len at word 1), which is what
               ## `field_word_offset` + the `.len` field read expect.
-              emit_pair_field_store(ga.e, base - off, sb, cx, a, nl)
+              emit_view_member_store(ga.e, base - off, sb, cx, a, nl)
             } else if wsz > 1 and struct_call_words(ga.e, cx, a) > 1 {
               ## a multi-word STRUCT field fed by a struct-returning CALL (`W(s = mk())`): it walked past
               ## every branch above into the ARRAY branch below, whose `emit_array_assign` matches only an
@@ -2629,7 +2629,7 @@ st_dest_folded := fn(ns : usize, nl2 : usize, v : ptr(Expr), cx : ptr(LCtx), a :
 
 ## Copy `nf` words from `k*8(%rax)` into the down-growing frame slots of the local whose base slot is
 ## `dst` (word k at `-(dst - k + 1)*8(%rbp)`): the read side of a `x := deref(<pointer>)` aggregate copy.
-emit_words_from_rax := fn(in out sb : strbuf::StrBuf, dst : i64, nf : usize) {
+pub emit_words_from_rax := fn(in out sb : strbuf::StrBuf, dst : i64, nf : usize) {
   for k in 0..nf {
     push_str(sb, "  movq ")
     push_int(sb, i64(k * 8))
@@ -2692,7 +2692,7 @@ struct_branch_copy := fn(v : ptr(Expr), ns : usize, nl2 : usize, cx : ptr(LCtx),
 struct_path_copy := fn(v : ptr(Expr), ns : usize, nl2 : usize, cx : ptr(LCtx), a : rt::Arena) -> bool {
   if var_name_span(v).n != 0 { return false }
   p := struct_place_type(v, cx, a)
-  if not p.ok or p.words == 0 { return false }
+  if not p.ok or p.words == 0 or names_a_view(cx.decls, cx.src, p.ts, p.tl) { return false }
   ent := deref(svec_at(SlotEntry, cx.slots, entry_of(cx.slots, cx.src, ns, nl2)))
   ent.ek == 2 and not ent.is_ref and struct_words(cx.decls, cx.src, ent.sns, ent.snl, a) == p.words
 }
@@ -3503,8 +3503,7 @@ pub emit_st_assign := fn(ns : usize, nl2 : usize, v : ptr(Expr), in out sb : str
     ## keeps its previous lowering.
     base := slot_of(cx.slots, cx.src, ns, nl2)
     emit_pair_field_store(v, base, sb, cx, a, nl)
-  } else if view_var_kind(v, cx.slots, cx.src) != 0
-      and (view_dest_is_local(cx.slots, cx.src, ns, nl2) or is_pair_local(cx.slots, cx.src, ns, nl2)) {
+  } else if view_var_kind(v, cx.slots, cx.src) != 0 and view_dest_is_local(cx.slots, cx.src, ns, nl2) {
     ## Types §9.4 / §7.2 — `t := <str/Slice(T) var>`: a plain Var-to-Var copy of a 2-word
     ## `{ptr, len}` VIEW. `emit_str_pair` already materializes the pair for every source shape
     ## (a str LOCAL's two frame words, a str/slice PARAM's pointer to the caller's pair, a slice

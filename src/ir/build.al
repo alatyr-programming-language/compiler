@@ -4648,6 +4648,7 @@ ib_struct_named := fn(bp : ptr(mut IbB), in out a : rt::Arena, s0 : usize, n0 : 
                   match vfo { Some(vfe) => { agf = true }; None => {} }
                 }
                 if not agf {
+                  if ib_member_elems(bv.decls, bv.src, a, fsp.s, fsp.n, false) { return Option(IbSt).None }
                   so : Option(IbSt) = ib_agg_named(bp, a, fsp.s, fsp.n)
                   match so { Some(sub) => {}; None => { return Option(IbSt).None } }
                 }
@@ -6974,7 +6975,24 @@ ib_variant_agg_in := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Aren
 ## of Types §7, held in the payload's two words.
 ib_view_pay := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Arena, s : usize, n : usize) -> bool {
   eo : Option(IbVEl) = ib_view_type_elem(decls, src, a, s, n)
-  match eo { Some(el) => { true }; None => { false } }
+  match eo { Some(el) => { not ib_member_elems(decls, src, a, s, n, true) }; None => { false } }
+}
+## Is `[ts, ts+tn)` a view of pointers, or of another scalar no kernel type names, in a package that names an alias
+## of a view? As a field or a payload such a view does not hold its pair: the legacy emitter stores the first two
+## ELEMENTS of a local one there and hands on their address (`emit_view_member_store` in `src/lower.al`), so a
+## struct or enum with one stays legacy on both sides (#2519). A payload (`pay`) that views `ptr(T)` holds its pair here.
+pub ib_member_elems := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Arena, ts : usize, tn : usize, pay : bool) -> bool {
+  u := lower_layout::targ_unalias(decls, src, ts, tn)
+  eo : Option(IbVEl) = ib_view_type_elem(decls, src, a, u.s, u.n)
+  match eo {
+    Some(el) => {
+      match el.ek {
+        IbEK.EkScalar => { (ib_vel_by_ref(src, el) or not pay and lower_layout::ptr_target_pointee_n(src, el.es, el.en) != 0) and lower::package_names_view_alias(decls, src) }
+        IbEK.EkAgg | IbEK.EkPair => { false }
+      }
+    }
+    None => { false }
+  }
 }
 ## Component `i` of variant `vq` of enum `st` when it is such a view: the place of its pair.
 ib_variant_view := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt, vq : ptr(mut FieldDecl), i : usize) -> Option(IbCompAgg) {
@@ -8539,6 +8557,7 @@ ib_struct_image_why := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt, nk
 ib_agg_child_why := fn(bp : ptr(mut IbB), in out a : rt::Arena, ts : usize, tl : usize, pm : bool, in out w : usize) -> Option(Construct) {
   bv : IbB = deref(bp)
   fsp : IbSpan = ib_type_span_full(bv.src, ts, tl)
+  if ib_member_elems(bv.decls, bv.src, a, fsp.s, fsp.n, false) { return ib_image_no(pm, IbImgNo.InImage) }
   so : Option(IbSt) = ib_agg_named(bp, a, fsp.s, fsp.n)
   match so {
     Some(sub) => {

@@ -8,12 +8,13 @@
   a function value (`f := cut; f(t[1])`) still loses the store (#2519).
 - **A view named by an alias is passed as before (#1992).** `V := Slice(T)`, `in out s : V` keeps the form it had,
   with its known wrong answers (#2519); so does a view local given as `f(Slice(P), t)` in a package that names a view
-  by an alias. One answer is lost: a field or payload typed `V := Slice(ptr(P))` now holds the pair, and its reader
-  still takes it for the elements. It crashes; before, it answered only for a view of exactly two elements.
-- **A view given as a type argument, and a view of pointers, are passed as the pair they are (#1992).** `f := fn(U :
-  type, in out s : U)` called `f(Slice(P), t)` with a view local `t` crashed or lost the store on x86_64; its
-  elements are now read, stored and addressed (`ptr(mut s[1])`) in the caller's array. A store into its `str`
-  element is refused with its source line. A copy of a `Slice(ptr(P))`, a field read through an element of it
+  by an alias. A field that is a view of pointers in such a package holds the first two elements of a local view, as
+  before.
+- **A view given as a type argument, and a view of pointers (#1992).** `f := fn(U : type, in out s : U)` called
+  `f(Slice(P), t)` with a view local `t` of structs or enums crashed or lost the store on x86_64; on the default
+  route its elements are now read, stored and addressed (`ptr(mut s[1])`) in the caller's array, unless the package
+  names a view by an alias. Under `x86-legacy` it still crashes (#2519). A store into its `str` element is refused
+  with its source line. A copy of a `Slice(ptr(P))`, a field read through an element of it
   (`s[1].a`, also of an array or a tuple of pointers), and an array element, a field or a place behind a pointer
   given to an `in out e : ptr(P)` parameter reach the pointer; they read or wrote the word beside it.
 - **An element of a view of structs or enums is stored in the caller's array (#1992).** `z : Slice(P) = s; z[1]
