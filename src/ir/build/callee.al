@@ -248,23 +248,40 @@ co_name_type := fn(bp : ptr(mut IbB), e : ptr(Expr)) -> IbSpan {
   vs := driver::d_var_span(e)
   if vs.n == 0 or lower::module_value_named(src, vs.s, vs.n) { return IbSpan(s = 0, n = 0) }
   t := driver::d_ovl_walk_type(e, src)
+  co_instance_type(bp, IbSpan(s = t.s, n = t.n))
+}
+## The type `t`, or the type the instance being built gives it where the generic function itself writes `t` and it is
+## one of its type parameters. A type of the parameter's name that is written elsewhere is that type.
+co_instance_type := fn(bp : ptr(mut IbB), t : IbSpan) -> IbSpan {
   bv : IbB = deref(bp)
   match bv.gen {
     Some(gp) => {
       g : IbGenSub = deref(gp)
-      ao : Option(IbSpan) = ib_tparam_arg(src, g, t.s, t.n)
-      match ao { Some(x) => { return x }; None => {} }
+      ao : Option(IbSpan) = ib_tparam_arg(bv.src, g, t.s, t.n)
+      match ao { Some(x) => { if co_writes(bp, t.s) { return x } }; None => {} }
     }
     None => {}
   }
-  IbSpan(s = t.s, n = t.n)
+  t
+}
+## Does the text at `s` stand in the function being built: is that the last declaration whose name is before it?
+co_writes := fn(bp : ptr(mut IbB), s : usize) -> bool {
+  bv : IbB = deref(bp)
+  own := deref(ib_decl_ptr(bv.decls, bv.di)).name_start
+  if own > s { return false }
+  cnt := rt::vec_len(deref(bv.decls))
+  for i in 0..cnt {
+    o := deref(ib_decl_ptr(bv.decls, i)).name_start
+    if o > own and o <= s { return false }
+  }
+  true
 }
 ## Is `e` a pointer to another type than the pointer parameter `pm` takes?
 co_other_pointee := fn(bp : ptr(mut IbB), in out a : rt::Arena, pm : Param, e : ptr(Expr)) -> bool {
   src := ib_b_src(bp)
   if pm.ppl == 0 or str_at((src + pm.ts), pm.tl) != "ptr" or driver::d_ovl_shared_name() { return false }
   to : Option(IbSpan) = ib_store_pointee(bp, a, e)
-  match to { Some(t) => { co_heads_differ(ib_b_decls(bp), src, t, IbSpan(s = pm.pps, n = pm.ppl)) }; None => { false } }
+  match to { Some(t) => { co_heads_differ(ib_b_decls(bp), src, co_instance_type(bp, t), IbSpan(s = pm.pps, n = pm.ppl)) }; None => { false } }
 }
 ## The name of the struct or enum the argument `e` holds, or an empty span.
 co_agg_type := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> IbSpan {
