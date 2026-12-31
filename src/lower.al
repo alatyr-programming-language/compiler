@@ -67,7 +67,7 @@ ecallee_is := ast::ecallee_is
 (emit_packed_load, emit_packed_load_rax, emit_packed_store_rax, emit_image_f32_widen, emit_place_load, emit_place_store, emit_packed_assign, struct_const_lit, emit_struct_var_addr, emit_struct_assign, emit_standard_value, emit_standard_copy, emit_st_field_assign, emit_st_deref_assign, emit_st_field_path_assign, emit_st_index_field_assign, emit_st_index_assign, emit_st_assign, aggregate_bitcast_width_bytes) := assign
 ## FN-6 CALLS THROUGH A FUNCTION VALUE (`src/lower/fnval.al`) — a CHILD module under MOD-12; the seven
 ## `FNVR_*` memo globals travelled WITH it (nothing outside the band named them). Imported by BARE NAME.
-(fnty_skip_ws, fnty_ret_span, fnval_ty_pos, ind_call_ret_span, ind_call_ret_tuple, ind_call_ret_enum, ind_call_ret_struct_words, fnfield_call_ret_span, fnfield_call_ret_enum, fnval_call_ret_float, emit_ecallee_call, call_has_float_param, call_param_is_float, fn_field_call_ret_float, dyn_user_arg_is_float, lam_cap_is_float, set_value_call_sig, set_field_call_sig, ind_view_param, known_no_view, body_binding, Bound, name_bound, local_name_at) := fnval
+(fnty_skip_ws, fnty_ret_span, fnval_ty_pos, ind_call_ret_span, ind_call_ret_tuple, ind_call_ret_enum, ind_call_ret_struct_words, fnfield_call_ret_span, fnfield_call_ret_enum, fnval_call_ret_float, emit_ecallee_call, call_has_float_param, call_param_is_float, fn_field_call_ret_float, dyn_user_arg_is_float, lam_cap_is_float, set_value_call_sig, set_field_call_sig, ind_view_param, known_no_view, body_binding, Bound, name_ambiguous, name_bound, local_name_at) := fnval
 ## The FRAME-SLOT COLLECTOR (`src/lower/collect_slots.al`) — a CHILD module under MOD-12, imported by
 ## BARE NAME so its 43 call sites are unchanged and the boundary stays `@inline`-transparent.
 (collect_loop_body, collect_slots, collect_value_slots) := collect_slots
@@ -7033,7 +7033,108 @@ skip_to_value := fn(src : ptr(u8), from : usize) -> usize {
 ## The local or parameter `t` whose address the local `q` is declared as, `q := ptr(t)` with or without a type, or
 ## as a copy `q := r` of such a pointer; empty for any other declaration. The frame keeps no target for a pointer
 ## bound from an element, a component of a tuple or an `if`, and it may be a view held as one word.
+## A pointer bound more than once answers its first target when they all are of one kind, else none.
 declared_target := fn(q : CSpan, cx : ptr(LCtx), depth : usize) -> CSpan {
+  t := first_target(q, cx, depth)
+  if t.n == 0 or not name_bound_twice(q, cx) { return t }
+  mut k : usize = 0
+  loop {
+    match name_bound(q, k, cx) {
+      Bound::Value(x, _ns) => { if not same_kind(t, pointer_target(x, cx, depth), cx) { return CSpan(s = 0, n = 0) } }
+      Bound::Number | Bound::Other => { return CSpan(s = 0, n = 0) }
+      Bound::Missing => { break }
+    }
+    k += 1
+  }
+  t
+}
+## Is the name `v` bound more than once in the function being emitted?
+pub name_bound_twice := fn(v : CSpan, cx : ptr(LCtx)) -> bool {
+  match name_bound(v, 1, cx) { Bound::Missing => { false }; Bound::Value | Bound::Number | Bound::Other => { true } }
+}
+## The local or parameter whose address the pointer value `x` is.
+pointer_target := fn(x : ptr(Expr), cx : ptr(LCtx), depth : usize) -> CSpan {
+  match deref(value_of(x)) {
+    Expr::AddrOf(p) => { var_name_span(value_of(p)) }
+    Expr::Var(s, n) => { declared_target(CSpan(s = s, n = n), cx, depth + 1) }
+    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit
+      | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {
+      CSpan(s = 0, n = 0)
+    }
+  }
+}
+## Are the locals or parameters `x` and `y` held in one way: both a pair, or both a word, and copied from the same kind
+## of parameter?
+same_kind := fn(x : CSpan, y : CSpan, cx : ptr(LCtx)) -> bool {
+  if y.n == 0 { return false }
+  if names_param(x, cx) != names_param(y, cx) or names_view_pair(x, cx) != names_view_pair(y, cx) { return false }
+  mut mx := false
+  mut my := false
+  mut ox := x
+  mut oy := y
+  if not names_param(x, cx) { ox = copy_source(x, cx, 0, mx) }
+  if not names_param(y, cx) { oy = copy_source(y, cx, 0, my) }
+  mx == my and param_by_place_of(ox, cx) == param_by_place_of(oy, cx) and copies_word_view(x, cx) == copies_word_view(y, cx)
+}
+## Does `e` read through a named local pointer with more than one target?
+deref_ambiguous := fn(e : ptr(Expr), cx : ptr(LCtx)) -> bool {
+  x := value_of(e)
+  if not parser::expr_is_deref(x) { return false }
+  match same_value(x) { Some(y) => { return deref_ambiguous(y, cx) }; None => {} }
+  q := var_name_span(value_of(deref_inner_expr(x)))
+  q.n != 0 and not names_param(q, cx) and name_bound_twice(q, cx) and declared_target(q, cx, 0).n == 0
+}
+## Does the function being emitted take a view as an `in out` or `out` parameter of a type parameter or an alias?
+has_view_place := fn(cx : ptr(LCtx)) -> bool {
+  mut p := EMIT_PARAMS
+  loop {
+    match p {
+      Some(h) => {
+        pm := deref(param_p(h))
+        v := CSpan(s = pm.ns, n = pm.nl)
+        if ast::param_by_place(pm) and (place_of_word_view(v, cx) or names_view_pair(v, cx)) { return true }
+        p = pm.next
+      }
+      None => { break }
+    }
+  }
+  false
+}
+## Is the local `v` bound anywhere from a place that may hold a view this frame does not follow: a field, an element, a
+## branch or a pointee?
+bound_from_place := fn(v : CSpan, cx : ptr(LCtx)) -> bool {
+  mut k : usize = 0
+  loop {
+    match name_bound(v, k, cx) {
+      Bound::Value(x, _ns) => { if value_origin(x, cx).n == 0 and not places_call(x) { return true } }
+      Bound::Number | Bound::Other => { return true }
+      Bound::Missing => { break }
+    }
+    k += 1
+  }
+  false
+}
+## Is `e` a call or a slice?
+places_call := fn(e : ptr(Expr)) -> bool {
+  v := value_of(e)
+  parser::expr_is_call(v) or is_slice_expr(v)
+}
+## Refuse the view `e` stored in a field, an element or a payload of the type `Slice(T)` when this frame holds it as
+## the address of its elements: `s : U` for `U = [T]` passed by place, or a copy of one.
+refuse_word_view_store := fn(e : ptr(Expr), cx : ptr(LCtx)) {
+  v := value_origin(e, cx)
+  if v.n == 0 { return }
+  mut o := v
+  if not names_param(v, cx) {
+    if names_view_pair(v, cx) { return }
+    o = copied_from(v, cx, 0)
+  }
+  if o.n == 0 or not place_of_word_view(o, cx) { return }
+  lower_show_src_line(cx.src, v.s)
+  panic("selfhost: this view (the source line above), an `in out` or `out` parameter of a type argument given as `[T]` or a copy of one, is held on x86_64 as the address of its elements with no length, and the field or payload it is stored in is a `Slice(T)`; pass the slice as a parameter of its own")
+}
+first_target := fn(q : CSpan, cx : ptr(LCtx), depth : usize) -> CSpan {
   src := cx.src
   end := LOWER_SRC_N
   none := CSpan(s = 0, n = 0)
@@ -7219,10 +7320,12 @@ copied_from := fn(v : CSpan, cx : ptr(LCtx), depth : usize) -> CSpan {
   copy_source(v, cx, depth, mixed)
 }
 ## The same; `mixed` becomes true when an assignment in a block closed before `v`, or after `v`, may put there a copy
-## of the other kind, an `in out` parameter against anything else.
+## of the other kind, an `in out` parameter against anything else, when a pointer it is read through has several
+## targets, and when the chain of copies is too long to follow.
 copy_source := fn(v : CSpan, cx : ptr(LCtx), depth : usize, in out mixed : bool) -> CSpan {
   none := CSpan(s = 0, n = 0)
-  if depth > 4 or v.n == 0 { return none }
+  if depth > 8 { mixed = true }
+  if depth > 8 or v.n == 0 { return none }
   mut last := none
   mut seen := false
   mut any := none
@@ -7233,14 +7336,15 @@ copy_source := fn(v : CSpan, cx : ptr(LCtx), depth : usize, in out mixed : bool)
         mut q := value_origin(x, cx)
         own := q.n != 0 and lower_ctx::streq(cx.src, q.s, q.n, v.s, v.n)
         if own { q = none }
-        if q.n != 0 and not names_param(q, cx) { q = copy_source(q, cx, depth + 1, mixed) }
+        mut inner := deref_ambiguous(x, cx) and has_view_place(cx)
+        if q.n != 0 and not names_param(q, cx) { q = copy_source(q, cx, depth + 1, inner) }
         if q.n != 0 and (any.n == 0 or param_by_place_of(q, cx) and not param_by_place_of(any, cx)) { any = q }
         if not own {
-          if block_open(ns, v.s, cx.src) { last = q; seen = true; mixed = false }
-          else if assign_is_reassign(cx.src, ns, v.n) and param_by_place_of(q, cx) != param_by_place_of(last, cx) { mixed = true }
+          if block_open(ns, v.s, cx.src) { last = q; seen = true; mixed = inner }
+          else if inner or assign_is_reassign(cx.src, ns, v.n) and param_by_place_of(q, cx) != param_by_place_of(last, cx) { mixed = true }
         }
       }
-      Bound::Other => {}
+      Bound::Number | Bound::Other => {}
       Bound::Missing => { break }
     }
     k += 1
@@ -7271,7 +7375,7 @@ block_open := fn(from : usize, to : usize, src : ptr(u8)) -> bool {
 ## address of the caller's pair.
 copies_word_view := fn(v : CSpan, cx : ptr(LCtx)) -> bool { holds_word_views(v, cx, 0) }
 holds_word_views := fn(v : CSpan, cx : ptr(LCtx), depth : usize) -> bool {
-  if depth > 4 or v.n == 0 { return false }
+  if depth > 8 or v.n == 0 { return false }
   mut k : usize = 0
   loop {
     match name_bound(v, k, cx) {
@@ -7286,7 +7390,7 @@ holds_word_views := fn(v : CSpan, cx : ptr(LCtx), depth : usize) -> bool {
           if param_by_place_of(q, cx) or p.n == 0 or not is_word_view_ty(p.s, p.n, cx) { return false }
         } else if not lower_ctx::streq(cx.src, q.s, q.n, v.s, v.n) and not holds_word_views(q, cx, depth + 1) { return false }
       }
-      Bound::Other => { return false }
+      Bound::Number | Bound::Other => { return false }
       Bound::Missing => { break }
     }
     k += 1
@@ -7403,6 +7507,7 @@ view_unproven := fn(e : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> bool {
   match deref(e) {
     Expr::Var(s, n) => {
       v := CSpan(s = s, n = n)
+      if name_ambiguous(v, cx) and not names_view_pair(v, cx) { return true }
       names_one_word(v, cx) and not copies_word_view(v, cx) or param_by_place_of(v, cx) and names_word_view_param(v, cx)
     }
     Expr::Index => { true }
@@ -7599,6 +7704,12 @@ emit_param_arg := fn(e : ptr(Expr), cidx : i64, pidx : usize, iv : ViewParam, ar
         push_str(sb, "  popq %rax\n  movq (%rax), %rax\n  pushq %rax\n")
         return
       }
+    }
+    ## A view read back from a place may be the one an `in out` parameter was stored in; so may a pointee.
+    if from.n == 0 and has_view_place(cx) {
+      if deref_ambiguous(e, cx) { refuse_view_arg(e, args_head, cx) }
+      if names_view_pair(pv, cx) and bound_from_place(pv, cx) { refuse_view_arg(e, args_head, cx) }
+      if names_struct_field(value_of(e), cx) and gives_view_pair(value_of(e), cx, a) { refuse_view_arg(e, args_head, cx) }
     }
     ## The value of a call or a slice where a pair is expected first, and a slice after one, have no shape in
     ## common with it here.
@@ -11794,8 +11905,9 @@ str_field_place := fn(base : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> StrFld
   ## struct LOCAL the two routes agree word-for-word (`field_slot` = `se.off - fwo - 1` for `len`,
   ## this place's `-sfoff*8` = the same slot), so only the by-ref read changes. `src/` and `lib/`
   ## declare NO `Slice(T)` struct field, so the added case is dormant there → fixpoint-neutral.
-  ftb := base_type_name(cx.src, fts.s, fts.n)
-  if str_at((cx.src + fts.s), fts.n) != "str" and str_at((cx.src + ftb.s), ftb.n) != "Slice" { return res }
+  ftu := lower_layout::targ_unalias(cx.decls, cx.src, fts.s, fts.n)
+  ftb := base_type_name(cx.src, ftu.s, ftu.n)
+  if str_at((cx.src + ftu.s), ftu.n) != "str" and str_at((cx.src + ftb.s), ftb.n) != "Slice" { return res }
   fwo := field_path_word_offset(base, cx, a)
   if fwo < 0 { return res }
   if se.is_ref {
@@ -30728,7 +30840,9 @@ slice_var_ref := fn(base : ptr(Expr), cx : ptr(LCtx)) -> SlRef {
     ei := entry_of(cx.slots, cx.src, vn.s, vn.n)
     ent := deref(svec_at(SlotEntry, cx.slots, ei))
     if lower_ctx::streq(cx.src, ent.ns, ent.nl, vn.s, vn.n) and ent.ek == 2 {
-      bn := base_type_name(cx.src, ent.sns, ent.snl)
+      ## A local bound from a call or a field keeps the type as written there, which may be an alias.
+      us := lower_layout::targ_unalias(cx.decls, cx.src, ent.sns, ent.snl)
+      bn := base_type_name(cx.src, us.s, us.n)
       if str_at((cx.src + bn.s), bn.n) == "Slice" {
         ## the element type is the slice's first type-arg (`Slice(u8)` → `u8`); a BYTE element
         ## (`u8`/`i8`/`bits8`) indexes at stride 1 with a byte load, not the word (stride-8) default.
@@ -30885,8 +30999,9 @@ pair_field_elem_stride := fn(base : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) ->
   bt := base_struct_span(fp.base, cx)
   if bt.n == 0 { return 0 }
   fts := field_type_span(cx.decls, cx.src, bt.s, bt.n, fp.fs, fp.fl, a)
-  if str_at((cx.src + fts.s), fts.n) == "str" { return 1 }
-  ftb := base_type_name(cx.src, fts.s, fts.n)
+  ftu := lower_layout::targ_unalias(cx.decls, cx.src, fts.s, fts.n)
+  if str_at((cx.src + ftu.s), ftu.n) == "str" { return 1 }
+  ftb := base_type_name(cx.src, ftu.s, ftu.n)
   ## `typearg_at` scans the application suffix after the base name. Passing the
   ## full `Slice(u8)` span makes the helper miss its argument and silently choose
   ## the word stride, even though the field address itself is correct.
@@ -30967,6 +31082,7 @@ emit_str_assign := fn(v : ptr(Expr), base : i64, in out sb : strbuf::StrBuf) {
 ## and a `Slice(T)` field value hit `emit_array_assign`'s `_ => {}` (likewise nothing) — both SILENT.
 emit_pair_field_store := fn(v : ptr(Expr), base : i64, in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) {
   if str_lit_info(v).is_s { emit_str_assign(v, base, sb) ; return }
+  refuse_word_view_store(v, cx)
   emit_str_pair(v, sb, cx, a, nl)   ## stack: [ptr (deep), len (top)]
   push_str(sb, "  popq %rax\n  movq %rax, -")
   push_int(sb, base * 8)

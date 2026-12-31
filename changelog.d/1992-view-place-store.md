@@ -13,6 +13,8 @@
   `Slice(mut T)` is, which steps as a local array does. A structure, an enum, an `Option` or a `str` that is an element
   `s[i]` of such a view is passed by value from its own place, also when the alias names the element type
   (`El := str`, `V := Slice(El)`); before, only `s[0]` was right.
+  An element read by index of a field, a pointee or a loop variable of such a type `V` steps as the written type does
+  for integers and `bool`; it read the word beside. Floats and `str` still read wrong there (#2519).
 - **A view held as one word is refused as an argument (#1992).** x86_64 keeps some views as the address of their
   elements, with no length: an element of an array or of a view of views, a component of a tuple, a loop variable
   over an array of views, and a local bound from one of those or from an `if`, `match`, `loop` or `unchecked`. Before,
@@ -35,6 +37,11 @@
   A local copied from a view parameter and assigned again (`mut z := s; z = vs[0]`) is refused at the assignment when
   the new value is one of the views above: it got the new elements and kept the old length. A local that holds an
   `in out s : U` on one path and a by-value view on another is refused when it is passed to a parameter over `[T]`.
+  The order in which the assignments of a local run is not looked at, so an assignment after the use, or the same one
+  in both branches of an `if`, is refused too. A name with several bindings in one function is judged by all of them:
+  a pointer assigned again, a function value or an argument whose name is declared in two blocks, and a copy of a
+  parameter whose name is used again are refused where one binding is a view held as one word and another is not.
+  An `in out s : U` over `[T]` is refused where it is stored in a field or payload of a view type.
   A call through a function value whose signature is known from its type, or from the declared result of the call
   that made it, is not affected when it passes no view.
 - **A `match` on an `Option(ptr(T))` whose arms give a struct or a view takes the right arm (#1992).** Its one word was

@@ -158,11 +158,12 @@ pub body_binding := fn(head : Option(ptr(mut Stmt)), ns2 : usize, nl2 : usize, s
   r
 }
 
-## A place that binds a name: a declaration or an assignment, with its value and the offset of the name, or a loop
-## variable or a payload name of a `match` arm. `Missing` when there is none left.
-pub Bound := enum { Value(ptr(Expr), usize), Other, Missing }
+## A place that binds a name: a declaration or an assignment, with its value and the offset of the name, the variable
+## of a loop over a range, which is a number, or another loop variable or a payload name of a `match` arm. `Missing`
+## when there is none left.
+pub Bound := enum { Value(ptr(Expr), usize), Number, Other, Missing }
 bound_found := fn(b : Bound) -> bool {
-  match b { Missing => { false }; Value | Other => { true } }
+  match b { Missing => { false }; Value | Number | Other => { true } }
 }
 ## The place number `k`, in source order, that binds the local `v` anywhere in the function being emitted.
 pub name_bound := fn(v : CSpan, k : usize, cx : ptr(LCtx)) -> Bound {
@@ -227,7 +228,7 @@ bound_in_stmt := fn(sq : ptr(mut Stmt), v : CSpan, in out left : usize, src : pt
     Stmt::For(ns, nl, lo, hi, b, _nx) => {
       r := bound_in_two(lo, hi, v, left, src)
       if bound_found(r) { return r }
-      if bound_here(ns, nl, v, left, src) { return Bound.Other }
+      if bound_here(ns, nl, v, left, src) { return if ir::expr_present(hi) { Bound.Number } else { Bound.Other } }
       bound_in(b, v, left, src)
     }
     Stmt::CompFor(ns, nl, _iv, b, _nx) => {
@@ -952,12 +953,62 @@ fn_field_param_fmask := fn(base : ptr(Expr), fs : usize, fl : usize, cx : ptr(LC
 pub set_value_call_sig := fn(cs : usize, cl : usize, cx : ptr(LCtx)) {
   a := arena_of(cx)
   cx.ind_fn_fmask = fnval_param_fmask(cs, cl, cx)
+  ## Two declarations of one name are not told apart, so neither answers for the call.
+  if name_ambiguous(CSpan(s = cs, n = cl), cx) { cx.ind_sig = IndSig.Unknown; return }
   tp := fnval_ty_pos(cs, cl, cx.src, a)
   if tp != 0 { cx.ind_sig = IndSig.Type(tp); return }
   s := name_sig(CSpan(s = cs, n = cl), cx, 0)
   if sig_known(s) { cx.ind_sig = s; return }
   di := fnval_target_decl(cs, cl, cx.decls, cx.src, a)
   cx.ind_sig = if di >= 0 and sole_fn_of_name(usize(di), cx) { IndSig.Fn(usize(di)) } else { IndSig.Unknown }
+}
+## Is `v` a local with more than one declaration in the function, or with one beside a loop variable or a payload of
+## the same name?
+pub name_ambiguous := fn(v : CSpan, cx : ptr(LCtx)) -> bool {
+  if v.n == 0 or names_param(v, cx) or local_name_at(v, cx).n == 0 { return false }
+  mut decls : usize = 0
+  mut others := false
+  mut k : usize = 0
+  loop {
+    match name_bound(v, k, cx) {
+      Bound::Value(_x, ns) => { if not ast::assign_is_reassign(cx.src, ns, v.n) { decls += 1 } }
+      Bound::Number | Bound::Other => { others = true }
+      Bound::Missing => { break }
+    }
+    k += 1
+  }
+  decls > 1 or decls == 1 and others
+}
+## The answer for the name `v` with several declarations: that of all of them together, a view if one may be.
+all_views := fn(v : CSpan, elem : bool, cx : ptr(LCtx), depth : usize) -> ViewAnswer {
+  mut other := true
+  mut k : usize = 0
+  loop {
+    match name_bound(v, k, cx) {
+      Bound::Value(x, ns) => {
+        t := local_type_span(cx.src, ns, v.n)
+        mut r := ViewAnswer.Unknown
+        if t.n != 0 { r = type_view(t.s, t.n, elem, cx) } else if elem {
+          li := array_lit_info(x)
+          match li.ehead { Some(h) => { r = settled_view(deref(ast::arg_p(h)).e, cx, depth + 1) }; None => {} }
+        } else { r = settled_view(x, cx, depth + 1) }
+        match r { View => { return r }; Unknown => { other = false }; Other => {} }
+      }
+      Bound::Number => {}
+      Bound::Other => { other = false }
+      Bound::Missing => { break }
+    }
+    k += 1
+  }
+  if other { ViewAnswer.Other } else { ViewAnswer.Unknown }
+}
+## `view_answer`, with a number told from a value not known. A field and the result of a call are known by their type.
+settled_view := fn(e : ptr(Expr), cx : ptr(LCtx), depth : usize) -> ViewAnswer {
+  r := view_answer(e, cx, depth)
+  match r { View | Other => { return r }; Unknown => {} }
+  x := value_of(e)
+  typed := lower_layout::ex_is_field(x) or parser::expr_is_call(x)
+  if known_scalar(e, cx, depth) or typed and known_no_view(e, cx) { ViewAnswer.Other } else { r }
 }
 sig_known := fn(s : IndSig) -> bool {
   match s { IndSig::Unknown => { false }; IndSig::Direct | IndSig::Type | IndSig::Fn => { true } }
@@ -999,7 +1050,7 @@ name_sig := fn(v : CSpan, cx : ptr(LCtx), depth : usize) -> IndSig {
         q := var_name_span(value_of(x))
         if not sig_known(r) and not lower_ctx::streq(cx.src, q.s, q.n, v.s, v.n) { r = value_sig(x, cx, depth + 1) }
       }
-      Bound::Other => { return IndSig.Unknown }
+      Bound::Number | Bound::Other => { return IndSig.Unknown }
       Bound::Missing => { break }
     }
     k += 1
@@ -1148,6 +1199,7 @@ scalar_ty_text := fn(s : usize, n : usize, cx : ptr(LCtx)) -> bool {
 ## is no `Slice(T)`. A value with no record that names a type is not known.
 pub known_no_view := fn(e : ptr(Expr), cx : ptr(LCtx)) -> bool {
   match view_answer(e, cx, 0) { View => { return false }; Other => { return true }; Unknown => {} }
+  if name_ambiguous(var_name_span(value_of(e)), cx) { return false }
   if known_scalar(e, cx, 0) { return true }
   x := value_of(e)
   if fnref_info(x).is_r or if_info(x).is_if and (known_no_view(if_info(x).then_e, cx) or known_no_view(if_info(x).else_e, cx)) { return true }
@@ -1262,6 +1314,7 @@ name_view := fn(v : CSpan, elem : bool, cx : ptr(LCtx), depth : usize) -> ViewAn
     return ViewAnswer.Unknown
   }
   if not elem and names_view_pair(v, cx) { return ViewAnswer.View }
+  if name_ambiguous(v, cx) { return if depth > 8 { ViewAnswer.Unknown } else { all_views(v, elem, cx, depth) } }
   t := local_type_span(cx.src, at.s, at.n)
   if t.n != 0 { return type_view(t.s, t.n, elem, cx) }
   b : Option(ptr(Expr)) = binding_at(EMIT_BODY, at.s)
@@ -1361,6 +1414,9 @@ no_view_ty := fn(s : usize, n : usize, cx : ptr(LCtx)) -> bool {
 ## Is `e` known to be a single number, so that no parameter that takes it is a view?
 pub known_scalar := fn(e : ptr(Expr), cx : ptr(LCtx), depth : usize) -> bool {
   if depth > 8 { return false }
+  if name_ambiguous(var_name_span(value_of(e)), cx) or name_ambiguous(index_base_name(e), cx) {
+    match view_answer(e, cx, depth + 1) { Other => { return true }; View | Unknown => { return false } }
+  }
   t := expr_type_span(e, cx)
   if scalar_ty_text(t.s, t.n, cx) { return true }
   match deref(e) {
@@ -1376,6 +1432,12 @@ pub known_scalar := fn(e : ptr(Expr), cx : ptr(LCtx), depth : usize) -> bool {
       | Expr::StrLit | Expr::ArrayLit | Expr::Try | Expr::Slice | Expr::CompField | Expr::Lambda
       | Expr::FnRef | Expr::Bitcast | Expr::Loop => { false }
   }
+}
+## The name `v` of an element `v[i]`; empty for anything else.
+index_base_name := fn(e : ptr(Expr)) -> CSpan {
+  none := CSpan(s = 0, n = 0)
+  if not parser::expr_is_index(value_of(e)) { return none }
+  var_name_span(lower_layout::ex_index_base(value_of(e)))
 }
 ## The same for the local or parameter `<s,n>`, or with `elem` for its elements.
 named_scalar := fn(s : usize, n : usize, elem : bool, cx : ptr(LCtx), depth : usize) -> bool {

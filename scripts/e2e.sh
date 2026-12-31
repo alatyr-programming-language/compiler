@@ -11764,10 +11764,6 @@ main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; f(V, t, t) 
   _vps copy_b6 both "rs := fn(s : Slice(u64)) -> u64 { if s.len == 2 { s[1] } else { 9 } }
 f := fn(U : type, s : U, k : u64) -> u64 { if k == 1 { z := s; rs(z) } else { 0 } }
 main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; f([u64], t, 1) }"
-  _vps copy_c3 both "V := Slice(u64)
-rv := fn(s : V) -> u64 { s[1] }
-pickv := fn() -> fn(V) -> u64 { rv }
-main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; vs := [t]; g := pickv(); mut r : u64 = 0; if t.len == 2 { x := \"ab\"; r = u64(x.len) }; if t.len == 2 { x := vs[0]; r = g(deref(ptr(x))) }; r }"
   _vps copy_d1 both "V := Slice(u64)
 g := fn(s : V) -> u64 { s[0] }
 h := fn(e : (u64, u64)) -> u64 { e.0 + e.1 }
@@ -11876,6 +11872,115 @@ main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; f(V, t, t) 
   printf '%s\n' "V := Slice(u64)
 f := fn(U : type, in out s : U, v : V) -> u64 { vs := [v]; mut z := s; z = vs[0]; z[1] }
 main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; f(V, t, t) }" > "$d/view_word_read_x1.al"
+  ## #2498's review 8246224548: a name with several declarations, a pointer bound more than once and an `in out`
+  ## parameter held as one word that is stored or copied. What is not told apart is refused.
+  _vps held_a1_v both "V := Slice(u64)
+rg := fn(T : type, s : T) -> u64 { s[1] }
+f := fn(U : type, in out s : U, v : V) -> u64 { z1 := s; z2 := z1; z3 := z2; z4 := z3; z5 := z4; z6 := z5; rg([u64], z6) }
+main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; f(V, t, t) }"
+  _vps held_c1_v both "V := Slice(u64)
+H := struct { v : V, n : u64 }
+f := fn(U : type, in out s : U, v : V) -> u64 { h := H(v = s, n = 1); h.v[1] }
+main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; f(V, t, t) }"
+  _vps held_d1_v both "V := Slice(u64)
+mk := fn(s : V) -> V { s }
+f := fn(U : type, in out s : U, v : V) -> u64 { mut z := mk(v); z = s; z[1] }
+main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; f(V, t, t) }"
+  _vps alias_f1_al both "V := Slice(u64)
+H := struct { v : V, n : u64 }
+main := fn() -> u64 { a : [u64; 3] = [10, 42, 7]; t := a[0..2]; h := H(v = t, n = 1); h.v[1] }"
+  _vps alias_f2_al both "V := Slice(u64)
+H := struct { v : V, n : u64 }
+main := fn() -> u64 { a : [u64; 3] = [10, 42, 7]; t := a[0..2]; h := H(v = t, n = 1); h.v[1] + h.v.len - 2 }"
+  _vps alias_f6_al both "V := Slice(u64)
+H := struct { v : V, n : u64 }
+main := fn() -> u64 { a : [u64; 3] = [10, 42, 7]; t := a[0..2]; mut h := H(v = t, n = 1); h.v[0] = 32; h.v[0] + a[0] - 22 }"
+  _vps alias_f10_al both "V := Slice(u64)
+H := struct { v : V, n : u64 }
+g := fn(s : V) -> u64 { h := H(v = s, n = 1); h.v[1] }
+main := fn() -> u64 { a : [u64; 3] = [10, 42, 7]; t := a[0..2]; g(t) }"
+  _vps twice_n4 both "ru := fn(e : u64) -> u64 { e }
+main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; f := loop { break ru }; mut s : u64 = 0; if t.len == 1 { i := 3; s = f(i) }; for i in 0..3 { s += f(i) }; s + 39 }"
+  printf '%s\n' "V := Slice(u64)
+rg := fn(T : type, s : T) -> u64 { s[1] }
+f := fn(U : type, in out s : U, v : V) -> u64 { mut q := ptr(v); q = ptr(s); rg([u64], deref(q)) }
+main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; f(V, t, t) }" > "$d/view_word_held_b1_v.al"
+  printf '%s\n' "V := Slice(u64)
+rv := fn(s : V) -> u64 { s[1] }
+f := fn(U : type, in out s : U, v : V) -> u64 { mut q := ptr(s); q = ptr(v); rv(deref(q)) }
+main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; f([u64], t, t) }" > "$d/view_word_held_b4_b.al"
+  printf '%s\n' "V := Slice(u64)
+rg := fn(T : type, s : T) -> u64 { s[1] }
+f := fn(U : type, in out s : U, v : V) -> u64 { mut q := ptr(v); y := deref(q); q = ptr(s); y2 := deref(q); rg([u64], y2) + y.len - 2 }
+main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; f(V, t, t) }" > "$d/view_word_held_b10_v.al"
+  printf '%s\n' "V := Slice(u64)
+H := struct { v : V, n : u64 }
+rg := fn(T : type, s : T) -> u64 { s[1] }
+f := fn(U : type, in out s : U, v : V) -> u64 { h := H(v = s, n = 1); rg([u64], h.v) }
+main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; f(V, t, t) }" > "$d/view_word_held_c2_v.al"
+  printf '%s\n' "V := Slice(u64)
+rg := fn(T : type, s : T) -> u64 { s[1] }
+f := fn(U : type, in out s : U, v : V) -> u64 { mut z := v; if v.len == 2 { z = s }; y := z; rg([u64], y) }
+main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; f(V, t, t) }" > "$d/view_word_held_g9_v.al"
+  printf '%s\n' "V := Slice(u64)
+ru := fn(e : u64) -> u64 { e }
+rv := fn(s : V) -> u64 { s[1] }
+main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; vs := [t]; f := ru; r := f(1); if t.len == 2 { f := rv; f(vs[0]) } else { r } }" > "$d/view_word_held_e1.al"
+  printf '%s\n' "V := Slice(u64)
+ru := fn(e : u64) -> u64 { e }
+rv := fn(s : V) -> u64 { s[1] }
+pv := fn() -> fn(V) -> u64 { rv }
+main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; vs := [t]; f := ru; r := f(1); if t.len == 2 { f := pv(); f(vs[0]) } else { r } }" > "$d/view_word_held_e2.al"
+  printf '%s\n' "V := Slice(u64)
+ru := fn(e : u64) -> u64 { e }
+rv := fn(s : V) -> u64 { s[1] }
+main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; vs := [t]; f := ru; mut r := f(1); fs := [rv]; for f in fs { r = f(vs[0]) }; r }" > "$d/view_word_held_e3.al"
+  printf '%s\n' "V := Slice(u64)
+ru := fn(e : u64) -> u64 { e }
+rv := fn(s : V) -> u64 { s[1] }
+main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; vs := [t]; f := ru; r := f(1); o := Option(fn(V) -> u64).Some(rv); match o { Some(f) => { f(vs[0]) }; None => { r } } }" > "$d/view_word_held_e4.al"
+  printf '%s\n' "V := Slice(u64)
+rv := fn(s : V) -> u64 { s[1] }
+main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; k : u64 = 1; vs : [V; 2] = [t, t]; f := loop { break rv }; z := k; if z == 1 { z := vs[1]; f(z) } else { z } }" > "$d/view_word_held_h1.al"
+  printf '%s\n' "V := Slice(u64)
+rv := fn(s : V) -> u64 { s[1] }
+pv := fn() -> fn(V) -> u64 { rv }
+main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; vs := [t]; f := pv(); x := 1.5; if x > 1.0 { x := vs[0]; f(x) } else { 0 } }" > "$d/view_word_held_h2.al"
+  printf '%s\n' "V := Slice(u64)
+rv := fn(s : V) -> u64 { s[1] }
+main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; k : u64 = 1; vs : [V; 2] = [t, t]; f := loop { break rv }; if k == 2 { z := k; return z }; z := vs[1]; f(z) }" > "$d/view_word_held_h3.al"
+  printf '%s\n' "V := Slice(u64)
+rs := fn(s : V) -> u64 { if s.len == 2 { 42 } else { 9 } }
+f := fn(U : type, s : U, v : V) -> u64 { z := v; r : u64 = if v.len == 2 { z := s; rs(z) } else { 0 }; r }
+main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; f([u64], t, t) }" > "$d/view_word_held_i1_b.al"
+  printf '%s\n' "V := Slice(u64)
+rv := fn(s : V) -> u64 { s[1] }
+id := fn(p : ptr(V)) -> ptr(V) { p }
+f := fn(U : type, s : U, v : V) -> u64 { z := s; y := v; q := ptr(z); rv(deref(id(ptr(y)))) }
+main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; f([u64], t, t) }" > "$d/view_word_held_k1_b.al"
+  printf '%s\n' "V := Slice(u64)
+rv := fn(s : V) -> u64 { s[1] }
+main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; vs := [t]; x := 1.5; if x > 1.0 { x := vs[0]; rv(x) } else { 0 } }" > "$d/view_word_twice_k3.al"
+  printf '%s\n' "V := Slice(u64)
+rv := fn(s : V) -> u64 { s[1] }
+ru := fn(e : u64) -> u64 { e }
+main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; f := loop { break ru }; r := f(1); if r == 1 { x := t.len; f(x) + 40 } else { x := r; f(x) } }" > "$d/view_word_twice_n2.al"
+  printf '%s\n' "V := Slice(u64)
+H := struct { v : V, n : u64 }
+rv := fn(s : V) -> u64 { s[1] }
+f := fn(U : type, in out s : U, v : V) -> u64 { h := H(v = s, n = 1); rv(h.v) }
+main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; f([u64], t, t) }" > "$d/view_word_held_c4_b.al"
+  printf '%s\n' "V := Slice(u64)
+rv := fn(s : V) -> u64 { s[1] }
+f := fn(U : type, in out s : U, v : V) -> u64 { o := Option(V).Some(s); match o { Some(x) => { rv(x) }; None => { 0 } } }
+main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; f([u64], t, t) }" > "$d/view_word_held_c11_b.al"
+  printf '%s\n' "V := Slice(u64)
+f := fn(U : type, in out s : U, v : V) -> u64 { mut b : [u64; 2] = [1, 2]; mut z := b[0..2]; z = s; z[1] }
+main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; f([u64], t, t) }" > "$d/view_word_held_j1_b.al"
+  printf '%s\n' "V := Slice(u64)
+rv := fn(s : V) -> u64 { s[1] }
+pickv := fn() -> fn(V) -> u64 { rv }
+main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; vs := [t]; g := pickv(); mut r : u64 = 0; if t.len == 2 { x := \"ab\"; r = u64(x.len) }; if t.len == 2 { x := vs[0]; r = g(deref(ptr(x))) }; r }" > "$d/view_word_copy_c3.al"
   local E2E_TEST="$d" vw
   for vw in elem_arg elem_local if_local match_local tuple_local loop field_tuple if_elem else_elem tuple deref_elem \
     deref_array deref_array_local deref_tuple deref_if deref_word deref_word_unchecked deref_word_copy call_arm loop_local unchecked_local view_of_views \
@@ -11883,10 +11988,14 @@ main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; f(V, t, t) 
     generic_block generic_arm_block generic_loop generic_return \
     targ_place targ_deref_call targ_payload targ_fnval targ_copy targ_mixed \
     targ_slice_after targ_place_copy fnval_unknown \
+    copy_c3 held_b1_v held_b4_b held_b10_v held_c2_v held_g9_v held_e1 held_e2 held_e3 held_e4 held_h1 held_h2 held_h3 held_i1_b held_k1_b twice_k3 twice_n2 \
     copy_b5 copy_b7 copy_c1 copy_c2 copy_c4 copy_c5 copy_c6 copy_d4 turn_s5 turn_t1; do
     build_reject_has "view_word_$vw" "is held on x86_64 as the address of its elements with no length"
   done
-  for vw in copy_b3 copy_b4 read_x1; do
+  for vw in held_c4_b held_c11_b; do
+    build_reject_has "view_word_$vw" "and the field or payload it is stored in is a"
+  done
+  for vw in copy_b3 copy_b4 read_x1 held_j1_b; do
     build_reject_has "view_word_$vw" "the value assigned to this local (the source line above), a view"
   done
   build_reject_has view_word_if_field "is off a local the x86_64 emitter holds as one plain word"
