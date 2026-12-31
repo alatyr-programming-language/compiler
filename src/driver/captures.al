@@ -133,10 +133,13 @@ pub CaptWalk := struct {
   dynamic : bool,
   ## the payloads whose layout is no word, name by name (`laid`)
   pays : rt::Vec,
+  ## the values assigned to the variable looked for or to an element of it, and whether it may be written another way:
+  ## through a pointer, a slice, a path or an argument
+  given : rt::Vec, aimed : bool,
 }
 walk_new := fn(site : Option(ptr(Site)), fs : usize, fl : usize, na : ptr(mut rt::Arena), src : ptr(u8)) -> CaptWalk {
   none := rt::vec_cap(deref(na), 0)
-  CaptWalk(site = site, na = na, src = src, scope = none, every = none, flat = none, own_run = none, valued = 0, inner = 0, fs = fs, fl = fl, calls = none, met = none, vars = none, values = 0, vs = 0, args = 0, hof = Option.None, hs = 0, hl = 0, ap = 0, erased = false, nested = false, again = false, hid = none, frame = 0, depth = 0, own = false, held = none, left = none, ended = none, far = none, lost = Option.None, lost_top = Option.None, free = none, bases = none, typed = false, unrolled = false, caps = none, under = none, layouts = none, laid = false, newly = 0, seen = none, mine = none, mixed = 0, chosen = none, sets = none, rebound = false, dynamic = false, pays = none)
+  CaptWalk(site = site, na = na, src = src, scope = none, every = none, flat = none, own_run = none, valued = 0, inner = 0, fs = fs, fl = fl, calls = none, met = none, vars = none, values = 0, vs = 0, args = 0, hof = Option.None, hs = 0, hl = 0, ap = 0, erased = false, nested = false, again = false, hid = none, frame = 0, depth = 0, own = false, held = none, left = none, ended = none, far = none, lost = Option.None, lost_top = Option.None, free = none, bases = none, typed = false, unrolled = false, caps = none, under = none, layouts = none, laid = false, newly = 0, seen = none, mine = none, mixed = 0, chosen = none, sets = none, rebound = false, dynamic = false, pays = none, given = none, aimed = false)
 }
 ## ---- the layout a binding has ----
 ## The legacy paths take the layout of a variable by its NAME in a function, so a further binding of a captured name
@@ -253,7 +256,7 @@ slice_type := fn(v : ptr(Expr), at : nmc::Names) -> CSpan {
         rt::push_str(sb, "Slice(")
         rt::push_str(sb, str_at((at.src + it.s), it.n))
         n := rt::push_str(sb, ")")
-        return nmc::nc_spelled(rt::strbuf_base(sb).str_at(n), at)
+        return spelled(rt::strbuf_base(sb).str_at(n), at)
       }
     }
     Expr::Num | Expr::BoolLit | Expr::StructLit | Expr::EnumLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match
@@ -552,13 +555,13 @@ walk_parts := fn(e : ptr(Expr), in out w : CaptWalk) {
     Expr::Match(sc, ah) => { walk_expr(sc, w); walk_arms(sc, ah, w) }
     Expr::Call(cs, cl, nargs, ah) => { walk_call_args(cs, cl, ah, w) }
     Expr::StructLit(ss, sl, nf, fh) => { walk_fields(ss, sl, fh, w) }
-    Expr::EnumLit(es, el, vs, vl, np, ph) => { walk_args(ph, w) }
-    Expr::ArrayLit(n, eh) => { walk_args(eh, w) }
+    Expr::EnumLit(es, el, vs, vl, np, ph) => { walk_args(ph, true, w) }
+    Expr::ArrayLit(n, eh) => { walk_args(eh, false, w) }
     Expr::Field(b, fs, fl) => { walk_expr(b, w) }
-    Expr::AddrOf(p) => { walk_expr(p, w) }
+    Expr::AddrOf(p) => { aim(p, w); walk_expr(p, w) }
     Expr::Deref(p) => { walk_expr(p, w) }
     Expr::Index(b, ix) => { walk_expr(b, w); walk_expr(ix, w) }
-    Expr::Slice(b, lo, hi) => { walk_expr(b, w); walk_expr(lo, w); walk_expr(hi, w) }
+    Expr::Slice(b, lo, hi) => { aim(b, w); walk_expr(b, w); walk_expr(lo, w); walk_expr(hi, w) }
     Expr::Try(inner) => { walk_expr(inner, w) }
     Expr::CompField(b, f) => { walk_expr(b, w) }
     Expr::Unchecked(inner) => { walk_expr(inner, w) }
@@ -604,11 +607,23 @@ meet_set := fn(h : ptr(mut Stmt), in out w : CaptWalk) {
   a := unchecked bitcast(usize, h)
   if first_met(w, a) { push_grow(w.sets, w.na, a) }
 }
-walk_args := fn(ah : Option(ptr(mut Arg)), in out w : CaptWalk) {
+## The value `e` is assigned to the variable of `place`, or to an element of it.
+give := fn(place : CSpan, e : ptr(Expr), in out w : CaptWalk) {
+  ## unchecked-ok: a node handle kept in a word vector, read back by `may_be_below`
+  if w.fl != 0 and is_closure(w, place.s, place.n) { push_grow(w.given, w.na, unchecked bitcast(usize, e)) }
+}
+## The place `e` may be written where it goes. A nested lambda has a copy.
+aim := fn(e : ptr(Expr), in out w : CaptWalk) {
+  if w.fl == 0 or w.inner != 0 { return }
+  r := sema::sema_place_root_var(e)
+  if is_closure(w, r.s, r.n) { w.aimed = true }
+}
+## `called`: these may be the arguments of a call, which may write them.
+walk_args := fn(ah : Option(ptr(mut Arg)), called : bool, in out w : CaptWalk) {
   mut g := ah
   loop {
     match g {
-      Some(gq) => { ga := deref(arg_p(gq)); walk_expr(ga.e, w); g = ga.next }
+      Some(gq) => { ga := deref(arg_p(gq)); if called { aim(ga.e, w) }; walk_expr(ga.e, w); g = ga.next }
       None => { break }
     }
   }
@@ -618,7 +633,7 @@ walk_args := fn(ah : Option(ptr(mut Arg)), in out w : CaptWalk) {
 walk_fields := fn(ss : usize, sl : usize, fh : Option(ptr(mut Arg)), in out w : CaptWalk) {
   mut di : usize = 0
   match w.site { Some(t) => { if not w.typed { di = d_value_fn_idx(deref(t).decls, ss, sl, w.na, w.src) } }; None => {} }
-  if di == 0 { walk_args(fh, w) ; return }
+  if di == 0 { walk_args(fh, true, w) ; return }
   match w.site {
     Some(t) => {
       decls := deref(t).decls
@@ -650,6 +665,7 @@ walk_call_args := fn(cs : usize, cl : usize, ah : Option(ptr(mut Arg)), in out w
           Some(t) => { if not around { w.typed = d_takes_type(cs, cl, i, deref(t).decls, w.src) } }
           None => {}
         }
+        aim(ga.e, w)
         walk_expr(ga.e, w)
         w.typed = around
         i += 1
@@ -800,7 +816,7 @@ walk_stmts := fn(head : Option(ptr(mut Stmt)), in out w : CaptWalk) {
               bind_name(w, ns, nl, false)
               if w.laid { match w.site { Some(t) => { push_layout(w, ns, nl, decl_layout(t, ns, nl, e)) }; None => {} } }
             }
-            else if w.fl != 0 and is_closure(w, ns, nl) { w.again = true; meet_set(sq, w) }
+            else if w.fl != 0 and is_closure(w, ns, nl) { w.again = true; meet_set(sq, w); give(CSpan(s = ns, n = nl), e, w) }
             else if hides(w, ns, nl) { write_slot(w) }
           }
           Stmt::Return(e, nx) => { walk_expr(e, w); w.held = rt::vec_cap(deref(w.na), 0) }
@@ -832,11 +848,11 @@ walk_stmts := fn(head : Option(ptr(mut Stmt)), in out w : CaptWalk) {
             w.newly -= 1
           }
           Stmt::DerefAssign(p, e, nx) => { walk_expr(p, w); walk_expr(e, w) }
-          Stmt::IndexAssign(b, ix, e, nx) => { walk_expr(b, w); walk_expr(ix, w); walk_expr(e, w) }
+          Stmt::IndexAssign(b, ix, e, nx) => { r := sema::sema_place_root_var(b); give(CSpan(s = r.s, n = r.n), e, w); walk_expr(b, w); walk_expr(ix, w); walk_expr(e, w) }
           Stmt::FieldAssign(bns, bnl, fs, fl, e, nx) => { walk_expr(e, w); if is_closure(w, bns, bnl) { meet_set(sq, w) } }
           Stmt::Break(e, bd, nx) => { walk_newly(e, w); leave_loop(w, bd, true) }
-          Stmt::FieldPathAssign(pl, e, nx) => { walk_newly(pl, w); walk_newly(e, w) }
-          Stmt::IndexFieldAssign(b, ix, fs, fl, e, nx) => { walk_newly(b, w); walk_newly(ix, w); walk_newly(e, w) }
+          Stmt::FieldPathAssign(pl, e, nx) => { aim(pl, w); walk_newly(pl, w); walk_newly(e, w) }
+          Stmt::IndexFieldAssign(b, ix, fs, fl, e, nx) => { aim(b, w); walk_newly(b, w); walk_newly(ix, w); walk_newly(e, w) }
           Stmt::Continue(cd, nx) => { leave_loop(w, cd, false) }
         }
         st = stmt_next(sq)
@@ -1238,7 +1254,7 @@ pub lambda_captures := fn(t : ptr(Site), ph : Option(ptr(mut Param)), bh : Optio
   i = 0
   while i < rt::vec_len(w.bases) {
     c := name_at(w.bases, i / 2)
-    if is_captured(t, c.s, c.n) and local_type(t, c.s, c.n).n == 0 { push_name(r.untyped, na, c.s, c.n) }
+    if is_captured(t, c.s, c.n) and local_type(t, c.s, c.n).n == 0 and not shows_parts(t, c.s, c.n) { push_name(r.untyped, na, c.s, c.n) }
     i = i + 2
   }
   r
@@ -1251,12 +1267,12 @@ pub own_names := fn(c : Captures, fnpos : usize, na : ptr(mut rt::Arena), src : 
   for k in 0..n {
     nm := name_at(c.names, k)
     if names_have(c.bound, nm.s, nm.n, src) {
-      to := fresh_name(na, src, "", "__own", fnpos * 32 + k, nm.s)
+      to := body_name(na, src, fnpos * 32 + k, nm)
       mut i : usize = 0
       while i < rt::vec_len(c.vars) {
         ## unchecked-ok: a node handle `meet_free` stored
         v := var_span(unchecked bitcast(ptr(Expr), rt::vec_get(c.vars, i)))
-        if str_at((src + v.s), v.n) == str_at((src + nm.s), nm.n) { rename(rt::vec_get(c.vars, i), to) }
+        if str_at((src + v.s), v.n) == str_at((src + nm.s), nm.n) { rename(rt::vec_get(c.vars, i), body_name(na, src, fnpos * 32 + k, v)) }
         i = i + 1
       }
       push_name(own, na, to.s, to.n)
@@ -1265,6 +1281,13 @@ pub own_names := fn(c : Captures, fnpos : usize, na : ptr(mut rt::Arena), src : 
     }
   }
   own
+}
+## The name `__own<num>` in the place of `v`, for each occurrence in a text of its own (`own_name`).
+body_name := fn(na : ptr(mut rt::Arena), src : ptr(u8), num : usize, v : CSpan) -> CSpan {
+  was := ast::synth_stands_for(v.s, v.n)
+  to := fresh_name(na, src, "", "__own", num, was.s)
+  ast::synth_for_mark(to.s, was.s, was.n)
+  to
 }
 ## The aggregate or written type of the local `[s, s+n)` visible at the site, empty when it has none.
 local_type := fn(t : ptr(Site), s : usize, n : usize) -> CSpan {
@@ -1331,45 +1354,19 @@ is_pointer := fn(ty : CSpan, at : nmc::Names) -> bool {
   ## a parameter's type is spelled without the pointee (`nmc::nc_param_type`)
   str_at((at.src + r.s), r.n) == "ptr" or r.n > 4 and str_at((at.src + r.s), 4) == "ptr("
 }
-## An integer type for the capture `[s, s+n)`, taken from another declaration of the author's name in the function, 0/0
-## for none. The twins build no call of a lambda with an untyped parameter, and the parameter always had the type
-## written there last: the integer type, unless the value may not fit it, or, where that is the type of an array, the
-## value's own. x86 refused the latter program.
+## An integer type for the capture `[s, s+n)` whose own declaration shows none (a pointer, the payload of a `match`),
+## taken from another declaration of the author's name in the function, 0/0 for none. The twins build no call of a lambda
+## with an untyped parameter, and the parameter always had the type written there last. A narrower one than a word may
+## not hold the value.
 lent_type := fn(t : ptr(Site), s : usize, n : usize) -> CSpan {
   at := names_here(t)
-  was := ast::synth_stands_for(s, n)
-  ty := d_local_type_span(deref(t).body, was.s, was.n, at.decls, at.na, at.src)
+  ty := others_type(t, s, n)
   l : CaptLayout = type_layout(ty, at)
-  if is_word(l) {
-    if holds_value(t, s, n, ty) { return ty }
-    r := stands_for(ty, at)
-    if lower_layout::scalar_name_is_signed(at.src, r.s, r.n) { return nmc::nc_spelled("i64", at) }
-    return nmc::nc_spelled("u64", at)
-  }
-  if ty.n != 0 and str_at((at.src + ty.s), 1) == "[" and nmc::nc_type_is_array(at.src, ty.s, ty.n) { return word_type(t, s, n) }
-  CSpan(s = 0, n = 0)
-}
-## Does every value the capture may have fit the integer type `ty`?
-holds_value := fn(t : ptr(Site), s : usize, n : usize, ty : CSpan) -> bool {
-  at := names_here(t)
-  room := word_bytes(ty, at)
-  if room == 8 { return true }
-  v : Option(ptr(Expr)) = inferred(t, s, n)
-  match v {
-    Some(e) => {
-      match deref(e) {
-        Expr::Num(x, _a, _b) => { return x >= 0 and x < 128 }
-        Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
-          | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
-          | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::FnRef | Expr::Bitcast
-          | Expr::Loop | Expr::Lambda => {}
-      }
-    }
-    None => {}
-  }
-  x := shown_type(t, s, n)
-  if x.n == 0 { return false }
-  word_bytes(x, at) <= room
+  if not is_word(l) { return CSpan(s = 0, n = 0) }
+  if word_bytes(ty, at) == 8 { return ty }
+  r := stands_for(ty, at)
+  if lower_layout::scalar_name_is_signed(at.src, r.s, r.n) { return nmc::nc_spelled("i64", at) }
+  nmc::nc_spelled("u64", at)
 }
 ## How many bytes a value of the integer type `ty` takes; 8 for another type.
 word_bytes := fn(ty : CSpan, at : nmc::Names) -> usize {
@@ -1382,43 +1379,175 @@ word_bytes := fn(ty : CSpan, at : nmc::Names) -> usize {
       | nmc::Kind::KElems => { 8 }
   }
 }
-## The integer type of the capture's value; for a number of no type of its own the one the lambda returns, and a word
-## for a value that shows none.
-word_type := fn(t : ptr(Site), s : usize, n : usize) -> CSpan {
-  at := names_here(t)
-  x := shown_type(t, s, n)
-  if x.n == 0 { return nmc::nc_spelled("u64", at) }
-  own : CaptLayout = type_layout(x, at)
-  if not is_word(own) { return CSpan(s = 0, n = 0) }
-  v : Option(ptr(Expr)) = inferred(t, s, n)
-  match v { Some(e) => { if not nmc::nc_is_literal(e, at) { return x } }; None => { return x } }
-  r := returned_type(t)
-  l : CaptLayout = type_layout(r, at)
-  if is_word(l) { r } else { x }
+## ---- the type the declaration of a captured variable shows, where it writes none ----
+## The type of a value, `ty.n == 0` where nothing read here shows it. `free`: it is a number, or made of numbers, that
+## nothing gives a type but the default of its literal (Types §9.1), so it is passed with `ast::synth_free_mark`.
+## `below_zero`: not each of these is known to be 0 or more. `built`: an array or a tuple.
+## `len`: how many elements the array has.
+OwnType := struct { ty : CSpan, free : bool, below_zero : bool, built : bool, len : usize }
+own_none := fn() -> OwnType { OwnType(ty = CSpan(s = 0, n = 0), free = false, below_zero = false, built = false, len = 0) }
+own_built := fn(ty : CSpan, free : bool, below_zero : bool, len : usize) -> OwnType {
+  OwnType(ty = ty, free = free, below_zero = below_zero, built = true, len = len)
 }
-returned_type := fn(t : ptr(Site)) -> CSpan {
-  none := CSpan(s = 0, n = 0)
-  match deref(stmt_p(Stmt, deref(t).at)) {
-    Stmt::Assign(_ns, _nl, v, _nx) => {
-      match deref(v) {
-        Expr::Lambda(_f, _ph, rts, rtl, _bh, _lv) => { CSpan(s = rts, n = rtl) }
-        Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
-          | Expr::StructLit | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit
-          | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField
-          | Expr::Unchecked | Expr::FnRef | Expr::Bitcast | Expr::Loop => { none }
+## The text `x`, as a type that is not in the source.
+spelled := fn(x : str, at : nmc::Names) -> CSpan {
+  mut sb := rt::strbuf(deref(at.na), x.len + 8)
+  n := rt::push_str(sb, x)
+  ## unchecked-ok: the source base, which a synthesized name's span is relative to (`d_iterfor_lit`)
+  CSpan(s = unchecked (bitcast(usize, rt::strbuf_base(sb)) - bitcast(usize, at.src)), n = n)
+}
+is_i64 := fn(ty : CSpan, at : nmc::Names) -> bool { str_at((at.src + ty.s), ty.n) == "i64" }
+## The type of the initializer `e` of a variable of the site's function.
+value_own := fn(t : ptr(Site), e : ptr(Expr), depth : usize) -> OwnType {
+  if depth > 8 { return own_none() }
+  at := names_here(t)
+  match deref(e) {
+    Expr::ArrayLit(_n, h) => { return built_own(t, h, depth) }
+    Expr::Slice(b, _lo, _hi) => {
+      o : OwnType = value_own(t, b, depth + 1)
+      mut it := slice_type(e, at)
+      if it.n != 0 {
+        if not is_view_of(it, nmc::nc_item_in(it, at), at) { return own_none() }
+        return OwnType(ty = it, free = false, below_zero = false, built = false, len = 0)
       }
+      if not o.built or str_at((at.src + o.ty.s), 1) != "[" { return own_none() }
+      it = nmc::nc_item_in(o.ty, at)
+      if it.n == 0 { return own_none() }
+      view := around("Slice(", it, ")", at)
+      return OwnType(ty = view, free = o.free, below_zero = true, built = false, len = 0)
     }
-    Stmt::While | Stmt::FieldAssign | Stmt::Return | Stmt::If | Stmt::Match | Stmt::For
-      | Stmt::DerefAssign | Stmt::IndexAssign | Stmt::IndexFieldAssign | Stmt::FieldPathAssign
-      | Stmt::Loop | Stmt::Break | Stmt::Continue | Stmt::ExprStmt | Stmt::CompIf | Stmt::CompFor
-      | Stmt::CompMatch | Stmt::CompForRange | Stmt::Unchecked | Stmt::AllocWith => { none }
+    Expr::Var(s, n) => {
+      v : Option(ptr(Expr)) = inferred(t, s, n)
+      match v { Some(x) => { return value_own(t, x, depth + 1) }; None => {} }
+    }
+    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::Index | Expr::Try | Expr::FloatLit
+      | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
+  }
+  ty := scalar_type(nmc::nc_value_type(e, at), at)
+  if ty.n == 0 { return own_none() }
+  OwnType(ty = ty, free = is_i64(ty, at), below_zero = not is_from_zero(e, CSpan(s = 0, n = 0), at.src), built = false, len = 0)
+}
+## Can a parameter have the type `view`, a slice of `item`? A program that writes `Slice` nowhere is compiled without the
+## library's `Slice`, and the x86_64 emitter then reads only a slice of whole words, `str`, structs or enums.
+is_view_of := fn(view : CSpan, item : CSpan, at : nmc::Names) -> bool {
+  mut dv := at.decls
+  h := lower_layout::base_type_name(at.src, view.s, view.n)
+  if lower_layout::struct_decl_of(ptr(dv), at.src, h.s, h.n) >= 0 { return true }
+  if lower_layout::struct_decl_of(ptr(dv), at.src, item.s, item.n) >= 0 { return true }
+  if lower_layout::enum_decl_of(ptr(dv), at.src, item.s, item.n) >= 0 { return true }
+  t := str_at((at.src + item.s), item.n)
+  t == "u64" or t == "usize" or t == "i64" or t == "isize" or t == "f64" or t == "str"
+}
+## Is `e` a number the source writes as 0 or more, or made of such ones and of the variable `own`?
+is_from_zero := fn(e : ptr(Expr), own : CSpan, src : ptr(u8)) -> bool {
+  match deref(e) {
+    Expr::Num(v, _s, _n) => { v >= 0 }
+    ## of the operators only `-` takes two numbers of 0 or more below it
+    Expr::Bin(op, l, r) => { op != 17 and is_from_zero(l, own, src) and is_from_zero(r, own, src) }
+    Expr::Var(s, n) => { own.n != 0 and str_at((src + s), n) == str_at((src + own.s), own.n) }
+    Expr::BoolLit | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
+      | Expr::Bitcast | Expr::Loop => { false }
   }
 }
+around := fn(a : str, ty : CSpan, b : str, at : nmc::Names) -> CSpan {
+  mut sb := rt::strbuf(deref(at.na), a.len + ty.n + b.len + 8)
+  rt::push_str(sb, a)
+  rt::push_str(sb, str_at((at.src + ty.s), ty.n))
+  n := rt::push_str(sb, b)
+  spelled(rt::strbuf_base(sb).str_at(n), at)
+}
+## The type `[T; N]` or `(A, B)` of the literal of the elements `h`. The elements of an array have one type, which one
+## that has a type gives the numbers. An element that is an array or a tuple itself shows none here.
+built_own := fn(t : ptr(Site), h : Option(ptr(mut Arg)), depth : usize) -> OwnType {
+  at := names_here(t)
+  square : bool = sema::sema_arraylit_is_array(h, at.src)
+  mut sb := rt::strbuf(deref(at.na), 4096)
+  rt::push_str(sb, "(")
+  mut one := own_none()
+  mut free := false
+  mut below := false
+  mut cnt : usize = 0
+  mut g : Option(ptr(mut Arg)) = h
+  loop {
+    match g {
+      Some(gq) => {
+        ga := deref(arg_p(gq))
+        o : OwnType = value_own(t, ga.e, depth + 1)
+        if o.ty.n == 0 or o.built or rt::buf_len(sb) + o.ty.n > 4000 { return own_none() }
+        if cnt != 0 { rt::push_str(sb, ", ") }
+        rt::push_str(sb, str_at((at.src + o.ty.s), o.ty.n))
+        if o.free { free = true }
+        if o.below_zero { below = true }
+        if cnt == 0 or one.free and not o.free { one = o }
+        cnt += 1
+        g = ga.next
+      }
+      None => { break }
+    }
+  }
+  if cnt == 0 { return own_none() }
+  if not square {
+    n := rt::push_str(sb, ")")
+    return own_built(spelled(rt::strbuf_base(sb).str_at(n), at), free, below, 0)
+  }
+  mut sl := rt::strbuf(deref(at.na), 32)
+  rt::push_str(sl, "; ")
+  rt::push_int(sl, i64(cnt))
+  m := rt::push_str(sl, "]")
+  own_built(around("[", one.ty, rt::strbuf_base(sl).str_at(m), at), one.free, below, cnt)
+}
+## The type of the value of the captured variable `[s, s+n)`, whose declaration writes none.
+own_type := fn(t : ptr(Site), s : usize, n : usize) -> OwnType {
+  v : Option(ptr(Expr)) = inferred(t, s, n)
+  match v {
+    Some(e) => {
+      mut o : OwnType = value_own(t, e, 0)
+      ## what it was declared with is not what it may hold by now
+      if varies(t, s, n) and may_be_below(t, s, n) { o.below_zero = true }
+      o
+    }
+    None => { own_none() }
+  }
+}
+## May a value written to the numbers of the variable `[s, s+n)` behind its declaration be below zero?
+may_be_below := fn(t : ptr(Site), s : usize, n : usize) -> bool {
+  src := deref(t).src
+  b : Bound = bound_at(t, s, n)
+  match b.stmt {
+    Some(q) => {
+      u : CaptWalk = closure_uses(stmt_next(q), unchecked bitcast(ptr(Expr), 0), s, n, deref(t).na, src)   ## null-ok: no trailing value
+      if u.aimed { return true }
+      for i in 0..rt::vec_len(u.given) {
+        ## unchecked-ok: a node handle `give` stored
+        if not is_from_zero(unchecked bitcast(ptr(Expr), rt::vec_get(u.given, i)), CSpan(s = s, n = n), src) { return true }
+      }
+      false
+    }
+    None => { true }
+  }
+}
+## The type another declaration of the author's name in the function has. Main always gave the parameter the last of
+## these, and none where there is none; there nothing has to tell the two variables apart, and the parameter is a word.
+others_type := fn(t : ptr(Site), s : usize, n : usize) -> CSpan {
+  was := ast::synth_stands_for(s, n)
+  d_local_type_span(deref(t).body, was.s, was.n, deref(t).decls, deref(t).na, deref(t).src)
+}
+## Is the captured array, slice, tuple or `str` one whose type its declaration shows, and hidden by a variable that has
+## a type? Only then its parts can be read without a type written: the parameter gets its type (`capture_type`).
+shows_parts := fn(t : ptr(Site), s : usize, n : usize) -> bool {
+  if others_type(t, s, n).n == 0 { return false }
+  o : OwnType = own_type(t, s, n)
+  o.ty.n != 0 and not is_scalar(o.ty, names_here(t))
+}
 ## The type the lifted function's parameter for the capture `[s, s+n)` is declared with, 0/0 for none: an untyped
-## parameter is a word. A capture of an inferred type has none, since an operator takes an `i64` and a `u64` together
-## only where one of them has no written type, unless it is a float or a `str`, which are no word, or one of `t.found`, of
-## which no program that was accepted depends on that. An integer type another declaration of the name writes is taken
-## (`lent_type`).
+## parameter is a word. It is the one the variable's own declaration writes or shows. One that is not written is
+## given only where it is needed: to a float or a `str`, which are no word, to a capture of `t.found`, of which no
+## program that was accepted depends on it, and to a variable that another one of its name hides (`others_type`). Any
+## other capture of an inferred type has none, since an operator takes an `i64` and a `u64` together only where one of
+## them has no written type.
 pub capture_type := fn(t : ptr(Site), s : usize, n : usize) -> CSpan {
   at := names_here(t)
   b : Bound = bound_at(t, s, n)
@@ -1428,6 +1557,9 @@ pub capture_type := fn(t : ptr(Site), s : usize, n : usize) -> CSpan {
       if ty.n != 0 { return scalar_type(ty, at) }
       x := shown_type(t, s, n)
       if x.n != 0 and not is_one_word(x, at) or names_have(deref(t).found, s, n, at.src) { return x }
+      if others_type(t, s, n).n == 0 { return CSpan(s = 0, n = 0) }
+      o : OwnType = own_type(t, s, n)
+      if o.ty.n != 0 { return o.ty }
       return lent_type(t, s, n)
     }
     None => {
@@ -1450,6 +1582,47 @@ pub capture_type := fn(t : ptr(Site), s : usize, n : usize) -> CSpan {
     }
   }
   local_type(t, s, n)
+}
+## The parameter `[ns, ns+nn)` of the lifted function, or of the clone of the one it is handed to, for the capture `c`.
+pub capture_param := fn(t : ptr(Site), c : CSpan, ns : usize, nn : usize) -> Param {
+  at := names_here(t)
+  ty := capture_type(t, c.s, c.n)
+  mut nm := CSpan(s = ns, n = nn)
+  mut ts := ty.s
+  mut tn := ty.n
+  mut mode : u8 = 0
+  mut len : usize = 0
+  own := ty.n != 0 and written_type(t, c.s, c.n).n == 0 and not names_have(deref(t).found, c.s, c.n, at.src)
+  tuple := str_at((at.src + ty.s), 1) == "("
+  ## the emitters read `Slice(T)` from the text behind the name
+  if own and ty.n > 6 and str_at((at.src + ty.s), 6) == "Slice(" { nm = typed_name(nm, ty, at) }
+  if tuple or own and str_at((at.src + ty.s), 1) == "[" {
+    ## as the parser reads `c : [T; N]` and `c : (A, B)`: by the element, with the whole type behind the name
+    nm = typed_name(nm, ty, at)
+    e := nmc::nc_elem_type(at.src, ty.s, ty.n, 0)
+    ts = e.s
+    tn = e.n
+    mode = 1
+    if own { o : OwnType = own_type(t, c.s, c.n); len = o.len }
+  }
+  if own {
+    o : OwnType = own_type(t, c.s, c.n)
+    if o.free { ast::synth_free_mark(nm.s, o.below_zero) }
+  }
+  Param(ns = nm.s, nl = nm.n, next = Option.None, ts = ts, tl = tn, pmode = mode, pps = len, ppl = 0)
+}
+## The name `nm` in a text of its own, followed by ` : <ty>,`.
+typed_name := fn(nm : CSpan, ty : CSpan, at : nmc::Names) -> CSpan {
+  mut sb := rt::strbuf(deref(at.na), nm.n + ty.n + 16)
+  rt::push_str(sb, str_at((at.src + nm.s), nm.n))
+  rt::push_str(sb, " : ")
+  rt::push_str(sb, str_at((at.src + ty.s), ty.n))
+  n := rt::push_str(sb, ",")
+  to := spelled(rt::strbuf_base(sb).str_at(n), at)
+  was := ast::synth_stands_for(nm.s, nm.n)
+  ast::synth_origin_mark(to.s, ast::span_origin(nm.s))
+  ast::synth_for_mark(to.s, was.s, was.n)
+  CSpan(s = to.s, n = nm.n)
 }
 ## A capture of `t.found` whose type nothing read here shows, or shows only up to a type parameter: the lifted
 ## function does not know what that is.
@@ -1475,7 +1648,7 @@ leave_slot := fn(t : ptr(Site), s : usize, n : usize) {
   na := deref(t).na
   src := deref(t).src
   was := ast::synth_stands_for(s, n)
-  nm := nmc::nc_spelled(str_at((src + was.s), was.n), names_here(t))
+  nm := spelled(str_at((src + was.s), was.n), names_here(t))
   st := parser::snode(na, Stmt.Assign(nm.s, nm.n, parser::newnode(na, Expr.Num(0, 0, 0)), Option.None))
   parser::set_stmt_next(na, deref(t).at, Option.Some(parser::snode(na, Stmt.Unchecked(Option.Some(st), stmt_next(deref(t).at)))))
 }
@@ -1791,6 +1964,32 @@ pub layout_clash := fn(t : ptr(Site), caps : rt::Vec, u : CaptWalk, val : ptr(Ex
   }
   Option.None
 }
+## The type the copy of the capture `c` is declared with, 0/0 for none: the written one, and that of an array or a tuple
+## by which the parameter reads it (`capture_type`).
+copy_type := fn(t : ptr(Site), c : CSpan) -> CSpan {
+  at := names_here(t)
+  own := capture_type(t, c.s, c.n)
+  if own.n != 0 and (str_at((at.src + own.s), 1) == "(" or str_at((at.src + own.s), 1) == "[") { return own }
+  scalar_type(written_type(t, c.s, c.n), at)
+}
+## The value of that copy: the variable, and for a tuple its elements one by one, since the x86_64 emitters take a tuple
+## read from a variable for one word.
+copied := fn(t : ptr(Site), c : CSpan, ty : CSpan) -> ptr(Expr) {
+  na := deref(t).na
+  src := deref(t).src
+  if str_at((src + ty.s), 1) != "(" { return parser::newnode(na, Expr.Var(c.s, c.n)) }
+  d := declared_at(bound_at(t, c.s, c.n))
+  mut n : usize = 0
+  while nmc::nc_elem_type(src, ty.s, ty.n, n).n != 0 { n += 1 }
+  mut chain : Option(ptr(mut Arg)) = Option.None
+  mut k := n
+  while k > 0 {
+    k -= 1
+    it := parser::newnode(na, Expr.Index(parser::newnode(na, Expr.Var(d.s, d.n)), parser::newnode(na, Expr.Num(i64(k), 0, 0))))
+    chain = Option.Some(parser::gnode(na, Arg(e = it, next = chain)))
+  }
+  parser::newnode(na, Expr.ArrayLit(n, chain))
+}
 ## What the uses `u` of the closure at the site pass for each capture `caps`: the variable, or the copy bound behind
 ## the closure where the variable may have another value at a use, or a scope since binds its name again.
 pub closure_copies := fn(t : ptr(Site), caps : rt::Vec, u : CaptWalk, fnpos : usize) -> rt::Vec {
@@ -1805,9 +2004,9 @@ pub closure_copies := fn(t : ptr(Site), caps : rt::Vec, u : CaptWalk, fnpos : us
     if varies(t, c.s, c.n) or names_have(u.every, c.s, c.n, src) or names_have(taken, c.s, c.n, src) {
       ## `fnpos` makes the name one of this closure, `k` one of this capture (`d_try_capture` takes 32 at most)
       to := fresh_name(na, src, "", "__cap", fnpos * 32 + k, c.s)
-      ty := scalar_type(written_type(t, c.s, c.n), names_here(t))
+      ty := copy_type(t, c)
       if ty.n != 0 { ast::synth_type_mark(to.s, ty.s, ty.n) }
-      nst := parser::snode(na, Stmt.Assign(to.s, to.n, parser::newnode(na, Expr.Var(c.s, c.n)), stmt_next(last)))
+      nst := parser::snode(na, Stmt.Assign(to.s, to.n, copied(t, c, ty), stmt_next(last)))
       parser::set_stmt_next(na, last, Option.Some(nst))
       last = nst
       push_name(names, na, to.s, to.n)

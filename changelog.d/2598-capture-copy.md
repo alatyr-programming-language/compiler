@@ -32,8 +32,13 @@
   the function, the program is refused at the capture: write the type. So is one captured for a named call of an
   overload set that has a generic member.
 - **A captured parameter keeps its type** (#2598): an `f64` one, or an alias of it, was read as an integer, and an
-  integer one was not passed on aarch64 and riscv64. A closure that adds a captured `i64` parameter to a `u64` is
-  now refused, as that sum is outside a closure.
+  integer one was not passed on aarch64 and riscv64.
+- **A captured variable that another one of its name hides keeps the type its own declaration shows** (#2598), also a
+  slice, an array or a tuple. A captured number has the type the program gives it, not the one the closure returns: in
+  a closure that returns `u64`, `c := -3` is below zero.
+- **A closure that mixes a captured `i64` with a `u64` is refused** ("implicit signed/unsigned conversion", #2598), as
+  the same mix is outside a closure: a captured parameter, and a hidden variable whose value is an `i64` or a number
+  that may be below zero.
 - **A closure given to a function whose name another module has too** (#2598) is checked and copied for against the
   function the call reaches, no longer against the first one of that name.
 - **A closure whose only capture stands in a value `if` with statements can no longer be handed to a function**

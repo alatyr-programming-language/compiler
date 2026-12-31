@@ -824,7 +824,7 @@ expr_type := fn(k : HideTypes, e : ptr(Expr), depth : usize) -> CSpan {
   if depth > 8 { return none }
   match deref(e) {
     Expr::Var(s, n) => {
-      if ast::span_is_synthetic(s) { return none }
+      if not ast::is_source_name(s) { return none }
       match ufcs_scope_body(k.w.body, Option(ptr(Expr)).Some(k.w.tail), s, n, src) {
         Some(b) => {
           if same_bind(b, UfcsBind.Outer) { return params_type(src, k.params, s, n) }

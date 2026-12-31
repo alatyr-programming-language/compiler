@@ -3369,6 +3369,217 @@ main := fn() -> u64 {
   return g(7)
 }
 EOF
+  ## The type of a captured variable that another one hides is the one of its own declaration, not the lambda's result
+  ## and not the one of the other variable.
+  held_program issue2598_capture_own_sign 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+minus := fn(one : u64) -> u64 {
+  c := -3
+  f := fn(n : u64) -> u64 { if c < 0 { return n + 3 }; return 0 }
+  if one == 1 { c : bool = true }
+  return f(10)
+}
+beside_array := fn(one : u64) -> u64 {
+  c := -3
+  f := fn(n : u64) -> u64 { if c < 0 { return n + 3 }; return 0 }
+  if one == 1 { c : [u64; 2] = [9, 9] }
+  return f(10)
+}
+half := fn(one : u64) -> u64 {
+  c := 0 - 6
+  f := fn(n : u64) -> u64 { if c / 2 == -3 { return n + 3 }; return 0 }
+  if one == 1 { c : bool = true }
+  return f(10)
+}
+main := fn() -> u64 {
+  if minus(1) != 13 { return 1 }
+  if beside_array(1) != 13 { return 2 }
+  if half(1) != 13 { return 3 }
+  return 42
+}
+EOF
+  held_program issue2598_capture_literal_compared 42 x86_64 <<'EOF'
+is_more := fn(one : u64) -> u64 {
+  if one == 1 { c : [u64; 2] = [9, 9] }
+  c := 3
+  f := fn(n : u64) -> bool { return c > 2 }
+  if f(1) { return 13 }
+  return 0
+}
+beside_text := fn(one : u64) -> u64 {
+  if one == 1 { c : str = "zz" }
+  c := 3
+  f := fn(n : u64) -> u64 { if c > 2 { return n + 3 }; return 0 }
+  return f(10)
+}
+sum := fn(one : u64) -> u64 {
+  if one == 1 { c : str = "zz" }
+  c := 2 + 2
+  f := fn(n : u64) -> bool { return n > c and n + c == 14 }
+  if f(10) { return 13 }
+  return 0
+}
+main := fn() -> u64 {
+  if is_more(1) != 13 { return 1 }
+  if beside_text(1) != 13 { return 2 }
+  if sum(1) != 13 { return 3 }
+  return 42
+}
+EOF
+  held_program issue2598_capture_parts_inferred 42 x86_64 <<'EOF'
+S := struct { x : u64, y : u64 }
+text := fn(one : u64) -> u64 {
+  c := "abc"
+  f := fn(n : u64) -> u64 { return n + c.len }
+  r := f(10)
+  if one == 1 { c : str = "zz" }
+  return r
+}
+slice := fn(one : u64) -> u64 {
+  xs : [u64; 4] = [1, 2, 3, 4]
+  c := xs[0..3]
+  f := fn(n : u64) -> u64 { return n + c[2] + c.len }
+  r := f(10)
+  if one == 1 { c : str = "zz" }
+  return r
+}
+array := fn(one : u64) -> u64 {
+  c := [1, 2, 3]
+  f := fn(n : u64) -> u64 { return n + c[2] }
+  r := f(10)
+  if one == 1 { c : S = S(x = 1, y = 2) }
+  return r
+}
+tuple := fn(one : u64) -> u64 {
+  if one == 1 { c : (u64, u64) = (8, 9) }
+  c := (1, 3)
+  f := fn(n : u64) -> bool { return n + c[1] == 13 }
+  if f(10) { return 13 }
+  return 0
+}
+main := fn() -> u64 {
+  if text(1) != 13 { return 1 }
+  if slice(1) != 16 { return 2 }
+  if array(1) != 13 { return 3 }
+  if tuple(1) != 13 { return 4 }
+  return 42
+}
+EOF
+  ## What a `mut` one holds is in the copy made where the closure is built, a tuple by its elements. That copy passed one
+  ## word for a tuple. The values assigned decide whether a captured number may be below zero.
+  held_program issue2598_capture_mut_hidden 42 x86_64 <<'EOF'
+S := struct { x : u64, y : u64 }
+number := fn(one : u64) -> u64 {
+  if one == 1 { c : S = S(x = 8, y = 9) }
+  mut c := 3
+  c += 1
+  f := fn(n : u64) -> u64 { if n > c { return n + 3 }; return 0 }
+  c = 50
+  return f(10)
+}
+array := fn(one : u64) -> u64 {
+  if one == 1 { c : S = S(x = 8, y = 9) }
+  mut c := [1, 3]
+  f := fn(n : u64) -> u64 { if n > c[1] { return n + c[1] }; return 0 }
+  c[1] = 40
+  return f(10)
+}
+tuple := fn(one : u64) -> u64 {
+  if one == 1 { c : S = S(x = 8, y = 9) }
+  mut c := (1, 3)
+  f := fn(n : u64) -> u64 { if n > c[1] { return n + c[1] }; return 0 }
+  c[1] = 40
+  return f(10)
+}
+written_tuple := fn(one : u64) -> u64 {
+  mut c : (bool, u64, u64) = (true, one, 3)
+  f := fn(n : u64) -> u64 { if c[0] { return n + c[2] }; return 0 }
+  c[2] = 40
+  return f(10)
+}
+main := fn() -> u64 {
+  if number(1) != 13 { return 1 }
+  if array(1) != 13 { return 2 }
+  if tuple(1) != 13 { return 3 }
+  if written_tuple(1) != 13 { return 4 }
+  return 42
+}
+EOF
+  ## The length of a slice needs the library's `Slice` where its elements are no words, and no name in this program
+  ## loads that. It was 0.
+  held_refusal issue2598_capture_narrow_slice_inferred 5 "capturing a non-scalar local whose type is not a directly-bound struct/enum literal is unsupported" <<'EOF'
+main := fn() -> u64 {
+  one : u64 = 1
+  xs : [u8; 4] = [1, 2, 3, 4]
+  c := xs[0..3]
+  f := fn(n : u64) -> u64 { return n + c.len }
+  if one == 1 { c : bool = true }
+  return f(10)
+}
+EOF
+  ## A captured variable is as immutable as before it got a name of its own, and what is refused of it has its line.
+  held_refusal issue2598_capture_immutable_address 6 "immutable binding" <<'EOF'
+main := fn() -> u64 {
+  one : u64 = 1
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  if one == 1 { c : u64 = 9 }
+  p := ptr(mut c)
+  deref(p) = 7
+  return f(10) + c
+}
+EOF
+  held_refusal issue2598_capture_immutable_assigned 6 "immutable binding" <<'EOF'
+main := fn() -> u64 {
+  one : u64 = 1
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  if one == 1 { c : u64 = 9 }
+  c = 5
+  return f(10)
+}
+EOF
+  held_refusal issue2598_capture_immutable_element 6 "immutable binding" <<'EOF'
+main := fn() -> u64 {
+  one : u64 = 1
+  c : [u64; 3] = [1, 2, 3]
+  f := fn(n : u64) -> u64 { return n + c[2] }
+  if one == 1 { c : bool = true }
+  c[0] = 4
+  return f(10)
+}
+EOF
+  held_refusal issue2598_capture_immutable_argument 7 "immutable binding" <<'EOF'
+inc := fn(in out a : u64) { a = a + 1 }
+main := fn() -> u64 {
+  one : u64 = 1
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  if one == 1 { c : u64 = 9 }
+  inc(c)
+  return f(10)
+}
+EOF
+  held_refusal issue2598_capture_below_zero_mixed 4 "implicit signed/unsigned conversion" <<'EOF'
+main := fn() -> u64 {
+  one : u64 = 1
+  c := -3
+  f := fn(n : u64) -> bool { return c < n }
+  if one == 1 { c : bool = true }
+  if f(10) { return 13 }
+  return 1
+}
+EOF
+  held_refusal issue2598_capture_below_zero_assigned 5 "implicit signed/unsigned conversion" <<'EOF'
+main := fn() -> u64 {
+  one : u64 = 1
+  mut c := 3
+  c -= 5
+  f := fn(n : u64) -> bool { return c < n }
+  if one == 1 { c : bool = true }
+  if f(10) { return 13 }
+  return 1
+}
+EOF
 }
 ## #2070: which library functions a program reaches is read from its text. A string runs over newlines to its
 ## closing quote, so a `#` inside one starts no comment, and a quote written as a character opens no string.

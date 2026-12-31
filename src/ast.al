@@ -167,6 +167,54 @@ pub synth_stands_for := fn(s : usize, n : usize) -> LocalTypeSpan {
   LocalTypeSpan(s = s, n = n)
 }
 
+## Where the source names what the synthesized name at `off` stands for; `off` itself for any other. Every question
+## that is asked of the text around a name, and every location a diagnostic gives, is asked here first.
+pub source_name_at := fn(off : usize) -> usize { synth_stands_for(off, 0).s }
+## Is the name at `off` one the author wrote, under whatever name it goes now?
+pub is_source_name := fn(off : usize) -> bool { not span_is_synthetic(source_name_at(off)) }
+## How far a scan of the text behind the name at `off` may go: to the end of the source, and behind a synthesized one
+## to where its own text ends, in a zero byte, which no scan takes for a part of a type.
+pub scan_end := fn(off : usize) -> usize { if span_is_synthetic(off) { unchecked (usize(0) - 1) } else { AST_SRC_N } }
+
+## The captures whose integers show their type by their value alone (`c := 3`, `c := (1, 2)`), by the offset of the
+## name of the parameter they are passed in, and of each use sema meets. No type is written for such an integer, so it
+## takes the one of what it meets, as the literal does (Types §2.3). Two words per entry; the second is 1 where no
+## integer of the capture is known to be 0 or more.
+mut SYNTH_FREE_BASE : rt::WTab = rt::WTab(0)
+mut SYNTH_FREE_CAP : rt::Words = rt::Words(0)
+mut SYNTH_FREE_N : usize = 0
+
+## What is known of the integers of a capture.
+pub Free := enum { No, NotNegative, AnySign }
+
+pub synth_free_mark := fn(off : usize, below_zero : bool) {
+  mut sb := SYNTH_FREE_BASE
+  mut sc := SYNTH_FREE_CAP
+  rt::wtab_reserve(sb, sc, rt::wtab_words(SYNTH_FREE_N, 2), rt::wtab_words(SYNTH_FREE_N + 1, 2))
+  SYNTH_FREE_BASE = sb
+  SYNTH_FREE_CAP = sc
+  mut w : usize = 0
+  if below_zero { w = 1 }
+  rt::wtab_set(SYNTH_FREE_BASE, rt::wtab_at(SYNTH_FREE_N, 2, 0), off)
+  rt::wtab_set(SYNTH_FREE_BASE, rt::wtab_at(SYNTH_FREE_N, 2, 1), w)
+  SYNTH_FREE_N = SYNTH_FREE_N + 1
+}
+pub synth_free := fn(off : usize) -> Free {
+  mut i : usize = 0
+  while i < SYNTH_FREE_N {
+    if rt::wtab_get(SYNTH_FREE_BASE, rt::wtab_at(i, 2, 0)) == off {
+      if rt::wtab_get(SYNTH_FREE_BASE, rt::wtab_at(i, 2, 1)) == 0 { return Free.NotNegative }
+      return Free.AnySign
+    }
+    i = i + 1
+  }
+  Free.No
+}
+## Is any capture marked?
+pub has_free := fn() -> bool { SYNTH_FREE_N != 0 }
+pub free_none := fn() -> Free { Free.No }
+pub is_free := fn(f : Free) -> bool { match f { Free::No => { false }; Free::NotNegative | Free::AnySign => { true } } }
+
 pub span_origin := fn(off : usize) -> usize {
   mut i : usize = 0
   while i < SYNTH_ORIGIN_N {
@@ -525,7 +573,7 @@ pub assign_is_reassign := fn(src : ptr(u8), ns : usize, nl : usize) -> bool {
 ## recoverable without changing the bootstrap-sensitive statement layout.
 pub local_is_mut := fn(src : ptr(u8), name_s : usize) -> bool {
   if name_s < 3 { return false }
-  mut p := name_s
+  mut p := source_name_at(name_s)
   mut scanning := true
   while p > 0 and scanning {
     c := (src + p - 1).str_at(1)
@@ -541,7 +589,7 @@ pub local_is_mut := fn(src : ptr(u8), name_s : usize) -> bool {
 ## Walk only the adjacent declaration-prefix words; this accepts `pub comptime name` and
 ## `comptime pub name` without mistaking an earlier, unrelated `comptime` for the binding's modifier.
 pub binding_is_comptime := fn(src : ptr(u8), name_s : usize) -> bool {
-  mut p := name_s
+  mut p := source_name_at(name_s)
   mut scanning := true
   while scanning {
     while p > 0 {

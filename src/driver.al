@@ -1108,19 +1108,14 @@ d_append_cap_params := fn(ph : Option(ptr(mut Param)), caps : rt::Vec, names : r
       None => { break }
     }
   }
-  ## `pmode` is a `u8`; construct it from a u8-typed zero (NOT the int literal `0`), matching the parser's
-  ## `mut p_pmode : u8 = 0` — an int literal in the u8 field gave the stored Param a byte layout a
-  ## WHOLE-STRUCT read (`d_lam_arity`) mis-decoded.
-  mut pm8 : u8 = 0
   mut k : usize = 0
   while k < ncaps {
     c := capt::name_at(caps, k)
-    ## TYPE the capture param: a scalar capture may stay untyped (ts/tl = 0 → word slot); a struct/enum
+    ## TYPE the capture param: a scalar capture may stay untyped (ts/tl = 0 → word slot); an aggregate
     ## capture has its type, so the lifted fn binds it as a by-reference aggregate param and `cap.field`
     ## resolves (the injected by-ref arg passes the local).
-    ct := capt::capture_type(site, c.s, c.n)
     nm := capt::name_at(names, k)
-    nph := d_mk_param(na, Param(ns = nm.s, nl = nm.n, next = Option.None, ts = ct.s, tl = ct.n, pmode = pm8, pps = 0, ppl = 0))
+    nph := d_mk_param(na, capt::capture_param(site, c, nm.s, nm.n))
     match tail { Some(tq) => { d_set_param_next(na, tq, Option.Some(nph)) }; None => { head = Option.Some(nph) } }
     tail = Option.Some(nph)
     k = k + 1

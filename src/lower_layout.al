@@ -4636,18 +4636,23 @@ pub gen_call_ok := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usiz
   cnt == lead
 }
 
-## The offset of the `(` that opens the TUPLE type of the parameter declared at `[ns, ns+nl)`, or -1
-## when the annotation is absent, inferred, or not a tuple.
-pub param_tuple_open_at := fn(src : ptr(u8), ns : usize, nl : usize) -> i64 {
+## The offset of the `(` that opens the TUPLE type of the parameter declared at `[ns, ns+nl)`, none
+## when the annotation is absent, inferred, or not a tuple. The offset of a name the driver made is no `i64`.
+pub param_tuple_open_at := fn(src : ptr(u8), ns : usize, nl : usize) -> Option(usize) {
   mut i := ns + nl
   mut go := true
   while go { if str_at((src + i), 1) == " " { i = i + 1 } else { go = false } }
-  if str_at((src + i), 1) != ":" { return 0 - 1 }
+  if str_at((src + i), 1) != ":" { return Option.None }
   i = i + 1
   go = true
   while go { if str_at((src + i), 1) == " " { i = i + 1 } else { go = false } }
-  if str_at((src + i), 1) == "(" { return i64(i) }
-  0 - 1
+  if str_at((src + i), 1) == "(" { return Option.Some(i) }
+  Option.None
+}
+## Is the type of the parameter declared at `[ns, ns+nl)` written as a tuple?
+pub param_is_tuple := fn(src : ptr(u8), ns : usize, nl : usize) -> bool {
+  at : Option(usize) = param_tuple_open_at(src, ns, nl)
+  match at { Some(_o) => { true }; None => { false } }
 }
 
 ## How many elements the tuple type of the parameter named `[ns, ns+nl)` has, PROVIDED every element
@@ -4662,13 +4667,13 @@ pub param_tuple_allscalar_n := fn(params_head : Option(ptr(mut Param)), src : pt
       Some(pq) => {
         pm := deref(param_p(pq))
         if streq(src, pm.ns, pm.nl, ns, nl) {
-          open := param_tuple_open_at(src, pm.ns, pm.nl)
-          if open >= 0 {
+          at : Option(usize) = param_tuple_open_at(src, pm.ns, pm.nl)
+          match at { None => {}; Some(open) => {
             mut k := 0
             mut allscalar := true
             mut go := true
             while go {
-              cs := typearg_at(src, usize(open), 0, usize(k))
+              cs := typearg_at(src, open, 0, usize(k))
               if cs.n == 0 { go = false } else {
                 bn := base_type_name(src, cs.s, cs.n)
                 if struct_decl_of(decls, src, bn.s, bn.n) >= 0 { allscalar = false }
@@ -4677,7 +4682,7 @@ pub param_tuple_allscalar_n := fn(params_head : Option(ptr(mut Param)), src : pt
               }
             }
             if allscalar { res = k }
-          }
+          } }
         }
         p = pm.next
       }

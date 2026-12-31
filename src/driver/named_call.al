@@ -489,7 +489,7 @@ pub nc_type_is_array := fn(src : ptr(u8), ts : usize, tn : usize) -> bool {
   nc_length_at(src, ts, tn) != 0
 }
 ## Where the `;` of the array type `[T; N]` stands in it, or 0 for any other type.
-nc_length_at := fn(src : ptr(u8), ts : usize, tn : usize) -> usize {
+pub nc_length_at := fn(src : ptr(u8), ts : usize, tn : usize) -> usize {
   if tn < 2 or str_at((src + ts), 1) != "[" { return 0 }
   mut depth : usize = 0
   for i in 0..tn {
@@ -501,7 +501,7 @@ nc_length_at := fn(src : ptr(u8), ts : usize, tn : usize) -> usize {
   0
 }
 ## The type of element `k` of the array or tuple type `[ts, ts+tn)`.
-nc_elem_type := fn(src : ptr(u8), ts : usize, tn : usize, k : usize) -> CSpan {
+pub nc_elem_type := fn(src : ptr(u8), ts : usize, tn : usize, k : usize) -> CSpan {
   if str_at((src + ts), 1) == "(" {
     c := lower_layout::typearg_at(src, ts, 0, k)
     return CSpan(s = c.s, n = c.n)
@@ -1124,7 +1124,7 @@ nc_named_type := fn(a : Option(ptr(Expr)), at : Names) -> Shown {
 ## The type of an item of `c`, whose own type is written `[T; N]`, `[T]` or `Slice(T)`; else 0/0.
 pub nc_item_type := fn(c : ptr(Expr), at : Names, depth : usize) -> CSpan { nc_item_in(nc_written_type(c, at, depth), at) }
 ## The same for a value of the type written `w`.
-nc_item_in := fn(w : CSpan, at : Names) -> CSpan {
+pub nc_item_in := fn(w : CSpan, at : Names) -> CSpan {
   none := CSpan(s = 0, n = 0)
   if w.n == 0 { return none }
   mut dv := at.decls
