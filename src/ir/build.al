@@ -24,7 +24,7 @@ stmt_any := ast::stmt_any
 stmt_next := ast::stmt_next
 param_p := ast::param_p
 streq := lower_ctx::streq
-(ib_callee_of) := callee
+(co_call_held, ib_callee_of) := callee
 (lq_bytes) := layoutq
 (ta_omitted) := targs
 ## Array places below a name: fields of places, elements' fields (`src/ir/build/deep.al`).
@@ -2254,6 +2254,7 @@ ib_call_user := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs : 
   tpo : Option(IbTpl) = ib_print_tpl(bp, a, cs, cl, na)
   match tpo { Some(tp) => { return ib_print(bp, a, e, tp, ah) }; None => {} }
   ce : IbCallee = ib_callee_of(bp, a, cs, cl, na, ah)
+  if not co_call_held(bp, a, ce, cs, cl, ah) { return ib_call_out(ib_no_call(bp, e, Construct.ECallOverload)) }
   match ce { CeFn(x) => { return ib_call_decl(bp, a, e, usize(x), na, ah) }; CeGen(g) => {}; CeNo(c) => {} }
   fo : Option(IbFull) = ib_omitted(bp, a, cs, cl, na, ah)
   match fo { Some(fc) => { return ib_call_full(bp, a, e, cs, cl, fc) }; None => {} }
