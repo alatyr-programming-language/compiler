@@ -753,8 +753,6 @@ pub emit_struct_assign := fn(v : ptr(Expr), base : i64, in out sb : strbuf::StrB
             ## reason `emit_enum_place_words_at` excludes them: their width is not `1 + arity` and each
             ## already has its own writer (`emit_folded_option_assign` / `emit_union_assign`).
             mut is_enum_fld := false
-            mut fvts := 0
-            mut fvtl := 0
             match fd {
               Some(fdq) => {
                 fdn := deref(fld_p(fdq))
@@ -770,8 +768,6 @@ pub emit_struct_assign := fn(v : ptr(Expr), base : i64, in out sb : strbuf::StrB
                 efw := eff_field_wsize(cx.decls, cx.src, irs.s, irs.n, fdn.ts, fdn.tl, fdn.wsize, deref(cx.mar))
                 wsz = field_words(cx.decls, cx.src, effc.s, effc.n, efw, deref(cx.mar))
                 fdnext = fdn.next
-                fvts = effc.s
-                fvtl = effc.n
                 ## Types §9.4 — read the SUBSTITUTED type (`effc`), not the raw declared one: a type-PARAM
                 ## field of a `str`-instantiated generic (`v : T` in `Box(str)`) is a 2-word `{ptr, len}`
                 ## value, but the RAW span is `T`, so the str probe missed and the field fell to the
@@ -893,7 +889,6 @@ pub emit_struct_assign := fn(v : ptr(Expr), base : i64, in out sb : strbuf::StrB
               ## whose `_ => {}` stored NOTHING — `b.v.len` read 0, a SILENT MISCOMPILE. Store the pair
               ## exactly like a slice LOCAL binding (ptr at word 0, len at word 1), which is what
               ## `field_word_offset` + the `.len` field read expect.
-              refuse_ptr_view_in_alias(ga.e, fvts, fvtl, cx)
               emit_pair_field_store(ga.e, base - off, sb, cx, a, nl)
             } else if wsz > 1 and struct_call_words(ga.e, cx, a) > 1 {
               ## a multi-word STRUCT field fed by a struct-returning CALL (`W(s = mk())`): it walked past
@@ -2743,7 +2738,6 @@ pub emit_st_assign := fn(ns : usize, nl2 : usize, v : ptr(Expr), in out sb : str
   ti := str_lit_info(v)
   ai := array_lit_info(v)
   csub := cx_subst(cx)
-  refuse_view_store(ns, nl2, v, cx, a)
   if is_module_mut_global(cx.decls, cx.src, ns, nl2) {
     ## a write to a MUTABLE module GLOBAL. A multi-word AGGREGATE global (`G = S(…)` / `E.V(…)` /
     ## `"…"` / `[…]`) copies ALL its words via `emit_mut_global_whole_assign` (else a scalar store
@@ -3509,7 +3503,8 @@ pub emit_st_assign := fn(ns : usize, nl2 : usize, v : ptr(Expr), in out sb : str
     ## keeps its previous lowering.
     base := slot_of(cx.slots, cx.src, ns, nl2)
     emit_pair_field_store(v, base, sb, cx, a, nl)
-  } else if view_var_kind(v, cx.slots, cx.src) != 0 and view_dest_is_local(cx.slots, cx.src, ns, nl2) {
+  } else if view_var_kind(v, cx.slots, cx.src) != 0
+      and (view_dest_is_local(cx.slots, cx.src, ns, nl2) or is_pair_local(cx.slots, cx.src, ns, nl2)) {
     ## Types §9.4 / §7.2 — `t := <str/Slice(T) var>`: a plain Var-to-Var copy of a 2-word
     ## `{ptr, len}` VIEW. `emit_str_pair` already materializes the pair for every source shape
     ## (a str LOCAL's two frame words, a str/slice PARAM's pointer to the caller's pair, a slice

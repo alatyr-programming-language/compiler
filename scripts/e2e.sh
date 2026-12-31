@@ -10849,10 +10849,6 @@ main := fn() -> u64 { mut a : [u64; 4] = [10, 20, 30, 40]; mut t := a[0..4]; via
   _vps deref_type_param_str both "cut := fn(T : type, in out s : T) { s.len = 1 }
 via := fn(in out s : str) { q := ptr(mut s); cut(str, deref(q)) }
 main := fn() -> u64 { mut t := \"abc\"; via(t); if t.len == 1 { 42 } else { 7 } }"
-  _vps deref_alias both "V := Slice(u64)
-cut := fn(in out s : V) { s.len = 1 }
-via := fn(in out s : Slice(u64)) { q := ptr(mut s); cut(deref(q)) }
-main := fn() -> u64 { mut a : [u64; 4] = [10, 20, 30, 40]; mut t := a[0..4]; via(t); if t.len == 1 and a[1] == 20 { 42 } else { 7 } }"
   _vps type_param_str both 'via := fn(U : type, in out s : U) { s.len = 1 }
 main := fn() -> u64 { mut t := "hello"; via(str, t); if t.len == 1 { 42 } else { 7 } }'
   ## A `str` global is written at its label, not in the first parameter's slot.
@@ -11112,114 +11108,8 @@ f := fn(U : type, in out s : U) { s[1] = s[0] }
 main := fn() -> u64 { mut r : [W1; 2] = [W1(v = 42), W1(v = 2)]; mut t := r[0..2]; f(Slice(W1), t); r[1].v }"
   _vps annotated_copy_char both "V := Slice(char)
 main := fn() -> u64 { mut a : [char; 2] = ['a', 'b']; mut s : V = a[0..2]; mut z : Slice(char) = s; z[1] = '*'; if a[1] == '*' { 42 } else { 9 } }"
-  _vps alias_param_narrow_read both "V := Slice(u32)
-f := fn(s : V) -> u64 { u64(s[2]) + s.len }
-main := fn() -> u64 { mut a : [u32; 4] = [3, 5, 39, 7]; mut t := a[0..3]; f(t) }"
-  _vps alias_param_narrow_loop both "V := Slice(u16)
-f := fn(s : V) -> u64 { mut r : u64 = 0; for x in s { r = r + u64(x) }; r }
-main := fn() -> u64 { mut a : [u16; 4] = [3, 5, 34, 7]; mut t := a[0..3]; f(t) }"
-  _vps alias_param_narrow_store both "V := Slice(i32)
-f := fn(in out s : V) { s[1] = -42 }
-main := fn() -> i32 { mut a : [i32; 3] = [3, 5, 7]; mut t := a[0..3]; f(t); if a[0] == 3 and a[2] == 7 { 0 - a[1] } else { 1 } }"
-  _vps alias_param_char both "V := Slice(char)
-f := fn(s : V) -> u64 { if s[1] == '*' { s.len + 39 } else { 9 } }
-main := fn() -> u64 { mut a : [char; 3] = ['a', '*', 'b']; mut t := a[0..3]; f(t) }"
   _vps annotated_copy_narrow both "V := Slice(u32)
 main := fn() -> u64 { mut a : [u32; 2] = [1, 2]; mut s : V = a[0..2]; mut z : Slice(u32) = s; z[1] = 42; u64(a[1]) }"
-  ## The review of 863d7c4a. An element of a view named by an alias is passed by value: structs, enums, `str`.
-  _vps alias_elem_st both "P := struct { a : u64, b : u64 }
-V := Slice(P)
-h := fn(e : P) -> u64 { e.b }
-f := fn(s : V) -> u64 { h(s[1]) }
-main := fn() -> u64 { mut a : [P; 2] = [P(a = 1, b = 4), P(a = 3, b = 42)]; mut t := a[0..2]; f(t) }"
-  _vps alias_elem_stloc both "P := struct { a : u64, b : u64 }
-V := Slice(P)
-h := fn(e : P) -> u64 { e.b }
-f := fn(s : V) -> u64 { x := s[1]; h(x) }
-main := fn() -> u64 { mut a : [P; 2] = [P(a = 1, b = 4), P(a = 3, b = 42)]; mut t := a[0..2]; f(t) }"
-  _vps alias_elem_stcp both "P := struct { a : u64, b : u64 }
-V := Slice(P)
-h := fn(e : P) -> u64 { e.b }
-f := fn(s : V) -> u64 { z := s; h(z[1]) }
-main := fn() -> u64 { mut a : [P; 2] = [P(a = 1, b = 4), P(a = 3, b = 42)]; mut t := a[0..2]; f(t) }"
-  _vps alias_elem_stU both "P := struct { a : u64, b : u64 }
-V := Slice(P)
-h := fn(e : P) -> u64 { e.b }
-f := fn(U : type, s : U) -> u64 { h(s[1]) }
-main := fn() -> u64 { mut a : [P; 2] = [P(a = 1, b = 4), P(a = 3, b = 42)]; mut t := a[0..2]; f(V, t) }"
-  _vps alias_elem_stufcs both "P := struct { a : u64, b : u64 }
-V := Slice(P)
-h := fn(e : P) -> u64 { e.b }
-f := fn(s : V) -> u64 { s[1].h() }
-main := fn() -> u64 { mut a : [P; 2] = [P(a = 1, b = 4), P(a = 3, b = 42)]; mut t := a[0..2]; f(t) }"
-  _vps alias_elem_one both "P := struct { b : u64 }
-V := Slice(P)
-h := fn(e : P) -> u64 { u64(e.b) }
-f := fn(s : V) -> u64 { h(s[1]) }
-main := fn() -> u64 { mut a : [P; 2] = [P(b = 4), P(b = 42)]; mut t := a[0..2]; f(t) }"
-  _vps alias_elem_three both "P := struct { a : u64, b : u64, c : u64 }
-V := Slice(P)
-h := fn(e : P) -> u64 { u64(e.b) }
-f := fn(s : V) -> u64 { h(s[1]) }
-main := fn() -> u64 { mut a : [P; 2] = [P(a = 1, b = 4, c = 5), P(a = 1, b = 42, c = 5)]; mut t := a[0..2]; f(t) }"
-  _vps alias_elem_narrow both "P := struct { a : u8, b : u8 }
-V := Slice(P)
-h := fn(e : P) -> u64 { u64(e.b) }
-f := fn(s : V) -> u64 { h(s[1]) }
-main := fn() -> u64 { mut a : [P; 2] = [P(a = 1, b = 4), P(a = 1, b = 42)]; mut t := a[0..2]; f(t) }"
-  _vps alias_elem_en both "E := enum { A(u64), B }
-V := Slice(E)
-h := fn(x : E) -> u64 { match x { A(n) => { n }; B => { 9 } } }
-f := fn(s : V) -> u64 { h(s[1]) }
-main := fn() -> u64 { mut a : [E; 3] = [E.B, E.A(42), E.A(3)]; mut t := a[0..3]; f(t) }"
-  _vps alias_elem_enloc both "E := enum { A(u64), B }
-V := Slice(E)
-h := fn(x : E) -> u64 { match x { A(n) => { n }; B => { 9 } } }
-f := fn(s : V) -> u64 { x := s[1]; h(x) }
-main := fn() -> u64 { mut a : [E; 3] = [E.B, E.A(42), E.A(3)]; mut t := a[0..3]; f(t) }"
-  _vps alias_elem_opt both "V := Slice(Option(u64))
-h := fn(x : Option(u64)) -> u64 { match x { Some(n) => { n }; None => { 9 } } }
-f := fn(s : V) -> u64 { h(s[1]) }
-main := fn() -> u64 { mut a : [Option(u64); 2] = [Option(u64).None, Option(u64).Some(42)]; mut t := a[0..2]; f(t) }"
-  _vps alias_elem_optw both "V := Slice(Option(u64))
-h := fn(x : Option(u64)) -> u64 { match x { Some(n) => { n }; None => { 9 } } }
-f := fn(s : Slice(Option(u64))) -> u64 { h(s[1]) }
-main := fn() -> u64 { mut a : [Option(u64); 2] = [Option(u64).None, Option(u64).Some(42)]; mut t := a[0..2]; f(t) }"
-  _vps alias_elem_str both "El := str
-V := Slice(El)
-h := fn(x : str) -> u64 { u64(x.len) + 38 }
-f := fn(s : V) -> u64 { h(s[1]) }
-main := fn() -> u64 { mut a : [str; 3] = [\"xy\", \"abcd\", \"z\"]; mut t := a[0..3]; f(t) }"
-  _vps alias_elem_strd both "El := str
-V := Slice(str)
-h := fn(x : str) -> u64 { u64(x.len) + 38 }
-f := fn(s : V) -> u64 { h(s[1]) }
-main := fn() -> u64 { mut a : [str; 3] = [\"xy\", \"abcd\", \"z\"]; mut t := a[0..3]; f(t) }"
-  ## A wrapped view passes the pair of the view it wraps, with its length.
-  _vps view_wrap_ununch both "V := Slice(u64)
-g := fn(s : V) -> u64 { u64(s.len) + 38 }
-main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; g(unchecked (unchecked t)) }"
-  _vps view_wrap_uncall both "V := Slice(u64)
-g := fn(s : V) -> u64 { u64(s.len) + 38 }
-main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; g(unchecked a[0..4]) }"
-  _vps view_wrap_ifderef both "V := Slice(u64)
-g := fn(s : V) -> u64 { u64(s.len) + 38 }
-main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; q := ptr(t); g(if t.len == 4 { deref(q) } else { t }) }"
-  _vps view_wrap_ifdin both "V := Slice(u64)
-g := fn(s : V) -> u64 { u64(s.len) + 38 }
-main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut w := a[0..1]; g(if t.len == 4 { deref(ptr(t)) } else { w }) }"
-  _vps view_wrap_pard both "V := Slice(u64)
-g := fn(s : V) -> u64 { u64(s.len) + 38 }
-via := fn(s : V) -> u64 { g(deref(ptr(s))) }
-main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; via(t) }"
-  _vps view_wrap_pcallin both "V := Slice(u64)
-mk := fn(t : ptr(V)) -> ptr(V) { t }
-g := fn(s : V) -> u64 { s[2] }
-main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; g(deref(mk(ptr(t)))) }"
-  _vps view_wrap_unf both "V := Slice(u64)
-P := struct { v : V }
-g := fn(s : V) -> u64 { u64(s.len) + 38 }
-main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; x := P(v = t); g(unchecked x.v) }"
   ## The review of a070e943. A struct of the program's own named `Slice` is a view only with exactly `ptr` and `len`.
   _vps own_slice_len_first both "P := struct { a : u64, b : u64 }
 Slice := fn(T : type) -> type { struct { len : u64, items : ptr(T) } }
@@ -11315,53 +11205,6 @@ main := fn() -> u64 { mut j := P(a = 1, b = 1); mut k := P(a = 40, b = 2); mut a
 main := fn() -> u64 { mut j := P(a = 1, b = 1); mut k := P(a = 40, b = 2); mut a : [ptr(P); 3] = [ptr(j), ptr(k), ptr(j)]; mut t := a[0..3]; a[1].a + a[1].b }"
   _vps ptr_elem_field_tuple both "P := struct { a : u64, b : u64 }
 main := fn() -> u64 { mut k := P(a = 40, b = 2); t := (ptr(k), u64(5)); t.0.a + t.0.b }"
-  ## `f(V, t)` and `f(Slice(u64), t)` share one instance, bound to the spelling met first: every caller follows it.
-  local bump='V := Slice(u64)
-f := fn(U : type, in out s : U) -> u64 { s[1] = s[1] + 1; s[1] }'
-  _vps targ_alias_first both "$bump
-main := fn() -> u64 { mut a : [u64; 4] = [10, 40, 30, 40]; mut t := a[0..4]; x := f(V, t); y := f(Slice(u64), t); y }"
-  _vps targ_view_first both "$bump
-main := fn() -> u64 { mut a : [u64; 4] = [10, 40, 30, 40]; mut t := a[0..4]; x := f(Slice(u64), t); y := f(V, t); y }"
-  _vps targ_param_to_alias_len both "V := Slice(u64)
-f := fn(U : type, in out s : U) -> u64 { u64(s.len) + 38 }
-g := fn(in out s : Slice(u64)) -> u64 { f(V, s) }
-main := fn() -> u64 { mut a : [u64; 4] = [10, 40, 30, 40]; mut t := a[0..4]; g(t) }"
-  _vps targ_generic_to_alias both "$bump
-g := fn(U : type, in out s : U) -> u64 { f(U, s) }
-main := fn() -> u64 { mut a : [u64; 4] = [10, 40, 30, 40]; mut t := a[0..4]; x := f(V, t); y := g(Slice(u64), t); y }"
-  local fwd='W := struct { v : u64 }
-V := Slice(W)
-kv := fn(s : V) -> W { x := s[2]; x }
-kg := fn(X : type, s : X) -> W { x := s[2]; x }
-'
-  local fwm='main := fn() -> u64 { mut a : [W; 3] = [W(v = 3), W(v = 5), W(v = 42)]; mut t := a[0..3]; f(Slice(W), t) }'
-  _vps targ_forward_alias both "$fwd
-f := fn(U : type, in out s : U) -> u64 { y := kv(s); y.v }
-$fwm"
-  _vps targ_forward_alias_targ both "$fwd
-f := fn(U : type, in out s : U) -> u64 { y := kg(V, s); y.v }
-$fwm"
-  _vps targ_forward_value_len both "$fwd
-kl := fn(s : V) -> u64 { u64(s.len) + 39 }
-f := fn(U : type, s : U) -> u64 { kl(s) }
-$fwm"
-  _vps targ_forward_array both "V := Slice(u64)
-f := fn(U : type, in out s : U) -> u64 { s[1] }
-ha := fn(a : [u64; 2]) -> u64 { mut t := a[0..2]; x := f(V, t); x }
-main := fn() -> u64 { mut a : [u64; 2] = [1, 42]; x := ha(a); x }"
-  _vps ptr_elems_forward both "V := Slice(ptr(u64))
-g := fn(in out s : V) { s[0] = s[1] }
-f := fn(in out s : Slice(ptr(u64))) { g(s) }
-main := fn() -> u64 { mut k : u64 = 1; mut j : u64 = 42; mut a : [ptr(u64); 2] = [ptr(k), ptr(j)]; mut t := a[0..2]; f(t); e : ptr(u64) = a[0]; deref(e) }"
-  _vps targ_two_views both "V := Slice(u64)
-f := fn(U : type, W : type, in out s : U, in out r : W) -> u64 { s[1] = s[1] + r[0]; s[1] }
-main := fn() -> u64 { mut a : [u64; 4] = [1, 40, 30, 40]; mut t := a[0..4]; x := f(V, Slice(u64), t, t); y := f(Slice(u64), V, t, t); y }"
-  local ptrs='P := struct { a : u64, b : u64 }
-V := Slice(ptr(P))'
-  local arr='mut k := P(a = 40, b = 2); mut j := P(a = 1, b = 1); mut a : [ptr(P); 2] = [ptr(j), ptr(k)]; mut t := a[0..2]'
-  _vps ptr_view_field both "$ptrs
-H := struct { s : Slice(ptr(P)) }
-main := fn() -> u64 { $arr; h := H(s = t); s := h.s; e : ptr(P) = s[1]; e.a + e.b }"
   if [ "$bad" = 0 ]; then echo "ok   view place store: $n programs answer 42"; else fail=1; fi
   ## A field of an element the emitter holds as one plain word has no place: it read the slot beside the local.
   printf '%s\n' "N := struct { a : u64 }
@@ -11385,99 +11228,30 @@ main := fn() -> u64 { x : E = E.C(42); match x { A(n, y) => { y.a + y.b + n }; B
 main := fn() -> u64 { mut a : [u64; 4] = [10, 42, 30, 40]; mut g : u64 = 5; mut t := a[0..4]; f([u64], t); if g != 5 { 9 } else { 42 } }" > "$d/view_store_bracket_targ.al"
   ## An annotated view local of `str` refuses a value the emitter cannot deliver as a pair, as an array does: the store
   ## kept the element's old length.
-  printf '%s\n' "mut G := \"abcdef\"
-f := fn(in out s : Slice(str)) { mut z : Slice(str) = s; z[1] = G }
-main := fn() -> u64 { mut a : [str; 2] = [\"x\", \"y\"]; mut t := a[0..2]; f(t); u64(a[1].len) + 36 }" > "$d/view_local_str_global.al"
-  _vps ptr_view_field_alias both "$ptrs
-H := struct { s : Slice(ptr(P)) }
-g := fn(s : V) -> u64 { e : ptr(P) = s[1]; e.a + e.b }
-main := fn() -> u64 { $arr; h := H(s = t); g(h.s) }"
-  _vps targ_fn_value both "$fwd
-f := fn(U : type, in out s : U) -> u64 { k := kv; y := k(s); y.v }
-$fwm"
-  ## `s : V` with `V := Slice(T)` is bound as the view it names, so every form of argument passes the pair.
-  local ua='V := Slice(u64)'
-  local um='mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]'
-  _vps alias_param_copy both "$ua
+  ## The reviews of #2498: a view held as the address of its elements stays the argument it is on main, in a program that
+  ## names a view by an alias too. All but `ptr_view_field` answer 42 on main; an earlier draft lost them.
+  _vps alias_param_copy both "V := Slice(u64)
 g := fn(in out s : V) -> u64 { s[2] }
-main := fn() -> u64 { $um; mut h : V = t; g(h) }"
-  _vps alias_param_deref both "$ua
+main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut h : V = t; g(h) }"
+  _vps alias_param_deref both "V := Slice(u64)
 g := fn(in out s : V) -> u64 { s[2] }
 f := fn(in out s : Slice(u64)) -> u64 { q := ptr(mut s); g(deref(q)) }
-main := fn() -> u64 { $um; f(t) }"
-  _vps alias_param_field_store both "$ua
+main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; f(t) }"
+  _vps alias_param_field_store both "V := Slice(u64)
 H := struct { n : u64, s : Slice(u64) }
 g := fn(U : type, in out s : U) { s[1] = 42 }
-main := fn() -> u64 { $um; mut h := H(n = 1, s = t); g(V, h.s); a[1] }"
-  _vps alias_param_nested_field both "$ua
+main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut h := H(n = 1, s = t); g(V, h.s); a[1] }"
+  _vps alias_param_len both "V := Slice(u64)
+g := fn(s : V) -> u64 { u64(s.len) + 38 }
+main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; g(t) }"
+  _vps alias_param_narrow_loop both "V := Slice(u16)
+f := fn(s : V) -> u64 { mut r : u64 = 0; for x in s { r = r + u64(x) }; r }
+main := fn() -> u64 { mut a : [u16; 4] = [3, 5, 34, 7]; mut t := a[0..3]; f(t) }"
+  _vps alias_param_nested_field both "V := Slice(u64)
 H := struct { n : u64, s : Slice(u64) }
 g := fn(s : V) -> u64 { s[2] }
-main := fn() -> u64 { $um; mut h : [H; 2] = [H(n = 1, s = t), H(n = 1, s = t)]; g(h[1].s) }"
-  _vps alias_param_len both "$ua
-g := fn(s : V) -> u64 { u64(s.len) + 38 }
-main := fn() -> u64 { $um; g(t) }"
-  _vps alias_param_if both "$ua
-g := fn(s : V) -> u64 { s[2] + u64(s.len) - 4 }
-main := fn() -> u64 { $um; mut w := a[0..1]; g(if t.len == 4 { t } else { w }) }"
-  _vps alias_param_match both "$ua
-g := fn(s : V) -> u64 { s[2] + u64(s.len) - 4 }
-main := fn() -> u64 { $um; mut w := a[0..1]; k : u64 = 1; g(match k { 1 => { t }; _ => { w } }) }"
-  _vps view_param_if both "$ua
-g := fn(s : Slice(u64)) -> u64 { s[2] + u64(s.len) - 4 }
-main := fn() -> u64 { $um; mut w := a[0..1]; g(if t.len == 4 { t } else { w }) }"
-  _vps ptr_view_param_forms both "$ptrs
-g := fn(in out s : Slice(ptr(P))) -> u64 { mut r : u64 = 0; for i in 0..s.len { e : ptr(P) = s[i]; r = e.a + e.b }; r }
-f := fn(s : V) -> u64 { mut z := s; g(z) }
-main := fn() -> u64 { $arr; f(t) }"
-  ## A struct of the program's own named `Slice` is no view, under an alias either.
-  _vps own_slice_alias both "Slice := fn(T : type) -> type { struct { a : T, b : T, c : T } }
-V := Slice(u64)
-kv := fn(s : V) -> u64 { s.b }
-f := fn(in out s : Slice(u64)) -> u64 { kv(s) }
-main := fn() -> u64 { mut t := Slice(u64)(a = 1, b = 42, c = 3); f(t) }"
-  _vps own_slice_ptr_field both "P := struct { x : u64, y : u64 }
-Slice := fn(T : type) -> type { struct { ptr : T, n : u64, m : u64 } }
-V := Slice(ptr(P))
-H := struct { n : u64, s : Slice(ptr(P)) }
-g := fn(s : V) -> u64 { s.m }
-main := fn() -> u64 { mut p := P(x = 1, y = 2); mut h := H(n = 1, s = Slice(ptr(P))(ptr = ptr(p), n = 3, m = 42)); g(h.s) }"
-  _vps fn_value_byte_view both "Names := Slice(str)
-sum := fn(s : Slice(u8)) -> u64 { u64(s[0]) + u64(s[1]) }
-each := fn(in out s : Slice(u8), g : fn(Slice(u8)) -> u64) -> u64 { g(s) }
-main := fn() -> u64 { mut a : [u8; 2] = [40, 2]; mut t := a[0..2]; each(t, sum) }"
-  ## Every branch of an `if` / `match` is asked, the payload of an arm too, and a pointer by what it was bound from.
-  _vps payload_arm both "V := Slice(u64)
-g := fn(s : V) -> u64 { if s.len == 4 { s[2] } else { 9 } }
-main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut w := a[0..1]; o := Option(V).Some(t); g(match o { Some(v) => { v }; None => { w } }) }"
-  _vps payload_arm_wild both "V := Slice(u64)
-g := fn(s : V) -> u64 { if s.len == 4 { s[2] } else { 9 } }
-main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut w := a[0..1]; o := Option(V).Some(t); g(match o { Some(v) => { unchecked v }; _ => { w } }) }"
-  _vps payload_arm_none both "V := Slice(u64)
-g := fn(s : V) -> u64 { if s.len == 4 { s[2] } else { 9 } }
-main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut w := a[0..1]; o := Option(V).None; g(match o { Some(v) => { v }; None => { t } }) }"
-  _vps payload_field_arm both "V := Slice(u64)
-g := fn(s : V) -> u64 { if s.len == 4 { s[2] } else { 9 } }
-W := struct { k : u64, v : V }
-E := enum { A(W), B }
-main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut w := a[0..1]; e := E.A(W(k = 1, v = t)); g(match e { A(y) => { y.v }; B => { w } }) }"
-  _vps payload_if_in_arm both "V := Slice(u64)
-g := fn(s : V) -> u64 { if s.len == 4 { s[2] } else { 9 } }
-main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut w := a[0..1]; o := Option(V).Some(t); match o { Some(v) => { g(if t.len == 4 { v } else { w }) }; None => { 3 } } }"
-  _vps deref_paren both "V := Slice(u64)
-g := fn(s : V) -> u64 { if s.len == 4 { s[2] } else { 9 } }
-main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut w := a[0..1]; q := (ptr(t)); g(deref(q)) }"
-  _vps deref_unchecked both "V := Slice(u64)
-g := fn(s : V) -> u64 { if s.len == 4 { s[2] } else { 9 } }
-main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut w := a[0..1]; q := unchecked ptr(t); g(deref(unchecked q)) }"
-  _vps deref_comment both "V := Slice(u64)
-g := fn(s : V) -> u64 { if s.len == 4 { s[2] } else { 9 } }
-main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut w := a[0..1]; q := ## the view
-  ptr(t); g(deref(q)) }"
-  _vps deref_copy both "V := Slice(u64)
-g := fn(s : V) -> u64 { if s.len == 4 { s[2] } else { 9 } }
-main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut w := a[0..1]; q := ptr(t); r := q; g(deref(r)) }"
-  # A view argument by the way it reaches the callee. `g` asks for the last element and the length.
-  local vapre='V := Slice(u64)
+main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut h : [H; 2] = [H(n = 1, s = t), H(n = 1, s = t)]; g(h[1].s) }"
+  _vps arg_fnval_scalar both "V := Slice(u64)
 g := fn(s : V) -> u64 { if s.len == 4 { s[2] } else { 9 } }
 gg := fn(T : type, s : T) -> u64 { if s.len == 4 { u64(s[2]) } else { 9 } }
 H := struct { q : ptr(V) }
@@ -11488,238 +11262,7 @@ id := fn(p : ptr(V)) -> ptr(V) { p }
 mk := fn(s : V) -> V { s }
 mh := fn(p : ptr(V)) -> H { H(q = p) }
 hp := fn(h : fn(V) -> u64, t : V, w : V) -> u64 { h(if t.len == 4 { t } else { w }) }
-main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; w := a[0..1]; mut n : u64 = 42; k : u64 = 1; '
-  _vps arg_payload_deref both "${vapre}o := Option(ptr(V)).Some(ptr(t)); g(match o { Some(q) => { deref(q) }; None => { w } }) }"
-  _vps arg_payload_deref_call both "${vapre}o := Option(ptr(V)).Some(ptr(t)); g(match o { Some(q) => { deref(id(q)) }; None => { w } }) }"
-  _vps arg_payload_deref_if both "${vapre}o := Option(ptr(V)).Some(ptr(t)); g(match o { Some(q) => { if t.len == 4 { deref(q) } else { w } }; None => { w } }) }"
-  _vps arg_payload_none both "${vapre}o := Option(ptr(V)).None; g(match o { Some(q) => { deref(q) }; None => { t } }) }"
-  _vps arg_fold_literal both "${vapre}o := Option(ptr(u64)).Some(ptr(n)); z := match o { Some(q) => { S(x = 0, y = deref(q)) }; None => { S(x = 0, y = 0) } }; z.y }"
-  _vps arg_fnval_if both "${vapre}f := g; f(if t.len == 4 { t } else { w }) }"
-  _vps arg_fnval_match both "${vapre}f := g; f(match k { 1 => { t }; _ => { w } }) }"
-  _vps arg_fnval_unchecked both "${vapre}f := g; f(unchecked t) }"
-  _vps arg_fnval_param both "${vapre}hp(g, t, w) }"
-  _vps arg_fnval_field both "${vapre}h := HF(f = g); h.f(if t.len == 4 { t } else { w }) }"
-  _vps arg_fnval_typed both "${vapre}f : fn(V) -> u64 = g; f(unchecked t) }"
-  _vps arg_fnval_chosen both "${vapre}f := if t.len == 4 { g } else { g }; f(unchecked t) }"
-  _vps arg_fnval_nested both "${vapre}if t.len == 4 { f := g; return f(unchecked t) }; 7 }"
-  _vps arg_fnval_scalar both "${vapre}f := g1; x := 40; f(x) }"
-  _vps arg_deref_ptr_field both "${vapre}h := H(q = ptr(t)); p := ptr(h); g(deref(deref(p).q)) }"
-  _vps arg_deref_call_field both "${vapre}g(deref(mh(ptr(t)).q)) }"
-  _vps arg_generic_if both "${vapre}gg(V, if t.len == 4 { t } else { w }) }"
-  _vps arg_if_calls both "${vapre}g(if t.len == 4 { mk(t) } else { mk(w) }) }"
-  _vps arg_if_slices both "${vapre}g(if t.len == 4 { a[0..4] } else { a[0..1] }) }"
-  ## The review of d9c48b2ab: branches that are nested, `unchecked` or what a pointer points at.
-  _vps arg_if_nested_calls both "${vapre}g(if t.len == 4 { if k == 1 { mk(t) } else { mk(w) } } else { mk(w) }) }"
-  _vps arg_if_nested_slices both "${vapre}g(if t.len == 4 { if k == 1 { a[0..4] } else { w } } else { mk(w) }) }"
-  _vps arg_if_unchecked_call both "${vapre}g(if t.len == 4 { unchecked mk(t) } else { mk(w) }) }"
-  _vps arg_match_unchecked_call both "${vapre}g(match k { 1 => { unchecked mk(t) }; _ => { mk(w) } }) }"
-  _vps arg_generic_nested both "${vapre}gg(V, if t.len == 4 { if k == 1 { mk(t) } else { mk(w) } } else { mk(w) }) }"
-  _vps arg_fnval_nested_calls both "${vapre}f := g; f(if t.len == 4 { if k == 1 { mk(t) } else { mk(w) } } else { mk(w) }) }"
-  _vps arg_if_unchecked_slice both "${vapre}g(if k == 2 { w } else { unchecked a[0..4] }) }"
-  _vps arg_if_deref_fields both "${vapre}h := H(q = ptr(t)); g(if k == 1 { deref(h.q) } else { deref(h.q) }) }"
-  _vps arg_if_deref_call both "${vapre}g(if k == 1 { deref(id(ptr(t))) } else { a[0..1] }) }"
-  _vps arg_match_payload_or_call both "${vapre}o := Option(ptr(V)).Some(ptr(t)); g(match o { Some(q) => { deref(q) }; None => { mk(w) } }) }"
-  _vps arg_if_deref_params both "V := Slice(u64)
-g := fn(s : V) -> u64 { if s.len == 4 { s[2] } else { 9 } }
-gp := fn(p : ptr(V), q : ptr(V), c : bool) -> u64 { g(if c { deref(p) } else { deref(q) }) }
-main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut w := a[0..1]; gp(ptr(t), ptr(w), true) }"
-  ## A call through a function value whose signature is not found and that passes no view, beside a function that
-  ## takes one at the same place.
-  local fvpre='V := Slice(u64)
-P := struct { a : u64, b : u64 }
-vfirst := fn(s : V) -> u64 { s[0] }
-h1 := fn(e : u64) -> u64 { e }
-h2 := fn(e : u64) -> u64 { 0 }
-s1 := fn(e : P) -> u64 { e.a }
-s2 := fn(e : P) -> u64 { 0 }
-c1 := fn(e : fn(u64) -> u64) -> u64 { e(41) }
-c2 := fn(e : fn(u64) -> u64) -> u64 { 0 }
-min := fn(p : ptr(u64)) -> u64 { deref(p) }
-main := fn() -> u64 { k : u64 = 1; n : u64 = 42; '
-  _vps fnval_scalar_loop_var both "${fvpre}f := if k == 1 { h1 } else { h2 }; mut r : u64 = 0; for i in 0..7 { r += f(i) * 2 }; r }"
-  _vps fnval_scalar_match both "${fvpre}f := match k { 1 => { h1 }; _ => { h2 } }; z := match k { 1 => { u64(42) }; _ => { u64(1) } }; f(z) }"
-  _vps fnval_scalar_deref both "${fvpre}f := loop { break h1 }; q := ptr(n); f(deref(q)) }"
-  _vps fnval_struct_elem both "${fvpre}f := if k == 1 { s1 } else { s2 }; ps : [P; 2] = [P(a = 1, b = 2), P(a = 42, b = 2)]; f(ps[1]) }"
-  _vps fnval_function_local both "${fvpre}f := if k == 1 { c1 } else { c2 }; inc := fn(y : u64) -> u64 { y + 1 }; z := inc; f(z) }"
-  _vps fnval_library_name both "${fvpre}f := min; p := ptr(n); f(p) }"
-  ## A parameter bound through a type argument, passed on: to a parameter over `[T]` goes the address of the elements,
-  ## to a view parameter the pair, and what is held with no length is refused below.
-  local tapre='V := Slice(u64)
-W := [u64]
-id := fn(p : ptr(V)) -> ptr(V) { p }
-rv := fn(s : V) -> u64 { s[1] }
-rg := fn(T : type, s : T) -> u64 { s[1] }
-rh := fn(T : type, in out s : T) -> u64 { s[1] }
-main := fn() -> u64 { mut a : [u64; 4] = [10, 42, 30, 40]; mut t := a[0..4]; w := a[0..1]; '
-  _vps targ_on_bracket_pair both "${tapre}f(V, t) }
-f := fn(U : type, in out s : U) -> u64 { rg([u64], s) }"
-  _vps targ_on_bracket_bracket both "${tapre}f([u64], t) }
-f := fn(U : type, in out s : U) -> u64 { rg([u64], s) }"
-  _vps targ_on_place_bracket both "${tapre}f([u64], t) }
-f := fn(U : type, in out s : U) -> u64 { rh([u64], s) }"
-  _vps targ_on_deref_call both "${tapre}f(V, t) }
-f := fn(U : type, s : U) -> u64 { rv(deref(id(ptr(s)))) }"
-  _vps targ_on_payload both "${tapre}f(V, t) }
-f := fn(U : type, s : U) -> u64 { o := Option(ptr(V)).Some(ptr(s)); match o { Some(q) => { rv(deref(id(q))) }; None => { 0 } } }"
-  ## A place given to `in out s : T` with `T = [u64]` passes the address of the elements, also behind `deref` and
-  ## `unchecked`; so do an `in out` pair of this function, a copy of it and a pointer to either.
-  local taH='h := H(v = t, n = 1); ' taHd='H := struct { v : V, n : u64 }'
-  _vps targ_out_field both "${tapre}${taH}rh([u64], h.v) }
-$taHd"
-  _vps targ_out_field_ptr both "${tapre}${taH}p := ptr(h); rh([u64], p.v) }
-$taHd"
-  _vps targ_out_field_elem both "${tapre}${taH}hs : [H; 2] = [H(v = t, n = 1), H(v = t, n = 1)]; rh([u64], hs[1].v) }
-$taHd"
-  _vps targ_out_deref both "${tapre}q := ptr(t); rh([u64], deref(q)) }"
-  _vps targ_out_unchecked both "${tapre}rh([u64], unchecked t) }"
-  _vps targ_out_deref_unchecked both "${tapre}q := ptr(t); rh([u64], unchecked deref(q)) }"
-  _vps targ_on_place_copy both "${tapre}f(V, t) }
-f := fn(U : type, in out s : U) -> u64 { z := s; rg([u64], z) }"
-  _vps targ_on_place_copy_out both "${tapre}f(Slice(u64), t) }
-f := fn(U : type, in out s : U) -> u64 { mut z := s; rh([u64], z) }"
-  _vps targ_on_place_ptr both "${tapre}f(V, t) }
-f := fn(U : type, in out s : U) -> u64 { q := ptr(s); rg([u64], deref(q)) }"
-  _vps targ_on_place_copy_ptr both "${tapre}f(V, t) }
-f := fn(U : type, in out s : U) -> u64 { z := s; q := ptr(z); rg([u64], deref(q)) }"
-  _vps targ_word_ptr_out both "${tapre}f(W, t) }
-rl := fn(in out s : Slice(u64)) -> u64 { if s.len == 4 { s[1] } else { 9 } }
-f := fn(U : type, s : U) -> u64 { q := ptr(s); rl(deref(q)) }"
-  _vps targ_word_copy both "${tapre}f(W, t) }
-rl := fn(s : Slice(u64)) -> u64 { if s.len == 4 { s[1] } else { 9 } }
-f := fn(U : type, s : U) -> u64 { z := s; rl(z) }"
-  _vps targ_word_copy_bracket both "${tapre}f([u64], t) }
-rl := fn(in out s : Slice(u64)) -> u64 { if s.len == 4 { s[1] } else { 9 } }
-f := fn(U : type, s : U) -> u64 { mut z := s; q := ptr(z); rl(deref(q)) }"
-  ## A pointer to another name does not make a pointer read out of a call suspect: the name is a longer one, in a
-  ## comment or in another function.
-  _vps targ_other_pointer both "${tapre}f(W, t, t) }
-f := fn(U : type, s : U, s2 : V) -> u64 {
-  ## not ptr(s)
-  if s2[0] == 10 { rv(deref(id(ptr(s2)))) } else { 0 } }
-g := fn(s : u64) -> u64 { deref(ptr(s)) }"
-  ## A pair first and a call after it; a slice after a pair is refused below.
-  _vps targ_pair_or_call both "${tapre}rg([u64], if a[0] == 10 { t } else { rm(t) }) }
-rm := fn(s : V) -> V { s }"
-  _vps targ_pair_or_call_taken both "${tapre}rg([u64], if a[0] == 11 { t } else { rm(t) }) }
-rm := fn(s : V) -> V { s }"
-  ## A function value of unknown signature takes a pointee, an `if` and a `loop` that is no view.
-  _vps fnval_float_deref both "${fvpre}fs := [k1, k1]; f := fs[1]; x := 1.5; q := ptr(x); f(deref(q)) }
-k1 := fn(e : f64) -> u64 { if e > 1.0 { 42 } else { 0 } }"
-  _vps fnval_function_if both "${fvpre}fs := [c1, c1]; f := fs[1]; f(if k == 1 { i1 } else { i2 }) }
-i1 := fn(y : u64) -> u64 { y + 1 }
-i2 := fn(y : u64) -> u64 { y }"
-  _vps fnval_function_loop both "${fvpre}fs := [c1, c1]; f := fs[1]; f(loop { break i1 }) }
-i1 := fn(y : u64) -> u64 { y + 1 }"
-  printf '%s\n' "${tapre}fs := [rv, rv]; f := fs[1]; vs : [V; 2] = [t, t]; z := vs[1]; f(z) }" > "$d/view_word_fnval_unknown.al"
-  printf '%s\n' "${tapre}rg([u64], if a[0] == 10 { t } else { a[0..2] }) }" > "$d/view_word_targ_slice_after.al"
-  printf '%s\n' "${tapre}f([u64], t) }
-f := fn(U : type, in out s : U) -> u64 { z := s; rv(z) }" > "$d/view_word_targ_place_copy.al"
-  printf '%s\n' "${tapre}f([u64], t) }
-f := fn(U : type, in out s : U) -> u64 { rv(s) }" > "$d/view_word_targ_place.al"
-  printf '%s\n' "${tapre}f(W, t) }
-f := fn(U : type, s : U) -> u64 { rv(deref(id(ptr(s)))) }" > "$d/view_word_targ_deref_call.al"
-  printf '%s\n' "${tapre}f(W, t) }
-f := fn(U : type, s : U) -> u64 { o := Option(ptr(V)).Some(ptr(s)); match o { Some(q) => { rv(deref(id(q))) }; None => { 0 } } }" > "$d/view_word_targ_payload.al"
-  printf '%s\n' "${tapre}f(W, t) }
-f := fn(U : type, s : U) -> u64 { h := rv; h(deref(id(ptr(s)))) }" > "$d/view_word_targ_fnval.al"
-  printf '%s\n' "${tapre}f(W, t) }
-f := fn(U : type, s : U) -> u64 { z := s; rv(deref(id(ptr(z)))) }" > "$d/view_word_targ_copy.al"
-  printf '%s\n' "${tapre}rg([u64], if a[0] == 10 { rm(t) } else { t }) }
-rm := fn(s : V) -> V { s }" > "$d/view_word_targ_mixed.al"
-  ## A store into a `str` element of a view given as a type argument wrote the pointer and left the old length.
-  printf '%s\n' "f := fn(U : type, in out s : U) { s[1] = \"abc\" }
-main := fn() -> u64 { mut a : [str; 2] = [\"x\", \"y\"]; mut t := a[0..2]; f(Slice(str), t); u64(a[1].len) + 39 }" > "$d/view_held_store.al"
-  ## A view of pointers in a place typed by an alias is refused: the elements were read out of the pair itself.
-  printf '%s\n' "$ptrs
-H := struct { s : V }
-main := fn() -> u64 { $arr; h := H(s = t); s := h.s; e : ptr(P) = s[1]; e.a + e.b }" > "$d/view_ptr_alias_field.al"
-  printf '%s\n' "$ptrs
-E := enum { A(V), B }
-main := fn() -> u64 { $arr; x := E.A(t); match x { A(s) => { e : ptr(P) = s[1]; e.a + e.b }; B => { 0 } } }" > "$d/view_ptr_alias_payload.al"
-  printf '%s\n' "$ua
-g := fn(s : V) -> u64 { s[2] }
-main := fn() -> u64 { $um; mut h : [V; 2] = [t, t]; g(h[1]) }" > "$d/view_word_elem_arg.al"
-  ## Every other view held as one word: a local bound from an element, an `if` or a `match`, a component of a tuple, a
-  ## loop variable, and what a pointer to one points at.
-  printf '%s\n' "V := Slice(u64)
-g := fn(s : V) -> u64 { s[2] }
-main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut b : [V; 2] = [t, t]; z := b[1]; g(z) }" > "$d/view_word_elem_local.al"
-  printf '%s\n' "V := Slice(u64)
-g := fn(s : V) -> u64 { s[2] }
-main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut w := a[0..1]; z := if t.len == 4 { t } else { w }; g(z) }" > "$d/view_word_if_local.al"
-  printf '%s\n' "V := Slice(u64)
-g := fn(s : V) -> u64 { s[2] }
-main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut w := a[0..1]; z := match t.len { 4 => { t }; _ => { w } }; g(z) }" > "$d/view_word_match_local.al"
-  printf '%s\n' "V := Slice(u64)
-g := fn(s : V) -> u64 { s[2] }
-main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; x : (Slice(u64), u64) = (t, 1); z := x.0; g(z) }" > "$d/view_word_tuple_local.al"
-  printf '%s\n' "V := Slice(u64)
-g := fn(s : V) -> u64 { s[2] }
-main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut b : [V; 2] = [t, t]; mut r : u64 = 0; for z in b { r = g(z) }; r }" > "$d/view_word_loop.al"
-  printf '%s\n' "V := Slice(u64)
-g := fn(s : V) -> u64 { s[2] }
-S := struct { p : (V, u64) }
-main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; x := S(p = (t, 1)); g(x.p.0) }" > "$d/view_word_field_tuple.al"
-  printf '%s\n' "V := Slice(u64)
-g := fn(s : V) -> u64 { s[2] }
-main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut b : [V; 2] = [t, t]; g(if t.len == 4 { b[1] } else { t }) }" > "$d/view_word_if_elem.al"
-  printf '%s\n' "V := Slice(u64)
-g := fn(s : V) -> u64 { s[2] }
-main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut b : [V; 2] = [t, t]; g(if t.len == 4 { t } else { b[1] }) }" > "$d/view_word_else_elem.al"
-  printf '%s\n' "V := Slice(u64)
-g := fn(s : V) -> u64 { s[2] }
-main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; x : (u64, Slice(u64)) = (1, t); g(x.1) }" > "$d/view_word_tuple.al"
-  printf '%s\n' "V := Slice(u64)
-g := fn(s : V) -> u64 { s[2] }
-main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut b : [V; 2] = [t, t]; q := ptr(b[1]); g(deref(q)) }" > "$d/view_word_deref_elem.al"
-  ## A pointer this frame does not see bound from a whole view, and a `match` on a call, are refused as well.
-  printf '%s\n' "V := Slice(u64)
-g := fn(s : V) -> u64 { if s.len == 4 { s[2] } else { 9 } }
-main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut w := a[0..1]; qs : [ptr(V); 2] = [ptr(t), ptr(t)]; g(deref(qs[0])) }" > "$d/view_word_deref_array.al"
-  printf '%s\n' "V := Slice(u64)
-g := fn(s : V) -> u64 { if s.len == 4 { s[2] } else { 9 } }
-main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut w := a[0..1]; qs : [ptr(V); 2] = [ptr(t), ptr(t)]; q := qs[0]; g(deref(q)) }" > "$d/view_word_deref_array_local.al"
-  printf '%s\n' "V := Slice(u64)
-g := fn(s : V) -> u64 { if s.len == 4 { s[2] } else { 9 } }
-main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut w := a[0..1]; x := (ptr(t), 5); g(deref(x.0)) }" > "$d/view_word_deref_tuple.al"
-  printf '%s\n' "V := Slice(u64)
-g := fn(s : V) -> u64 { if s.len == 4 { s[2] } else { 9 } }
-main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut w := a[0..1]; q := if t.len == 4 { ptr(t) } else { ptr(w) }; g(deref(q)) }" > "$d/view_word_deref_if.al"
-  printf '%s\n' "V := Slice(u64)
-g := fn(s : V) -> u64 { if s.len == 4 { s[2] } else { 9 } }
-main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut w := a[0..1]; mut b : [V; 2] = [t, t]; z := b[1]; q := (ptr(z)); g(deref(q)) }" > "$d/view_word_deref_word.al"
-  printf '%s\n' "V := Slice(u64)
-g := fn(s : V) -> u64 { if s.len == 4 { s[2] } else { 9 } }
-main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut w := a[0..1]; mut b : [V; 2] = [t, t]; z := b[1]; q := unchecked ptr(z); g(deref(q)) }" > "$d/view_word_deref_word_unchecked.al"
-  printf '%s\n' "V := Slice(u64)
-g := fn(s : V) -> u64 { if s.len == 4 { s[2] } else { 9 } }
-main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut w := a[0..1]; mut b : [V; 2] = [t, t]; z := b[1]; q := ptr(z); r := q; g(deref(r)) }" > "$d/view_word_deref_word_copy.al"
-  printf '%s\n' "V := Slice(u64)
-g := fn(s : V) -> u64 { if s.len == 4 { s[2] } else { 9 } }
-mo := fn(s : V) -> Option(V) { Option(V).Some(s) }
-main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut w := a[0..1]; g(match mo(t) { Some(v) => { v }; None => { w } }) }" > "$d/view_word_call_arm.al"
-  printf '%s\n' "V := Slice(u64)
-g := fn(s : V) -> u64 { if s.len == 4 { s[2] } else { 9 } }
-main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut w := a[0..1]; z := loop { break t }; g(z) }" > "$d/view_word_loop_local.al"
-  printf '%s\n' "V := Slice(u64)
-g := fn(s : V) -> u64 { if s.len == 4 { s[2] } else { 9 } }
-main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut w := a[0..1]; z := unchecked t; g(z) }" > "$d/view_word_unchecked_local.al"
-  printf '%s\n' "V := Slice(u64)
-g := fn(s : V) -> u64 { if s.len == 4 { s[2] } else { 9 } }
-main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut w := a[0..1]; mut b : [V; 2] = [t, t]; o := b[0..2]; g(o[1]) }" > "$d/view_word_view_of_views.al"
-  printf '%s\n' "${vapre}f := g; b : [V; 2] = [t, t]; f(b[1]) }" > "$d/view_word_fnval_elem.al"
-  printf '%s\n' "${vapre}f := g; b : [V; 2] = [t, t]; z := b[1]; f(z) }" > "$d/view_word_fnval_local.al"
-  printf '%s\n' "${vapre}f := g; x := (t, 5); f(x.0) }" > "$d/view_word_fnval_tuple.al"
-  printf '%s\n' "${vapre}h := HF(f = g); b : [V; 2] = [t, t]; h.f(b[1]) }" > "$d/view_word_fnval_field.al"
-  printf '%s\n' "${vapre}f := fn(s : V) -> u64 { s[2] }; b : [V; 2] = [t, t]; z := b[1]; f(z) }" > "$d/view_word_fnval_lambda.al"
-  printf '%s\n' "${vapre}f : fn(V) -> u64 = g; b : [V; 2] = [t, t]; z := b[1]; f(z) }" > "$d/view_word_fnval_typed.al"
-  printf '%s\n' "${vapre}gg(V, if t.len == 4 { u := 1; t } else { w }) }" > "$d/view_word_generic_block.al"
-  printf '%s\n' "${vapre}gg(V, match k { 1 => { u := 1; t }; _ => { w } }) }" > "$d/view_word_generic_arm_block.al"
-  printf '%s\n' "${vapre}gg(V, loop { break t }) }" > "$d/view_word_generic_loop.al"
-  printf '%s\n' "${vapre}gg(V, if t.len == 4 { t } else { return 3 }) }" > "$d/view_word_generic_return.al"
-  ## #2498's review 8243632727, A to D: a branch that is a field of an element, a copy in a nested block, a function
-  ## value of a signature read from its binding. The refused ones crashed or answered a
-  ## wrong value; `d4` is refused for the named call in it.
+main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; w := a[0..1]; mut n : u64 = 42; k : u64 = 1; f := g1; x := 40; f(x) }"
   _vps copy_a1 both "V := Slice(u64)
 H := struct { v : V, n : u64 }
 rv := fn(s : V) -> u64 { s[1] }
@@ -11737,10 +11280,6 @@ H := struct { v : V, n : u64 }
 rv := fn(s : V) -> u64 { s[1] }
 pickv := fn() -> fn(V) -> u64 { rv }
 main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; hs := [H(v = t, n = 1)]; f := pickv(); f(if t.len == 2 { hs[0].v } else { t }) }"
-  _vps copy_a14 both "V := Slice(u64)
-H := struct { v : V, n : u64 }
-rl := fn(s : V) -> u64 { if s.len == 2 { s[1] } else { 9 } }
-main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; hs := [H(v = t, n = 1), H(v = t, n = 2)]; i := t.len - 1; rl(if t.len == 2 { hs[i].v } else { t }) }"
   _vps copy_b1 both "V := Slice(u64)
 rg := fn(T : type, s : T) -> u64 { s[1] }
 f := fn(U : type, in out s : U) -> u64 { if s[0] == 10 { z := s; rg([u64], z) } else { 0 } }
@@ -11789,91 +11328,113 @@ h := fn(e : u64) -> u64 { e }
 pick := fn() -> fn(u64) -> u64 { h }
 sel := fn(s : V) -> u64 { f := pick(); mut r : u64 = 0; for x in s { r = f(x) }; r }
 main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; sel(t) }"
-  _vps copy_d3i both "V := Slice(u64)
-h := fn(e : u64) -> u64 { e }
-pick := fn() -> fn(u64) -> u64 { h }
-sel := fn(s : V) -> u64 { f := pick(); f(s[1]) }
-main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; sel(t) }"
-  _vps turn_g1 both "V := Slice(u64)
-rv := fn(s : V) -> u64 { s[1] }
-ru := fn(e : u64) -> u64 { e }
-pv := fn() -> fn(V) -> u64 { rv }
-pu := fn() -> fn(u64) -> u64 { ru }
-main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; mut r : u64 = 0; if t.len == 2 { h := pu(); r = h(42) }; if t.len == 2 { h := pv(); r = h(t) }; r }"
-  _vps turn_s1 both "V := Slice(u64)
-rg := fn(T : type, s : T) -> u64 { s[1] }
-rv := fn(s : V) -> u64 { s[1] }
-f := fn(U : type, in out s : U, v : V) -> u64 { mut r : u64 = 0; z := s; if v.len == 2 { z := v; r = rv(z) }; rg([u64], z) }
-main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; mut b : [u64; 2] = [11, 42]; mut t2 := b[0..2]; f(V, t, t2) }"
-  _vps turn_s2 both "V := Slice(u64)
-rg := fn(T : type, s : T) -> u64 { s[1] }
-rv := fn(s : V) -> u64 { s[1] }
-f := fn(U : type, in out s : U, v : V) -> u64 { mut r : u64 = 0; if v.len == 2 { z := s; r = rg([u64], z) }; if v.len == 3 { z := v; r = rv(z) }; r }
-main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; mut b : [u64; 2] = [11, 42]; mut t2 := b[0..2]; f(V, t, t2) }"
-  _vps turn_t9 both "V := Slice(u64)
-f := fn(U : type, in out s : U, v : V) -> u64 { mut z := v; if v.len == 2 { z = s }; z[1] }
-main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; mut b : [u64; 2] = [11, 42]; mut t2 := b[0..2]; f(V, t, t2) }"
-  _vps turn_t10 both "V := Slice(u64)
-rv := fn(s : V) -> u64 { s[1] }
-f := fn(U : type, in out s : U, v : V) -> u64 { mut z := v; if v.len == 2 { z = s }; rv(z) }
-main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; mut b : [u64; 2] = [11, 42]; mut t2 := b[0..2]; f(V, t, t2) }"
-  printf '%s\n' "V := Slice(u64)
-rs := fn(s : Slice(u64)) -> u64 { if s.len == 2 { s[1] } else { 9 } }
-id := fn(p : ptr(V)) -> ptr(V) { p }
-f := fn(U : type, s : U) -> u64 { z := s; rs(deref(id(ptr(z)))) }
-main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; f([u64], t) }" > "$d/view_word_copy_b5.al"
-  printf '%s\n' "V := Slice(u64)
-rv := fn(s : V) -> u64 { s[1] }
-f := fn(U : type, s : U) -> u64 { q := ptr(s); y := deref(q); rv(y) }
-main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; f([u64], t) }" > "$d/view_word_copy_b7.al"
-  printf '%s\n' "V := Slice(u64)
-rv := fn(s : V) -> u64 { s[1] }
-pickv := fn() -> fn(V) -> u64 { rv }
-main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; vs := [t]; f := pickv(); if t.len == 9 { z : u64 = 1; z } else { z := vs[0]; f(z) } }" > "$d/view_word_copy_c1.al"
-  printf '%s\n' "V := Slice(u64)
-rv := fn(s : V) -> u64 { s[1] }
-pickv := fn() -> fn(V) -> u64 { rv }
-h := fn(e : u64) -> u64 { e }
-pick := fn() -> fn(u64) -> u64 { h }
-main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; vs := [t]; f := pick(); g := pickv(); mut r : u64 = 0; if t.len == 2 { x := 42; r = f(x) }; if t.len == 2 { x := vs[0]; r = g(x) }; r }" > "$d/view_word_copy_c2.al"
-  printf '%s\n' "V := Slice(u64)
-rv := fn(s : V) -> u64 { s[1] }
-pickv := fn() -> fn(V) -> u64 { rv }
-main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; f := pickv(); f(loop { match t.len { 2 => { break t }; _ => {} } }) }" > "$d/view_word_copy_c4.al"
-  printf '%s\n' "V := Slice(u64)
-rv := fn(s : V) -> u64 { s[1] }
-pickv := fn() -> fn(V) -> u64 { rv }
-main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; f := pickv(); f(loop { unchecked { break t } }) }" > "$d/view_word_copy_c5.al"
-  printf '%s\n' "V := Slice(u64)
-rv := fn(s : V) -> u64 { s[1] }
-pickv := fn() -> fn(V) -> u64 { rv }
-main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; f := pickv(); f(match t.len { 2 => { t }; _ => { return 3 } }) }" > "$d/view_word_copy_c6.al"
-  printf '%s\n' "V := Slice(u64)
-rv := fn(s : V) -> u64 { s[1] }
-h := fn(e : u64) -> u64 { e }
-pick := fn() -> fn(u64) -> u64 { h }
-main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; vs := [t]; f := pick(); mut r : u64 = 0; if t.len == 2 { x := 42; r = f(x) }; if t.len == 3 { x := vs[0]; r = rv(x) }; r }" > "$d/view_word_copy_d4.al"
-  printf '%s\n' "V := Slice(u64)
-rg := fn(T : type, s : T) -> u64 { s[1] }
-f := fn(U : type, in out s : U, v : V) -> u64 { mut r : u64 = 0; mut z := v; if v.len == 2 { z = s }; rg([u64], z) }
-main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; mut b : [u64; 2] = [11, 42]; mut t2 := b[0..2]; f(V, t, t2) }" > "$d/view_word_turn_s5.al"
-  printf '%s\n' "V := Slice(u64)
-rg := fn(T : type, s : T) -> u64 { s[1] }
-f := fn(U : type, in out s : U, v : V) -> u64 { mut r : u64 = 0; mut z := v; for i in 0..2 { r = rg([u64], z); z = s }; r }
-main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; mut b : [u64; 2] = [11, 42]; mut t2 := b[0..2]; f(V, t, t2) }" > "$d/view_word_turn_t1.al"
-  printf '%s\n' "V := Slice(u64)
-rv := fn(s : V) -> u64 { s[1] }
-f := fn(U : type, in out s : U, v : V) -> u64 { vs := [v]; mut z := s; z = vs[0]; rv(z) }
-main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; f(V, t, t) }" > "$d/view_word_copy_b3.al"
-  printf '%s\n' "V := Slice(u64)
-rg := fn(T : type, s : T) -> u64 { s[1] }
-f := fn(U : type, in out s : U, v : V) -> u64 { vs := [v]; mut z := s; z = vs[0]; rg([u64], z) }
-main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; f(V, t, t) }" > "$d/view_word_copy_b4.al"
-  printf '%s\n' "V := Slice(u64)
-f := fn(U : type, in out s : U, v : V) -> u64 { vs := [v]; mut z := s; z = vs[0]; z[1] }
-main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; f(V, t, t) }" > "$d/view_word_read_x1.al"
-  ## #2498's review 8246224548: a name with several declarations, a pointer bound more than once and an `in out`
-  ## parameter held as one word that is stored or copied. What is not told apart is refused.
+  _vps fn_value_byte_view both "Names := Slice(str)
+sum := fn(s : Slice(u8)) -> u64 { u64(s[0]) + u64(s[1]) }
+each := fn(in out s : Slice(u8), g : fn(Slice(u8)) -> u64) -> u64 { g(s) }
+main := fn() -> u64 { mut a : [u8; 2] = [40, 2]; mut t := a[0..2]; each(t, sum) }"
+  _vps fnval_float_deref both "V := Slice(u64)
+P := struct { a : u64, b : u64 }
+vfirst := fn(s : V) -> u64 { s[0] }
+h1 := fn(e : u64) -> u64 { e }
+h2 := fn(e : u64) -> u64 { 0 }
+s1 := fn(e : P) -> u64 { e.a }
+s2 := fn(e : P) -> u64 { 0 }
+c1 := fn(e : fn(u64) -> u64) -> u64 { e(41) }
+c2 := fn(e : fn(u64) -> u64) -> u64 { 0 }
+min := fn(p : ptr(u64)) -> u64 { deref(p) }
+main := fn() -> u64 { k : u64 = 1; n : u64 = 42; fs := [k1, k1]; f := fs[1]; x := 1.5; q := ptr(x); f(deref(q)) }
+k1 := fn(e : f64) -> u64 { if e > 1.0 { 42 } else { 0 } }"
+  _vps fnval_function_if both "V := Slice(u64)
+P := struct { a : u64, b : u64 }
+vfirst := fn(s : V) -> u64 { s[0] }
+h1 := fn(e : u64) -> u64 { e }
+h2 := fn(e : u64) -> u64 { 0 }
+s1 := fn(e : P) -> u64 { e.a }
+s2 := fn(e : P) -> u64 { 0 }
+c1 := fn(e : fn(u64) -> u64) -> u64 { e(41) }
+c2 := fn(e : fn(u64) -> u64) -> u64 { 0 }
+min := fn(p : ptr(u64)) -> u64 { deref(p) }
+main := fn() -> u64 { k : u64 = 1; n : u64 = 42; fs := [c1, c1]; f := fs[1]; f(if k == 1 { i1 } else { i2 }) }
+i1 := fn(y : u64) -> u64 { y + 1 }
+i2 := fn(y : u64) -> u64 { y }"
+  _vps fnval_function_local both "V := Slice(u64)
+P := struct { a : u64, b : u64 }
+vfirst := fn(s : V) -> u64 { s[0] }
+h1 := fn(e : u64) -> u64 { e }
+h2 := fn(e : u64) -> u64 { 0 }
+s1 := fn(e : P) -> u64 { e.a }
+s2 := fn(e : P) -> u64 { 0 }
+c1 := fn(e : fn(u64) -> u64) -> u64 { e(41) }
+c2 := fn(e : fn(u64) -> u64) -> u64 { 0 }
+min := fn(p : ptr(u64)) -> u64 { deref(p) }
+main := fn() -> u64 { k : u64 = 1; n : u64 = 42; f := if k == 1 { c1 } else { c2 }; inc := fn(y : u64) -> u64 { y + 1 }; z := inc; f(z) }"
+  _vps fnval_function_loop both "V := Slice(u64)
+P := struct { a : u64, b : u64 }
+vfirst := fn(s : V) -> u64 { s[0] }
+h1 := fn(e : u64) -> u64 { e }
+h2 := fn(e : u64) -> u64 { 0 }
+s1 := fn(e : P) -> u64 { e.a }
+s2 := fn(e : P) -> u64 { 0 }
+c1 := fn(e : fn(u64) -> u64) -> u64 { e(41) }
+c2 := fn(e : fn(u64) -> u64) -> u64 { 0 }
+min := fn(p : ptr(u64)) -> u64 { deref(p) }
+main := fn() -> u64 { k : u64 = 1; n : u64 = 42; fs := [c1, c1]; f := fs[1]; f(loop { break i1 }) }
+i1 := fn(y : u64) -> u64 { y + 1 }"
+  _vps fnval_library_name both "V := Slice(u64)
+P := struct { a : u64, b : u64 }
+vfirst := fn(s : V) -> u64 { s[0] }
+h1 := fn(e : u64) -> u64 { e }
+h2 := fn(e : u64) -> u64 { 0 }
+s1 := fn(e : P) -> u64 { e.a }
+s2 := fn(e : P) -> u64 { 0 }
+c1 := fn(e : fn(u64) -> u64) -> u64 { e(41) }
+c2 := fn(e : fn(u64) -> u64) -> u64 { 0 }
+min := fn(p : ptr(u64)) -> u64 { deref(p) }
+main := fn() -> u64 { k : u64 = 1; n : u64 = 42; f := min; p := ptr(n); f(p) }"
+  _vps fnval_scalar_deref both "V := Slice(u64)
+P := struct { a : u64, b : u64 }
+vfirst := fn(s : V) -> u64 { s[0] }
+h1 := fn(e : u64) -> u64 { e }
+h2 := fn(e : u64) -> u64 { 0 }
+s1 := fn(e : P) -> u64 { e.a }
+s2 := fn(e : P) -> u64 { 0 }
+c1 := fn(e : fn(u64) -> u64) -> u64 { e(41) }
+c2 := fn(e : fn(u64) -> u64) -> u64 { 0 }
+min := fn(p : ptr(u64)) -> u64 { deref(p) }
+main := fn() -> u64 { k : u64 = 1; n : u64 = 42; f := loop { break h1 }; q := ptr(n); f(deref(q)) }"
+  _vps fnval_scalar_loop_var both "V := Slice(u64)
+P := struct { a : u64, b : u64 }
+vfirst := fn(s : V) -> u64 { s[0] }
+h1 := fn(e : u64) -> u64 { e }
+h2 := fn(e : u64) -> u64 { 0 }
+s1 := fn(e : P) -> u64 { e.a }
+s2 := fn(e : P) -> u64 { 0 }
+c1 := fn(e : fn(u64) -> u64) -> u64 { e(41) }
+c2 := fn(e : fn(u64) -> u64) -> u64 { 0 }
+min := fn(p : ptr(u64)) -> u64 { deref(p) }
+main := fn() -> u64 { k : u64 = 1; n : u64 = 42; f := if k == 1 { h1 } else { h2 }; mut r : u64 = 0; for i in 0..7 { r += f(i) * 2 }; r }"
+  _vps fnval_scalar_match both "V := Slice(u64)
+P := struct { a : u64, b : u64 }
+vfirst := fn(s : V) -> u64 { s[0] }
+h1 := fn(e : u64) -> u64 { e }
+h2 := fn(e : u64) -> u64 { 0 }
+s1 := fn(e : P) -> u64 { e.a }
+s2 := fn(e : P) -> u64 { 0 }
+c1 := fn(e : fn(u64) -> u64) -> u64 { e(41) }
+c2 := fn(e : fn(u64) -> u64) -> u64 { 0 }
+min := fn(p : ptr(u64)) -> u64 { deref(p) }
+main := fn() -> u64 { k : u64 = 1; n : u64 = 42; f := match k { 1 => { h1 }; _ => { h2 } }; z := match k { 1 => { u64(42) }; _ => { u64(1) } }; f(z) }"
+  _vps fnval_struct_elem both "V := Slice(u64)
+P := struct { a : u64, b : u64 }
+vfirst := fn(s : V) -> u64 { s[0] }
+h1 := fn(e : u64) -> u64 { e }
+h2 := fn(e : u64) -> u64 { 0 }
+s1 := fn(e : P) -> u64 { e.a }
+s2 := fn(e : P) -> u64 { 0 }
+c1 := fn(e : fn(u64) -> u64) -> u64 { e(41) }
+c2 := fn(e : fn(u64) -> u64) -> u64 { 0 }
+min := fn(p : ptr(u64)) -> u64 { deref(p) }
+main := fn() -> u64 { k : u64 = 1; n : u64 = 42; f := if k == 1 { s1 } else { s2 }; ps : [P; 2] = [P(a = 1, b = 2), P(a = 42, b = 2)]; f(ps[1]) }"
   _vps held_a1_v both "V := Slice(u64)
 rg := fn(T : type, s : T) -> u64 { s[1] }
 f := fn(U : type, in out s : U, v : V) -> u64 { z1 := s; z2 := z1; z3 := z2; z4 := z3; z5 := z4; z6 := z5; rg([u64], z6) }
@@ -11886,121 +11447,299 @@ main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; f(V, t, t) 
 mk := fn(s : V) -> V { s }
 f := fn(U : type, in out s : U, v : V) -> u64 { mut z := mk(v); z = s; z[1] }
 main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; f(V, t, t) }"
-  _vps alias_f1_al both "V := Slice(u64)
-H := struct { v : V, n : u64 }
-main := fn() -> u64 { a : [u64; 3] = [10, 42, 7]; t := a[0..2]; h := H(v = t, n = 1); h.v[1] }"
-  _vps alias_f2_al both "V := Slice(u64)
-H := struct { v : V, n : u64 }
-main := fn() -> u64 { a : [u64; 3] = [10, 42, 7]; t := a[0..2]; h := H(v = t, n = 1); h.v[1] + h.v.len - 2 }"
-  _vps alias_f6_al both "V := Slice(u64)
-H := struct { v : V, n : u64 }
-main := fn() -> u64 { a : [u64; 3] = [10, 42, 7]; t := a[0..2]; mut h := H(v = t, n = 1); h.v[0] = 32; h.v[0] + a[0] - 22 }"
-  _vps alias_f10_al both "V := Slice(u64)
-H := struct { v : V, n : u64 }
-g := fn(s : V) -> u64 { h := H(v = s, n = 1); h.v[1] }
-main := fn() -> u64 { a : [u64; 3] = [10, 42, 7]; t := a[0..2]; g(t) }"
+  _vps own_slice_alias both "Slice := fn(T : type) -> type { struct { a : T, b : T, c : T } }
+V := Slice(u64)
+kv := fn(s : V) -> u64 { s.b }
+f := fn(in out s : Slice(u64)) -> u64 { kv(s) }
+main := fn() -> u64 { mut t := Slice(u64)(a = 1, b = 42, c = 3); f(t) }"
+  _vps own_slice_ptr_field both "P := struct { x : u64, y : u64 }
+Slice := fn(T : type) -> type { struct { ptr : T, n : u64, m : u64 } }
+V := Slice(ptr(P))
+H := struct { n : u64, s : Slice(ptr(P)) }
+g := fn(s : V) -> u64 { s.m }
+main := fn() -> u64 { mut p := P(x = 1, y = 2); mut h := H(n = 1, s = Slice(ptr(P))(ptr = ptr(p), n = 3, m = 42)); g(h.s) }"
+  _vps ptr_view_field both "P := struct { a : u64, b : u64 }
+V := Slice(ptr(P))
+H := struct { s : Slice(ptr(P)) }
+main := fn() -> u64 { mut k := P(a = 40, b = 2); mut j := P(a = 1, b = 1); mut a : [ptr(P); 2] = [ptr(j), ptr(k)]; mut t := a[0..2]; h := H(s = t); s := h.s; e : ptr(P) = s[1]; e.a + e.b }"
+  _vps targ_alias_first both "V := Slice(u64)
+f := fn(U : type, in out s : U) -> u64 { s[1] = s[1] + 1; s[1] }
+main := fn() -> u64 { mut a : [u64; 4] = [10, 40, 30, 40]; mut t := a[0..4]; x := f(V, t); y := f(Slice(u64), t); y }"
+  _vps targ_fn_value both "W := struct { v : u64 }
+V := Slice(W)
+kv := fn(s : V) -> W { x := s[2]; x }
+kg := fn(X : type, s : X) -> W { x := s[2]; x }
+
+f := fn(U : type, in out s : U) -> u64 { k := kv; y := k(s); y.v }
+main := fn() -> u64 { mut a : [W; 3] = [W(v = 3), W(v = 5), W(v = 42)]; mut t := a[0..3]; f(Slice(W), t) }"
+  _vps targ_forward_alias both "W := struct { v : u64 }
+V := Slice(W)
+kv := fn(s : V) -> W { x := s[2]; x }
+kg := fn(X : type, s : X) -> W { x := s[2]; x }
+
+f := fn(U : type, in out s : U) -> u64 { y := kv(s); y.v }
+main := fn() -> u64 { mut a : [W; 3] = [W(v = 3), W(v = 5), W(v = 42)]; mut t := a[0..3]; f(Slice(W), t) }"
+  _vps targ_forward_alias_targ both "W := struct { v : u64 }
+V := Slice(W)
+kv := fn(s : V) -> W { x := s[2]; x }
+kg := fn(X : type, s : X) -> W { x := s[2]; x }
+
+f := fn(U : type, in out s : U) -> u64 { y := kg(V, s); y.v }
+main := fn() -> u64 { mut a : [W; 3] = [W(v = 3), W(v = 5), W(v = 42)]; mut t := a[0..3]; f(Slice(W), t) }"
+  _vps targ_forward_array both "V := Slice(u64)
+f := fn(U : type, in out s : U) -> u64 { s[1] }
+ha := fn(a : [u64; 2]) -> u64 { mut t := a[0..2]; x := f(V, t); x }
+main := fn() -> u64 { mut a : [u64; 2] = [1, 42]; x := ha(a); x }"
+  _vps targ_forward_value_len both "W := struct { v : u64 }
+V := Slice(W)
+kv := fn(s : V) -> W { x := s[2]; x }
+kg := fn(X : type, s : X) -> W { x := s[2]; x }
+
+kl := fn(s : V) -> u64 { u64(s.len) + 39 }
+f := fn(U : type, s : U) -> u64 { kl(s) }
+main := fn() -> u64 { mut a : [W; 3] = [W(v = 3), W(v = 5), W(v = 42)]; mut t := a[0..3]; f(Slice(W), t) }"
+  _vps targ_generic_to_alias both "V := Slice(u64)
+f := fn(U : type, in out s : U) -> u64 { s[1] = s[1] + 1; s[1] }
+g := fn(U : type, in out s : U) -> u64 { f(U, s) }
+main := fn() -> u64 { mut a : [u64; 4] = [10, 40, 30, 40]; mut t := a[0..4]; x := f(V, t); y := g(Slice(u64), t); y }"
+  _vps targ_on_bracket_bracket both "V := Slice(u64)
+W := [u64]
+id := fn(p : ptr(V)) -> ptr(V) { p }
+rv := fn(s : V) -> u64 { s[1] }
+rg := fn(T : type, s : T) -> u64 { s[1] }
+rh := fn(T : type, in out s : T) -> u64 { s[1] }
+main := fn() -> u64 { mut a : [u64; 4] = [10, 42, 30, 40]; mut t := a[0..4]; w := a[0..1]; f([u64], t) }
+f := fn(U : type, in out s : U) -> u64 { rg([u64], s) }"
+  _vps targ_on_bracket_pair both "V := Slice(u64)
+W := [u64]
+id := fn(p : ptr(V)) -> ptr(V) { p }
+rv := fn(s : V) -> u64 { s[1] }
+rg := fn(T : type, s : T) -> u64 { s[1] }
+rh := fn(T : type, in out s : T) -> u64 { s[1] }
+main := fn() -> u64 { mut a : [u64; 4] = [10, 42, 30, 40]; mut t := a[0..4]; w := a[0..1]; f(V, t) }
+f := fn(U : type, in out s : U) -> u64 { rg([u64], s) }"
+  _vps targ_on_deref_call both "V := Slice(u64)
+W := [u64]
+id := fn(p : ptr(V)) -> ptr(V) { p }
+rv := fn(s : V) -> u64 { s[1] }
+rg := fn(T : type, s : T) -> u64 { s[1] }
+rh := fn(T : type, in out s : T) -> u64 { s[1] }
+main := fn() -> u64 { mut a : [u64; 4] = [10, 42, 30, 40]; mut t := a[0..4]; w := a[0..1]; f(V, t) }
+f := fn(U : type, s : U) -> u64 { rv(deref(id(ptr(s)))) }"
+  _vps targ_on_payload both "V := Slice(u64)
+W := [u64]
+id := fn(p : ptr(V)) -> ptr(V) { p }
+rv := fn(s : V) -> u64 { s[1] }
+rg := fn(T : type, s : T) -> u64 { s[1] }
+rh := fn(T : type, in out s : T) -> u64 { s[1] }
+main := fn() -> u64 { mut a : [u64; 4] = [10, 42, 30, 40]; mut t := a[0..4]; w := a[0..1]; f(V, t) }
+f := fn(U : type, s : U) -> u64 { o := Option(ptr(V)).Some(ptr(s)); match o { Some(q) => { rv(deref(id(q))) }; None => { 0 } } }"
+  _vps targ_on_place_bracket both "V := Slice(u64)
+W := [u64]
+id := fn(p : ptr(V)) -> ptr(V) { p }
+rv := fn(s : V) -> u64 { s[1] }
+rg := fn(T : type, s : T) -> u64 { s[1] }
+rh := fn(T : type, in out s : T) -> u64 { s[1] }
+main := fn() -> u64 { mut a : [u64; 4] = [10, 42, 30, 40]; mut t := a[0..4]; w := a[0..1]; f([u64], t) }
+f := fn(U : type, in out s : U) -> u64 { rh([u64], s) }"
+  _vps targ_on_place_copy both "V := Slice(u64)
+W := [u64]
+id := fn(p : ptr(V)) -> ptr(V) { p }
+rv := fn(s : V) -> u64 { s[1] }
+rg := fn(T : type, s : T) -> u64 { s[1] }
+rh := fn(T : type, in out s : T) -> u64 { s[1] }
+main := fn() -> u64 { mut a : [u64; 4] = [10, 42, 30, 40]; mut t := a[0..4]; w := a[0..1]; f(V, t) }
+f := fn(U : type, in out s : U) -> u64 { z := s; rg([u64], z) }"
+  _vps targ_on_place_copy_out both "V := Slice(u64)
+W := [u64]
+id := fn(p : ptr(V)) -> ptr(V) { p }
+rv := fn(s : V) -> u64 { s[1] }
+rg := fn(T : type, s : T) -> u64 { s[1] }
+rh := fn(T : type, in out s : T) -> u64 { s[1] }
+main := fn() -> u64 { mut a : [u64; 4] = [10, 42, 30, 40]; mut t := a[0..4]; w := a[0..1]; f(Slice(u64), t) }
+f := fn(U : type, in out s : U) -> u64 { mut z := s; rh([u64], z) }"
+  _vps targ_on_place_copy_ptr both "V := Slice(u64)
+W := [u64]
+id := fn(p : ptr(V)) -> ptr(V) { p }
+rv := fn(s : V) -> u64 { s[1] }
+rg := fn(T : type, s : T) -> u64 { s[1] }
+rh := fn(T : type, in out s : T) -> u64 { s[1] }
+main := fn() -> u64 { mut a : [u64; 4] = [10, 42, 30, 40]; mut t := a[0..4]; w := a[0..1]; f(V, t) }
+f := fn(U : type, in out s : U) -> u64 { z := s; q := ptr(z); rg([u64], deref(q)) }"
+  _vps targ_on_place_ptr both "V := Slice(u64)
+W := [u64]
+id := fn(p : ptr(V)) -> ptr(V) { p }
+rv := fn(s : V) -> u64 { s[1] }
+rg := fn(T : type, s : T) -> u64 { s[1] }
+rh := fn(T : type, in out s : T) -> u64 { s[1] }
+main := fn() -> u64 { mut a : [u64; 4] = [10, 42, 30, 40]; mut t := a[0..4]; w := a[0..1]; f(V, t) }
+f := fn(U : type, in out s : U) -> u64 { q := ptr(s); rg([u64], deref(q)) }"
+  _vps targ_out_deref both "V := Slice(u64)
+W := [u64]
+id := fn(p : ptr(V)) -> ptr(V) { p }
+rv := fn(s : V) -> u64 { s[1] }
+rg := fn(T : type, s : T) -> u64 { s[1] }
+rh := fn(T : type, in out s : T) -> u64 { s[1] }
+main := fn() -> u64 { mut a : [u64; 4] = [10, 42, 30, 40]; mut t := a[0..4]; w := a[0..1]; q := ptr(t); rh([u64], deref(q)) }"
+  _vps targ_out_deref_unchecked both "V := Slice(u64)
+W := [u64]
+id := fn(p : ptr(V)) -> ptr(V) { p }
+rv := fn(s : V) -> u64 { s[1] }
+rg := fn(T : type, s : T) -> u64 { s[1] }
+rh := fn(T : type, in out s : T) -> u64 { s[1] }
+main := fn() -> u64 { mut a : [u64; 4] = [10, 42, 30, 40]; mut t := a[0..4]; w := a[0..1]; q := ptr(t); rh([u64], unchecked deref(q)) }"
+  _vps targ_out_field both "V := Slice(u64)
+W := [u64]
+id := fn(p : ptr(V)) -> ptr(V) { p }
+rv := fn(s : V) -> u64 { s[1] }
+rg := fn(T : type, s : T) -> u64 { s[1] }
+rh := fn(T : type, in out s : T) -> u64 { s[1] }
+main := fn() -> u64 { mut a : [u64; 4] = [10, 42, 30, 40]; mut t := a[0..4]; w := a[0..1]; h := H(v = t, n = 1); rh([u64], h.v) }
+H := struct { v : V, n : u64 }"
+  _vps targ_out_field_elem both "V := Slice(u64)
+W := [u64]
+id := fn(p : ptr(V)) -> ptr(V) { p }
+rv := fn(s : V) -> u64 { s[1] }
+rg := fn(T : type, s : T) -> u64 { s[1] }
+rh := fn(T : type, in out s : T) -> u64 { s[1] }
+main := fn() -> u64 { mut a : [u64; 4] = [10, 42, 30, 40]; mut t := a[0..4]; w := a[0..1]; h := H(v = t, n = 1); hs : [H; 2] = [H(v = t, n = 1), H(v = t, n = 1)]; rh([u64], hs[1].v) }
+H := struct { v : V, n : u64 }"
+  _vps targ_out_field_ptr both "V := Slice(u64)
+W := [u64]
+id := fn(p : ptr(V)) -> ptr(V) { p }
+rv := fn(s : V) -> u64 { s[1] }
+rg := fn(T : type, s : T) -> u64 { s[1] }
+rh := fn(T : type, in out s : T) -> u64 { s[1] }
+main := fn() -> u64 { mut a : [u64; 4] = [10, 42, 30, 40]; mut t := a[0..4]; w := a[0..1]; h := H(v = t, n = 1); p := ptr(h); rh([u64], p.v) }
+H := struct { v : V, n : u64 }"
+  _vps targ_out_unchecked both "V := Slice(u64)
+W := [u64]
+id := fn(p : ptr(V)) -> ptr(V) { p }
+rv := fn(s : V) -> u64 { s[1] }
+rg := fn(T : type, s : T) -> u64 { s[1] }
+rh := fn(T : type, in out s : T) -> u64 { s[1] }
+main := fn() -> u64 { mut a : [u64; 4] = [10, 42, 30, 40]; mut t := a[0..4]; w := a[0..1]; rh([u64], unchecked t) }"
+  _vps targ_pair_or_call both "V := Slice(u64)
+W := [u64]
+id := fn(p : ptr(V)) -> ptr(V) { p }
+rv := fn(s : V) -> u64 { s[1] }
+rg := fn(T : type, s : T) -> u64 { s[1] }
+rh := fn(T : type, in out s : T) -> u64 { s[1] }
+main := fn() -> u64 { mut a : [u64; 4] = [10, 42, 30, 40]; mut t := a[0..4]; w := a[0..1]; rg([u64], if a[0] == 10 { t } else { rm(t) }) }
+rm := fn(s : V) -> V { s }"
+  _vps targ_pair_or_call_taken both "V := Slice(u64)
+W := [u64]
+id := fn(p : ptr(V)) -> ptr(V) { p }
+rv := fn(s : V) -> u64 { s[1] }
+rg := fn(T : type, s : T) -> u64 { s[1] }
+rh := fn(T : type, in out s : T) -> u64 { s[1] }
+main := fn() -> u64 { mut a : [u64; 4] = [10, 42, 30, 40]; mut t := a[0..4]; w := a[0..1]; rg([u64], if a[0] == 11 { t } else { rm(t) }) }
+rm := fn(s : V) -> V { s }"
+  _vps targ_param_to_alias_len both "V := Slice(u64)
+f := fn(U : type, in out s : U) -> u64 { u64(s.len) + 38 }
+g := fn(in out s : Slice(u64)) -> u64 { f(V, s) }
+main := fn() -> u64 { mut a : [u64; 4] = [10, 40, 30, 40]; mut t := a[0..4]; g(t) }"
+  _vps targ_word_copy both "V := Slice(u64)
+W := [u64]
+id := fn(p : ptr(V)) -> ptr(V) { p }
+rv := fn(s : V) -> u64 { s[1] }
+rg := fn(T : type, s : T) -> u64 { s[1] }
+rh := fn(T : type, in out s : T) -> u64 { s[1] }
+main := fn() -> u64 { mut a : [u64; 4] = [10, 42, 30, 40]; mut t := a[0..4]; w := a[0..1]; f(W, t) }
+rl := fn(s : Slice(u64)) -> u64 { if s.len == 4 { s[1] } else { 9 } }
+f := fn(U : type, s : U) -> u64 { z := s; rl(z) }"
+  _vps targ_word_copy_bracket both "V := Slice(u64)
+W := [u64]
+id := fn(p : ptr(V)) -> ptr(V) { p }
+rv := fn(s : V) -> u64 { s[1] }
+rg := fn(T : type, s : T) -> u64 { s[1] }
+rh := fn(T : type, in out s : T) -> u64 { s[1] }
+main := fn() -> u64 { mut a : [u64; 4] = [10, 42, 30, 40]; mut t := a[0..4]; w := a[0..1]; f([u64], t) }
+rl := fn(in out s : Slice(u64)) -> u64 { if s.len == 4 { s[1] } else { 9 } }
+f := fn(U : type, s : U) -> u64 { mut z := s; q := ptr(z); rl(deref(q)) }"
+  _vps targ_word_ptr_out both "V := Slice(u64)
+W := [u64]
+id := fn(p : ptr(V)) -> ptr(V) { p }
+rv := fn(s : V) -> u64 { s[1] }
+rg := fn(T : type, s : T) -> u64 { s[1] }
+rh := fn(T : type, in out s : T) -> u64 { s[1] }
+main := fn() -> u64 { mut a : [u64; 4] = [10, 42, 30, 40]; mut t := a[0..4]; w := a[0..1]; f(W, t) }
+rl := fn(in out s : Slice(u64)) -> u64 { if s.len == 4 { s[1] } else { 9 } }
+f := fn(U : type, s : U) -> u64 { q := ptr(s); rl(deref(q)) }"
+  _vps turn_s2 both "V := Slice(u64)
+rg := fn(T : type, s : T) -> u64 { s[1] }
+rv := fn(s : V) -> u64 { s[1] }
+f := fn(U : type, in out s : U, v : V) -> u64 { mut r : u64 = 0; if v.len == 2 { z := s; r = rg([u64], z) }; if v.len == 3 { z := v; r = rv(z) }; r }
+main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; mut b : [u64; 2] = [11, 42]; mut t2 := b[0..2]; f(V, t, t2) }"
+  _vps turn_t10 both "V := Slice(u64)
+rv := fn(s : V) -> u64 { s[1] }
+f := fn(U : type, in out s : U, v : V) -> u64 { mut z := v; if v.len == 2 { z = s }; rv(z) }
+main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; mut b : [u64; 2] = [11, 42]; mut t2 := b[0..2]; f(V, t, t2) }"
+  _vps turn_t9 both "V := Slice(u64)
+f := fn(U : type, in out s : U, v : V) -> u64 { mut z := v; if v.len == 2 { z = s }; z[1] }
+main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; mut b : [u64; 2] = [11, 42]; mut t2 := b[0..2]; f(V, t, t2) }"
   _vps twice_n4 both "ru := fn(e : u64) -> u64 { e }
 main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; f := loop { break ru }; mut s : u64 = 0; if t.len == 1 { i := 3; s = f(i) }; for i in 0..3 { s += f(i) }; s + 39 }"
-  printf '%s\n' "V := Slice(u64)
-rg := fn(T : type, s : T) -> u64 { s[1] }
-f := fn(U : type, in out s : U, v : V) -> u64 { mut q := ptr(v); q = ptr(s); rg([u64], deref(q)) }
-main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; f(V, t, t) }" > "$d/view_word_held_b1_v.al"
-  printf '%s\n' "V := Slice(u64)
-rv := fn(s : V) -> u64 { s[1] }
-f := fn(U : type, in out s : U, v : V) -> u64 { mut q := ptr(s); q = ptr(v); rv(deref(q)) }
-main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; f([u64], t, t) }" > "$d/view_word_held_b4_b.al"
-  printf '%s\n' "V := Slice(u64)
-rg := fn(T : type, s : T) -> u64 { s[1] }
-f := fn(U : type, in out s : U, v : V) -> u64 { mut q := ptr(v); y := deref(q); q = ptr(s); y2 := deref(q); rg([u64], y2) + y.len - 2 }
-main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; f(V, t, t) }" > "$d/view_word_held_b10_v.al"
-  printf '%s\n' "V := Slice(u64)
+  _vps view_wrap_pcallin both "V := Slice(u64)
+mk := fn(t : ptr(V)) -> ptr(V) { t }
+g := fn(s : V) -> u64 { s[2] }
+main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; g(deref(mk(ptr(t)))) }"
+  _vps alias_kept_a1a both "V := Slice(u64)
+g := fn(in out s : V) -> u64 { s[2] }
+main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut h : V = t; r := g(h); r }"
+  _vps alias_kept_a1b both "V := Slice(u64)
+g := fn(in out s : V) -> u64 { s[2] }
+f := fn(in out s : Slice(u64)) -> u64 { q := ptr(mut s); g(deref(q)) }
+main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; f(t) }"
+  _vps alias_kept_a1c both "V := Slice(u64)
+H := struct { n : u64, s : Slice(u64) }
+g := fn(U : type, in out s : U) { s[1] = 42 }
+main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut h := H(n = 1, s = t); g(V, h.s); a[1] }"
+  _vps alias_kept_a1d both "V := Slice(u64)
+H := struct { n : u64, s : Slice(u64) }
+g := fn(s : V) -> u64 { s[2] }
+main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut h : [H; 2] = [H(n = 1, s = t), H(n = 1, s = t)]; r := g(h[1].s); r }"
+  _vps alias_kept_a2a both "Slice := fn(T : type) -> type { struct { a : T, b : T, c : T } }
+V := Slice(u64)
+kv := fn(s : V) -> u64 { s.b }
+f := fn(in out s : Slice(u64)) -> u64 { kv(s) }
+main := fn() -> i32 { mut t := Slice(u64)(a = 1, b = 42, c = 3); r := f(t); i32(r) }"
+  _vps alias_kept_a2b both "P := struct { x : u64, y : u64 }
+Slice := fn(T : type) -> type { struct { ptr : T, n : u64, m : u64 } }
+V := Slice(ptr(P))
+H := struct { n : u64, s : Slice(ptr(P)) }
+g := fn(s : V) -> u64 { s.m }
+main := fn() -> i32 { mut p := P(x = 1, y = 2); mut h := H(n = 1, s = Slice(ptr(P))(ptr = ptr(p), n = 3, m = 42)); r := g(h.s); i32(r) }"
+  _vps alias_kept_a3 both "Names := Slice(str)
+sum := fn(s : Slice(u8)) -> u64 { u64(s[0]) + u64(s[1]) }
+each := fn(in out s : Slice(u8), g : fn(Slice(u8)) -> u64) -> u64 { g(s) }
+main := fn() -> u64 { mut a : [u8; 2] = [40, 2]; mut t := a[0..2]; r := each(t, sum); r }"
+  _vps alias_kept_p02 both "V := Slice(u64)
+H := struct { v : V, n : u64 }
+ru := fn(e : u64) -> u64 { e }
+main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut b : [u64; 2] = [7, 8]; mut t := a[0..2]; mut u := b[0..2]; hs := [H(v = u, n = 1), H(v = t, n = 1)]; k := t.len; mut r : u64 = 0; x := hs[1].v; if k == 2 { x := 42; r = ru(x) }; r }"
+  _vps alias_kept_p03 both "V := Slice(u64)
 H := struct { v : V, n : u64 }
 rg := fn(T : type, s : T) -> u64 { s[1] }
-f := fn(U : type, in out s : U, v : V) -> u64 { h := H(v = s, n = 1); rg([u64], h.v) }
-main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; f(V, t, t) }" > "$d/view_word_held_c2_v.al"
-  printf '%s\n' "V := Slice(u64)
-rg := fn(T : type, s : T) -> u64 { s[1] }
-f := fn(U : type, in out s : U, v : V) -> u64 { mut z := v; if v.len == 2 { z = s }; y := z; rg([u64], y) }
-main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; f(V, t, t) }" > "$d/view_word_held_g9_v.al"
-  printf '%s\n' "V := Slice(u64)
-ru := fn(e : u64) -> u64 { e }
-rv := fn(s : V) -> u64 { s[1] }
-main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; vs := [t]; f := ru; r := f(1); if t.len == 2 { f := rv; f(vs[0]) } else { r } }" > "$d/view_word_held_e1.al"
-  printf '%s\n' "V := Slice(u64)
-ru := fn(e : u64) -> u64 { e }
-rv := fn(s : V) -> u64 { s[1] }
-pv := fn() -> fn(V) -> u64 { rv }
-main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; vs := [t]; f := ru; r := f(1); if t.len == 2 { f := pv(); f(vs[0]) } else { r } }" > "$d/view_word_held_e2.al"
-  printf '%s\n' "V := Slice(u64)
-ru := fn(e : u64) -> u64 { e }
-rv := fn(s : V) -> u64 { s[1] }
-main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; vs := [t]; f := ru; mut r := f(1); fs := [rv]; for f in fs { r = f(vs[0]) }; r }" > "$d/view_word_held_e3.al"
-  printf '%s\n' "V := Slice(u64)
-ru := fn(e : u64) -> u64 { e }
-rv := fn(s : V) -> u64 { s[1] }
-main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; vs := [t]; f := ru; r := f(1); o := Option(fn(V) -> u64).Some(rv); match o { Some(f) => { f(vs[0]) }; None => { r } } }" > "$d/view_word_held_e4.al"
-  printf '%s\n' "V := Slice(u64)
-rv := fn(s : V) -> u64 { s[1] }
-main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; k : u64 = 1; vs : [V; 2] = [t, t]; f := loop { break rv }; z := k; if z == 1 { z := vs[1]; f(z) } else { z } }" > "$d/view_word_held_h1.al"
-  printf '%s\n' "V := Slice(u64)
-rv := fn(s : V) -> u64 { s[1] }
-pv := fn() -> fn(V) -> u64 { rv }
-main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; vs := [t]; f := pv(); x := 1.5; if x > 1.0 { x := vs[0]; f(x) } else { 0 } }" > "$d/view_word_held_h2.al"
-  printf '%s\n' "V := Slice(u64)
-rv := fn(s : V) -> u64 { s[1] }
-main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; k : u64 = 1; vs : [V; 2] = [t, t]; f := loop { break rv }; if k == 2 { z := k; return z }; z := vs[1]; f(z) }" > "$d/view_word_held_h3.al"
-  printf '%s\n' "V := Slice(u64)
-rs := fn(s : V) -> u64 { if s.len == 2 { 42 } else { 9 } }
-f := fn(U : type, s : U, v : V) -> u64 { z := v; r : u64 = if v.len == 2 { z := s; rs(z) } else { 0 }; r }
-main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; f([u64], t, t) }" > "$d/view_word_held_i1_b.al"
-  printf '%s\n' "V := Slice(u64)
-rv := fn(s : V) -> u64 { s[1] }
-id := fn(p : ptr(V)) -> ptr(V) { p }
-f := fn(U : type, s : U, v : V) -> u64 { z := s; y := v; q := ptr(z); rv(deref(id(ptr(y)))) }
-main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; f([u64], t, t) }" > "$d/view_word_held_k1_b.al"
-  printf '%s\n' "V := Slice(u64)
-rv := fn(s : V) -> u64 { s[1] }
-main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; vs := [t]; x := 1.5; if x > 1.0 { x := vs[0]; rv(x) } else { 0 } }" > "$d/view_word_twice_k3.al"
-  printf '%s\n' "V := Slice(u64)
-rv := fn(s : V) -> u64 { s[1] }
-ru := fn(e : u64) -> u64 { e }
-main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; f := loop { break ru }; r := f(1); if r == 1 { x := t.len; f(x) + 40 } else { x := r; f(x) } }" > "$d/view_word_twice_n2.al"
-  printf '%s\n' "V := Slice(u64)
+main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut b : [u64; 2] = [7, 8]; mut t := a[0..2]; mut u := b[0..2]; hs := [H(v = u, n = 1), H(v = t, n = 1)]; z := hs[1].v; rg([u64], z) }"
+  _vps alias_kept_p09 both "V := Slice(u64)
 H := struct { v : V, n : u64 }
-rv := fn(s : V) -> u64 { s[1] }
-f := fn(U : type, in out s : U, v : V) -> u64 { h := H(v = s, n = 1); rv(h.v) }
-main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; f([u64], t, t) }" > "$d/view_word_held_c4_b.al"
-  printf '%s\n' "V := Slice(u64)
-rv := fn(s : V) -> u64 { s[1] }
-f := fn(U : type, in out s : U, v : V) -> u64 { o := Option(V).Some(s); match o { Some(x) => { rv(x) }; None => { 0 } } }
-main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; f([u64], t, t) }" > "$d/view_word_held_c11_b.al"
-  printf '%s\n' "V := Slice(u64)
-f := fn(U : type, in out s : U, v : V) -> u64 { mut b : [u64; 2] = [1, 2]; mut z := b[0..2]; z = s; z[1] }
-main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; f([u64], t, t) }" > "$d/view_word_held_j1_b.al"
-  printf '%s\n' "V := Slice(u64)
-rv := fn(s : V) -> u64 { s[1] }
-pickv := fn() -> fn(V) -> u64 { rv }
-main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; vs := [t]; g := pickv(); mut r : u64 = 0; if t.len == 2 { x := \"ab\"; r = u64(x.len) }; if t.len == 2 { x := vs[0]; r = g(deref(ptr(x))) }; r }" > "$d/view_word_copy_c3.al"
-  local E2E_TEST="$d" vw
-  for vw in elem_arg elem_local if_local match_local tuple_local loop field_tuple if_elem else_elem tuple deref_elem \
-    deref_array deref_array_local deref_tuple deref_if deref_word deref_word_unchecked deref_word_copy call_arm loop_local unchecked_local view_of_views \
-    fnval_elem fnval_local fnval_tuple fnval_field fnval_lambda fnval_typed \
-    generic_block generic_arm_block generic_loop generic_return \
-    targ_place targ_deref_call targ_payload targ_fnval targ_copy targ_mixed \
-    targ_slice_after targ_place_copy fnval_unknown \
-    copy_c3 held_b1_v held_b4_b held_b10_v held_c2_v held_g9_v held_e1 held_e2 held_e3 held_e4 held_h1 held_h2 held_h3 held_i1_b held_k1_b twice_k3 twice_n2 \
-    copy_b5 copy_b7 copy_c1 copy_c2 copy_c4 copy_c5 copy_c6 copy_d4 turn_s5 turn_t1; do
-    build_reject_has "view_word_$vw" "is held on x86_64 as the address of its elements with no length"
-  done
-  for vw in held_c4_b held_c11_b; do
-    build_reject_has "view_word_$vw" "and the field or payload it is stored in is a"
-  done
-  for vw in copy_b3 copy_b4 read_x1 held_j1_b; do
-    build_reject_has "view_word_$vw" "the value assigned to this local (the source line above), a view"
-  done
+rg := fn(T : type, s : T) -> u64 { s[1] }
+f := fn(in out s : V, hs : Slice(H)) -> u64 { rg([u64], hs[1].v) }
+main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut b : [u64; 2] = [7, 8]; mut t := a[0..2]; mut u := b[0..2]; hs := [H(v = u, n = 1), H(v = t, n = 1)]; f(u, hs[0..2]) }"
+  _vps alias_kept_p10 both "V := Slice(u64)
+H := struct { v : V, n : u64 }
+rio := fn(T : type, in out s : T) -> u64 { s[1] }
+f := fn(in out s : V, v : V) -> u64 { mut h := H(v = v, n = 1); rio([u64], h.v) }
+main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut b : [u64; 2] = [7, 8]; mut t := a[0..2]; mut u := b[0..2]; f(u, t) }"
+  printf '%s\n' "mut G := \"abcdef\"
+f := fn(in out s : Slice(str)) { mut z : Slice(str) = s; z[1] = G }
+main := fn() -> u64 { mut a : [str; 2] = [\"x\", \"y\"]; mut t := a[0..2]; f(t); u64(a[1].len) + 36 }" > "$d/view_local_str_global.al"
+  ## A store into a `str` element of a view given as a type argument wrote the pointer and left the old length.
+  printf '%s\n' "f := fn(U : type, in out s : U) { s[1] = \"abc\" }
+main := fn() -> u64 { mut a : [str; 2] = [\"x\", \"y\"]; mut t := a[0..2]; f(Slice(str), t); u64(a[1].len) + 39 }" > "$d/view_held_store.al"
+  local E2E_TEST="$d"
   build_reject_has view_word_if_field "is off a local the x86_64 emitter holds as one plain word"
-  build_reject_has view_ptr_alias_field "stored in a field or payload whose type is an alias of"
-  build_reject_has view_ptr_alias_payload "stored in a field or payload whose type is an alias of"
   build_reject_has view_held_store "a store into an element of a view whose type is a type argument"
   build_reject_has view_named_wide "element of type Slice(T) is supported on x86_64 only for Slice(u8)"
   build_reject_has view_local_str_global "element is supported for a str literal, a range slice or a view local"

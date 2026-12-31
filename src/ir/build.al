@@ -3337,9 +3337,6 @@ ib_call_generic := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs
                   pao : Option(IbSpan) = ib_inst_agg_arg(decls, src, g, d.mod_start, d.mod_len, pm.ts, pm.tl, a)
                   match pao {
                     Some(pa) => {
-                      ## #2519: the instance may be bound to an alias of the view, whose legacy body holds the
-                      ## address of the elements, not of the pair: its caller is a legacy one too.
-                      if pm.pmode != 0 and ib_inst_binds_view_alias(decls, src, d, g, pm) { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallArgMode); return CallOut.CoRefused }
                       mut ps : Param = pm
                       ps.ts = pa.s
                       ps.tl = pa.n
@@ -3702,23 +3699,6 @@ ib_gen_names := fn(src : ptr(u8), d : Decl, i1 : usize, i2 : usize, i3 : usize, 
   }
   g
 }
-## Is parameter `pm` of generic `d` a type parameter that the emitted instance `g` binds to an alias of a view?
-## `f(V, x)` and `f(Slice(u64), x)` share one instance, bound to the spelling mono met first
-## (`lower::mono_inst_targs`), so the call's own spelling does not tell.
-ib_inst_binds_view_alias := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl, g : IbGenSub, pm : Param) -> bool {
-  mut b : IbGenSub = g
-  b.t = lower::mono_inst_targs(src, d.name_start, g.t)
-  wo : Option(IbSpan) = ib_tparam_arg(src, b, pm.ts, pm.tl)
-  match wo {
-    Some(w) => {
-      wh := lower_layout::base_type_name(src, w.s, w.n)
-      u := lower_layout::targ_unalias(decls, src, w.s, w.n)
-      uh := lower_layout::base_type_name(src, u.s, u.n)
-      str_at((src + uh.s), uh.n) == "Slice" and str_at((src + wh.s), wh.n) != "Slice"
-    }
-    None => { false }
-  }
-}
 ## Does the type of parameter `pm` of generic `d` mean the same declaration from the caller's module?
 ib_gen_ty_alike := fn(bp : ptr(mut IbB), d : Decl, pm : Param) -> bool {
   bv : IbB = deref(bp)
@@ -4001,6 +3981,9 @@ ib_arg := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cd : Decl, 
             wpo : Option(IbVEl) = ib_view_ty_el(bp, a, pm.ts, pm.tl)
             match wpo {
               Some(wel) => {
+                ## where the package names an alias of a view, the callee may hand the parameter on as the address of
+                ## the elements (`lower::package_names_view_alias`): the call stays with the legacy emitter
+                if ib_vel_by_ref(ib_b_src(bp), wel) and lower::package_names_view_alias(ib_b_decls(bp), ib_b_src(bp)) { return ib_no_call(bp, e, Construct.ECallArgMode) }
                 if ib_vel_same(vel, wel) and ib_vel_by_ref(ib_b_src(bp), wel) { ib_cross_view(bp, vel); return Option(VRegId).Some(ib_addr_obj(bp, a, vp.fr)) }
                 ## the callee is a legacy one that keeps the parameter's new pair to itself: its caller stays legacy too
                 if ib_vel_legacy_copy(ib_b_src(bp), wel) { return ib_no_call(bp, e, Construct.ECallArgMode) }

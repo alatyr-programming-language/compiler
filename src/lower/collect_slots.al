@@ -53,6 +53,12 @@ folded_bind_span := fn(v : ptr(Expr), slots : ptr(SVec), decls : ptr(rt::Vec), s
   CSpan(s = 0, n = 0)
 }
 
+## Is the local `[ns, ns+nl)` declared with a type that is an alias of a view (`h : V = t`)?
+annotated_by_alias := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : usize) -> bool {
+  lt := ast::local_type_span(src, ns, nl)
+  names_view_alias(decls, src, lt.s, lt.n)
+}
+
 ## Reserve the local `[ns, ns+nl)` as a typed view when `v` is one over a module-global array (`global_view_of`).
 bind_global_view := fn(v : ptr(Expr), in out slots : SVec, decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : usize, a : rt::Arena) -> bool {
   go : Option(GView) = global_view_of(v, ptr(slots), decls, src, a)
@@ -1278,8 +1284,8 @@ pub collect_slots := fn(in out slots : SVec, head : Option(ptr(mut Stmt)), src :
               ## `t.len` then read the neighbouring slot (0) and, for a str PARAM source, the stored word
               ## was the caller's pair ADDRESS rather than the data pointer. Both SILENT.
               bind_str_slot(slots, src, ns, nl)
-            } else if view_var_kind(v, ptr(slots), src) == 5 {
-              ## §7.2 — `t := <Slice(T) var>`, annotated or not: reserve `t` as a slice VIEW local (2 words {ptr, len}),
+            } else if view_var_kind(v, ptr(slots), src) == 5 and not annotated_by_alias(decls, src, ns, nl) {
+              ## §7.2 — `t := <Slice(T) var>`, annotated or not (an alias of a view aside, #2519): reserve `t` as a slice VIEW local (2 words {ptr, len}),
               ## carrying the SOURCE slot's element stride / kind / type span so `t.len`, `t[i]` and
               ## `for x in t` read it exactly like the source view. Same silent word-1 drop as above.
               ## (`Slice(u8)`/`Slice(u32)` PARAMS never had the bug: an element type outside the

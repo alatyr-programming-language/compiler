@@ -4338,7 +4338,7 @@ expr_is_lambda := fn(e : ptr(Expr)) -> bool {
 ## Base kinds a call postfix is UNAMBIGUOUSLY applied to (see `p_field`'s trailing guard): an element
 ## read `a[i]`, a call result `f()`, a field read `s.f`, a load `deref(p)`, a sub-view `a[lo..hi]`, a
 ## `x?`. Each is its own single-arm probe (the shape the lean lower resolves), never one wide match.
-pub expr_is_index := fn(e : ptr(Expr)) -> bool {
+expr_is_index := fn(e : ptr(Expr)) -> bool {
   match deref(e) {
     Expr::Index(ib, ii) => { true }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
@@ -4347,7 +4347,7 @@ pub expr_is_index := fn(e : ptr(Expr)) -> bool {
       | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { false }
   }
 }
-pub expr_is_call := fn(e : ptr(Expr)) -> bool {
+expr_is_call := fn(e : ptr(Expr)) -> bool {
   match deref(e) {
     Expr::Call(cs, cl, cn, ca) => { true }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::StructLit
@@ -4365,7 +4365,7 @@ expr_is_field := fn(e : ptr(Expr)) -> bool {
       | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { false }
   }
 }
-pub expr_is_deref := fn(e : ptr(Expr)) -> bool {
+expr_is_deref := fn(e : ptr(Expr)) -> bool {
   match deref(e) {
     Expr::Deref(dp) => { true }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
