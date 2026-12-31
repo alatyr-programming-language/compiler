@@ -171,17 +171,14 @@ pub nc_guess_of := fn(cs : usize) -> Option(Guess) {
 mut NC_UNSETTLED : bool = false
 mut NC_UNSETTLED_AT : usize = 0
 mut NC_UNSETTLED_SHARED : bool = false
-pub Unsettled := struct { at : usize, shared : bool }
 pub nc_unsettled_begin := fn() { NC_UNSETTLED = false }
 pub nc_unsettled := fn(cs : usize, shared : bool) {
   NC_UNSETTLED = true
   NC_UNSETTLED_AT = cs
   NC_UNSETTLED_SHARED = shared
 }
-pub nc_unsettled_at := fn() -> Option(Unsettled) {
-  if not NC_UNSETTLED { return Option(Unsettled).None }
-  Option(Unsettled).Some(Unsettled(at = NC_UNSETTLED_AT, shared = NC_UNSETTLED_SHARED))
-}
+pub nc_unsettled_at := fn() -> Option(usize) { if NC_UNSETTLED { Option(usize).Some(NC_UNSETTLED_AT) } else { Option(usize).None } }
+pub nc_unsettled_shared := fn() -> bool { NC_UNSETTLED and NC_UNSETTLED_SHARED }
 ## The source position of the call whose name is at `cs`, written in `d`: of the operator, when a rewrite made the
 ## name (`driver::d_idxop_call`), and of `d` itself when nothing says where that is.
 pub nc_place := fn(d : Decl, cs : usize) -> usize {
