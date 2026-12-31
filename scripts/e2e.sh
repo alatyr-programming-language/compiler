@@ -4109,10 +4109,12 @@ main := fn() -> u64 {
 }
 EOF
   ## A write made before the closure is in the value the closure is made with: through a pointer only dereferenced
-  ## there, through a pointer handed to a function that only dereferences it, and as an `in out` argument. Right
-  ## on main (13 each).
-  held_program issue2598_capture_written_before 39 x86_64 <<'EOF'
+  ## there, through a pointer handed to a function that only dereferences it, and as an `in out` argument, also
+  ## inside an `if` or a loop; a call whose value is used counts the same. Right on main.
+  held_program issue2598_capture_written_before 89 x86_64 <<'EOF'
 put := fn(p : ptr(mut u8)) { deref(p) = 3 }
+read := fn(p : ptr(mut u8)) -> u8 { return deref(p) }
+second := fn(a : [u8; 2]) -> u8 { return a[1] }
 set := fn(in out a : [u8; 2]) { a[1] = 3 }
 pointer := fn() -> u64 {
   mut c : [u8; 2] = [1, 2]
@@ -4133,8 +4135,36 @@ passed := fn() -> u64 {
   f := fn(n : u64) -> u64 { return n + u64(c[1]) }
   return f(10)
 }
+in_branch := fn(one : u64) -> u64 {
+  mut c : [u8; 2] = [1, 2]
+  if one == 1 { put(ptr(mut c[1])) }
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+in_loop := fn() -> u64 {
+  mut c : [u8; 2] = [1, 2]
+  mut i : u64 = 0
+  while i < 2 {
+    set(c)
+    i = i + 1
+  }
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+looked := fn() -> u64 {
+  mut c : [u8; 2] = [1, 2]
+  r := read(ptr(mut c[1]))
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+copied := fn() -> u64 {
+  mut c : [u8; 2] = [1, 2]
+  r := second(c)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
 main := fn() -> u64 {
-  return pointer() + handed() + passed()
+  return pointer() + handed() + passed() + in_branch(1) + in_loop() + looked() + copied()
 }
 EOF
   ## The same pointer written behind the closure: the value would be the older one.

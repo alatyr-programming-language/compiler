@@ -1704,11 +1704,17 @@ is_changed := fn(t : ptr(Site), s : usize, n : usize) -> bool {
 ## May an address of the variable `[s, s+n)`, taken before the closure is made, be written behind it? A write
 ## made before is in the value the closure is made with. An address stays before the closure where it is bound to
 ## a local that is only dereferenced there, or handed to a function that only dereferences it or does not take
-## an address of its `in out` parameter. Any other way of taking one is taken to stay.
+## an address of its `in out` parameter, also inside an `if` or a loop that ends before the closure. Any other way
+## of taking one is taken to stay.
 escapes_before := fn(t : ptr(Site), s : usize, n : usize) -> bool {
   b : Bound = bound_at(t, s, n)
   mut st := deref(t).body
   match b.stmt { Some(q) => { st = stmt_next(q) }; None => {} }
+  escapes_in(t, st, s, n)
+}
+## The same for the statements from `head` to the one that makes the closure or the end of their list.
+escapes_in := fn(t : ptr(Site), head : Option(ptr(mut Stmt)), s : usize, n : usize) -> bool {
+  mut st := head
   loop {
     match st {
       Some(sq) => {
@@ -1723,6 +1729,12 @@ escapes_before := fn(t : ptr(Site), s : usize, n : usize) -> bool {
     }
   }
   false
+}
+## Is a way to write `[s, s+n)` taken by the expression `e` itself?
+aims_in := fn(t : ptr(Site), e : ptr(Expr), s : usize, n : usize) -> bool {
+  mut w := walk_new(Option.None, s, n, deref(t).na, deref(t).src)
+  walk_expr(e, w)
+  w.aimed
 }
 rooted_at := fn(e : ptr(Expr), s : usize, n : usize, src : ptr(u8)) -> bool {
   r := sema::sema_place_root_var(e)
@@ -1743,43 +1755,55 @@ stays_before := fn(t : ptr(Site), sq : ptr(mut Stmt), s : usize, n : usize, aims
   src := deref(t).src
   match deref(stmt_p(Stmt, sq)) {
     Stmt::Assign(ns, nl, e, nx) => {
-      if aims != 1 or ast::assign_is_reassign(src, ns, nl) { return false }
       a : Option(ptr(Expr)) = address_of(e)
-      match a { Some(x) => { return rooted_at(x, s, n, src) and only_pointed(t, sq, ns, nl) }; None => {} }
-    }
-    Stmt::ExprStmt(e, nx) => {
-      match deref(e) {
-        Expr::Call(cs, cl, nargs, ah) => {
-          mut g := ah
-          mut k : usize = 0
-          mut kept : usize = 0
-          loop {
-            match g {
-              Some(gq) => {
-                ga := deref(arg_p(gq))
-                a : Option(ptr(Expr)) = address_of(ga.e)
-                match a {
-                  Some(x) => { if rooted_at(x, s, n, src) { if not keeps_out(t, cs, cl, ah, k, true) { return false } ; kept += 1 } }
-                  None => { if rooted_at(ga.e, s, n, src) { if not keeps_out(t, cs, cl, ah, k, false) { return false } ; kept += 1 } }
-                }
-                k += 1
-                g = ga.next
-              }
-              None => { break }
-            }
-          }
-          return kept == aims
-        }
-        Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::StructLit | Expr::Field
-          | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
-          | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
-          | Expr::Bitcast | Expr::Loop => {}
+      match a {
+        Some(x) => { return aims == 1 and not ast::assign_is_reassign(src, ns, nl) and rooted_at(x, s, n, src) and only_pointed(t, sq, ns, nl) }
+        None => { return call_keeps(t, e, s, n, aims) }
       }
     }
-    Stmt::While | Stmt::FieldAssign | Stmt::Return | Stmt::If | Stmt::Match | Stmt::For | Stmt::DerefAssign
-      | Stmt::IndexAssign | Stmt::IndexFieldAssign | Stmt::FieldPathAssign | Stmt::Loop | Stmt::Break
-      | Stmt::Continue | Stmt::CompIf | Stmt::CompFor | Stmt::CompMatch | Stmt::CompForRange
-      | Stmt::Unchecked | Stmt::AllocWith => {}
+    Stmt::ExprStmt(e, nx) => { return call_keeps(t, e, s, n, aims) }
+    Stmt::If(c, th, el, nx) => { return not aims_in(t, c, s, n) and not escapes_in(t, th, s, n) and not escapes_in(t, el, s, n) }
+    Stmt::While(c, b, nx) => { return not aims_in(t, c, s, n) and not escapes_in(t, b, s, n) }
+    Stmt::For(fns, fnl, lo, hi, b, nx) => {
+      ## null-ok: a loop over a container has a null `hi` (ast.al; not an Option)
+      return unchecked bitcast(usize, hi) != 0 and not aims_in(t, lo, s, n) and not aims_in(t, hi, s, n) and not escapes_in(t, b, s, n)
+    }
+    Stmt::Loop(b, nx) => { return not escapes_in(t, b, s, n) }
+    Stmt::FieldAssign | Stmt::Return | Stmt::Match | Stmt::DerefAssign | Stmt::IndexAssign | Stmt::IndexFieldAssign
+      | Stmt::FieldPathAssign | Stmt::Break | Stmt::Continue | Stmt::CompIf | Stmt::CompFor | Stmt::CompMatch
+      | Stmt::CompForRange | Stmt::Unchecked | Stmt::AllocWith => {}
+  }
+  false
+}
+## Is `e` a call every one of whose `aims` arguments leaves no address of `[s, s+n)` behind?
+call_keeps := fn(t : ptr(Site), e : ptr(Expr), s : usize, n : usize, aims : usize) -> bool {
+  src := deref(t).src
+  match deref(e) {
+    Expr::Call(cs, cl, nargs, ah) => {
+      mut g := ah
+      mut k : usize = 0
+      mut kept : usize = 0
+      loop {
+        match g {
+          Some(gq) => {
+            ga := deref(arg_p(gq))
+            a : Option(ptr(Expr)) = address_of(ga.e)
+            match a {
+              Some(x) => { if rooted_at(x, s, n, src) { if not keeps_out(t, cs, cl, ah, k, true) { return false } ; kept += 1 } }
+              None => { if rooted_at(ga.e, s, n, src) { if not keeps_out(t, cs, cl, ah, k, false) { return false } ; kept += 1 } }
+            }
+            k += 1
+            g = ga.next
+          }
+          None => { break }
+        }
+      }
+      return kept == aims
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
+      | Expr::Bitcast | Expr::Loop => {}
   }
   false
 }
