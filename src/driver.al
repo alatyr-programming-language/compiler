@@ -2376,7 +2376,9 @@ d_span_tail := fn(src : ptr(u8), s : usize, n : usize) -> CSpan {
 
 ## Index of the `ptr(mut Arena)` parameter in decl `di`, or -1. Total param count via `d_param_count`.
 d_arena_param_idx := fn(decls : rt::Vec, di : usize, na : ptr(mut rt::Arena), src : ptr(u8)) -> i64 {
-  d := deref(decl_at(Decl, rt::vec_get(decls, di)))
+  d_arena_param_of(deref(decl_at(Decl, rt::vec_get(decls, di))), src)
+}
+d_arena_param_of := fn(d : Decl, src : ptr(u8)) -> i64 {
   mut ph := d.params_head
   mut k := 0
   mut r := 0 - 1
@@ -2479,7 +2481,7 @@ d_elide_call := fn(e : ptr(Expr), cs : usize, cl : usize, nargs : usize, ah : Op
   mut di1 : usize = 0
   mut sure := true
   if last != 0 and not nmc::nc_local_callee(decls, e, cs, cl, src) {
-    mb : nmc::Member = nmc::nc_alloc_callee(decls, CSpan(s = cs, n = cl), nargs, last, na, src)
+    mb : nmc::Member = nmc::nc_alloc_callee(decls, CSpan(s = cs, n = cl), nargs, ah, last, na, src)
     if mb.several { d_named_call_reject(src, CSpan(s = cs, n = cl), "selfhost: more than one overload of `", CSpan(s = cs, n = cl), "` could take the omitted allocator here, each with other arguments; write the allocator (Functions §5.5)", na) }
     di1 = mb.i
     sure = mb.sure

@@ -347,7 +347,16 @@ ap64_fn := fn(w : Ap64Reach, decls : ptr(rt::Vec), e : usize, d : Decl, in out s
   p := ir::prog_new(fa)
   mut why := ir::build::BuildWhy(c = ir::Construct.CEmpty, w = ir::build::NyWhy.NwOutside, span = u64(d.name_start))
   vf := ir::verify_failures()
+  driver::named_call::nc_unsettled_begin()
   r : A64Sel = a64_isel_ir(p, decls, ap64_decl(w, e), inst, sb, src, fa, why)
+  uo : Option(usize) = driver::named_call::nc_unsettled_at()
+  match uo {
+    Some(cs) => {
+      ap64_refuse_open(eb, src, d, inst, cs, "this call may leave out arguments, and more than one function may be the one it calls (Functions §1.4), which is not supported yet")
+      return
+    }
+    None => {}
+  }
   match r {
     AsSelected(words) => {
       ap64_reach_syms(w, fa, p, src)
