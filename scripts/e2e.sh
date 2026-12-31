@@ -12298,6 +12298,50 @@ main := fn() -> u64 { k : u64 = 1; mut a : [P; 4] = [P(a = 1, b = 9), P(a = 40, 
 mk := fn(s : Slice(u64)) -> Slice(u64) { s }
 g := fn(T : type, s : T) -> u64 { u64(s.len) + 39 }
 main := fn() -> u64 { k : u64 = 1; mut a : [u64; 4] = [7, 42, 7, 7]; mut c : [u64; 4] = [7, 7, 7, 7]; mut t := a[0..3]; mut w := c[0..3]; o := Option(Slice(u64)).Some(t); match o { Some(y) => { z : Slice(u64) = y; g([u64], z) }; None => { 0 } } }'
+  ## The kind of an annotated copy is what its declaration binds, not how the source is laid out.
+  _vps view_annotated_param_copy both 'rg := fn(T : type, s : T) -> u64 { s[1] }
+f := fn(U : type, in out s : U) -> u64 { z : Slice(u64) = s; rg([u64], z) }
+main := fn() -> u64 { mut a : [u64; 4] = [7, 42, 7, 7]; mut t := a[0..4]; f([u64], t) }'
+  _vps view_annotated_param_copy_alias both 'V := Slice(u64)
+rv := fn(s : V) -> u64 { s[1] }
+f := fn(U : type, in out s : U) -> u64 { z : [u64] = s; rv(z) }
+main := fn() -> u64 { mut a : [u64; 4] = [7, 42, 7, 7]; mut t := a[0..4]; f(V, t) }'
+  _vps view_annotated_param_copy_structs both 'P := struct { a : u64, b : u64 }
+rp := fn(T : type, s : T) -> u64 { s[1].b }
+f := fn(U : type, in out s : U) -> u64 { z : Slice(P) = s; rp([P], z) }
+main := fn() -> u64 { mut a : [P; 2] = [P(a = 1, b = 2), P(a = 3, b = 42)]; mut t := a[0..2]; f([P], t) }'
+  _vps view_param_copy_reassigned default 'P := struct { a : u64, b : u64 }
+rv := fn(s : Slice(P)) -> u64 { x := s[1]; x.b }
+f := fn(U : type, in out s : U, v : Slice(P)) -> u64 { mut z := s; z = v; rv(z) }
+main := fn() -> u64 { mut a : [P; 2] = [P(a = 1, b = 2), P(a = 3, b = 42)]; mut t := a[0..2]; f(Slice(P), t, t) }'
+  _vps view_param_copy_reassigned_unchecked default 'X := Slice(u16)
+P := struct { a : u64, b : u64 }
+rv := fn(s : Slice(P)) -> u64 { x := s[1]; x.b }
+f := fn(U : type, in out s : U, v : Slice(P)) -> u64 { mut z := s; z = unchecked v; rv(z) }
+main := fn() -> u64 { mut a : [P; 2] = [P(a = 1, b = 2), P(a = 3, b = 42)]; mut t := a[0..2]; f(Slice(P), t, t) }'
+  _vps view_annotated_copy_comment both 'rg := fn(T : type, s : T) -> u64 { s[1] }
+main := fn() -> u64 {
+  mut a : [u64; 4] = [7, 42, 7, 7]; mut t := a[0..4]
+  z : Slice(u64) = t ## the copy
+  rg([u64], z)
+  }'
+  _vps view_annotated_copy_next_line both 'rg := fn(T : type, s : T) -> u64 { s[1] }
+main := fn() -> u64 {
+  mut a : [u64; 4] = [7, 42, 7, 7]; mut t := a[0..4]
+  z : Slice(u64) =
+    t
+  rg([u64], z)
+  }'
+  _vps view_annotated_copy_paren both 'V := Slice(u64)
+rv := fn(s : V) -> u64 { s[1] }
+main := fn() -> u64 { mut a : [u64; 4] = [7, 42, 7, 7]; mut t := a[0..4]; z : Slice(u64) = (t); rv(z) }'
+  _vps view_annotated_copy_again both 'rg := fn(T : type, s : T) -> u64 { s[1] }
+main := fn() -> u64 { mut a : [u64; 4] = [7, 42, 7, 7]; mut t := a[0..4]; y : Slice(u64) = t; z := y; rg([u64], z) }'
+  _vps view_handed_on_by_written_slice both 'P := struct { a : u64, b : u64 }
+rp := fn(T : type, s : T) -> u64 { s[1].b }
+g1 := fn(in out s : Slice(P)) -> u64 { rp([P], s) }
+f := fn(U : type, in out s : U) -> u64 { g1(s) }
+main := fn() -> u64 { mut a : [P; 2] = [P(a = 1, b = 2), P(a = 3, b = 42)]; mut t := a[0..2]; f(Slice(P), t) }'
   printf '%s\n' "mut G := \"abcdef\"
 f := fn(in out s : Slice(str)) { mut z : Slice(str) = s; z[1] = G }
 main := fn() -> u64 { mut a : [str; 2] = [\"x\", \"y\"]; mut t := a[0..2]; f(t); u64(a[1].len) + 36 }" > "$d/view_local_str_global.al"

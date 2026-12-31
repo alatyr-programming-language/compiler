@@ -59,6 +59,14 @@ annotated_by_alias := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : u
   names_view_alias(decls, src, lt.s, lt.n)
 }
 
+## Mark the slot entry bound last as an annotated copy of a view (`SlotEntry.elems_copy`).
+mark_elems_copy := fn(slots : ptr(SVec)) {
+  k := svec_len(slots) - 1
+  mut e : SlotEntry = deref(svec_at(SlotEntry, slots, k))
+  e.elems_copy = true
+  slot_put(slots, k, e)
+}
+
 ## Reserve the local `[ns, ns+nl)` as a typed view when `v` is one over a module-global array (`global_view_of`).
 bind_global_view := fn(v : ptr(Expr), in out slots : SVec, decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : usize, a : rt::Arena) -> bool {
   go : Option(GView) = global_view_of(v, ptr(slots), decls, src, a)
@@ -1293,7 +1301,9 @@ pub collect_slots := fn(in out slots : SVec, head : Option(ptr(mut Stmt)), src :
               ## decl — `ek 2` — whose ordinary 2-word struct-var copy path was already correct.)
               vsvn := var_name_span(v)
               vsent := deref(svec_at(SlotEntry, ptr(slots), entry_of(ptr(slots), src, vsvn.s, vsvn.n)))
+              fresh := slot_of(ptr(slots), src, ns, nl) < 0
               bind_slice_slot(slots, src, ns, nl, vsent.estride, vsent.eek, vsent.sns, vsent.snl)
+              if fresh and (vsent.elems_copy or local_type_span(src, ns, nl).n != 0) { mark_elems_copy(ptr(slots)) }
             } else if field_read_agg(v, ptr(slots), decls, src, a).kind == 2 {
               ## `x := s.f` where `f` is a STRUCT field — reserve `x` as that struct; the emit copies the
               ## field's words from the base struct (an aggregate-field extract, not a scalar).

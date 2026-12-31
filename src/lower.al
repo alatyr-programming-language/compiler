@@ -189,7 +189,9 @@ ecallee_is := ast::ecallee_is
 ## carry the element type span in `sns`/`snl`, so only this field tells them apart (#1182). It used
 ## to be guessed from the source text (an annotated name was taken for a parameter), which read an
 ## annotated view local as a parameter. Every other binder leaves it at its declared default.
-pub SlotEntry := struct { ns : usize, nl : usize, off : usize, sns : usize, snl : usize, ek : u8, estride : usize, eek : u8, is_ref : bool, tmod_s : usize = 0, tmod_l : usize = 0, pps : usize = 0, ppl : usize = 0, is_param : bool = false }
+## `elems_copy` marks a pair local that copies a view under an annotation (`z : Slice(T) = t`), or copies such a local.
+## A by-value parameter that takes the address of the elements is given the pair's first word for it (#2519).
+pub SlotEntry := struct { ns : usize, nl : usize, off : usize, sns : usize, snl : usize, ek : u8, estride : usize, eek : u8, is_ref : bool, tmod_s : usize = 0, tmod_l : usize = 0, pps : usize = 0, ppl : usize = 0, is_param : bool = false, elems_copy : bool = false }
 
 ## `SVec` — a `SlotEntry` vector backed by a plain bump arena (the lean replacement for
 ## `alloc::SVec` fixpoint). The self-host lower cannot compile the
@@ -6942,25 +6944,12 @@ callee_param_view_by := fn(cidx : i64, pidx : usize, args_head : Option(ptr(mut 
 ## Is `e` anything but a name or an element?
 is_no_name_place := fn(e : ptr(Expr)) -> bool { var_name_span(e).n == 0 and not field_base_index(e).is_ix }
 
-## Is `e` a local declared as `z : Slice(T) = t` or `z : [T] = t`, a copy of a view another name holds? It is a pair of
-## its own; a by-value parameter that takes the elements is given their address, the pair's first word (#2519). A copy
-## of a payload binding of scalars is passed as that binding is.
+## Is `e` a local that copies a view and is a pair only here (`SlotEntry.elems_copy`)? A by-value parameter that takes the
+## elements is given their address, the pair's first word (#2519).
 is_annotated_copy := fn(e : ptr(Expr), cx : ptr(LCtx)) -> bool {
   vn := var_name_span(e)
   if vn.n == 0 or slot_of(cx.slots, cx.src, vn.s, vn.n) < 0 { return false }
-  ent := deref(svec_at(SlotEntry, cx.slots, entry_of(cx.slots, cx.src, vn.s, vn.n)))
-  lt := local_type_span(cx.src, ent.ns, ent.nl)
-  if ent.is_param or not (str_at((cx.src + lt.s), 1) == "[" or slice_ann_elem_span(cx.src, ent.ns, ent.nl).n != 0) { return false }
-  mut p := lt.s
-  while p < LOWER_SRC_N and str_at((cx.src + p), 1) != "=" { p += 1 }
-  p = lower_layout::ll_skip_blanks(cx.src, p + 1)
-  from := p
-  while p < LOWER_SRC_N and lower_layout::ll_ident_byte(cx.src, p) { p += 1 }
-  if p == from or slot_of(cx.slots, cx.src, from, p - from) < 0 { return false }
-  c := str_at((cx.src + lower_layout::ll_skip_blanks(cx.src, p)), 1)
-  if c != ";" and c != "\n" and c != "}" { return false }
-  of := deref(svec_at(SlotEntry, cx.slots, entry_of(cx.slots, cx.src, from, p - from)))
-  ent.eek == 2 or ent.eek == 3 or str_at((cx.src + lower_layout::ll_skip_blanks(cx.src, of.ns + of.nl)), 1) == ":"
+  deref(svec_at(SlotEntry, cx.slots, entry_of(cx.slots, cx.src, vn.s, vn.n))).elems_copy
 }
 
 ## Is `[s, n)` a `mut` module global whose initial value is a `str` literal?
@@ -24636,7 +24625,7 @@ emit_inline_body := fn(inl_ci : i64, in out sb : strbuf::StrBuf, cx : ptr(LCtx),
           if pf.nl != 0 { lj = 0 }
         }
         if le.ek != 2 and le.ek != 3 and (le.ek != 5 or le.is_ref) { lwc += 1 }
-        svec_push(deref(cx.slots), SlotEntry(ns = le.ns, nl = le.nl, off = usize(cx.inl_tmp) - totw - lcum, sns = le.sns, snl = le.snl, ek = le.ek, estride = le.estride, eek = le.eek, is_ref = false, tmod_s = le.tmod_s, tmod_l = le.tmod_l, pps = le.pps, ppl = le.ppl, is_param = le.is_param))
+        svec_push(deref(cx.slots), SlotEntry(ns = le.ns, nl = le.nl, off = usize(cx.inl_tmp) - totw - lcum, sns = le.sns, snl = le.snl, ek = le.ek, estride = le.estride, eek = le.eek, is_ref = false, tmod_s = le.tmod_s, tmod_l = le.tmod_l, pps = le.pps, ppl = le.ppl, is_param = le.is_param, elems_copy = le.elems_copy))
         lcum += lwc
       }
       li += 1
@@ -25000,7 +24989,7 @@ emit_variadic_body := fn(var_ci : i64, args_head : Option(ptr(mut Arg)), nfixed 
     while li < lcnt {
       le := deref(svec_at(SlotEntry, ptr(ls), li))
       if le.nl != 0 {
-        svec_push(deref(cx.slots), SlotEntry(ns = le.ns, nl = le.nl, off = usize(cx.inl_tmp) - totw - le.off, sns = le.sns, snl = le.snl, ek = le.ek, estride = le.estride, eek = le.eek, is_ref = false, tmod_s = le.tmod_s, tmod_l = le.tmod_l, pps = le.pps, ppl = le.ppl, is_param = le.is_param))
+        svec_push(deref(cx.slots), SlotEntry(ns = le.ns, nl = le.nl, off = usize(cx.inl_tmp) - totw - le.off, sns = le.sns, snl = le.snl, ek = le.ek, estride = le.estride, eek = le.eek, is_ref = false, tmod_s = le.tmod_s, tmod_l = le.tmod_l, pps = le.pps, ppl = le.ppl, is_param = le.is_param, elems_copy = le.elems_copy))
       }
       li += 1
     }
@@ -33073,7 +33062,7 @@ emit_st_comp_for_range := fn(cst : ptr(mut Stmt), rvs : usize, rvl : usize, rlo 
             aent := deref(svec_at(SlotEntry, cx.slots, aei))
             if lower_ctx::streq(cx.src, aent.ns, aent.nl, vsp.s, vsp.n) {
               asv := svec_len(cx.slots)
-              svec_push(deref(cx.slots), SlotEntry(ns = rvs, nl = rvl, off = aent.off, sns = aent.sns, snl = aent.snl, ek = aent.ek, estride = aent.estride, eek = aent.eek, is_ref = aent.is_ref, tmod_s = aent.tmod_s, tmod_l = aent.tmod_l, pps = aent.pps, ppl = aent.ppl, is_param = aent.is_param))
+              svec_push(deref(cx.slots), SlotEntry(ns = rvs, nl = rvl, off = aent.off, sns = aent.sns, snl = aent.snl, ek = aent.ek, estride = aent.estride, eek = aent.eek, is_ref = aent.is_ref, tmod_s = aent.tmod_s, tmod_l = aent.tmod_l, pps = aent.pps, ppl = aent.ppl, is_param = aent.is_param, elems_copy = aent.elems_copy))
               ## the body (not the argument, a node of the caller's) is the iteration's
               lower_layout::ir_rec_enter_iter(cst, psite, pk)
               emit_stmts(rbody, sb, cx, nl)

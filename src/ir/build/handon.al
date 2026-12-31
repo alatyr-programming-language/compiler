@@ -92,7 +92,7 @@ ho_call := fn(bp : ptr(mut IbB), in out a : rt::Arena, d : Decl, dep : usize, cs
         pm : Param = deref(param_p(pq))
         if pm.tl != 0 {
           if lower::names_elems_alias(ib_b_decls(bp), ib_b_src(bp), pm.ts, pm.tl, a) { return true }
-          if lower_layout::view_elem_span(ib_b_src(bp), pm.ts, pm.tl).n != 0 { views = true }
+          if ib_spells_view(ib_b_src(bp), pm.ts, pm.tl) { views = true }
         }
         pp = pm.next
       }

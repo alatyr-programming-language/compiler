@@ -15400,7 +15400,7 @@ ib_build_inst := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), gi : usize,
               pao : Option(IbSpan) = ib_inst_agg_arg(decls, src, g, d.mod_start, d.mod_len, pm.ts, pm.tl, a)
               match pao {
                 Some(pa) => {
-                  if pm.pmode != 0 and ib_names_pair(bp, a, pa) { why.c = Construct.ECallArgMode; return BuildOut.Refused }
+                  if pm.pmode != 0 and ib_inst_view_legacy(bp, a, d, pa) { why.c = Construct.ECallArgMode; return BuildOut.Refused }
                   mut ps : Param = pm
                   ps.ts = pa.s
                   ps.tl = pa.n
@@ -15469,8 +15469,17 @@ ib_targ_agg := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> 
   }
   false
 }
-## Is the type argument `t` a view? A legacy caller may give an `in out s : T` bound to one the address of the elements,
-## and the instance built here would read a pair there: such an instance stays with the legacy emitter (#2519).
+## Does the instance of `d` with an `out` / `in out` parameter of the type argument `t` stay with the legacy emitter? It
+## does for a view whose caller gives the address of the elements where the instance built here would read a pair
+## (#2519), and for every view of scalars, whose legacy caller gives either.
+ib_inst_view_legacy := fn(bp : ptr(mut IbB), in out a : rt::Arena, d : Decl, t : IbSpan) -> bool {
+  vo : Option(IbVEl) = ib_view_ty_el(bp, a, t.s, t.n)
+  match vo {
+    Some(v) => { not ib_vel_by_ref(ib_b_src(bp), v) or ib_wants_elems(bp, a, d, t.s, t.n) }
+    None => { false }
+  }
+}
+## Is the type argument `t` a view?
 ib_names_pair := fn(bp : ptr(mut IbB), in out a : rt::Arena, t : IbSpan) -> bool {
   vo : Option(IbVEl) = ib_view_ty_el(bp, a, t.s, t.n)
   match vo { Some(v) => { true }; None => { false } }
