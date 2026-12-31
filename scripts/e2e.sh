@@ -4167,6 +4167,81 @@ main := fn() -> u64 {
   return pointer() + handed() + passed() + in_branch(1) + in_loop() + looked() + copied()
 }
 EOF
+  ## Reading a variable, or assigning to it or to a part of it, before the closure keeps no address of it, wherever
+  ## in an expression the read stands; behind the closure a read changes nothing. Right on main.
+  held_program issue2598_capture_only_read 117 x86_64 <<'EOF'
+P := struct { x : u64, y : u64 }
+second := fn(a : [u8; 2]) -> u64 { return u64(a[1]) }
+converted := fn() -> u64 {
+  c : [u8; 2] = [1, 3]
+  z := u64(c[0])
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+in_call := fn() -> u64 {
+  c : [u8; 2] = [1, 3]
+  z := 1 + second(c) * 2
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+in_condition := fn() -> u64 {
+  c : [u8; 2] = [1, 3]
+  mut z : u64 = 0
+  if second(c) == 3 and c[0] == 1 { z = 1 }
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(9 + z)
+}
+added := fn() -> u64 {
+  mut c : [u8; 2] = [1, 1]
+  c[1] += 2
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+constructed := fn() -> u64 {
+  c : [u8; 2] = [1, 3]
+  p := P(x = u64(c[0]), y = 2)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(9 + p.x)
+}
+field := fn() -> u64 {
+  mut c : [P; 2] = [P(x = 1, y = 2), P(x = 1, y = 2)]
+  c[1].y = 3
+  f := fn(n : u64) -> u64 { return n + c[1].y }
+  return f(10)
+}
+behind := fn() -> u64 {
+  c : [u8; 2] = [1, 3]
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  z := u64(c[0]) + second(c)
+  return f(6 + z)
+}
+behind_condition := fn() -> u64 {
+  c : [u8; 2] = [1, 3]
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  if c[0] == 1 and second(c) == 3 { return f(10) }
+  return 1
+}
+behind_constructed := fn() -> u64 {
+  c : [u8; 2] = [1, 3]
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  p := P(x = u64(c[0]), y = second(c))
+  return f(6 + p.x + p.y)
+}
+main := fn() -> u64 {
+  return converted() + in_call() + in_condition() + added() + constructed() + field() + behind() + behind_condition() + behind_constructed()
+}
+EOF
+  ## A callee that gives the address back keeps it alive: the write behind the closure would be lost.
+  held_refusal issue2598_capture_address_handed_on 5 "capturing a non-scalar local whose type is not a directly-bound" <<'EOF'
+same := fn(p : ptr(mut u8)) -> ptr(mut u8) { return p }
+main := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  p := same(ptr(mut c[1]))
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  deref(p) = 9
+  return f(10)
+}
+EOF
   ## The same pointer written behind the closure: the value would be the older one.
   held_refusal issue2598_capture_written_through_pointer_behind 4 "capturing a non-scalar local whose type is not a directly-bound" <<'EOF'
 main := fn() -> u64 {
@@ -4209,6 +4284,89 @@ main := fn() -> u64 {
   if f(10) { return 13 }
   return 7
 }
+EOF
+  ## A hidden variable of a narrower signed type has its own type too, however its declaration shows it.
+  held_refusal issue2598_capture_hidden_below_zero_i32 4 "implicit signed/unsigned conversion" <<'EOF'
+main := fn() -> u64 {
+  one : u64 = 1
+  c := i32(0 - 3)
+  f := fn(n : u64) -> bool { return c < n }
+  if one == 1 { c := 9 }
+  if f(10) { return 13 }
+  return 7
+}
+EOF
+  held_refusal issue2598_capture_hidden_below_zero_i8_call 5 "implicit signed/unsigned conversion" <<'EOF'
+low := fn(k : i8) -> i8 { return k }
+main := fn() -> u64 {
+  one : u64 = 1
+  c := low(0 - 3)
+  f := fn(n : u64) -> bool { return n > c }
+  if one == 1 { c := 9 }
+  if f(10) { return 13 }
+  return 7
+}
+EOF
+  held_refusal issue2598_capture_hidden_below_zero_i16_field 6 "implicit signed/unsigned conversion" <<'EOF'
+S := struct { x : i16 }
+main := fn() -> u64 {
+  one : u64 = 1
+  s := S(x = 0 - 3)
+  c := s.x
+  f := fn(n : u64) -> bool { return c < n }
+  if one == 1 { c := true }
+  if f(10) { return 13 }
+  return 7
+}
+EOF
+  held_refusal issue2598_capture_hidden_below_zero_i32_copied 5 "implicit signed/unsigned conversion" <<'EOF'
+main := fn() -> u64 {
+  one : u64 = 1
+  a : i32 = 0 - 3
+  c := a
+  f := fn(n : u64) -> bool { return c < n }
+  if one == 1 { c := 9 }
+  if f(10) { return 13 }
+  return 7
+}
+EOF
+  ## A `u64` value with a literal below zero added is a mixed operand like the literal alone.
+  held_refusal issue2598_capture_hidden_below_zero_added 5 "implicit signed/unsigned conversion" <<'EOF'
+hu := fn(k : u64) -> u64 { return k }
+main := fn() -> u64 {
+  one : u64 = 1
+  c := -3
+  f := fn(n : u64) -> bool { return n > hu(3) + c }
+  if one == 1 { c := 9 }
+  if f(10) { return 13 }
+  return 7
+}
+EOF
+  held_program issue2598_capture_hidden_narrow_signed 39 x86_64 aarch64 riscv64 wasm <<'EOF'
+low := fn(k : i32) -> i32 { return k }
+sum := fn(one : u64) -> u64 {
+  c := low(0 - 3)
+  f := fn(n : i32) -> bool { return (c + 5) == n }
+  if one == 1 { c : u64 = 9 }
+  if f(2) { return 13 }
+  return 7
+}
+less := fn(one : u64) -> u64 {
+  c := i8(0 - 3)
+  f := fn(n : i8) -> bool { return c < n }
+  if one == 1 { c := 9 }
+  if f(2) { return 13 }
+  return 7
+}
+literal := fn(one : u64) -> u64 {
+  a : i16 = 0 - 3
+  c := a
+  f := fn(n : u64) -> bool { return n == 1 and c < 2 }
+  if one == 1 { c := true }
+  if f(1) { return 13 }
+  return 7
+}
+main := fn() -> u64 { return sum(1) + less(1) + literal(1) }
 EOF
   ## A hidden literal stays a literal inside `+` and `-` and nested operators, so it takes the `u64` beside it.
   held_program issue2598_capture_hidden_literal_in_arithmetic 26 x86_64 aarch64 riscv64 wasm <<'EOF'

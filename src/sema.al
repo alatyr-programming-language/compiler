@@ -12688,11 +12688,16 @@ sema_vty_child := fn(c : ptr(Expr)) -> ir::VTy {
 sema_vty_op_is_bool := fn(op : u8) -> bool {
   op == 20 or op == 24 or op == 25 or op == 26 or op == 27 or op == 28 or op == 40 or op == 41 or op == 42
 }
+## Has the operand `e` no type of its own, or an unsigned one?
+sema_free_gives := fn(e : ptr(Expr)) -> bool {
+  t : ir::VTy = sema_vty_child(e)
+  ir::vty_is_lit(t) or ir::vty_is_int(t) and ir::vty_same_sign(t, ir::vty_u(8))
+}
 ## A binary operator: a literal operand takes the other operand's integer type (Types §2.3); an
 ## arithmetic result has the operands' type, a comparison's is `bool`.
 sema_vty_bin := fn(op : u8, l : ptr(Expr), r : ptr(Expr)) -> ir::VTy {
-  ## of two numbers without a type, a captured one below zero gives the result its sign too
-  if ir::sign_op_followed(op) or ast::has_free() and ir::vty_is_lit(sema_vty_child(l)) and ir::vty_is_lit(sema_vty_child(r)) { sema_free_settle(l); sema_free_settle(r) }
+  ## a captured number below zero gives the result its sign too, and no unsigned operand gives it another
+  if ir::sign_op_followed(op) or ast::has_free() and (sema_free_gives(l) and sema_free_gives(r)) { sema_free_settle(l); sema_free_settle(r) }
   lt : ir::VTy = sema_vty_child(l)
   rt0 : ir::VTy = sema_vty_child(r)
   mut res : ir::VTy = ir::vty_unknown()
