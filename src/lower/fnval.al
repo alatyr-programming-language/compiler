@@ -158,6 +158,195 @@ pub body_binding := fn(head : Option(ptr(mut Stmt)), ns2 : usize, nl2 : usize, s
   r
 }
 
+## A place that binds a name: a declaration or an assignment, with its value and the offset of the name, or a loop
+## variable or a payload name of a `match` arm. `Missing` when there is none left.
+pub Bound := enum { Value(ptr(Expr), usize), Other, Missing }
+bound_found := fn(b : Bound) -> bool {
+  match b { Missing => { false }; Value | Other => { true } }
+}
+## The place number `k`, in source order, that binds the local `v` anywhere in the function being emitted.
+pub name_bound := fn(v : CSpan, k : usize, cx : ptr(LCtx)) -> Bound {
+  mut left := k
+  r := bound_in(EMIT_BODY, v, left, cx.src)
+  if bound_found(r) { return r }
+  match EMIT_TAIL { Some(e) => { return bound_in_expr(e, v, left, cx.src) }; None => {} }
+  Bound.Missing
+}
+bound_here := fn(ns : usize, nl : usize, v : CSpan, in out left : usize, src : ptr(u8)) -> bool {
+  if not lower_ctx::streq(src, ns, nl, v.s, v.n) { return false }
+  if left == 0 { return true }
+  left -= 1
+  false
+}
+bound_in := fn(head : Option(ptr(mut Stmt)), v : CSpan, in out left : usize, src : ptr(u8)) -> Bound {
+  mut s := head
+  loop {
+    match s {
+      Some(sq) => {
+        r := bound_in_stmt(sq, v, left, src)
+        if bound_found(r) { return r }
+        s = stmt_next(sq)
+      }
+      None => { break }
+    }
+  }
+  Bound.Missing
+}
+bound_in_stmt := fn(sq : ptr(mut Stmt), v : CSpan, in out left : usize, src : ptr(u8)) -> Bound {
+  match deref(stmt_p(Stmt, sq)) {
+    Stmt::Assign(ns, nl, x, _nx) => {
+      r := bound_in_expr(x, v, left, src)
+      if bound_found(r) { return r }
+      if ast::local_is_uninit(src, ns, nl) { return Bound.Missing }
+      if bound_here(ns, nl, v, left, src) { return Bound.Value(x, ns) }
+      Bound.Missing
+    }
+    Stmt::While(c, b, _nx) => {
+      r := bound_in_expr(c, v, left, src)
+      if bound_found(r) { return r }
+      bound_in(b, v, left, src)
+    }
+    Stmt::If(c, t, f, _nx) => {
+      r := bound_in_expr(c, v, left, src)
+      if bound_found(r) { return r }
+      q := bound_in(t, v, left, src)
+      if bound_found(q) { return q }
+      bound_in(f, v, left, src)
+    }
+    Stmt::CompIf(_c, t, f, _nx) => {
+      q := bound_in(t, v, left, src)
+      if bound_found(q) { return q }
+      bound_in(f, v, left, src)
+    }
+    Stmt::Match(sc, arms, _nx) => {
+      r := bound_in_expr(sc, v, left, src)
+      if bound_found(r) { return r }
+      bound_in_arms(arms, v, left, src)
+    }
+    Stmt::CompMatch(_sc, arms, _nx) => { bound_in_arms(arms, v, left, src) }
+    Stmt::For(ns, nl, lo, hi, b, _nx) => {
+      r := bound_in_two(lo, hi, v, left, src)
+      if bound_found(r) { return r }
+      if bound_here(ns, nl, v, left, src) { return Bound.Other }
+      bound_in(b, v, left, src)
+    }
+    Stmt::CompFor(ns, nl, _iv, b, _nx) => {
+      if bound_here(ns, nl, v, left, src) { return Bound.Other }
+      bound_in(b, v, left, src)
+    }
+    Stmt::CompForRange(ns, nl, _lo, _hi, b, _nx) => {
+      if bound_here(ns, nl, v, left, src) { return Bound.Other }
+      bound_in(b, v, left, src)
+    }
+    Stmt::Loop(b, _nx) => { bound_in(b, v, left, src) }
+    Stmt::Unchecked(b, _nx) => { bound_in(b, v, left, src) }
+    Stmt::AllocWith(x, b, _nx) => {
+      r := bound_in_expr(x, v, left, src)
+      if bound_found(r) { return r }
+      bound_in(b, v, left, src)
+    }
+    Stmt::FieldAssign(_s, _n, _fs, _fl, x, _nx) => { bound_in_expr(x, v, left, src) }
+    Stmt::Return(x, _nx) => { bound_in_expr(x, v, left, src) }
+    Stmt::Break(x, _d, _nx) => { bound_in_expr(x, v, left, src) }
+    Stmt::ExprStmt(x, _nx) => { bound_in_expr(x, v, left, src) }
+    Stmt::DerefAssign(p, x, _nx) => { bound_in_two(p, x, v, left, src) }
+    Stmt::FieldPathAssign(p, x, _nx) => { bound_in_two(p, x, v, left, src) }
+    Stmt::IndexAssign(b, i, x, _nx) => {
+      r := bound_in_two(b, i, v, left, src)
+      if bound_found(r) { return r }
+      bound_in_expr(x, v, left, src)
+    }
+    Stmt::IndexFieldAssign(b, i, _fs, _fl, x, _nx) => {
+      r := bound_in_two(b, i, v, left, src)
+      if bound_found(r) { return r }
+      bound_in_expr(x, v, left, src)
+    }
+    Stmt::Continue => { Bound.Missing }
+  }
+}
+bound_in_two := fn(x : ptr(Expr), y : ptr(Expr), v : CSpan, in out left : usize, src : ptr(u8)) -> Bound {
+  r := bound_in_expr(x, v, left, src)
+  if bound_found(r) { return r }
+  bound_in_expr(y, v, left, src)
+}
+bound_in_expr := fn(e : ptr(Expr), v : CSpan, in out left : usize, src : ptr(u8)) -> Bound {
+  if not ir::expr_present(e) { return Bound.Missing }
+  match deref(e) {
+    Expr::Num | Expr::BoolLit | Expr::StrLit | Expr::FloatLit | Expr::FnRef | Expr::Var | Expr::Lambda => { Bound.Missing }
+    Expr::Loop(b) => { bound_in(b, v, left, src) }
+    Expr::If(c, x, y) => {
+      r := bound_in_expr(c, v, left, src)
+      if bound_found(r) { return r }
+      bound_in_two(x, y, v, left, src)
+    }
+    Expr::Match(sc, arms) => {
+      r := bound_in_expr(sc, v, left, src)
+      if bound_found(r) { return r }
+      bound_in_arms(arms, v, left, src)
+    }
+    Expr::Bin(_o, x, y) => { bound_in_two(x, y, v, left, src) }
+    Expr::Index(x, y) => { bound_in_two(x, y, v, left, src) }
+    Expr::CompField(x, y) => { bound_in_two(x, y, v, left, src) }
+    Expr::Slice(x, lo, hi) => {
+      r := bound_in_expr(x, v, left, src)
+      if bound_found(r) { return r }
+      bound_in_two(lo, hi, v, left, src)
+    }
+    Expr::Call(_s, _n, _k, g) => { bound_in_args(g, v, left, src) }
+    Expr::StructLit(_s, _n, _k, g) => { bound_in_args(g, v, left, src) }
+    Expr::EnumLit(_s, _n, _vs, _vn, _k, g) => { bound_in_args(g, v, left, src) }
+    Expr::ArrayLit(_k, g) => { bound_in_args(g, v, left, src) }
+    Expr::Field(x, _fs, _fl) => { bound_in_expr(x, v, left, src) }
+    Expr::AddrOf(x) => { bound_in_expr(x, v, left, src) }
+    Expr::Deref(x) => { bound_in_expr(x, v, left, src) }
+    Expr::Try(x) => { bound_in_expr(x, v, left, src) }
+    Expr::Unchecked(x) => { bound_in_expr(x, v, left, src) }
+    Expr::Bitcast(x, _s, _n) => { bound_in_expr(x, v, left, src) }
+  }
+}
+bound_in_args := fn(head : Option(ptr(mut Arg)), v : CSpan, in out left : usize, src : ptr(u8)) -> Bound {
+  mut g := head
+  loop {
+    match g {
+      Some(h) => {
+        ga := deref(ast::arg_p(h))
+        r := bound_in_expr(ga.e, v, left, src)
+        if bound_found(r) { return r }
+        g = ga.next
+      }
+      None => { break }
+    }
+  }
+  Bound.Missing
+}
+bound_in_arms := fn(head : Option(ptr(mut Arm)), v : CSpan, in out left : usize, src : ptr(u8)) -> Bound {
+  mut p := head
+  loop {
+    match p {
+      Some(h) => {
+        am := deref(ast::arm_p(h))
+        mut b := am.binds_head
+        loop {
+          match b {
+            Some(q) => {
+              if bound_here(ast::bnd_ns(q), ast::bnd_nl(q), v, left, src) { return Bound.Other }
+              b = ast::bnd_next(q)
+            }
+            None => { break }
+          }
+        }
+        r := bound_in(am.body_stmts, v, left, src)
+        if bound_found(r) { return r }
+        x := bound_in_expr(am.body, v, left, src)
+        if bound_found(x) { return x }
+        p = am.next
+      }
+      None => { break }
+    }
+  }
+  Bound.Missing
+}
+
 ## The index of the FUNCTION decl (kind 1) named `<ns,nl>`, or -1. (A fn VALUE binds to a plain named
 ## fn — `h := dblf` — so its return type is that decl's own.)
 fn_decl_by_span := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : usize) -> i64 {
@@ -765,8 +954,131 @@ pub set_value_call_sig := fn(cs : usize, cl : usize, cx : ptr(LCtx)) {
   cx.ind_fn_fmask = fnval_param_fmask(cs, cl, cx)
   tp := fnval_ty_pos(cs, cl, cx.src, a)
   if tp != 0 { cx.ind_sig = IndSig.Type(tp); return }
+  s := name_sig(CSpan(s = cs, n = cl), cx, 0)
+  if sig_known(s) { cx.ind_sig = s; return }
   di := fnval_target_decl(cs, cl, cx.decls, cx.src, a)
   cx.ind_sig = if di >= 0 and sole_fn_of_name(usize(di), cx) { IndSig.Fn(usize(di)) } else { IndSig.Unknown }
+}
+sig_known := fn(s : IndSig) -> bool {
+  match s { IndSig::Unknown => { false }; IndSig::Direct | IndSig::Type | IndSig::Fn => { true } }
+}
+## The signature the type written `<s,n>` gives, `fn(…) -> R` or `dyn fn(…) -> R`, itself or behind a name.
+type_sig := fn(s : usize, n : usize, cx : ptr(LCtx)) -> IndSig {
+  if n < 2 { return IndSig.Unknown }
+  mut t := CSpan(s = s, n = n)
+  if fnty_params_end(cx.src, s) == 0 and str_at((cx.src + s), 3) != "dyn" {
+    u := lower_layout::targ_unalias(cx.decls, cx.src, s, n)
+    t = CSpan(s = u.s, n = u.n)
+  }
+  if t.n < 2 { return IndSig.Unknown }
+  mut p := t.s
+  if str_at((cx.src + p), 3) == "dyn" { p = fnty_skip_ws(cx.src, p + 3, p + 64) }
+  if fnty_params_end(cx.src, p) == 0 { IndSig.Unknown } else { IndSig.Type(p) }
+}
+## The signature of the fn value the name `v` stands for: a function, or a local or parameter by its declared type or
+## by what it is bound to. A name declared twice in the function is not told apart here.
+name_sig := fn(v : CSpan, cx : ptr(LCtx), depth : usize) -> IndSig {
+  if depth > 8 or v.n == 0 { return IndSig.Unknown }
+  if names_param(v, cx) {
+    p := param_ty_of(v, cx)
+    return type_sig(p.s, p.n, cx)
+  }
+  at := local_name_at(v, cx)
+  if at.n == 0 {
+    di := fn_decl_by_span(cx.decls, cx.src, v.s, v.n)
+    if di >= 0 and sole_fn_of_name(usize(di), cx) { return IndSig.Fn(usize(di)) }
+    return IndSig.Unknown
+  }
+  mut r := IndSig.Unknown
+  mut decls : usize = 0
+  mut k : usize = 0
+  loop {
+    match name_bound(v, k, cx) {
+      Bound::Value(x, ns) => {
+        if not ast::assign_is_reassign(cx.src, ns, v.n) { decls += 1 }
+        q := var_name_span(value_of(x))
+        if not sig_known(r) and not lower_ctx::streq(cx.src, q.s, q.n, v.s, v.n) { r = value_sig(x, cx, depth + 1) }
+      }
+      Bound::Other => { return IndSig.Unknown }
+      Bound::Missing => { break }
+    }
+    k += 1
+  }
+  if decls > 1 { return IndSig.Unknown }
+  t := local_type_span(cx.src, at.s, at.n)
+  if t.n != 0 { type_sig(t.s, t.n, cx) } else { r }
+}
+## The signature of the fn value `e`.
+value_sig := fn(e : ptr(Expr), cx : ptr(LCtx), depth : usize) -> IndSig {
+  if depth > 8 { return IndSig.Unknown }
+  match deref(e) {
+    Expr::Var(s, n) => { name_sig(CSpan(s = s, n = n), cx, depth) }
+    Expr::FnRef(at, _ms, _ml) => {
+      di := lam_idx_by_fnpos(cx.decls, at)
+      if di >= 0 { IndSig.Fn(usize(di)) } else { IndSig.Unknown }
+    }
+    Expr::Unchecked(x) => { value_sig(x, cx, depth + 1) }
+    Expr::If(_c, x, y) => {
+      r := value_sig(x, cx, depth + 1)
+      if sig_known(r) { return r }
+      value_sig(y, cx, depth + 1)
+    }
+    Expr::Match(_sc, arms) => {
+      mut p := arms
+      loop {
+        match p {
+          Some(h) => {
+            am := deref(ast::arm_p(h))
+            r := value_sig(am.body, cx, depth + 1)
+            if sig_known(r) { return r }
+            p = am.next
+          }
+          None => { break }
+        }
+      }
+      IndSig.Unknown
+    }
+    Expr::Call(cs, cl, _n, _g) => {
+      if local_name_at(CSpan(s = cs, n = cl), cx).n != 0 { return IndSig.Unknown }
+      di := resolve_callee_idx(cx.decls, cx.src, cs, cl, cx.mod_s, cx.mod_l)
+      if di < 0 { return IndSig.Unknown }
+      d := deref(lower_ctx::decl_get(cx.decls, usize(di)))
+      if d.is_generic { IndSig.Unknown } else { type_sig(d.ret_ts, d.ret_tl, cx) }
+    }
+    Expr::Index(b, _i) => {
+      v := var_name_span(b)
+      at := local_name_at(v, cx)
+      if at.n == 0 { return IndSig.Unknown }
+      mut t := CSpan(s = 0, n = 0)
+      if names_param(v, cx) { t = param_ty_of(v, cx) } else {
+        lt := local_type_span(cx.src, at.s, at.n)
+        t = CSpan(s = lt.s, n = lt.n)
+      }
+      if t.n != 0 {
+        x := array_elem_span(cx.src, t.s, t.n)
+        return type_sig(x.s, x.n, cx)
+      }
+      match binding_at(EMIT_BODY, at.s) {
+        Some(x) => {
+          li := array_lit_info(x)
+          match li.ehead { Some(h) => { return value_sig(deref(ast::arg_p(h)).e, cx, depth + 1) }; None => {} }
+        }
+        None => {}
+      }
+      IndSig.Unknown
+    }
+    Expr::Field(b, fs, fl) => {
+      if local_name_at(var_name_span(b), cx).n == 0 { return IndSig.Unknown }
+      t := fn_field_ty_span(b, fs, fl, cx)
+      type_sig(t.s, t.n, cx)
+    }
+    Expr::Deref => {
+      match same_value(e) { Some(x) => { value_sig(x, cx, depth + 1) }; None => { IndSig.Unknown } }
+    }
+    Expr::Num | Expr::BoolLit | Expr::FloatLit | Expr::StrLit | Expr::EnumLit | Expr::AddrOf | Expr::Lambda
+      | Expr::Slice | Expr::Bin | Expr::StructLit | Expr::ArrayLit | Expr::Try | Expr::CompField | Expr::Bitcast
+      | Expr::Loop => { IndSig.Unknown }
+  }
 }
 ## The same for a call through the fn-value field `<fs,fl>` of the struct `base`.
 pub set_field_call_sig := fn(base : ptr(Expr), fs : usize, fl : usize, cx : ptr(LCtx)) {
@@ -908,10 +1220,27 @@ breaks_view := fn(body : Option(ptr(mut Stmt)), cx : ptr(LCtx), depth : usize) -
         match deref(stmt_p(Stmt, sq)) {
           Stmt::Break(v, _d, _nx) => { if ir::expr_present(v) { r = either_view(r, view_answer(v, cx, depth)) } }
           Stmt::If(_c, th, el, _nx) => { r = either_view(r, either_view(breaks_view(th, cx, depth), breaks_view(el, cx, depth))) }
-          Stmt::Assign | Stmt::While | Stmt::FieldAssign | Stmt::Return | Stmt::Match | Stmt::For
-            | Stmt::DerefAssign | Stmt::IndexAssign | Stmt::IndexFieldAssign | Stmt::FieldPathAssign
-            | Stmt::Loop | Stmt::Continue | Stmt::ExprStmt | Stmt::CompIf | Stmt::CompFor
-            | Stmt::CompMatch | Stmt::CompForRange | Stmt::Unchecked | Stmt::AllocWith => {}
+          Stmt::Match(_sc, arms, _nx) => {
+            mut p := arms
+            loop {
+              match p {
+                Some(h) => {
+                  am := deref(ast::arm_p(h))
+                  r = either_view(r, breaks_view(am.body_stmts, cx, depth))
+                  p = am.next
+                }
+                None => { break }
+              }
+            }
+          }
+          Stmt::While(_c, b, _nx) => { r = either_view(r, breaks_view(b, cx, depth)) }
+          Stmt::For(_s, _n, _lo, _hi, b, _nx) => { r = either_view(r, breaks_view(b, cx, depth)) }
+          Stmt::Loop(b, _nx) => { r = either_view(r, breaks_view(b, cx, depth)) }
+          Stmt::Unchecked(b, _nx) => { r = either_view(r, breaks_view(b, cx, depth)) }
+          Stmt::AllocWith(_a, b, _nx) => { r = either_view(r, breaks_view(b, cx, depth)) }
+          Stmt::Assign | Stmt::FieldAssign | Stmt::Return | Stmt::DerefAssign | Stmt::IndexAssign
+            | Stmt::IndexFieldAssign | Stmt::FieldPathAssign | Stmt::Continue | Stmt::ExprStmt | Stmt::CompIf
+            | Stmt::CompFor | Stmt::CompMatch | Stmt::CompForRange => {}
         }
         s = stmt_next(sq)
       }
@@ -947,7 +1276,7 @@ name_view := fn(v : CSpan, elem : bool, cx : ptr(LCtx), depth : usize) -> ViewAn
   ViewAnswer.Unknown
 }
 ## Where the local `v` is declared: its name there, empty for no local.
-local_name_at := fn(v : CSpan, cx : ptr(LCtx)) -> CSpan {
+pub local_name_at := fn(v : CSpan, cx : ptr(LCtx)) -> CSpan {
   match local_entry(cx.slots, cx.src, v.s, v.n) {
     Some(i) => {
       ent := deref(svec_at(SlotEntry, cx.slots, usize(i)))

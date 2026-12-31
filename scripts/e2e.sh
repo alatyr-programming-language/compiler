@@ -11717,14 +11717,177 @@ main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut w 
   printf '%s\n' "${vapre}gg(V, match k { 1 => { u := 1; t }; _ => { w } }) }" > "$d/view_word_generic_arm_block.al"
   printf '%s\n' "${vapre}gg(V, loop { break t }) }" > "$d/view_word_generic_loop.al"
   printf '%s\n' "${vapre}gg(V, if t.len == 4 { t } else { return 3 }) }" > "$d/view_word_generic_return.al"
+  ## #2498's review 8243632727, A to D: a branch that is a field of an element, a copy in a nested block, a function
+  ## value of a signature read from its binding. The refused ones crashed or answered a
+  ## wrong value; `d4` is refused for the named call in it.
+  _vps copy_a1 both "V := Slice(u64)
+H := struct { v : V, n : u64 }
+rv := fn(s : V) -> u64 { s[1] }
+main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; hs := [H(v = t, n = 1)]; rv(if t.len == 2 { hs[0].v } else { t }) }"
+  _vps copy_a2 both "V := Slice(u64)
+H := struct { v : V, n : u64 }
+rv := fn(s : V) -> u64 { s[1] }
+main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; hs := [H(v = t, n = 1)]; hv := hs[0..1]; z := if t.len == 2 { hv[0].v } else { t }; rv(z) }"
+  _vps copy_a3 both "V := Slice(u64)
+H := struct { v : V, n : u64 }
+rv := fn(s : V) -> u64 { s[1] }
+main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; hs := [H(v = t, n = 1)]; rv(match t.len { 2 => { hs[0].v }; _ => { t } }) }"
+  _vps copy_a5 both "V := Slice(u64)
+H := struct { v : V, n : u64 }
+rv := fn(s : V) -> u64 { s[1] }
+pickv := fn() -> fn(V) -> u64 { rv }
+main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; hs := [H(v = t, n = 1)]; f := pickv(); f(if t.len == 2 { hs[0].v } else { t }) }"
+  _vps copy_a14 both "V := Slice(u64)
+H := struct { v : V, n : u64 }
+rl := fn(s : V) -> u64 { if s.len == 2 { s[1] } else { 9 } }
+main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; hs := [H(v = t, n = 1), H(v = t, n = 2)]; i := t.len - 1; rl(if t.len == 2 { hs[i].v } else { t }) }"
+  _vps copy_b1 both "V := Slice(u64)
+rg := fn(T : type, s : T) -> u64 { s[1] }
+f := fn(U : type, in out s : U) -> u64 { if s[0] == 10 { z := s; rg([u64], z) } else { 0 } }
+main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; f(V, t) }"
+  _vps copy_b1f both "V := Slice(u64)
+rg := fn(T : type, s : T) -> u64 { s[1] }
+f := fn(U : type, in out s : U) -> u64 { mut r : u64 = 0; for i in 0..1 { z := s; r = rg([u64], z) }; r }
+main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; f(V, t) }"
+  _vps copy_b1m both "V := Slice(u64)
+rg := fn(T : type, s : T) -> u64 { s[1] }
+f := fn(U : type, in out s : U) -> u64 { match s[0] { 10 => { z := s; rg([u64], z) }; _ => { 0 } } }
+main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; f(V, t) }"
+  _vps copy_b2 both "V := Slice(u64)
+rg := fn(T : type, s : T) -> u64 { s[1] }
+f := fn(U : type, in out s : U) -> u64 { q := ptr(s); y := deref(q); rg([u64], y) }
+main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; f(V, t) }"
+  _vps copy_b4t both "V := Slice(u64)
+rg := fn(T : type, s : T) -> u64 { s[1] }
+f := fn(U : type, in out s : U, v : V) -> u64 { mut z := v; z = s; rg([u64], z) }
+main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; f(V, t, t) }"
+  _vps copy_b6 both "rs := fn(s : Slice(u64)) -> u64 { if s.len == 2 { s[1] } else { 9 } }
+f := fn(U : type, s : U, k : u64) -> u64 { if k == 1 { z := s; rs(z) } else { 0 } }
+main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; f([u64], t, 1) }"
+  _vps copy_c3 both "V := Slice(u64)
+rv := fn(s : V) -> u64 { s[1] }
+pickv := fn() -> fn(V) -> u64 { rv }
+main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; vs := [t]; g := pickv(); mut r : u64 = 0; if t.len == 2 { x := \"ab\"; r = u64(x.len) }; if t.len == 2 { x := vs[0]; r = g(deref(ptr(x))) }; r }"
+  _vps copy_d1 both "V := Slice(u64)
+g := fn(s : V) -> u64 { s[0] }
+h := fn(e : (u64, u64)) -> u64 { e.0 + e.1 }
+pick := fn() -> fn((u64, u64)) -> u64 { h }
+main := fn() -> u64 { xs : [(u64, u64); 2] = [(1, 2), (40, 2)]; f := pick(); f(xs[1]) }"
+  _vps copy_d1i both "V := Slice(u64)
+g := fn(s : V) -> u64 { s[0] }
+h := fn(e : (u64, u64)) -> u64 { e.0 + e.1 }
+pick := fn() -> fn((u64, u64)) -> u64 { h }
+main := fn() -> u64 { c := true; f := pick(); f(if c { (40, 2) } else { (1, 2) }) }"
+  _vps copy_d2 both "V := Slice(u64)
+g := fn(s : V) -> u64 { s[0] }
+h := fn(e : bool) -> u64 { if e { 42 } else { 1 } }
+pick := fn() -> fn(bool) -> u64 { h }
+main := fn() -> u64 { xs := [false, true]; mut r : u64 = 0; f := pick(); for v in xs { r = f(v) }; r }"
+  _vps copy_d2q both "V := Slice(u64)
+g := fn(s : V) -> u64 { s[0] }
+h := fn(e : bool) -> u64 { if e { 42 } else { 1 } }
+pick := fn() -> fn(bool) -> u64 { h }
+main := fn() -> u64 { x := false; y := true; qs := [ptr(x), ptr(y)]; f := pick(); f(deref(qs[1])) }"
+  _vps copy_d3 both "V := Slice(u64)
+h := fn(e : u64) -> u64 { e }
+pick := fn() -> fn(u64) -> u64 { h }
+sel := fn(s : V) -> u64 { f := pick(); mut r : u64 = 0; for x in s { r = f(x) }; r }
+main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; sel(t) }"
+  _vps copy_d3i both "V := Slice(u64)
+h := fn(e : u64) -> u64 { e }
+pick := fn() -> fn(u64) -> u64 { h }
+sel := fn(s : V) -> u64 { f := pick(); f(s[1]) }
+main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; sel(t) }"
+  _vps turn_g1 both "V := Slice(u64)
+rv := fn(s : V) -> u64 { s[1] }
+ru := fn(e : u64) -> u64 { e }
+pv := fn() -> fn(V) -> u64 { rv }
+pu := fn() -> fn(u64) -> u64 { ru }
+main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; mut r : u64 = 0; if t.len == 2 { h := pu(); r = h(42) }; if t.len == 2 { h := pv(); r = h(t) }; r }"
+  _vps turn_s1 both "V := Slice(u64)
+rg := fn(T : type, s : T) -> u64 { s[1] }
+rv := fn(s : V) -> u64 { s[1] }
+f := fn(U : type, in out s : U, v : V) -> u64 { mut r : u64 = 0; z := s; if v.len == 2 { z := v; r = rv(z) }; rg([u64], z) }
+main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; mut b : [u64; 2] = [11, 42]; mut t2 := b[0..2]; f(V, t, t2) }"
+  _vps turn_s2 both "V := Slice(u64)
+rg := fn(T : type, s : T) -> u64 { s[1] }
+rv := fn(s : V) -> u64 { s[1] }
+f := fn(U : type, in out s : U, v : V) -> u64 { mut r : u64 = 0; if v.len == 2 { z := s; r = rg([u64], z) }; if v.len == 3 { z := v; r = rv(z) }; r }
+main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; mut b : [u64; 2] = [11, 42]; mut t2 := b[0..2]; f(V, t, t2) }"
+  _vps turn_t9 both "V := Slice(u64)
+f := fn(U : type, in out s : U, v : V) -> u64 { mut z := v; if v.len == 2 { z = s }; z[1] }
+main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; mut b : [u64; 2] = [11, 42]; mut t2 := b[0..2]; f(V, t, t2) }"
+  _vps turn_t10 both "V := Slice(u64)
+rv := fn(s : V) -> u64 { s[1] }
+f := fn(U : type, in out s : U, v : V) -> u64 { mut z := v; if v.len == 2 { z = s }; rv(z) }
+main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; mut b : [u64; 2] = [11, 42]; mut t2 := b[0..2]; f(V, t, t2) }"
+  printf '%s\n' "V := Slice(u64)
+rs := fn(s : Slice(u64)) -> u64 { if s.len == 2 { s[1] } else { 9 } }
+id := fn(p : ptr(V)) -> ptr(V) { p }
+f := fn(U : type, s : U) -> u64 { z := s; rs(deref(id(ptr(z)))) }
+main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; f([u64], t) }" > "$d/view_word_copy_b5.al"
+  printf '%s\n' "V := Slice(u64)
+rv := fn(s : V) -> u64 { s[1] }
+f := fn(U : type, s : U) -> u64 { q := ptr(s); y := deref(q); rv(y) }
+main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; f([u64], t) }" > "$d/view_word_copy_b7.al"
+  printf '%s\n' "V := Slice(u64)
+rv := fn(s : V) -> u64 { s[1] }
+pickv := fn() -> fn(V) -> u64 { rv }
+main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; vs := [t]; f := pickv(); if t.len == 9 { z : u64 = 1; z } else { z := vs[0]; f(z) } }" > "$d/view_word_copy_c1.al"
+  printf '%s\n' "V := Slice(u64)
+rv := fn(s : V) -> u64 { s[1] }
+pickv := fn() -> fn(V) -> u64 { rv }
+h := fn(e : u64) -> u64 { e }
+pick := fn() -> fn(u64) -> u64 { h }
+main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; vs := [t]; f := pick(); g := pickv(); mut r : u64 = 0; if t.len == 2 { x := 42; r = f(x) }; if t.len == 2 { x := vs[0]; r = g(x) }; r }" > "$d/view_word_copy_c2.al"
+  printf '%s\n' "V := Slice(u64)
+rv := fn(s : V) -> u64 { s[1] }
+pickv := fn() -> fn(V) -> u64 { rv }
+main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; f := pickv(); f(loop { match t.len { 2 => { break t }; _ => {} } }) }" > "$d/view_word_copy_c4.al"
+  printf '%s\n' "V := Slice(u64)
+rv := fn(s : V) -> u64 { s[1] }
+pickv := fn() -> fn(V) -> u64 { rv }
+main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; f := pickv(); f(loop { unchecked { break t } }) }" > "$d/view_word_copy_c5.al"
+  printf '%s\n' "V := Slice(u64)
+rv := fn(s : V) -> u64 { s[1] }
+pickv := fn() -> fn(V) -> u64 { rv }
+main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; f := pickv(); f(match t.len { 2 => { t }; _ => { return 3 } }) }" > "$d/view_word_copy_c6.al"
+  printf '%s\n' "V := Slice(u64)
+rv := fn(s : V) -> u64 { s[1] }
+h := fn(e : u64) -> u64 { e }
+pick := fn() -> fn(u64) -> u64 { h }
+main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; vs := [t]; f := pick(); mut r : u64 = 0; if t.len == 2 { x := 42; r = f(x) }; if t.len == 3 { x := vs[0]; r = rv(x) }; r }" > "$d/view_word_copy_d4.al"
+  printf '%s\n' "V := Slice(u64)
+rg := fn(T : type, s : T) -> u64 { s[1] }
+f := fn(U : type, in out s : U, v : V) -> u64 { mut r : u64 = 0; mut z := v; if v.len == 2 { z = s }; rg([u64], z) }
+main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; mut b : [u64; 2] = [11, 42]; mut t2 := b[0..2]; f(V, t, t2) }" > "$d/view_word_turn_s5.al"
+  printf '%s\n' "V := Slice(u64)
+rg := fn(T : type, s : T) -> u64 { s[1] }
+f := fn(U : type, in out s : U, v : V) -> u64 { mut r : u64 = 0; mut z := v; for i in 0..2 { r = rg([u64], z); z = s }; r }
+main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; mut b : [u64; 2] = [11, 42]; mut t2 := b[0..2]; f(V, t, t2) }" > "$d/view_word_turn_t1.al"
+  printf '%s\n' "V := Slice(u64)
+rv := fn(s : V) -> u64 { s[1] }
+f := fn(U : type, in out s : U, v : V) -> u64 { vs := [v]; mut z := s; z = vs[0]; rv(z) }
+main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; f(V, t, t) }" > "$d/view_word_copy_b3.al"
+  printf '%s\n' "V := Slice(u64)
+rg := fn(T : type, s : T) -> u64 { s[1] }
+f := fn(U : type, in out s : U, v : V) -> u64 { vs := [v]; mut z := s; z = vs[0]; rg([u64], z) }
+main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; f(V, t, t) }" > "$d/view_word_copy_b4.al"
+  printf '%s\n' "V := Slice(u64)
+f := fn(U : type, in out s : U, v : V) -> u64 { vs := [v]; mut z := s; z = vs[0]; z[1] }
+main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; f(V, t, t) }" > "$d/view_word_read_x1.al"
   local E2E_TEST="$d" vw
   for vw in elem_arg elem_local if_local match_local tuple_local loop field_tuple if_elem else_elem tuple deref_elem \
     deref_array deref_array_local deref_tuple deref_if deref_word deref_word_unchecked deref_word_copy call_arm loop_local unchecked_local view_of_views \
     fnval_elem fnval_local fnval_tuple fnval_field fnval_lambda fnval_typed \
     generic_block generic_arm_block generic_loop generic_return \
     targ_place targ_deref_call targ_payload targ_fnval targ_copy targ_mixed \
-    targ_slice_after targ_place_copy fnval_unknown; do
+    targ_slice_after targ_place_copy fnval_unknown \
+    copy_b5 copy_b7 copy_c1 copy_c2 copy_c4 copy_c5 copy_c6 copy_d4 turn_s5 turn_t1; do
     build_reject_has "view_word_$vw" "is held on x86_64 as the address of its elements with no length"
+  done
+  for vw in copy_b3 copy_b4 read_x1; do
+    build_reject_has "view_word_$vw" "the value assigned to this local (the source line above), a view"
   done
   build_reject_has view_word_if_field "is off a local the x86_64 emitter holds as one plain word"
   build_reject_has view_ptr_alias_field "stored in a field or payload whose type is an alias of"

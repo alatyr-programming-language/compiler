@@ -2743,6 +2743,7 @@ pub emit_st_assign := fn(ns : usize, nl2 : usize, v : ptr(Expr), in out sb : str
   ti := str_lit_info(v)
   ai := array_lit_info(v)
   csub := cx_subst(cx)
+  refuse_view_store(ns, nl2, v, cx, a)
   if is_module_mut_global(cx.decls, cx.src, ns, nl2) {
     ## a write to a MUTABLE module GLOBAL. A multi-word AGGREGATE global (`G = S(…)` / `E.V(…)` /
     ## `"…"` / `[…]`) copies ALL its words via `emit_mut_global_whole_assign` (else a scalar store

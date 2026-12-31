@@ -32,7 +32,11 @@
   a pointer that comes from a call, a field or a payload, in a function that takes `ptr(s)`. To a parameter over
   `[T]`, an `if` or `match` with a pair as its first branch and a slice as another is refused; it crashed when the
   slice was taken. An `if`, a `match` or `unchecked` of a call given to `in out s : T` is no place and is refused.
-  A call through a function value that passes no view is not affected.
+  A local copied from a view parameter and assigned again (`mut z := s; z = vs[0]`) is refused at the assignment when
+  the new value is one of the views above: it got the new elements and kept the old length. A local that holds an
+  `in out s : U` on one path and a by-value view on another is refused when it is passed to a parameter over `[T]`.
+  A call through a function value whose signature is known from its type, or from the declared result of the call
+  that made it, is not affected when it passes no view.
 - **A `match` on an `Option(ptr(T))` whose arms give a struct or a view takes the right arm (#1992).** Its one word was
   read as a tag, so `z := match o { Some(q) => { S(x = 0, y = deref(q)) }; ... }` gave zeros on x86_64. Under
   `x86-legacy` a `match` on an `Option` that a call returned still takes the `None` arm (#2519).

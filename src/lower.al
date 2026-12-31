@@ -33,7 +33,7 @@
 ## resolving to rt's analogues unchanged — no per-site churn.
 strbuf := rt
 vec := alloc::vec
-(Arg, Arm, Bind, Decl, Expr, FieldDecl, Param, Stmt, local_type_span, local_is_uninit, local_is_mut, assign_is_decl) := ast
+(Arg, Arm, Bind, Decl, Expr, FieldDecl, Param, Stmt, local_type_span, local_is_uninit, local_is_mut, assign_is_decl, assign_is_reassign) := ast
 (bnd_ns, bnd_nl, bnd_next, bind_count, bind_same) := ast
 fld_p := ast::fld_p
 fld_any := ast::fld_any
@@ -67,7 +67,7 @@ ecallee_is := ast::ecallee_is
 (emit_packed_load, emit_packed_load_rax, emit_packed_store_rax, emit_image_f32_widen, emit_place_load, emit_place_store, emit_packed_assign, struct_const_lit, emit_struct_var_addr, emit_struct_assign, emit_standard_value, emit_standard_copy, emit_st_field_assign, emit_st_deref_assign, emit_st_field_path_assign, emit_st_index_field_assign, emit_st_index_assign, emit_st_assign, aggregate_bitcast_width_bytes) := assign
 ## FN-6 CALLS THROUGH A FUNCTION VALUE (`src/lower/fnval.al`) — a CHILD module under MOD-12; the seven
 ## `FNVR_*` memo globals travelled WITH it (nothing outside the band named them). Imported by BARE NAME.
-(fnty_skip_ws, fnty_ret_span, fnval_ty_pos, ind_call_ret_span, ind_call_ret_tuple, ind_call_ret_enum, ind_call_ret_struct_words, fnfield_call_ret_span, fnfield_call_ret_enum, fnval_call_ret_float, emit_ecallee_call, call_has_float_param, call_param_is_float, fn_field_call_ret_float, dyn_user_arg_is_float, lam_cap_is_float, set_value_call_sig, set_field_call_sig, ind_view_param, known_no_view, body_binding) := fnval
+(fnty_skip_ws, fnty_ret_span, fnval_ty_pos, ind_call_ret_span, ind_call_ret_tuple, ind_call_ret_enum, ind_call_ret_struct_words, fnfield_call_ret_span, fnfield_call_ret_enum, fnval_call_ret_float, emit_ecallee_call, call_has_float_param, call_param_is_float, fn_field_call_ret_float, dyn_user_arg_is_float, lam_cap_is_float, set_value_call_sig, set_field_call_sig, ind_view_param, known_no_view, body_binding, Bound, name_bound, local_name_at) := fnval
 ## The FRAME-SLOT COLLECTOR (`src/lower/collect_slots.al`) — a CHILD module under MOD-12, imported by
 ## BARE NAME so its 43 call sites are unchanged and the boundary stays `@inline`-transparent.
 (collect_loop_body, collect_slots, collect_value_slots) := collect_slots
@@ -6963,6 +6963,8 @@ emit_view_pair_addr := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LC
   }
   if parser::expr_is_deref(e) { emit_gas(deref_inner_expr(e), sb, cx, a, nl); return }
   if emit_local_pair_arg(e, sb, cx) { return }
+  ## `hs[0].v`: a loaded word is never the address of the pair.
+  if deep_agg_path(e, cx, a) { emit_place_value_arg(e, sb, cx, a, nl); return }
   emit_arg(e, sb, cx, a, nl, -1)
 }
 ## An `if` / `match` of views, or the pointee of a pointer to a view parameter, passed to a parameter of a view
@@ -7152,8 +7154,10 @@ addresses_word_view := fn(cx : ptr(LCtx)) -> bool {
     ent := deref(svec_at(SlotEntry, cx.slots, i))
     ## kind-literal-ok: `SlotEntry.ek` is an integer kind until it becomes an enum
     if ent.ek == 0 and not ent.is_param and ent.nl != 0 and name_addr_taken(ent.ns, ent.nl, cx) {
-      t := copied_from(CSpan(s = ent.ns, n = ent.nl), cx, 0)
-      if t.n != 0 and names_word_view_param(t, cx) { return true }
+      z := CSpan(s = ent.ns, n = ent.nl)
+      t := copied_from(z, cx, 0)
+      ## A parameter of such a type held by value answers `names_view_pair`; its copy is one word all the same.
+      if t.n != 0 and (names_word_view_param(t, cx) or copies_word_view(z, cx)) { return true }
     }
   }
   false
@@ -7198,22 +7202,105 @@ next_decl_after := fn(at : usize, cx : ptr(LCtx)) -> usize {
   }
   r
 }
-## The parameter the local `v` is a copy of, `z := s` or a copy of such a copy; empty for any other local.
-copied_from := fn(v : CSpan, cx : ptr(LCtx), depth : usize) -> CSpan {
-  none := CSpan(s = 0, n = 0)
-  if depth > 8 or not stmt_any(EMIT_BODY) { return none }
-  b := body_binding(EMIT_BODY, v.s, v.n, cx.src, arena_of(cx))
-  if b.nl == 0 { return none }
-  q := var_name_span(value_of(b.rhs))
-  if q.n == 0 or lower_ctx::streq(cx.src, q.s, q.n, v.s, v.n) { return none }
-  if names_param(q, cx) { q } else { copied_from(q, cx, depth + 1) }
+## The local or parameter whose value `e` is: `s`, `unchecked s`, `deref(ptr(s))`, or `deref(q)` for `q := ptr(s)`.
+value_origin := fn(e : ptr(Expr), cx : ptr(LCtx)) -> CSpan {
+  x := value_of(e)
+  if not parser::expr_is_deref(x) { return var_name_span(x) }
+  match same_value(x) { Some(y) => { return value_origin(y, cx) }; None => {} }
+  q := var_name_span(value_of(deref_inner_expr(x)))
+  if q.n == 0 { return q }
+  declared_target(q, cx, 0)
 }
-## Is the local `v` a copy of a parameter of such a type held by value? Its word is the address of the caller's pair.
-copies_word_view := fn(v : CSpan, cx : ptr(LCtx)) -> bool {
-  t := copied_from(v, cx, 0)
-  if t.n == 0 or param_by_place_of(t, cx) { return false }
-  p := param_ty_of(t, cx)
-  p.n != 0 and is_word_view_ty(p.s, p.n, cx)
+## The parameter the local `v` is a copy of, `z := s` or a copy of such a copy; empty for any other local. The last
+## declaration or assignment that stands before `v` in a block still open there answers; with none, as for the name
+## in its own first declaration, any of them, one of an `in out` or `out` parameter first.
+copied_from := fn(v : CSpan, cx : ptr(LCtx), depth : usize) -> CSpan {
+  mut mixed := false
+  copy_source(v, cx, depth, mixed)
+}
+## The same; `mixed` becomes true when an assignment in a block closed before `v`, or after `v`, may put there a copy
+## of the other kind, an `in out` parameter against anything else.
+copy_source := fn(v : CSpan, cx : ptr(LCtx), depth : usize, in out mixed : bool) -> CSpan {
+  none := CSpan(s = 0, n = 0)
+  if depth > 4 or v.n == 0 { return none }
+  mut last := none
+  mut seen := false
+  mut any := none
+  mut k : usize = 0
+  loop {
+    match name_bound(v, k, cx) {
+      Bound::Value(x, ns) => {
+        mut q := value_origin(x, cx)
+        own := q.n != 0 and lower_ctx::streq(cx.src, q.s, q.n, v.s, v.n)
+        if own { q = none }
+        if q.n != 0 and not names_param(q, cx) { q = copy_source(q, cx, depth + 1, mixed) }
+        if q.n != 0 and (any.n == 0 or param_by_place_of(q, cx) and not param_by_place_of(any, cx)) { any = q }
+        if not own {
+          if block_open(ns, v.s, cx.src) { last = q; seen = true; mixed = false }
+          else if assign_is_reassign(cx.src, ns, v.n) and param_by_place_of(q, cx) != param_by_place_of(last, cx) { mixed = true }
+        }
+      }
+      Bound::Other => {}
+      Bound::Missing => { break }
+    }
+    k += 1
+  }
+  if seen { last } else { any }
+}
+## Is the block that holds the source offset `from` still open at the later offset `to`?
+block_open := fn(from : usize, to : usize, src : ptr(u8)) -> bool {
+  if from >= to { return false }
+  mut depth : usize = 0
+  mut p := from
+  while p < to {
+    c := str_at((src + p), 1)
+    if c == "\"" {
+      p += 1
+      while p < to and str_at((src + p), 1) != "\"" { p += if str_at((src + p), 1) == "\\" { 2 } else { 1 } }
+    } else if c == "#" {
+      while p < to and str_at((src + p), 1) != "\n" { p += 1 }
+    } else if c == "{" { depth += 1 } else if c == "}" {
+      if depth == 0 { return false }
+      depth -= 1
+    }
+    p += 1
+  }
+  true
+}
+## Is the local `v` a copy of a parameter of such a type held by value, whatever is assigned to it? Its word is the
+## address of the caller's pair.
+copies_word_view := fn(v : CSpan, cx : ptr(LCtx)) -> bool { holds_word_views(v, cx, 0) }
+holds_word_views := fn(v : CSpan, cx : ptr(LCtx), depth : usize) -> bool {
+  if depth > 4 or v.n == 0 { return false }
+  mut k : usize = 0
+  loop {
+    match name_bound(v, k, cx) {
+      Bound::Value(x, _ns) => {
+        ## `deref(q)` for `q := ptr(s)` reads the word itself, the address of the elements.
+        mut w := x
+        match same_value(x) { Some(y) => { w = y }; None => {} }
+        q := var_name_span(value_of(w))
+        if q.n == 0 { return false }
+        if names_param(q, cx) {
+          p := param_ty_of(q, cx)
+          if param_by_place_of(q, cx) or p.n == 0 or not is_word_view_ty(p.s, p.n, cx) { return false }
+        } else if not lower_ctx::streq(cx.src, q.s, q.n, v.s, v.n) and not holds_word_views(q, cx, depth + 1) { return false }
+      }
+      Bound::Other => { return false }
+      Bound::Missing => { break }
+    }
+    k += 1
+  }
+  k != 0
+}
+## Refuse `z = v` where the local `z` is a pair copied from a parameter and `v` is a view with no length here: the
+## store would replace the address of the elements and keep the length.
+pub refuse_view_store := fn(ns : usize, nl : usize, v : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) {
+  z := CSpan(s = ns, n = nl)
+  if not assign_is_reassign(cx.src, ns, nl) or not names_view_pair(z, cx) or names_param(z, cx) { return }
+  if copied_from(local_name_at(z, cx), cx, 0).n == 0 or not view_unproven(v, cx, a) { return }
+  lower_show_src_line(cx.src, ns)
+  panic("selfhost: the value assigned to this local (the source line above), a view `Slice(T)` copied from a parameter, is held on x86_64 as the address of its elements with no length, or cannot be told from one that is — an element of an array or of a view of views, a component of a tuple, or a local bound from one; assign the slice `a[lo..hi]` or the local bound from it")
 }
 ## Does `e` read such a parameter through a local, `deref(q)` for `q := ptr(s)`? The scalar path loads it for an
 ## argument of its own; a branch of an `if` or a `match` is copied as a pair.
@@ -7370,19 +7457,16 @@ places_views := fn(e : ptr(Expr), calls : bool) -> bool {
 first_is_place := fn(e : ptr(Expr)) -> bool {
   v := value_of(e)
   if if_info(v).is_if { return first_is_place(if_info(v).then_e) }
-  if match_info(v).is_m {
-    mut first := Option(ptr(mut Arm)).None
-    first = match_info(v).head
-    match first { Some(h) => { return first_is_place(deref(arm_p(h)).body) }; None => {} }
-  }
+  mi := match_info(v)
+  match mi.head { Some(h) => { return first_is_place(deref(arm_p(h)).body) }; None => {} }
   places_views(v, false)
 }
 ## Is a branch of the `if` / `match` `e` a slice `a[lo..hi]`?
 has_slice_branch := fn(e : ptr(Expr)) -> bool {
   v := value_of(e)
   if if_info(v).is_if { return has_slice_branch(if_info(v).then_e) or has_slice_branch(if_info(v).else_e) }
-  mut p := Option(ptr(mut Arm)).None
-  p = match_info(v).head
+  mi := match_info(v)
+  mut p := mi.head
   loop {
     match p {
       Some(h) => {
@@ -7416,7 +7500,7 @@ refuse_view_arg := fn(e : ptr(Expr), args_head : Option(ptr(mut Arg)), cx : ptr(
       }
     }
   }
-  panic("selfhost: this argument of a view parameter (the source line above) is held on x86_64 as the address of its elements with no length, or cannot be told from one that is — an element of an array or of a view of views, a component of a tuple, a local bound from one or from an `if`, `match`, `loop` or `unchecked`, a parameter of a type argument given as `[T]`, a branch that is a block, a `return` or a `loop`, an arm of a `match` on a call, or what a pointer bound other than by `q := ptr(name)` points at; pass the slice `a[lo..hi]` or the local bound from it")
+  panic("selfhost: this argument of a view parameter (the source line above) is held on x86_64 as the address of its elements with no length, or cannot be told from one that is — an element of an array or of a view of views, a component of a tuple, a local bound from one or from an `if`, `match`, `loop` or `unchecked`, a local that a branch or a loop assigns another parameter, a parameter of a type argument given as `[T]`, a branch that is a block, a `return` or a `loop`, an arm of a `match` on a call, or what a pointer bound other than by `q := ptr(name)` points at; pass the slice `a[lo..hi]` or the local bound from it")
 }
 ## Is `e` a field, a component, or a place behind `deref` or `unchecked`?
 reads_word := fn(e : ptr(Expr)) -> bool {
@@ -7489,7 +7573,9 @@ emit_param_arg := fn(e : ptr(Expr), cidx : i64, pidx : usize, iv : ViewParam, ar
     }
     pv := var_name_span(whole)
     mut from := pv
-    if not names_param(pv, cx) { from = copied_from(pv, cx, 0) }
+    mut mixed := false
+    if not names_param(pv, cx) { from = copy_source(pv, cx, 0, mixed) }
+    if mixed and names_view_pair(pv, cx) { refuse_view_arg(e, args_head, cx) }
     if from.n != 0 and names_view_pair(pv, cx) {
       pt := param_ty_of(from, cx)
       if param_by_place_of(from, cx) or whole != e and (parser::expr_is_deref(value_of(e)) or not is_word_view_ty(pt.s, pt.n, cx)) {
@@ -7506,7 +7592,8 @@ emit_param_arg := fn(e : ptr(Expr), cidx : i64, pidx : usize, iv : ViewParam, ar
       mut qt := CSpan(s = 0, n = 0)
       if qn.n != 0 { qt = declared_target(qn, cx, 0) }
       mut qf := qt
-      if qt.n != 0 and not names_param(qt, cx) { qf = copied_from(qt, cx, 0) }
+      if qt.n != 0 and not names_param(qt, cx) { qf = copy_source(qt, cx, 0, mixed) }
+      if mixed and names_view_pair(qt, cx) { refuse_view_arg(e, args_head, cx) }
       if qf.n != 0 and param_by_place_of(qf, cx) and names_view_pair(qt, cx) {
         emit_gas(qi, sb, cx, a, nl)
         push_str(sb, "  popq %rax\n  movq (%rax), %rax\n  pushq %rax\n")
