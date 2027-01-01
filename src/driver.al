@@ -7148,6 +7148,7 @@ d_mark_intrinsic_alias := fn(cs : usize, cl : usize, decls : rt::Vec, src : ptr(
 
 ## `d_qual_expr` of an expression whose place may be what is asked for: a name stays a name.
 d_qual_place := fn(e : ptr(Expr), ms : usize, ml : usize, decls : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8)) {
+  if d_reads_lost(e, ms, ml, decls, src) { d_write_trap(e, na, src) ; return }
   ev : Expr = deref(e)
   match ev {
     Expr::Var(vs, vl) => { d_mark_own_value(vs, vl, ms, ml, decls, src); d_qual_var(e, vs, vl, decls, src) }
@@ -7160,6 +7161,11 @@ d_qual_place := fn(e : ptr(Expr), ms : usize, ml : usize, decls : rt::Vec, na : 
 ## Walk `e`: mark reachable callees (`D_KEEP`) and/or rewrite a resolvable `::`-qualified callee to
 ## the target decl's bare NAME span (`D_QUAL_RW`).
 d_qual_expr := fn(e : ptr(Expr), ms : usize, ml : usize, decls : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8)) {
+  if d_number_of(e, ms, ml, decls, src) {
+    if D_QUAL_RW != 0 { d_write_number(e, ms, ml, decls, na, src) }
+    return
+  }
+  if d_reads_lost(e, ms, ml, decls, src) { d_write_trap(e, na, src) ; return }
   match deref(e) {
     Expr::Bin(op, l, r) => { d_qual_expr(l, ms, ml, decls, na, src); d_qual_expr(r, ms, ml, decls, na, src) }
     Expr::Unchecked(inner) => { d_qual_expr(inner, ms, ml, decls, na, src) }
@@ -7169,13 +7175,7 @@ d_qual_expr := fn(e : ptr(Expr), ms : usize, ml : usize, decls : rt::Vec, na : p
     Expr::Field(b, ffs, ffl) => { d_qual_expr(b, ms, ml, decls, na, src) }
     Expr::Index(b, ix) => { d_qual_expr(b, ms, ml, decls, na, src); d_qual_expr(ix, ms, ml, decls, na, src) }
     Expr::If(c, th, el) => { d_qual_expr(c, ms, ml, decls, na, src); d_qual_expr(th, ms, ml, decls, na, src); d_qual_expr(el, ms, ml, decls, na, src) }
-    Expr::Var(vs, vl) => {
-      num := d_number_read(vs, vl, ms, ml, decls, src)
-      match num {
-        Some(i) => { if D_QUAL_RW != 0 { d_write_number(e, i, decls, na, src) } }
-        None => { d_qual_place(e, ms, ml, decls, na, src) }
-      }
-    }
+    Expr::Var(vs, vl) => { d_qual_place(e, ms, ml, decls, na, src) }
     Expr::Call(cs, cl, nargs, ah) => {
       mut g : Option(ptr(mut Arg)) = ah
       ## a method may take the address of its receiver
@@ -7227,7 +7227,8 @@ d_qual_expr := fn(e : ptr(Expr), ms : usize, ml : usize, decls : rt::Vec, na : p
       }
     }
     Expr::Num | Expr::BoolLit | Expr::StrLit | Expr::FloatLit | Expr::CompField | Expr::Lambda
-      | Expr::FnRef | Expr::Loop => {}
+      | Expr::FnRef => {}
+    Expr::Loop(b) => { if not d_in_entry(ms, ml, src) { d_qual_stmts(b, ms, ml, decls, na, src) } }
   }
 }
 ## #2422. The parts of a literal and the arms of a `match` were not walked, so a value or a function only
@@ -7382,7 +7383,7 @@ d_qual_var := fn(e : ptr(Expr), vs : usize, vl : usize, decls : rt::Vec, src : p
   ## carries that name: otherwise the bare read could bind the wrong one (measured:
   ## `test/package/module_global_shadow`'s `G + geo::G` answered 2 where 42 is due). Such a path is not
   ## rewritten; its value is kept all the same, so that a namesake a bare read keeps (`d_mark_own_value`)
-  ## is a clash and traps.
+  ## is a clash, and one of the two traps.
   if d_value_name_count(vs, vl, decls, src) != 1 { return }
   if D_QUAL_RW != 0 {
     td := deref(decl_at(Decl, rt::vec_get(decls, di - 1)))
@@ -7392,38 +7393,61 @@ d_qual_var := fn(e : ptr(Expr), vs : usize, vl : usize, decls : rt::Vec, src : p
   }
 }
 ## Does the entry module declare the constant `d` too, with the same value? A read then gives the same through
-## either, and keeping both would only trap. Integers need not have one type: each fills one eight-byte cell, and
-## only a read of the place asks here (`d_number_read` answers the others).
+## either, and keeping both would only trap.
 d_entry_has_equal := fn(d : Decl, decls : rt::Vec, src : ptr(u8)) -> bool {
-  dn : Option(ptr(Expr)) = d_const_number(d, decls, src)
   mut i : usize = 0
   while i < rt::vec_len(decls) {
     o := deref(decl_at(Decl, rt::vec_get(decls, i)))
     if o.kind == d.kind and streq(src, o.name_start, o.name_len, d.name_start, d.name_len) and d_in_entry(o.mod_start, o.mod_len, src) {
-      on : Option(ptr(Expr)) = d_const_number(o, decls, src)
-      match dn { Some(x) => { match on { Some(y) => { return d_num_value(x) == d_num_value(y) }; None => {} } }; None => {} }
-      return d_same_literal(d, o, src)
+      return d_same_literal(d, o, decls, src)
     }
     i += 1
   }
   false
 }
-## Are `d` and `o` constants written with one builtin type, or none, and the same literal value?
-d_same_literal := fn(d : Decl, o : Decl, src : ptr(u8)) -> bool {
+## Are `d` and `o` constants of one builtin type with the same value? Integers need not have one type: each fills
+## one eight-byte cell, and only a read of the place asks here (`d_number_of` answers the others).
+d_same_literal := fn(d : Decl, o : Decl, decls : rt::Vec, src : ptr(u8)) -> bool {
   ## null-ok: a value declared without an initializer carries a null value expression (ast.al)
   if o.arity != 0 or d.arity != 0 or unchecked bitcast(usize, d.value) == 0 or unchecked bitcast(usize, o.value) == 0 { return false }
   if D_QUAL_NA == 0 or d_value_is_mut(d, src) or d_value_is_mut(o, src) { return false }
-  t := lower_layout::value_type_written(src, d)
-  u := lower_layout::value_type_written(src, o)
-  if not streq(src, t.s, t.n, u.s, u.n) or (t.n != 0 and not d_builtin_spelled(t.s, t.n, src)) { return false }
+  x : Option(ConstInt) = d_const_int(d, 0, decls, src)
+  y : Option(ConstInt) = d_const_int(o, 0, decls, src)
+  match x { Some(xc) => { match y { Some(yc) => { return xc.v == yc.v }; None => {} } }; None => {} }
+  t := d_value_type(d, decls, src)
+  if t.len == 0 or t != d_value_type(o, decls, src) { return false }
   ## unchecked-ok: `D_QUAL_NA` holds the node arena's address (`d_qual_sweep` sets it).
   na := unchecked bitcast(ptr(mut rt::Arena), D_QUAL_NA)
   mut a := rt::strbuf(deref(na), 64)
   mut b := rt::strbuf(deref(na), 64)
-  if not d_literal_text(d.value, a, src) or not d_literal_text(o.value, b, src) { return false }
+  typed := lower_layout::value_type_written(src, d).n != 0 and lower_layout::value_type_written(src, o).n != 0
+  real := t == "f64" or t == "f32"
+  if not d_literal_text(d.value, a, LiteralAt(ms = d.mod_start, ml = d.mod_len, typed = typed, real = real), decls, src) { return false }
+  if not d_literal_text(o.value, b, LiteralAt(ms = o.mod_start, ml = o.mod_len, typed = typed, real = real), decls, src) { return false }
   str_at(rt::strbuf_base(a), a.len) == str_at(rt::strbuf_base(b), b.len)
 }
-## Is the type `[s, s+n)` a builtin scalar, `str`, or an array of one?
+## The builtin type that the module-level value `d` has, aliases followed: a scalar's, `str`, or an array of one as it
+## is written; "?" for one that no type and no literal says, "" for any other.
+d_value_type := fn(d : Decl, decls : rt::Vec, src : ptr(u8)) -> str {
+  t := lower_layout::value_type_written(src, d)
+  if t.n != 0 {
+    if str_at((src + t.s), 1) == "[" { return if d_builtin_spelled(t.s, t.n, src) { str_at((src + t.s), t.n) } else { "" } }
+    b := lower_layout::builtin_behind(ptr(decls), src, d.mod_start, d.mod_len, t.s, t.n)
+    return str_at((src + b.s), b.n)
+  }
+  if d.ret_tl != 0 { return "" }
+  match deref(d.value) {
+    Expr::Num(v, s, n) => { if n != 0 or v < 0 { "i64" } else { "char" } }
+    Expr::BoolLit(v) => { "bool" }
+    Expr::FloatLit(s, n) => { "f64" }
+    Expr::StrLit(s, n, lbl, ps, pn) => { "str" }
+    Expr::Bin | Expr::ArrayLit => { "?" }
+    Expr::Var | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field | Expr::EnumLit | Expr::AddrOf
+      | Expr::Deref | Expr::Index | Expr::Try | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda
+      | Expr::FnRef | Expr::Bitcast | Expr::Loop => { "" }
+  }
+}
+## Is the array type `[s, s+n)` one of a builtin scalar or of `str`?
 d_builtin_spelled := fn(s : usize, n : usize, src : ptr(u8)) -> bool {
   mut a := s
   mut e := s + n
@@ -7433,15 +7457,28 @@ d_builtin_spelled := fn(s : usize, n : usize, src : ptr(u8)) -> bool {
     if e > a { e -= 1 }
   }
   while e > a and str_at((src + e - 1), 1) == " " { e -= 1 }
-  t := str_at((src + a), e - a)
-  lower_layout::scalar_name_is_int_conv(t) or t == "bool" or t == "char" or t == "f32" or t == "f64" or t == "str"
+  lower_layout::builtin_value_name(str_at((src + a), e - a))
 }
-## Write the literal value `e` down in one form, or answer false where it reads a name.
-d_literal_text := fn(e : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8)) -> bool {
+## Where a literal stands: the module that spells its names, whether its type is written down, and whether that is a float's.
+LiteralAt := struct { ms : usize, ml : usize, typed : bool, real : bool }
+## Write the literal value `e` down in one form, or answer false where that is not known to be its value.
+d_literal_text := fn(e : ptr(Expr), in out sb : rt::StrBuf, at : LiteralAt, decls : rt::Vec, src : ptr(u8)) -> bool {
+  if not at.real {
+    k : Option(ConstInt) = d_const_eval(e, at.ms, at.ml, 0, decls, src)
+    match k {
+      Some(c) => {
+        if not at.typed { rt::push_str(sb, str_at((src + c.ts), c.tn)) }
+        rt::push_str(sb, "#")
+        rt::push_int(sb, c.v)
+        return true
+      }
+      None => {}
+    }
+  }
   match deref(e) {
-    Expr::Num(v, rs, rn) => { rt::push_str(sb, "#") ; rt::push_int(sb, v) ; true }
+    Expr::Num(v, rs, rn) => { rt::push_str(sb, if at.real { "%" } else { "'" }) ; rt::push_int(sb, v) ; true }
     Expr::BoolLit(v) => { rt::push_str(sb, "?") ; rt::push_int(sb, v) ; true }
-    Expr::FloatLit(s, n) => { rt::push_str(sb, "%") ; rt::push_str(sb, str_at((src + s), n)) ; true }
+    Expr::FloatLit(s, n) => { rt::push_str(sb, "%") ; rt::push_str(sb, str_at((src + s), d_float_digits(s, n, src))) ; true }
     ## the bytes of an `embed` are not in the source
     Expr::StrLit(s, n, lbl, ps, pn) => {
       if pn != 0 { return false }
@@ -7454,31 +7491,40 @@ d_literal_text := fn(e : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8)) -> bo
     Expr::Bin(op, l, x) => {
       rt::push_str(sb, "(")
       rt::push_int(sb, i64(op))
-      d_literal_text(l, sb, src) and d_literal_text(x, sb, src)
-    }
-    Expr::Call(cs, cl, n, ah) => {
-      if not lower_layout::scalar_name_is_int_conv(str_at((src + cs), cl)) { return false }
-      rt::push_str(sb, str_at((src + cs), cl))
-      d_literal_args(ah, sb, src)
+      d_literal_text(l, sb, at, decls, src) and d_literal_text(x, sb, at, decls, src)
     }
     Expr::ArrayLit(n, eh) => {
       rt::push_str(sb, "[")
       rt::push_int(sb, i64(n))
-      d_literal_args(eh, sb, src)
+      d_literal_args(eh, sb, at, decls, src)
     }
-    Expr::Var | Expr::If | Expr::Match | Expr::StructLit | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref
-      | Expr::Index | Expr::Try | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
-      | Expr::Bitcast | Expr::Loop => { false }
+    Expr::Var | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field | Expr::EnumLit | Expr::AddrOf
+      | Expr::Deref | Expr::Index | Expr::Try | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda
+      | Expr::FnRef | Expr::Bitcast | Expr::Loop => { false }
   }
 }
-d_literal_args := fn(head : Option(ptr(mut Arg)), in out sb : rt::StrBuf, src : ptr(u8)) -> bool {
+## The length of the float literal `[s, s+n)` without the zeros that end its fraction (`1.50`, `3.0`).
+d_float_digits := fn(s : usize, n : usize, src : ptr(u8)) -> usize {
+  mut dot := false
+  for i in 0..n {
+    c := str_at((src + s + i), 1)
+    if c == "." { dot = true }
+    else if c < "0" or c > "9" { return n }
+  }
+  if not dot { return n }
+  mut e := n
+  while e > 1 and str_at((src + s + e - 1), 1) == "0" { e -= 1 }
+  if str_at((src + s + e - 1), 1) == "." { e -= 1 }
+  e
+}
+d_literal_args := fn(head : Option(ptr(mut Arg)), in out sb : rt::StrBuf, at : LiteralAt, decls : rt::Vec, src : ptr(u8)) -> bool {
   mut g : Option(ptr(mut Arg)) = head
   loop {
     match g {
       Some(gq) => {
         ga := deref(arg_p(gq))
         rt::push_str(sb, ",")
-        if not d_literal_text(ga.e, sb, src) { return false }
+        if not d_literal_text(ga.e, sb, at, decls, src) { return false }
         g = ga.next
       }
       None => { break }
@@ -7486,139 +7532,307 @@ d_literal_args := fn(head : Option(ptr(mut Arg)), in out sb : rt::StrBuf, src : 
   }
   true
 }
-## The literal that gives the integer constant `d` its number (`N : u32 = 5`, `N := 5`, `N := u8(5)`, and `N := T(5)`
-## with `T` a brand over an integer), or None for a value that is `mut` or anything else.
-d_const_number := fn(d : Decl, decls : rt::Vec, src : ptr(u8)) -> Option(ptr(Expr)) {
-  none := Option(ptr(Expr)).None
+## An integer constant's value and its builtin type, 0/0 for a literal's own.
+ConstInt := struct { v : i64, ts : usize, tn : usize }
+## The integer constant `d` (`N : u32 = 5`, `N := 5`, `N := u8(5)`, `N : usize = 4 * K`), or None for a value that is
+## `mut` or anything else, a brand's included.
+d_const_int := fn(d : Decl, depth : usize, decls : rt::Vec, src : ptr(u8)) -> Option(ConstInt) {
+  if d_value_is_mut(d, src) { return Option(ConstInt).None }
+  d_first_int(d, depth, decls, src)
+}
+## The integer that the module value `d`, a `mut` one too, holds at the start.
+d_first_int := fn(d : Decl, depth : usize, decls : rt::Vec, src : ptr(u8)) -> Option(ConstInt) {
+  none := Option(ConstInt).None
   ## null-ok: a value declared without an initializer carries a null value expression (ast.al)
   if d.is_fn or d.kind != lower_layout::DECL_KIND_VALUE or d.arity != 0 or d.name_len == 0 or unchecked bitcast(usize, d.value) == 0 { return none }
-  if d_value_is_mut(d, src) { return none }
-  mut dv := decls
-  t := lower_layout::value_type_written(src, d)
-  if t.n == 0 and d.ret_tl != 0 { return none }
-  match deref(d.value) {
-    Expr::Num(v, rs, rn) => {
-      ## a number that is no written integer is a `char`'s, unless it is negative
-      if t.n == 0 { return if rn != 0 or v < 0 { Option(ptr(Expr)).Some(d.value) } else { none } }
-      if lower_layout::int_type_behind(ptr(dv), src, d.mod_start, d.mod_len, t.s, t.n).n == 0 { return none }
-      Option(ptr(Expr)).Some(d.value)
-    }
+  w := lower_layout::value_type_written(src, d)
+  if w.n == 0 and d.ret_tl != 0 { return none }
+  c : ConstInt = d_const_eval(d.value, d.mod_start, d.mod_len, depth, decls, src)?
+  if w.n == 0 { return Option(ConstInt).Some(c) }
+  t := lower_layout::int_type_behind(ptr(decls), src, d.mod_start, d.mod_len, w.s, w.n)
+  if t.n == 0 or (c.tn != 0 and not streq(src, c.ts, c.tn, t.s, t.n)) { return none }
+  d_const_in(c.v, t.s, t.n, src)
+}
+## The number `v` as one of the integer type `[ts, ts+tn)`, or None where that does not hold it.
+d_const_in := fn(v : i64, ts : usize, tn : usize, src : ptr(u8)) -> Option(ConstInt) {
+  t := str_at((src + ts), tn)
+  mut lo := 0
+  mut hi := 0
+  if t == "u8" { hi = 255 }
+  if t == "u16" { hi = 65535 }
+  if t == "u32" { hi = 4294967295 }
+  if t == "i8" { lo = 0 - 128 ; hi = 127 }
+  if t == "i16" { lo = 0 - 32768 ; hi = 32767 }
+  if t == "i32" { lo = 0 - 2147483648 ; hi = 2147483647 }
+  ok := t == "i64" or t == "isize" or (v >= 0 and (t == "u64" or t == "usize")) or (hi != 0 and v >= lo and v <= hi)
+  if ok { Option(ConstInt).Some(ConstInt(v = v, ts = ts, tn = tn)) } else { Option(ConstInt).None }
+}
+D_CONST_SPAN : i64 = 1073741824
+## The integer that the constant expression `e` of the module `[ms, ms+ml)` is: a literal, a conversion, `+ - * / %`
+## of two of one type, or a constant's name. A large operand is left alone, so nothing here overflows.
+d_const_eval := fn(e : ptr(Expr), ms : usize, ml : usize, depth : usize, decls : rt::Vec, src : ptr(u8)) -> Option(ConstInt) {
+  none := Option(ConstInt).None
+  if depth > 16 { return none }
+  match deref(e) {
+    ## a number that is no written integer is a `char`'s, unless it is negative
+    Expr::Num(v, rs, rn) => { if rn != 0 or v < 0 { Option(ConstInt).Some(ConstInt(v = v, ts = 0, tn = 0)) } else { none } }
     Expr::Call(cs, cl, n, ah) => {
-      if n != 1 or (t.n != 0 and not streq(src, t.s, t.n, cs, cl)) { return none }
-      if not lower_layout::scalar_name_is_int_conv(str_at((src + cs), cl)) {
-        u := lower_layout::brand_underlying(ptr(dv), src, cs, cl)
-        if u.n == 0 or lower_layout::int_type_behind(ptr(dv), src, d.mod_start, d.mod_len, u.s, u.n).n == 0 { return none }
-      }
+      if n != 1 or not lower_layout::scalar_name_is_int_conv(str_at((src + cs), cl)) { return none }
       match ah {
-        Some(aq) => { a := deref(arg_p(aq)); if d_is_num(a.e) { Option(ptr(Expr)).Some(a.e) } else { none } }
+        Some(aq) => {
+          c : ConstInt = d_const_eval(deref(arg_p(aq)).e, ms, ml, depth + 1, decls, src)?
+          d_const_in(c.v, cs, cl, src)
+        }
         None => { none }
       }
     }
-    Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::StructLit | Expr::Field
+    Expr::Bin(op, l, x) => {
+      a : ConstInt = d_const_eval(l, ms, ml, depth + 1, decls, src)?
+      b : ConstInt = d_const_eval(x, ms, ml, depth + 1, decls, src)?
+      if a.tn != 0 and b.tn != 0 and not streq(src, a.ts, a.tn, b.ts, b.tn) { return none }
+      if a.v >= D_CONST_SPAN or b.v >= D_CONST_SPAN or a.v <= 0 - D_CONST_SPAN or b.v <= 0 - D_CONST_SPAN { return none }
+      mut v := 0
+      if op == 16 { v = a.v + b.v }
+      else if op == 17 { v = a.v - b.v }
+      else if op == 18 { v = a.v * b.v }
+      else if (op == 19 or op == 29) and a.v >= 0 and b.v > 0 { v = if op == 19 { a.v / b.v } else { a.v % b.v } }
+      else { return none }
+      if a.tn != 0 { return d_const_in(v, a.ts, a.tn, src) }
+      if b.tn != 0 { return d_const_in(v, b.ts, b.tn, src) }
+      Option(ConstInt).Some(ConstInt(v = v, ts = 0, tn = 0))
+    }
+    Expr::Var(s, n) => {
+      if d_qual_head_before(src, s).n != 0 or d_colon_pos(src, s, n) >= 0 { return none }
+      i := lower_layout::name_bound_in(ptr(decls), src, ms, ml, s, n)?
+      d_const_int(deref(decl_at(Decl, rt::vec_get(decls, i))), depth + 1, decls, src)
+    }
+    Expr::BoolLit | Expr::If | Expr::Match | Expr::StructLit | Expr::Field
       | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
       | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
       | Expr::Bitcast | Expr::Loop => { none }
   }
 }
-d_is_num := fn(e : ptr(Expr)) -> bool {
-  match deref(e) {
-    Expr::Num => { true }
-    Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
+## Is `d` a constant of a brand over an integer, written `T(5)`?
+d_brand_number := fn(d : Decl, decls : rt::Vec, src : ptr(u8)) -> bool {
+  ## null-ok: a value declared without an initializer carries a null value expression (ast.al)
+  if d.is_fn or d.kind != lower_layout::DECL_KIND_VALUE or d.arity != 0 or d.ret_tl != 0 or unchecked bitcast(usize, d.value) == 0 or d_value_is_mut(d, src) { return false }
+  w := lower_layout::value_type_written(src, d)
+  match deref(d.value) {
+    Expr::Call(cs, cl, n, ah) => {
+      if n != 1 or (w.n != 0 and not streq(src, w.s, w.n, cs, cl)) { return false }
+      u := lower_layout::brand_underlying(ptr(decls), src, cs, cl)
+      if u.n == 0 or lower_layout::int_type_behind(ptr(decls), src, d.mod_start, d.mod_len, u.s, u.n).n == 0 { return false }
+      match ah {
+        Some(aq) => {
+          c : Option(ConstInt) = d_const_eval(deref(arg_p(aq)).e, d.mod_start, d.mod_len, 0, decls, src)
+          match c { Some(x) => { x.tn == 0 }; None => { false } }
+        }
+        None => { false }
+      }
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::StructLit | Expr::Field
       | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
       | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
       | Expr::Bitcast | Expr::Loop => { false }
   }
 }
-d_num_value := fn(e : ptr(Expr)) -> i64 {
-  match deref(e) {
-    Expr::Num(v, s, n) => { v }
-    Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
-      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
-      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
-      | Expr::Bitcast | Expr::Loop => { panic("driver: the value of an expression that is no integer literal") }
-  }
-}
 d_value_is_mut := fn(d : Decl, src : ptr(u8)) -> bool { d.name_start >= 4 and str_at((src + d.name_start - 4), 4) == "mut " }
-## #2422. The integer constant that the bare name `[vs, vs+vl)` read in module `[ms, ms+ml)` means, when another
+## The module-level value that the bare name `[vs, vs+vl)`, read or written in module `[ms, ms+ml)`, means: the
+## module's own, or the one a listed projection or an enclosing module gives it. None for a name the function itself
+## binds. The entry module's functions are left as they were.
+d_own_value := fn(vs : usize, vl : usize, ms : usize, ml : usize, decls : rt::Vec, src : ptr(u8)) -> Option(usize) {
+  none := Option(usize).None
+  if vl == 0 or D_QUAL_NA == 0 or d_in_entry(ms, ml, src) or d_qual_head_before(src, vs).n != 0 or d_arm_binds(vs, vl, src) { return none }
+  i := lower_layout::name_bound_in(ptr(decls), src, ms, ml, vs, vl)?
+  d := deref(decl_at(Decl, rt::vec_get(decls, i)))
+  if d.is_fn or d.kind != lower_layout::DECL_KIND_VALUE { return none }
+  ## unchecked-ok: `D_QUAL_NA` holds the node arena's address (`d_qual_sweep` sets it).
+  na := unchecked bitcast(ptr(mut rt::Arena), D_QUAL_NA)
+  if sema::sema_lambda_binds_name(D_QUAL_PH, D_QUAL_BODY, src, vs, vl, na) { return none }
+  Option(usize).Some(i)
+}
+## #2422. The integer constant that the expression `e` read in module `[ms, ms+ml)` is the bare name of, when another
 ## module-level value has its name. The twins read a value by its name alone, so two of them would be one: the
 ## read becomes the number in the constant's own type (`u64(40)`; an integer literal alone is an `i64`, Types §9.1),
 ## and the declaration is not kept for it.
-d_number_read := fn(vs : usize, vl : usize, ms : usize, ml : usize, decls : rt::Vec, src : ptr(u8)) -> Option(usize) {
+d_number_read := fn(e : ptr(Expr), ms : usize, ml : usize, decls : rt::Vec, src : ptr(u8)) -> Option(usize) {
   none := Option(usize).None
-  if vl == 0 or D_QUAL_NA == 0 or d_in_entry(ms, ml, src) or d_qual_head_before(src, vs).n != 0 or d_arm_binds(vs, vl, src) { return none }
-  mut dv := decls
-  b : Option(usize) = lower_layout::name_bound_in(ptr(dv), src, ms, ml, vs, vl)
-  match b {
-    Some(i) => {
-      d := deref(decl_at(Decl, rt::vec_get(decls, i)))
-      num : Option(ptr(Expr)) = d_const_number(d, decls, src)
-      match num { Some(x) => {}; None => { return none } }
-      if d_value_name_count(vs, vl, decls, src) < 2 { return none }
-      ## a brand is a name of the module that declares the constant
-      if not d_is_num(d.value) and not streq(src, d.mod_start, d.mod_len, ms, ml) { return none }
-      ## unchecked-ok: `D_QUAL_NA` holds the node arena's address (`d_qual_sweep` sets it).
-      na := unchecked bitcast(ptr(mut rt::Arena), D_QUAL_NA)
-      if sema::sema_lambda_binds_name(D_QUAL_PH, D_QUAL_BODY, src, vs, vl, na) { return none }
-      Option(usize).Some(i)
-    }
-    None => { none }
-  }
-}
-d_write_number := fn(e : ptr(Expr), i : usize, decls : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8)) {
+  v := d_var_span(e)
+  if v.n == 0 or d_in_entry(ms, ml, src) or d_value_name_count(v.s, v.n, decls, src) < 2 { return none }
+  i := d_own_value(v.s, v.n, ms, ml, decls, src)?
   d := deref(decl_at(Decl, rt::vec_get(decls, i)))
-  mut nc : Expr = deref(d.value)
-  if d_is_num(d.value) {
-    w := lower_layout::value_type_written(src, d)
-    mut ts : usize = 0
-    mut tn : usize = 0
-    if w.n != 0 {
-      mut dv := decls
-      t := lower_layout::int_type_behind(ptr(dv), src, d.mod_start, d.mod_len, w.s, w.n)
-      ts = t.s
-      tn = t.n
-    } else {
-      mut sb := rt::strbuf(deref(na), 16)
-      tn = rt::push_str(sb, "i64")
-      ## unchecked-ok: a synthesized name is an offset from the source base (`d_iterfor_name`)
-      ts = unchecked (bitcast(usize, rt::strbuf_base(sb)) - bitcast(usize, src))
-    }
-    nc = Expr.Call(ts, tn, 1, d_insert_arg(Option(ptr(mut Arg)).None, 0, d.value, na))
-  }
-  ## unchecked-ok: the walker rewrites the node in place, as `d_qual_expr`'s call arm does (#760's typed handle is pending).
-  deref(unchecked bitcast(ptr(mut Expr), e)) = nc
+  ## a brand is a name of the module that declares the constant
+  if d_brand_number(d, decls, src) and streq(src, d.mod_start, d.mod_len, ms, ml) { return Option(usize).Some(i) }
+  c : Option(ConstInt) = d_const_int(d, 0, decls, src)
+  match c { Some(x) => { Option(usize).Some(i) }; None => { if d_const_bool(d, decls, src) { Option(usize).Some(i) } else { none } } }
 }
-## #2422. A bare name read or written in module `[ms, ms+ml)` keeps the module value it is bound to there:
-## the module's own (`W := 40`), or the one a listed projection or an enclosing module gives it. That value
-## was pruned, and the read then bound the entry module's own `W` (a wrong value) or nothing. Two kept
-## values of one name are a label collision, which `d_kept_name_clash` answers. A name the function itself
-## binds is left as it was.
-d_mark_own_value := fn(vs : usize, vl : usize, ms : usize, ml : usize, decls : rt::Vec, src : ptr(u8)) {
-  if D_KEEP == 0 or vl == 0 or D_QUAL_NA == 0 { return }
-  if d_in_entry(ms, ml, src) or d_qual_head_before(src, vs).n != 0 or d_arm_binds(vs, vl, src) { return }
-  mut dv := decls
-  b : Option(usize) = lower_layout::name_bound_in(ptr(dv), src, ms, ml, vs, vl)
-  match b {
-    Some(i) => {
-      ## unchecked-ok: `D_KEEP` holds the reachability block's arena address (see its declaration).
-      kb := unchecked bitcast(ptr(mut u8), D_KEEP)
-      d := deref(decl_at(Decl, rt::vec_get(decls, i)))
-      if d.is_fn == false and d.kind == lower_layout::DECL_KIND_VALUE and rt::rec_get(kb, i) == 0 and not d_entry_has_equal(d, decls, src) {
-        ## unchecked-ok: `D_QUAL_NA` holds the node arena's address (`d_qual_sweep` sets it).
-        na := unchecked bitcast(ptr(mut rt::Arena), D_QUAL_NA)
-        if not sema::sema_lambda_binds_name(D_QUAL_PH, D_QUAL_BODY, src, vs, vl, na) { rt::rec_set(kb, i, 1) ; D_KEEP_CHANGED = 1 }
+## Is `d` a constant `true` or `false` of the type `bool`?
+d_const_bool := fn(d : Decl, decls : rt::Vec, src : ptr(u8)) -> bool {
+  ## null-ok: a value declared without an initializer carries a null value expression (ast.al)
+  if d.is_fn or d.kind != lower_layout::DECL_KIND_VALUE or d.arity != 0 or unchecked bitcast(usize, d.value) == 0 or d_value_is_mut(d, src) { return false }
+  match deref(d.value) {
+    Expr::BoolLit(v) => { d_value_type(d, decls, src) == "bool" }
+    Expr::Num | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
+      | Expr::Bitcast | Expr::Loop => { false }
+  }
+}
+d_number_of := fn(e : ptr(Expr), ms : usize, ml : usize, decls : rt::Vec, src : ptr(u8)) -> bool {
+  i : Option(usize) = d_number_read(e, ms, ml, decls, src)
+  match i { Some(x) => { true }; None => { false } }
+}
+d_write_number := fn(e : ptr(Expr), ms : usize, ml : usize, decls : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8)) {
+  i : Option(usize) = d_number_read(e, ms, ml, decls, src)
+  match i {
+    Some(x) => {
+      d := deref(decl_at(Decl, rt::vec_get(decls, x)))
+      mut nc : Expr = deref(d.value)
+      c : Option(ConstInt) = d_const_int(d, 0, decls, src)
+      match c {
+        Some(k) => {
+          t := if k.tn != 0 { CSpan(s = k.ts, n = k.tn) } else { d_made_text("i64", 0, false, na, src) }
+          mut num := d.value
+          if not lower_layout::ex_is_num_lit(num) {
+            lit := if k.v >= 0 { d_made_text("", k.v, true, na, src) } else { CSpan(s = 0, n = 0) }
+            num = parser::newnode(na, Expr.Num(k.v, lit.s, lit.n))
+            ## the shared IR builds a number whose type is recorded
+            ir::sty_put(num, ir::sty_get(d.value))
+          }
+          nc = Expr.Call(t.s, t.n, 1, d_insert_arg(Option(ptr(mut Arg)).None, 0, num, na))
+        }
+        None => {}
       }
+      ## unchecked-ok: the walker rewrites the node in place, as `d_qual_expr`'s call arm does (#760's typed handle is pending).
+      deref(unchecked bitcast(ptr(mut Expr), e)) = nc
     }
     None => {}
   }
 }
+## The text `s`, or the number `v`, in the arena, as a span of the source.
+d_made_text := fn(s : str, v : i64, number : bool, na : ptr(mut rt::Arena), src : ptr(u8)) -> CSpan {
+  mut sb := rt::strbuf(deref(na), 32)
+  n := if number { rt::push_int(sb, v) } else { rt::push_str(sb, s) }
+  ## unchecked-ok: a synthesized name is an offset from the source base (`d_iterfor_name`)
+  CSpan(s = unchecked (bitcast(usize, rt::strbuf_base(sb)) - bitcast(usize, src)), n = n)
+}
+## #2422. A bare name read or written in module `[ms, ms+ml)` keeps the module value it is bound to there. That value
+## was pruned, and the read then bound the entry module's own `W` (a wrong value) or nothing. Two kept values of one
+## name share its label unless `d_labels_apart`; `d_settle_values` keeps one.
+d_mark_own_value := fn(vs : usize, vl : usize, ms : usize, ml : usize, decls : rt::Vec, src : ptr(u8)) {
+  if D_KEEP == 0 { return }
+  b : Option(usize) = d_own_value(vs, vl, ms, ml, decls, src)
+  match b {
+    Some(i) => {
+      ## unchecked-ok: `D_KEEP` holds the reachability block's arena address (see its declaration).
+      kb := unchecked bitcast(ptr(mut u8), D_KEEP)
+      if rt::rec_get(kb, i) == 0 and not d_entry_has_equal(deref(decl_at(Decl, rt::vec_get(decls, i))), decls, src) { rt::rec_set(kb, i, 1) ; D_KEEP_CHANGED = 1 }
+    }
+    None => {}
+  }
+}
+## The reachability block while the walk rewrites, else 0: what was kept is then settled.
+mut D_KEPT : usize = 0
+## Does the bare name `[vs, vs+vl)`, read or written in module `[ms, ms+ml)`, mean a value that is not kept while
+## another of its name is, or a kept one that its label does not find from here? The twins would take the other one.
+d_name_lost := fn(vs : usize, vl : usize, ms : usize, ml : usize, decls : rt::Vec, src : ptr(u8)) -> bool {
+  if D_KEPT == 0 or d_in_entry(ms, ml, src) { return false }
+  ## unchecked-ok: `D_KEPT` holds the reachability block's arena address (see its declaration).
+  kb := unchecked bitcast(ptr(mut u8), D_KEPT)
+  b : Option(usize) = d_own_value(vs, vl, ms, ml, decls, src)
+  match b {
+    Some(i) => {
+      d := deref(decl_at(Decl, rt::vec_get(decls, i)))
+      if not d_emits_bare_label(d, decls, src) or not d_kept_namesake(i, kb, decls, src) { return false }
+      if rt::rec_get(kb, i) == 0 { return not d_entry_has_equal(d, decls, src) }
+      not streq(src, d.mod_start, d.mod_len, ms, ml)
+    }
+    None => { false }
+  }
+}
+d_kept_namesake := fn(i : usize, kb : ptr(mut u8), decls : rt::Vec, src : ptr(u8)) -> bool {
+  d := deref(decl_at(Decl, rt::vec_get(decls, i)))
+  for j in 0..rt::vec_len(decls) {
+    if j != i and rt::rec_get(kb, j) != 0 {
+      o := deref(decl_at(Decl, rt::vec_get(decls, j)))
+      if streq(src, o.name_start, o.name_len, d.name_start, d.name_len) and d_emits_bare_label(o, decls, src) { return true }
+    }
+  }
+  false
+}
+## Does `e` read such a name, or a part of what it names?
+d_reads_lost := fn(e : ptr(Expr), ms : usize, ml : usize, decls : rt::Vec, src : ptr(u8)) -> bool {
+  if D_KEPT == 0 { return false }
+  match deref(e) {
+    Expr::Var(s, n) => { d_name_lost(s, n, ms, ml, decls, src) }
+    Expr::Field(b, fs, fl) => { d_reads_lost(b, ms, ml, decls, src) }
+    Expr::Index(b, i) => { d_reads_lost(b, ms, ml, decls, src) }
+    Expr::Slice(b, lo, hi) => { d_reads_lost(b, ms, ml, decls, src) }
+    Expr::AddrOf(b) => { d_reads_lost(b, ms, ml, decls, src) }
+    Expr::Deref(b) => { d_reads_lost(b, ms, ml, decls, src) }
+    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::EnumLit
+      | Expr::StrLit | Expr::ArrayLit | Expr::Try | Expr::FloatLit | Expr::CompField | Expr::Unchecked | Expr::Lambda
+      | Expr::FnRef | Expr::Bitcast | Expr::Loop => { false }
+  }
+}
+## Make of `e` a name that nothing binds: the twins trap where it is read.
+d_write_trap := fn(e : ptr(Expr), na : ptr(mut rt::Arena), src : ptr(u8)) {
+  t := d_made_text("__lost", 0, false, na, src)
+  ## unchecked-ok: the walker rewrites the node in place, as `d_qual_expr`'s call arm does (#760's typed handle is pending).
+  deref(unchecked bitcast(ptr(mut Expr), e)) = Expr.Var(t.s, t.n)
+}
+## Do the twins tell the values `a` and `b` of one name apart? Each finds a scalar's cell by the module that reads it
+## (`lower_layout::push_global_label`) and its type by the name alone.
+d_labels_apart := fn(a : Decl, b : Decl, decls : rt::Vec, src : ptr(u8)) -> bool {
+  if a.is_fn or b.is_fn or streq(src, a.mod_start, a.mod_len, b.mod_start, b.mod_len) { return false }
+  if not d_is_cell(a, decls, src) or not d_is_cell(b, decls, src) { return false }
+  t := d_word_type(d_value_type(a, decls, src))
+  t.len != 0 and t == d_word_type(d_value_type(b, decls, src))
+}
+## `usize` is `u64` by another name to the twins, and `isize` is `i64`.
+d_word_type := fn(t : str) -> str {
+  if t == "usize" { return "u64" }
+  if t == "isize" { return "i64" }
+  t
+}
+d_is_cell := fn(d : Decl, decls : rt::Vec, src : ptr(u8)) -> bool {
+  if lower_layout::ex_value_is_scalar(d.value) or lower_ctx::expr_is_float_lit(d.value) { return true }
+  if d_in_entry(d.mod_start, d.mod_len, src) { return false }
+  c : Option(ConstInt) = d_first_int(d, 0, decls, src)
+  match c { Some(k) => { k.v >= 0 }; None => { false } }
+}
+## Of the kept values of one name that share a label, keep the entry module's, else the first: each read of another
+## one traps where it runs (`d_reads_lost`). Where the entry module's name means a value that is not kept, none is.
+d_settle_values := fn(kb : ptr(mut u8), decls : rt::Vec, src : ptr(u8)) {
+  cnt := rt::vec_len(decls)
+  for i in 0..cnt {
+    d := deref(decl_at(Decl, rt::vec_get(decls, i)))
+    if rt::rec_get(kb, i) != 0 and not d.is_fn and d.name_len != 0 and d_emits_bare_label(d, decls, src) {
+      here := d_in_entry(d.mod_start, d.mod_len, src)
+      if not here {
+        b : Option(usize) = lower_layout::name_bound_in(ptr(decls), src, D_EMS, D_EML, d.name_start, d.name_len)
+        match b { Some(x) => { if x != i and not d_in_entry(deref(decl_at(Decl, rt::vec_get(decls, x))).mod_start, deref(decl_at(Decl, rt::vec_get(decls, x))).mod_len, src) { rt::rec_set(kb, i, 0) } }; None => {} }
+      }
+      for j in 0..cnt {
+        if j != i and rt::rec_get(kb, j) != 0 and rt::rec_get(kb, i) != 0 and not here {
+          o := deref(decl_at(Decl, rt::vec_get(decls, j)))
+          if streq(src, o.name_start, o.name_len, d.name_start, d.name_len) and d_emits_bare_label(o, decls, src)
+             and not d_labels_apart(d, o, decls, src) and (j < i or o.is_fn or d_in_entry(o.mod_start, o.mod_len, src)) { rt::rec_set(kb, i, 0) }
+        }
+      }
+    }
+  }
+}
 d_qual_stmts := fn(head : Option(ptr(mut Stmt)), ms : usize, ml : usize, decls : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8)) {
+  ## what only another module's function needs walked: the entry module's are left as they were (`d_in_entry`)
+  inner := not d_in_entry(ms, ml, src)
   mut st : Option(ptr(mut Stmt)) = head
   loop {
     match st {
       Some(stq) => {
         x := deref(stmt_p(Stmt, stq))
         match x {
-          Stmt::Assign(ns, nl, v, nx) => { d_mark_own_value(ns, nl, ms, ml, decls, src); d_qual_expr(v, ms, ml, decls, na, src) }
+          Stmt::Assign(ns, nl, v, nx) => { d_mark_own_value(ns, nl, ms, ml, decls, src); if d_name_lost(ns, nl, ms, ml, decls, src) { d_write_trap(v, na, src) }; d_qual_expr(v, ms, ml, decls, na, src) }
           Stmt::Return(rv, nx) => { if unchecked bitcast(usize, rv) != 0 { d_qual_expr(rv, ms, ml, decls, na, src) } }
           Stmt::ExprStmt(e, nx) => { d_qual_expr(e, ms, ml, decls, na, src) }
           Stmt::If(c, th, el, nx) => { d_qual_expr(c, ms, ml, decls, na, src); d_qual_stmts(th, ms, ml, decls, na, src); d_qual_stmts(el, ms, ml, decls, na, src) }
@@ -7626,20 +7840,35 @@ d_qual_stmts := fn(head : Option(ptr(mut Stmt)), ms : usize, ml : usize, decls :
           Stmt::For(fns, fnl, lo, hi, b, nx) => { if unchecked bitcast(usize, lo) != 0 { d_qual_expr(lo, ms, ml, decls, na, src) }; if unchecked bitcast(usize, hi) != 0 { d_qual_expr(hi, ms, ml, decls, na, src) }; d_qual_stmts(b, ms, ml, decls, na, src) }
           Stmt::Loop(b, nx) => { d_qual_stmts(b, ms, ml, decls, na, src) }
           Stmt::Unchecked(b, nx) => { d_qual_stmts(b, ms, ml, decls, na, src) }
-          Stmt::AllocWith(ae, b, nx) => { d_qual_stmts(b, ms, ml, decls, na, src) }
+          Stmt::AllocWith(ae, b, nx) => { if inner { d_qual_expr(ae, ms, ml, decls, na, src) }; d_qual_stmts(b, ms, ml, decls, na, src) }
           Stmt::DerefAssign(p, v, nx) => { d_qual_expr(p, ms, ml, decls, na, src); d_qual_expr(v, ms, ml, decls, na, src) }
-          Stmt::IndexAssign(b, ix, v, nx) => { d_qual_expr(b, ms, ml, decls, na, src); d_qual_expr(ix, ms, ml, decls, na, src); d_qual_expr(v, ms, ml, decls, na, src) }
-          Stmt::FieldAssign(bns, bnl, ffs, ffl, fv, nx) => { d_mark_own_value(bns, bnl, ms, ml, decls, src); d_qual_expr(fv, ms, ml, decls, na, src) }
-          Stmt::FieldPathAssign(pl, fpv, nx) => { d_qual_expr(fpv, ms, ml, decls, na, src) }
-          Stmt::IndexFieldAssign(b, ix, ffs, ffl, v, nx) => { d_qual_expr(v, ms, ml, decls, na, src) }
+          Stmt::IndexAssign(b, ix, v, nx) => { if d_reads_lost(b, ms, ml, decls, src) { d_write_trap(v, na, src) }; d_qual_expr(b, ms, ml, decls, na, src); d_qual_expr(ix, ms, ml, decls, na, src); d_qual_expr(v, ms, ml, decls, na, src) }
+          Stmt::FieldAssign(bns, bnl, ffs, ffl, fv, nx) => { d_mark_own_value(bns, bnl, ms, ml, decls, src); if d_name_lost(bns, bnl, ms, ml, decls, src) { d_write_trap(fv, na, src) }; d_qual_expr(fv, ms, ml, decls, na, src) }
+          Stmt::FieldPathAssign(pl, fpv, nx) => { if d_reads_lost(pl, ms, ml, decls, src) { d_write_trap(fpv, na, src) }; d_qual_expr(fpv, ms, ml, decls, na, src) }
+          Stmt::IndexFieldAssign(b, ix, ffs, ffl, v, nx) => { if d_reads_lost(b, ms, ml, decls, src) { d_write_trap(v, na, src) }; if inner { d_qual_expr(ix, ms, ml, decls, na, src) }; d_qual_expr(v, ms, ml, decls, na, src) }
           Stmt::Match(sc, ah, nx) => { d_qual_expr(sc, ms, ml, decls, na, src); if not d_in_entry(ms, ml, src) { d_qual_arms(ah, ms, ml, decls, na, src) } }
-          Stmt::Break | Stmt::Continue | Stmt::CompIf | Stmt::CompFor | Stmt::CompMatch
-            | Stmt::CompForRange => {}
+          Stmt::Break(bv, bd, nx) => { if inner and ir::expr_present(bv) { d_qual_expr(bv, ms, ml, decls, na, src) } }
+          Stmt::CompIf(c, th, el, nx) => { if inner { d_qual_expr(c, ms, ml, decls, na, src); d_qual_stmts(th, ms, ml, decls, na, src); d_qual_stmts(el, ms, ml, decls, na, src) } }
+          Stmt::CompFor(vs, vl, iv, b, nx) => { if inner { d_qual_stmts(b, ms, ml, decls, na, src) } }
+          Stmt::CompForRange(vs, vl, lo, hi, b, nx) => { if inner { d_qual_expr(lo, ms, ml, decls, na, src); d_qual_expr(hi, ms, ml, decls, na, src); d_qual_stmts(b, ms, ml, decls, na, src) } }
+          Stmt::CompMatch(sc, ah, nx) => { if inner { d_qual_arms(ah, ms, ml, decls, na, src) } }
+          Stmt::Continue => {}
         }
         st = stmt_next(stq)
       }
       None => { break }
     }
+  }
+}
+## The twins have a cell for a `mut` value only where its initializer is a literal (`mut n : u64 = 4 * 8` has none).
+## With a namesake elsewhere, whose cell it shared before, the number is written in its place.
+d_write_first := fn(d : Decl, decls : rt::Vec, src : ptr(u8)) {
+  if lower_layout::ex_value_is_scalar(d.value) or d_value_name_count(d.name_start, d.name_len, decls, src) < 2 { return }
+  c : Option(ConstInt) = d_first_int(d, 0, decls, src)
+  match c {
+    ## unchecked-ok: the walker rewrites the node in place, as `d_qual_expr`'s call arm does (#760's typed handle is pending).
+    Some(k) => { if k.v >= 0 { deref(unchecked bitcast(ptr(mut Expr), d.value)) = Expr.Num(k.v, 0, 0) } }
+    None => {}
   }
 }
 ## Walk every fn body (+ trailing return expr) of the decls currently flagged in `keep` — or of ALL
@@ -7671,6 +7900,7 @@ d_qual_sweep := fn(decls : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8), keep
       if d.is_fn == false and d.kind == lower_layout::DECL_KIND_VALUE and unchecked bitcast(usize, d.value) != 0 and not d_in_entry(d.mod_start, d.mod_len, src) {
         ## unchecked-ok: `D_QUAL_NA` holds the node arena's address as a word (see its declaration)
         D_QUAL_NA = unchecked bitcast(usize, na)
+        if D_QUAL_RW != 0 and d_value_is_mut(d, src) { d_write_first(d, decls, src) }
         d_qual_expr(d.value, d.mod_start, d.mod_len, decls, na, src)
       }
     }
@@ -7707,7 +7937,7 @@ d_kept_name_clash := fn(decls : rt::Vec, src : ptr(u8), keep : usize) -> bool {
           if rt::rec_get(kb, j) != 0 {
             dj := deref(decl_at(Decl, rt::vec_get(decls, j)))
             if dj.name_len == di.name_len and str_at((src + dj.name_start), dj.name_len) == str_at((src + di.name_start), di.name_len) {
-              if d_emits_bare_label(dj, decls, src) and d_ovl_wat_separable(di, dj, src) == false { return true }
+              if d_emits_bare_label(dj, decls, src) and not d_ovl_wat_separable(di, dj, src) and not d_labels_apart(di, dj, decls, src) { return true }
             }
           }
           j += 1
@@ -7731,7 +7961,8 @@ d_kept_name_clash := fn(decls : rt::Vec, src : ptr(u8), keep : usize) -> bool {
 ##   2. iterate the call graph to a fixpoint, marking each callee a kept fn can bind to (a qualified
 ##      call marks its exact target; a bare call marks EVERY same-named candidate, so ambiguity is
 ##      visible to the guard);
-##   3. if any two kept decls would emit the SAME bare label, DROP the whole injected set and fall
+##   3. of two kept VALUES under one label keep one, and make each read of the other trap (`d_settle_values`, #2422);
+##      if any two kept decls would still emit the SAME bare label, DROP the whole injected set and fall
 ##      back to the entry module alone — precisely the pre-injection decl set, so a program that
 ##      compiled before still compiles the same way, and nothing is ever bound to the wrong function;
 ##   4. otherwise rewrite the qualified callees to their target's bare name and emit the kept set.
@@ -7760,6 +7991,7 @@ d_resolve_and_prune := fn(decls : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8
     d_qual_sweep(decls, na, src, kb)
   }
   D_KEEP = 0
+  d_settle_values(rt::rec_at(kb), decls, src)
   clash := d_kept_name_clash(decls, src, kb)
   if clash {
     ## fall back to the entry module alone (no rewriting ran, so every qualified callee still hits
@@ -7775,7 +8007,9 @@ d_resolve_and_prune := fn(decls : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8
     return ud
   }
   D_QUAL_RW = 1
+  D_KEPT = kb
   d_qual_sweep(decls, na, src, kb)
+  D_KEPT = 0
   D_QUAL_RW = 0
   mut pd := rt::vec_cap(deref(tar), cnt + 1)
   i = 0

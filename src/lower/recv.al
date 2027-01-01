@@ -43,6 +43,7 @@ recv_ty_of := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), ms : usize,
       }
     }
     Expr::Call(cs, cl, na, ah) => {
+      if is_local(local_callee(e, cs, cl, decls, src, ms, ml)) { return recv_ty_none() }
       mut ci := generic_decl_of(decls, src, cs, cl, ms, ml, na, ah, a)
       if ci < 0 { ci = resolve_callee_idx(decls, src, cs, cl, ms, ml) }
       if ci < 0 { return recv_ty_none() }
@@ -183,7 +184,8 @@ Near := enum { Free, Keep, Hidden }
 near_keeps := fn(n : Near) -> bool { match n { Near::Keep => { true }; Near::Free | Near::Hidden => { false } } }
 near_hides := fn(n : Near) -> bool { match n { Near::Hidden => { true }; Near::Free | Near::Keep => { false } } }
 near_meaning := fn(e : ptr(Expr), cp : CallParts, decls : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : usize, rd : usize, nk : Namesakes, a : rt::Arena) -> Near {
-  if local_callable(e, cp, src) { return Near.Keep }
+  ## even an ill-formed call of a local stays with the resolvers, as on `main`
+  if is_local(local_callee(e, cp.cs, cp.cl, decls, src, ms, ml)) { return Near.Keep }
   mut hit : i64 = -1
   ## the rank of the module on the chain that gives the name to `hit`
   mut hr : i64 = -1
@@ -232,40 +234,78 @@ near_function := fn(cp : CallParts, decls : ptr(rt::Vec), src : ptr(u8), i : usi
   }
   Near.Keep
 }
-## Does the function being walked bind the callee's name where the call `e` stands? A local or parameter of
-## any type shadows the module's functions; even an ill-formed call stays with the resolvers, as on `main`.
-local_callable := fn(e : ptr(Expr), cp : CallParts, src : ptr(u8)) -> bool {
-  if driver::d_ovl_bind_count(cp.cs, cp.cl, src) == 0 { return false }
+## What the function being walked binds a callee's name to where the call stands: nothing (`No`), a function value that
+## takes so many arguments (`Takes`), a value that is no function (`Value`), or one this does not read. A local or parameter of any type shadows the
+## module's functions (Declarations §6.1).
+pub CalleeBind := enum { No, Takes(usize), Value, Unread }
+pub local_callee := fn(e : ptr(Expr), cs : usize, cl : usize, decls : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : usize) -> CalleeBind {
+  if cl == 0 or driver::d_ovl_bind_count(cs, cl, src) == 0 { return CalleeBind.No }
   ## the scope walk looks for an occurrence of a variable: the callee stands in for one while it is asked
   call : Expr = deref(e)
-  set_expr(e, Expr.Var(cp.cs, cp.cl))
-  b : Option(UfcsBind) = ufcs_scope_body(FILL_FN_BODY, FILL_FN_TAIL, cp.cs, cp.cl, src)
+  set_expr(e, Expr.Var(cs, cl))
+  b : Option(UfcsBind) = ufcs_scope_body(FILL_FN_BODY, FILL_FN_TAIL, cs, cl, src)
+  at := CalleeAt(decls = decls, src = src, ms = ms, ml = ml)
+  mut r : CalleeBind = CalleeBind.Unread
+  match b { Some(x) => { r = local_bound(x, CSpan(s = cs, n = cl), at, 0) }; None => {} }
   set_expr(e, call)
+  r
+}
+CalleeAt := struct { decls : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : usize }
+## The same of the name `w`, which the scope walk binds to `b`.
+local_bound := fn(b : UfcsBind, w : CSpan, at : CalleeAt, depth : usize) -> CalleeBind {
+  src := at.src
   match b {
-    Some(x) => {
-      match x {
-        UfcsBind::Outer => {
-          mut p := FILL_FN_PARAMS
-          loop {
-            match p {
-              Some(pq) => {
-                pm := deref(param_p(pq))
-                if lower_ctx::streq(src, pm.ns, pm.nl, cp.cs, cp.cl) { return true }
-                p = pm.next
+    UfcsBind::Outer => {
+      mut p := FILL_FN_PARAMS
+      loop {
+        match p {
+          Some(pq) => {
+            pm := deref(param_p(pq))
+            if lower_ctx::streq(src, pm.ns, pm.nl, w.s, w.n) { return local_typed(at.decls, src, pm.ts, pm.tl) }
+            p = pm.next
+          }
+          None => { break }
+        }
+      }
+      CalleeBind.No
+    }
+    UfcsBind::Typed(ts, tn) => { local_typed(at.decls, src, ts, tn) }
+    UfcsBind::Init(v) => {
+      if depth > 8 { return CalleeBind.Unread }
+      match deref(v) {
+        Expr::Var(s, n) => {
+          if driver::d_colon_pos(src, s, n) < 0 {
+            o : Option(UfcsBind) = ufcs_scope_body(FILL_FN_BODY, FILL_FN_TAIL, s, n, src)
+            match o {
+              Some(x) => {
+                l : CalleeBind = local_bound(x, CSpan(s = s, n = n), at, depth + 1)
+                if is_local(l) { return l }
               }
-              None => { return false }
+              None => { return CalleeBind.Unread }
             }
           }
-          false
+          i := fill_callee_idx(at.decls, src, s, n, Option(ptr(mut Arg)).None, at.ms, at.ml)
+          if i < 0 { return CalleeBind.Unread }
+          d := deref(lower_ctx::decl_get(at.decls, usize(i)))
+          if d.is_fn { CalleeBind.Takes(d.arity) } else { CalleeBind.Unread }
         }
-        UfcsBind::Typed(_, _) => { true }
-        UfcsBind::Init(_) => { true }
-        UfcsBind::Unread => { true }
+        Expr::Num | Expr::BoolLit | Expr::Bin | Expr::StructLit | Expr::EnumLit | Expr::StrLit | Expr::ArrayLit
+          | Expr::FloatLit | Expr::Slice => { CalleeBind.Value }
+        Expr::If | Expr::Match | Expr::Call | Expr::Field | Expr::AddrOf | Expr::Deref | Expr::Index | Expr::Try
+          | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { CalleeBind.Unread }
       }
     }
-    None => { true }
+    ## the index of a `for` over numbers is one
+    UfcsBind::Unread => { match SCOPE_FOR_BOUND { Some(x) => { CalleeBind.Value }; None => { CalleeBind.Unread } } }
   }
 }
+local_typed := fn(decls : ptr(rt::Vec), src : ptr(u8), ts : usize, tn : usize) -> CalleeBind {
+  if tn < 2 { return CalleeBind.Unread }
+  n := ecallee_param_count(src, ts)
+  if n >= 0 { return CalleeBind.Takes(usize(n)) }
+  if lower_layout::type_is_scalar_or_str(decls, src, ts, tn) { CalleeBind.Value } else { CalleeBind.Unread }
+}
+pub is_local := fn(l : CalleeBind) -> bool { match l { CalleeBind::No => { false }; CalleeBind::Takes | CalleeBind::Value | CalleeBind::Unread => { true } } }
 ## The same of the nearest import, alias or value that the module `[ms, ms+ml)`, or one around it, binds the
 ## callee's name by.
 near_binding := fn(cp : CallParts, decls : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : usize, rd : usize, hit : i64, hr : i64, a : rt::Arena) -> Near {

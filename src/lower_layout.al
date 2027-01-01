@@ -8130,6 +8130,19 @@ pub int_type_behind := fn(decls : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : 
     TypeName::Free => { if scalar_name_is_int_conv(str_at((src + s), n)) { LSpan(s = s, n = n) } else { none } }
   }
 }
+pub builtin_value_name := fn(t : str) -> bool {
+  scalar_name_is_int_conv(t) or t == "bool" or t == "char" or t == "f32" or t == "f64" or t == "str"
+}
+## The same for any builtin scalar type or `str`.
+pub builtin_behind := fn(decls : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : usize, s : usize, n : usize) -> LSpan {
+  none := LSpan(s = 0, n = 0)
+  t := type_name_walk(decls, src, ms, ml, s, n, false)
+  match t {
+    TypeName::Decl(_i) => { none }
+    TypeName::Path(ps, pn) => { if builtin_value_name(str_at((src + ps), pn)) { LSpan(s = ps, n = pn) } else { none } }
+    TypeName::Free => { if builtin_value_name(str_at((src + s), n)) { LSpan(s = s, n = n) } else { none } }
+  }
+}
 ## The type name at the head of the literal or conversion `e`, else 0/0.
 pub literal_head := fn(e : ptr(Expr)) -> LSpan {
   match deref(e) {

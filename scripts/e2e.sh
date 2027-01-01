@@ -5696,30 +5696,70 @@ W : S = S(a = 40, b = 2)
 show := fn(on : bool, v : u64 = W.a + W.b) -> u64 { v }
 main := fn() -> u64 { show(true) }
 EOF
+  ## a default that takes a whole constant: where its names mean the same at the call it stays as it is, and it is
+  ## refused only where they do not
+  held_program issue2422_struct_in_a_struct 42 x86_64 <<'EOF'
+Style := struct { w : u64, h : u64 }
+Opts := struct { s : Style, n : u64 }
+DEF_STYLE : Style = Style(w = 2, h = 4)
+draw := fn(a : u64, o : Opts = Opts(s = DEF_STYLE, n = 1)) -> u64 { a + o.s.w * o.s.h + o.n }
+main := fn() -> u64 { draw(33) }
+EOF
+  held_program issue2422_struct_named 42 x86_64 <<'EOF'
+S := struct { x : u64, y : u64 }
+K : S = S(x = 1, y = 1)
+f := fn(a : u64, b : S = K) -> u64 { a + b.x + b.y }
+main := fn() -> u64 { f(a = 40) }
+EOF
   held_refused issue2422_struct_constant 'takes the whole value of a module-level struct, enum or array' x86_64 aarch64 riscv64 wasm <<'EOF'
+@@ m.al
 S := struct { a : u64, b : u64 }
 W : S = S(a = 40, b = 2)
-show := fn(on : bool, v : S = W) -> u64 { v.a + v.b }
-main := fn() -> u64 { show(true) }
-EOF
-  held_refused issue2422_enum_constant 'takes the whole value of a module-level struct, enum or array' x86_64 aarch64 riscv64 wasm <<'EOF'
-mut W : Option(u64) = Option(u64).Some(42)
-show := fn(on : bool, v : Option(u64) = W) -> u64 { match v { Some(x) => { x }; None => { 0 } } }
-main := fn() -> u64 { show(true) }
-EOF
-  held_refused issue2422_struct_constant_passed_on 'takes the whole value of a module-level struct, enum or array' x86_64 aarch64 riscv64 wasm <<'EOF'
-S := struct { a : u64, b : u64 }
-W : S = S(a = 40, b = 2)
-sum := fn(s : S) -> u64 { s.a + s.b }
-show := fn(on : bool, v : u64 = sum(W)) -> u64 { v }
-main := fn() -> u64 { show(true) }
+pub show := fn(on : bool, v : S = W) -> u64 { v.a + v.b }
+@@ main.al
+(show) := m
+W : u64 = 3
+main := fn() -> u64 { show(true) + W - 3 }
 EOF
   held_refused issue2422_struct_field_of_a_constant 'takes the whole value of a module-level struct, enum or array' x86_64 aarch64 riscv64 wasm <<'EOF'
+@@ m.al
 S := struct { a : u64, b : u64 }
 O := struct { s : S, k : u64 }
 W : O = O(s = S(a = 40, b = 2), k = 1)
-show := fn(on : bool, v : S = W.s) -> u64 { v.a + v.b }
-main := fn() -> u64 { show(true) }
+pub show := fn(on : bool, v : S = W.s) -> u64 { v.a + v.b }
+@@ main.al
+(show) := m
+W : u64 = 3
+main := fn() -> u64 { show(true) + W - 3 }
+EOF
+  held_program issue2422_parameter_passed 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+f := fn(a : u64, b : u64 = a + 1) -> u64 { a + b }
+main := fn() -> u64 { a : u64 = 20
+  f(a) + 1 }
+EOF
+  ## a local of the function's name is what the call calls: no argument of the module's function is omitted
+  held_program issue2422_local_function_parameter 42 x86_64 <<'EOF'
+f := fn(a : u64, b : u64 = a + 1) -> u64 { a + b }
+ap := fn(f : fn(u64) -> u64, x : u64) -> u64 { f(x) }
+inc := fn(x : u64) -> u64 { x + 1 }
+main := fn() -> u64 { ap(inc, 41) }
+EOF
+  held_program issue2422_local_function_value 42 x86_64 <<'EOF'
+f := fn(a : u64, b : u64 = a + 1) -> u64 { a + b }
+inc := fn(x : u64) -> u64 { x + 1 }
+main := fn() -> u64 { f := inc
+  f(41) }
+EOF
+  held_program issue2422_index_of_the_function_name 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+@@ m.al
+K : bool = true
+pub f := fn(a : u64, b : u64 = if K { 2 } else { 9 }) -> u64 { a + b }
+@@ main.al
+(f) := m
+r := fn(v : u64) -> u64 { mut w : u64 = 0
+  for f in 0..2 { w += v.f() + u64(f) }
+  w - 43 }
+main := fn() -> u64 { r(40) }
 EOF
   held_program issue2422_counted 42 x86_64 aarch64 riscv64 wasm <<'EOF'
 @@ m.al
@@ -5936,6 +5976,108 @@ main := fn() -> u64 {
   if not ON or n != 5 { return 5 }
   k + PAIR[1] - 3
 }
+EOF
+  ## equal values written in different ways, and a `bool` through an alias
+  held_program issue2422_equal_values 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+@@ m.al
+Flag := bool
+HALF : usize = 16
+BUF : usize = 4 * 8
+TWO : usize = HALF * 2
+N : Flag = true
+pub buf := fn() -> usize { BUF + TWO }
+pub on := fn() -> u64 { if N { 40 } else { 1 } }
+@@ main.al
+BUF : usize = 32
+TWO : usize = 32
+N : bool = true
+main := fn() -> u64 {
+  if m::buf() != 64 or BUF + TWO != 64 { return 1 }
+  m::on() + (if N { 2 } else { 1 })
+}
+EOF
+  held_program issue2422_equal_values_read_in_place 42 x86_64 aarch64 riscv64 <<'EOF'
+@@ m.al
+HALF : usize = 16
+TWO : usize = HALF * 2
+R : f64 = 2.50
+pub two := fn() -> usize { deref(ptr(TWO)) }
+pub real := fn() -> u64 { if R == 2.5 { 1 } else { 0 } }
+@@ main.al
+TWO : usize = 32
+R : f64 = 2.5
+main := fn() -> u64 {
+  if m::real() != 1 or R != 2.5 { return 2 }
+  u64(m::two() + TWO - 22)
+}
+EOF
+  held_program issue2422_computed_constant 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+@@ m.al
+BUF : usize = 4 * 8
+ON : bool = true
+pub f := fn(k : u64) -> usize { match Option(u64).Some(k) { Some(q) => { if ON { BUF } else { 1 } }; None => { 9 } } }
+@@ main.al
+BUF : usize = 10
+ON : bool = false
+main := fn() -> u64 { if ON { 1 } else { u64(m::f(0) + BUF) } }
+EOF
+  held_program issue2422_constant_in_a_loop_and_an_arm 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+@@ m.al
+N : u64 = 5
+pub f := fn(k : u64) -> u64 {
+  r := loop { break N }
+  match Option(u64).Some(k) { Some(q) => { q + N + r }; None => { 9 } }
+}
+@@ main.al
+N : u64 = 31
+main := fn() -> u64 { m::f(1) + N }
+EOF
+  ## the twins keep one text, array or struct of a name: a read of another traps where it runs, and only there
+  held_program issue2422_second_text_not_read 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+@@ m.al
+MSG : str = "abc"
+pub f := fn(x : u64) -> u64 { if x == 1 { return MSG.len }
+  40 }
+@@ main.al
+MSG : str = "ab"
+main := fn() -> u64 { m::f(0) + MSG.len }
+EOF
+  held_program issue2422_second_text_read 42 x86_64 <<'EOF'
+@@ m.al
+MSG : str = "abc"
+pub f := fn(x : u64) -> u64 { if x == 1 { return MSG.len }
+  40 }
+@@ main.al
+MSG : str = "ab"
+main := fn() -> u64 { m::f(1) + MSG.len + 37 }
+EOF
+  held_program issue2422_second_text_read_twins 133 aarch64 riscv64 <<'EOF'
+@@ m.al
+MSG : str = "abc"
+pub f := fn(x : u64) -> u64 { if x == 1 { return MSG.len }
+  40 }
+@@ main.al
+MSG : str = "ab"
+main := fn() -> u64 { m::f(1) + MSG.len + 37 }
+EOF
+  held_program issue2422_second_text_projected 133 aarch64 riscv64 <<'EOF'
+@@ m.al
+pub MSG : str = "abc"
+@@ n.al
+MSG : str = "ab"
+pub f := fn() -> u64 { MSG.len }
+@@ main.al
+(MSG) := m
+main := fn() -> u64 { n::f() + MSG.len + 37 }
+EOF
+  held_program issue2422_counters 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+@@ m.al
+mut count : u64 = 2 * 2
+pub f := fn(x : u64) -> u64 { if x == 1 { count += 1 }
+  count }
+@@ main.al
+mut count : u64 = 4
+main := fn() -> u64 { m::f(1) + count + 33 }
 EOF
   held_program issue2422_constant_shadowed 42 x86_64 aarch64 riscv64 wasm <<'EOF'
 @@ m.al
