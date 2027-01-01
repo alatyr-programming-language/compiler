@@ -439,7 +439,16 @@ pub ib_fn_call := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cv 
         ## The value may name a function the legacy emitter made (`lower::isel::SX_AR`).
         if ib_span_is_fixed_array(src, rs.s, rs.n) { return fv_no(bp, e, Construct.ECallResultAgg) }
         agg = ib_agg_named(bp, a, rs.s, rs.n)
-        match agg { Some(st) => { if st.size != 8 * w { return fv_no(bp, e, Construct.ECallResultAgg) } }; None => { return fv_no(bp, e, Construct.ECallResultAgg) } }
+        match agg {
+          Some(st) => {
+            if st.size != 8 * w { return fv_no(bp, e, Construct.ECallResultAgg) }
+            ## #2531: in an instance a struct result stays with the legacy emitter, whose program does not link (it
+            ## calls a function named like the value). Linked, it would hand the struct to a caller that emitter
+            ## built, plain or generic, and some of those use such a result wrongly. Nothing here knows the callers.
+            if own.is_generic and not ib_st_is_enum(bp, st) { return fv_no(bp, e, Construct.ECallResultAgg) }
+          }
+          None => { return fv_no(bp, e, Construct.ECallResultAgg) }
+        }
       }
     }
   }
@@ -485,7 +494,6 @@ pub ib_fn_call := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cv 
   it.n = na
   match agg {
     Some(st) => {
-      if own.is_generic { fn_set_ind_agg(f) }
       rf := ib_new_obj(bp, a, st)
       set_dst_frame(it, rf)
       ia := emit(f, a, it)

@@ -584,8 +584,6 @@ pub IrFn := struct {
   ## #1992: whether the function holds an array or a view of slices of scalars or of `str`, and whether an address
   ## of something wider than a scalar leaves it (`fn_slice_escapes`).
   slice_run : bool, place_out : bool,
-  ## #2531: a generic instance calls a function value that answers a struct or an enum (`fn_ind_agg`).
-  ind_agg : bool,
 }
 
 ## A program: its functions, in order (an `OkFn` operand is an index into `fns`), and the symbols its
@@ -769,7 +767,7 @@ pub fn_new := fn(in out a : rt::Arena, name_p : ptr(u8), name_n : usize, has_ret
   pw := wb_new(a, 8)
   nf := IrFn(name_p = name_p, name_n = name_n, nparams = 0, has_ret = has_ret, ret_ty = ret_ty, ret_sg = ret_sg,
              ret_words = 0, vregs = vw, frames = fw, insts = iw, pool = pw, nlabels = 0, folded_comp = false,
-             deref_whole = false, agg_field = false, view_step = false, view_cross = false, f32_cell = false, place_scalar = false, byte_param = false, slice_run = false, place_out = false, ind_agg = false)
+             deref_whole = false, agg_field = false, view_step = false, view_cross = false, f32_cell = false, place_scalar = false, byte_param = false, slice_run = false, place_out = false)
   deref(f) = nf
   f
 }
@@ -842,10 +840,6 @@ pub fn_slice_escapes := fn(f : ptr(mut IrFn)) -> bool { fv : IrFn = deref(f); fv
 pub fn_slice_run := fn(f : ptr(mut IrFn)) -> bool { fv : IrFn = deref(f); fv.slice_run }
 pub fn_set_slice_run := fn(f : ptr(mut IrFn)) { deref(f).slice_run = true }
 pub fn_set_place_out := fn(f : ptr(mut IrFn)) { deref(f).place_out = true }
-## #2531: whether `f`, a generic instance, calls a function value that answers a struct or an enum. x86_64's legacy
-## emitter calls a function named like the value there, so the program does not link (`lower::isel`'s `sx_ind_held`).
-pub fn_ind_agg := fn(f : ptr(mut IrFn)) -> bool { fv : IrFn = deref(f); fv.ind_agg }
-pub fn_set_ind_agg := fn(f : ptr(mut IrFn)) { deref(f).ind_agg = true }
 fn_nlabels := fn(f : ptr(mut IrFn)) -> usize { fv : IrFn = deref(f); fv.nlabels }
 fn_vregs := fn(f : ptr(mut IrFn)) -> ptr(mut WBuf) { fv : IrFn = deref(f); fv.vregs }
 fn_frames := fn(f : ptr(mut IrFn)) -> ptr(mut WBuf) { fv : IrFn = deref(f); fv.frames }
@@ -3043,112 +3037,6 @@ pub ap_callers := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Arena, 
   AP_TREE = Option(ptr(mut WBuf)).None
   ap_walk(decls, w, e, cands, src, a)
   AP_TREE = tree
-}
-## #2531: the declarations that may reach `root` by a call at any depth, by the source text alone: word `i` of
-## `seen` is 3 for each, and 4 for `root` itself unless it may reach itself. A declaration holds every identifier
-## between its name and the next declaration's, and a name stands for every declaration spelled so, so the answer
-## holds too many and not too few. A function the driver made (its name is in no file) is always one. False: some
-## caller is not written in the text, and nothing is known.
-pub text_reaching := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Arena, root : usize, seen : ptr(mut WBuf)) -> bool {
-  oso : Option(ptr(rt::Vec)) = IR_SM_OFFS
-  lso : Option(ptr(rt::Vec)) = IR_SM_LENS
-  match oso {
-    Some(offs) => {
-      match lso {
-        Some(lens) => { return tr_walk(decls, src, a, root, seen, offs, lens) }
-        None => {}
-      }
-    }
-    None => {}
-  }
-  false
-}
-tr_walk := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Arena, root : usize, seen : ptr(mut WBuf), offs : ptr(rt::Vec), lens : ptr(rt::Vec)) -> bool {
-  cnt := rt::vec_len(deref(decls))
-  mut i : usize = 0
-  while i < cnt {
-    d : Decl = deref(lower_ctx::decl_get(decls, i))
-    mo : Option(u64) = module_of(d.name_start, offs, lens)
-    match mo { Some(_k) => {}; None => { if i == root { return false }; if d.is_fn { q0 := wb_set(seen, i, 3) } } }
-    i = i + 1
-  }
-  ## The names to look for; each is followed once.
-  names := wb_new(a, 8)
-  q1 := wb_set(seen, root, 4)
-  q2 := wb_push(names, a, root)
-  mut from : usize = 0
-  while from < wb_len(names) {
-    to := wb_len(names)
-    i = from
-    while i < to {
-      if tr_unseen(src, deref(lower_ctx::decl_get(decls, wb_get(names, i)))) { return false }
-      i = i + 1
-    }
-    mut f : usize = 0
-    while f < rt::vec_len(deref(offs)) {
-      tr_file(decls, src, a, seen, names, from, to, rt::vec_get(deref(offs), f), rt::vec_get(deref(lens), f))
-      f = f + 1
-    }
-    from = to
-  }
-  true
-}
-## Whether `d` may be called where its name is not written (`ap_unseen`); `main` and `_start` are called by no
-## function of the program.
-tr_unseen := fn(src : ptr(u8), d : Decl) -> bool {
-  if not d.is_fn { return false }
-  nm := str_at((src + d.name_start), d.name_len)
-  if d.name_len == 0 or nm == "main" or nm == "_start" { return false }
-  if not lower_layout::ll_ident_byte(src, d.name_start) { return true }
-  ap_synth_name(src, d.name_start, d.name_len) or lower::fn_is_convert(src, d.name_start, d.name_len)
-}
-## One file of `tr_walk`: each identifier spelled as one of `names[from, to)` marks the declaration it stands in.
-tr_file := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Arena, seen : ptr(mut WBuf), names : ptr(mut WBuf), from : usize, to : usize, lo : usize, n : usize) {
-  hi := lo + n
-  mut p := lo
-  mut lit := lo
-  while p < hi {
-    b := str_at((src + p), 1)
-    if p >= lit and b == "#" {
-      p = ap_line_end(src, p, hi)
-    } else if p >= lit and (b == "\"" or b == "'") {
-      lit = ap_lit_end(src, p, hi)
-      p = p + 1
-    } else if lower_layout::ll_ident_byte(src, p) {
-      mut q := p
-      while q < hi and lower_layout::ll_ident_byte(src, q) { q = q + 1 }
-      mut c := from
-      while c < to {
-        gd : Decl = deref(lower_ctx::decl_get(decls, wb_get(names, c)))
-        if p != gd.name_start and lower_ctx::streq(src, gd.name_start, gd.name_len, p, q - p) { tr_mark(decls, a, seen, names, lo, p) }
-        c = c + 1
-      }
-      p = q
-    } else {
-      p = p + 1
-    }
-  }
-}
-## Mark the declaration that holds `p`, and around a lambda (a declaration without a name) the named one too.
-tr_mark := fn(decls : ptr(rt::Vec), in out a : rt::Arena, seen : ptr(mut WBuf), names : ptr(mut WBuf), lo : usize, p : usize) {
-  mut at := p
-  mut going := true
-  while going {
-    going = false
-    ro : Option(usize) = ap_owner(decls, lo, at)
-    match ro {
-      Some(r) => {
-        if wb_get(seen, r) == 0 { q1 := wb_push(names, a, r) }
-        q2 := wb_set(seen, r, 3)
-        rd : Decl = deref(lower_ctx::decl_get(decls, r))
-        if rd.name_len == 0 and rd.name_start > lo {
-          at = rd.name_start - 1
-          going = true
-        }
-      }
-      None => {}
-    }
-  }
 }
 ## The end of the string or character literal that opens at `p` (Grammar §2.4), or `hi`: `lexrt::lex_rt`'s
 ## rule, a backslash taking the next byte with it.
