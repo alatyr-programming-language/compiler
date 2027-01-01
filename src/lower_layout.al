@@ -8119,6 +8119,17 @@ pub value_type_written := fn(src : ptr(u8), d : Decl) -> LSpan {
   while p > s and ll_blank(src, p - 1) { p = p - 1 }
   LSpan(s = s, n = p - s)
 }
+## The builtin integer type that the type name `[s, s+n)` written in the module `[ms, ms+ml)` stands for, aliases
+## followed, or 0/0 for another type. A brand over an integer is a type of its own.
+pub int_type_behind := fn(decls : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : usize, s : usize, n : usize) -> LSpan {
+  none := LSpan(s = 0, n = 0)
+  t := type_name_walk(decls, src, ms, ml, s, n, false)
+  match t {
+    TypeName::Decl(_i) => { none }
+    TypeName::Path(ps, pn) => { if scalar_name_is_int_conv(str_at((src + ps), pn)) { LSpan(s = ps, n = pn) } else { none } }
+    TypeName::Free => { if scalar_name_is_int_conv(str_at((src + s), n)) { LSpan(s = s, n = n) } else { none } }
+  }
+}
 ## The type name at the head of the literal or conversion `e`, else 0/0.
 pub literal_head := fn(e : ptr(Expr)) -> LSpan {
   match deref(e) {

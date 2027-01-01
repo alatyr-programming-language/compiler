@@ -2075,10 +2075,10 @@ EOF
 
 # #2576 — a call that omits its allocator, on `aarch64-ir`, takes the parameters and defaults of the function its
 # name means in the calling module, not those of another module's namesake. And a default that reads a constant of
-# its own module is refused in a module that has a constant of the same name (#2422). Each is refused or wrong
+# its own module reads that one in a module that has a constant of the same name (#2422). Each is refused or wrong
 # without its half of the change.
 ir_a64_call_module_held_test() {
-  local d="$T/ir_a64_call_module_held_test" p rc
+  local d="$T/ir_a64_call_module_held_test" p
   rm -rf "$d"
   mkdir -p "$d/elided/src" "$d/held/src" "$d/methods/src" "$d/shared/src" || { echo "FAIL ir_a64_call_module: scratch"; fail=1; return; }
   for p in elided held methods shared; do
@@ -2118,12 +2118,6 @@ main := fn() -> u64 {
   show(on = true)
 }
 EOF
-  "$CC" aarch64-ir "$d/held/package.al" > "$d/held.s" 2> "$d/held.err"; rc=$?
-  if [ "$rc" = 1 ] && [ ! -s "$d/held.s" ] && grep -q '^alatyr: aarch64-ir: main::main cannot be emitted: this call takes a default .*(#2422).* at .*main\.al:5:3$' "$d/held.err"; then
-    echo "ok   a64_ir_refusal(default_module)"
-  else
-    echo "FAIL a64_ir_refusal(default_module): rc=$rc, stdout $(wc -c < "$d/held.s") bytes"; sed 's/^/     /' "$d/held.err" | head -4; fail=1
-  fi
   # the same for a method call: each module has a `put` for its own type, and `main` reaches two of them, by an alias
   # and through a type of the other module
   cat > "$d/methods/src/a.al" <<'EOF'
@@ -2499,6 +2493,7 @@ main := fn() -> u64 {
 EOF
   local E2E_TEST="$d"
   run_a64_ir elided/package 42
+  run_a64_ir held/package 42
   run_a64_ir methods/package 42
   run_a64_ir index_ops 42
   run_a64_ir index_two 42
@@ -2651,6 +2646,12 @@ held_program() { # label, want, target...  (sources on stdin)
         ( cd "$d" && "$CC" "$t" "$in" ) > "$d/$t.s" 2>/dev/null || { echo "FAIL $label($t): emit"; fail=1; continue; }
         "$tri-as" "$d/$t.s" -o "$d/$t.o" 2>/dev/null && "$tri-ld" "$d/$t.o" -o "$d/$t.elf" 2>/dev/null || { echo "FAIL $label($t): as/ld"; fail=1; continue; }
         _e2e_exec "qemu-$t" "$d/$t.elf" >/dev/null 2>&1; got=$? ;;
+      aarch64-ir)
+        tri="aarch64-unknown-linux-gnu"
+        command -v "$tri-as" >/dev/null 2>&1 && command -v qemu-aarch64 >/dev/null 2>&1 || { echo "skip $label($t): toolchain absent"; continue; }
+        ( cd "$d" && "$CC" aarch64-ir "$in" ) > "$d/$t.s" 2>/dev/null || { echo "FAIL $label($t): emit"; fail=1; continue; }
+        "$tri-as" "$d/$t.s" -o "$d/$t.o" 2>/dev/null && "$tri-ld" "$d/$t.o" -o "$d/$t.elf" 2>/dev/null || { echo "FAIL $label($t): as/ld"; fail=1; continue; }
+        _e2e_exec qemu-aarch64 "$d/$t.elf" >/dev/null 2>&1; got=$? ;;
       wasm)
         command -v wat2wasm >/dev/null 2>&1 && command -v wasmtime >/dev/null 2>&1 || { echo "skip $label($t): wat2wasm/wasmtime absent"; continue; }
         ( cd "$d" && "$CC" wat "$in" ) > "$d/prog.wat" 2>/dev/null && wat2wasm "$d/prog.wat" -o "$d/prog.wasm" 2>/dev/null || { echo "FAIL $label($t): emit"; fail=1; continue; }
@@ -2672,7 +2673,7 @@ held_refused() { # label, needle, target...  (sources on stdin)
   for t in "$@"; do
     case "$t" in
       x86_64) ( cd "$d" && "$CC" -o prog "$in" ) > "$d/$t.out" 2>&1; rc=$? ;;
-      aarch64|riscv64) ( cd "$d" && "$CC" "$t" "$in" ) > "$d/$t.out" 2>&1; rc=$? ;;
+      aarch64|riscv64|aarch64-ir) ( cd "$d" && "$CC" "$t" "$in" ) > "$d/$t.out" 2>&1; rc=$? ;;
       wasm) ( cd "$d" && "$CC" wat "$in" ) > "$d/$t.out" 2>&1; rc=$? ;;
       *) echo "FAIL $label: unknown target $t"; fail=1; continue ;;
     esac
@@ -5423,7 +5424,8 @@ main := fn() -> u64 { rd() + v - 5 }
 EOF
 }
 ## #2422 (Functions §5.1, §8): the names in an omitted argument's default are those in scope where the signature
-## is written, whatever the caller calls by them. The twins trap (133, wasm 134) where two modules declare the name.
+## is written, whatever the caller calls by them. The twins trap where two modules declare the name of a value
+## that is not an integer constant.
 issue2422_default_reads_its_module_held_test() {
   ## a default is judged as an argument is, not as a function's result: an integer constant fills a `u64`,
   ## and a `char` constant a `char`
@@ -5438,31 +5440,7 @@ K := '*'
 f := fn(x : char = K, y : u8 = K) -> u64 { u64(u32(x)) + u64(y) - 42 }
 main := fn() -> u64 { f() }
 EOF
-  held_program issue2422_constant 42 x86_64 <<'EOF'
-@@ m.al
-W : u64 = 40
-g := fn() -> u64 { 40 }
-pub show := fn(on : bool, width : u64 = W) -> u64 { width + 2 }
-@@ main.al
-(show) := m
-W : u64 = 5
-g := fn() -> u64 { 5 }
-main := fn() -> u64 { a : u64 = 3
-  show(a == 3) }
-EOF
-  held_program issue2422_constant_twins 133 aarch64 riscv64 <<'EOF'
-@@ m.al
-W : u64 = 40
-g := fn() -> u64 { 40 }
-pub show := fn(on : bool, width : u64 = W) -> u64 { width + 2 }
-@@ main.al
-(show) := m
-W : u64 = 5
-g := fn() -> u64 { 5 }
-main := fn() -> u64 { a : u64 = 3
-  show(a == 3) }
-EOF
-  held_program issue2422_constant_wasm 134 wasm <<'EOF'
+  held_program issue2422_constant 42 x86_64 aarch64 riscv64 wasm aarch64-ir <<'EOF'
 @@ m.al
 W : u64 = 40
 g := fn() -> u64 { 40 }
@@ -5826,6 +5804,152 @@ pub f := fn(x : u64) -> u64 { s : [u64; 2] = [MAX, 32]
 MAX : u64 = 5
 main := fn() -> u64 { m::f(1) + MAX }
 EOF
+  ## a default that names a type parameter and a module's value: the value is the declaring module's
+  held_program issue2422_type_parameter_and_value 40 x86_64 aarch64 riscv64 wasm <<'EOF'
+W : u64 = 40
+show := fn(T : type, x : Option(T) = Option(T).Some(W)) -> u64 { match x { Some(v) => { u64(v) }; None => { 0 } } }
+main := fn() -> u64 {
+  W : u64 = 1
+  show(u64) + W - 1
+}
+EOF
+  held_program issue2422_type_parameter_and_value_struct 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+W : u64 = 40
+P := fn(T : type) -> type { struct { a : T, b : u64 } }
+show := fn(T : type, x : P(T) = P(T)(a = W, b = 2)) -> u64 { u64(x.a) + x.b }
+main := fn() -> u64 {
+  W : u64 = 1
+  show(u64) + W - 1
+}
+EOF
+  held_program issue2422_type_parameter_and_value_parts 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+W : u64 = 40
+g := fn(x : u64) -> u64 { x + 1 }
+P := fn(T : type) -> type { struct { a : T, b : u64 } }
+show := fn(T : type, x : P(T) = P(T)(a = u64(W) - 39, b = g(W))) -> u64 { u64(x.a) + x.b }
+main := fn() -> u64 {
+  W : u64 = 1
+  g : u64 = 1
+  show(u64) + W - g
+}
+EOF
+  held_program issue2422_type_parameter_and_value_module 42 x86_64 <<'EOF'
+@@ m.al
+W : u64 = 40
+P := fn(T : type) -> type { struct { a : T, b : u64 } }
+pub show := fn(T : type, x : P(T) = P(T)(a = W, b = 2)) -> u64 { u64(x.a) + x.b }
+@@ main.al
+W : u64 = 1
+main := fn() -> u64 { m::show(u64) + W - 1 }
+EOF
+  held_program issue2422_type_parameter_and_value_named 40 x86_64 aarch64-ir <<'EOF'
+W : u64 = 40
+show := fn(T : type, k : u64, x : Option(T) = Option(T).Some(W)) -> u64 {
+  r := match x { Some(v) => { u64(v) }; None => { 0 } }
+  r + k - 3
+}
+main := fn() -> u64 {
+  W : u64 = 1
+  show(T = u64, k = 2 + W)
+}
+EOF
+  ## two modules with an integer constant of one name: each module reads its own, whatever its type is written as
+  held_program issue2422_one_alias_two_types 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+@@ m.al
+T := u32
+N : T = 5
+pub f := fn() -> u64 { u64(N) }
+@@ main.al
+T := u64
+N : T = 37
+main := fn() -> u64 { m::f() + u64(N) }
+EOF
+  held_program issue2422_one_alias_equal 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+@@ m.al
+T := u32
+N : T = 21
+pub f := fn() -> u64 { u64(N) }
+@@ main.al
+T := u64
+N : T = 21
+main := fn() -> u64 { m::f() + u64(N) }
+EOF
+  held_program issue2422_constant_sign 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+@@ m.al
+T := i32
+N : T = 5
+pub f := fn() -> u64 { if N - 6 < 0 { 37 } else { 1 } }
+@@ main.al
+T := u64
+N : T = 5
+main := fn() -> u64 { m::f() + u64(N) }
+EOF
+  held_program issue2422_constant_untyped 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+@@ m.al
+N := 5
+pub f := fn() -> u64 { if N - 6 < 0 { 5 } else { 1 } }
+@@ main.al
+N : u64 = 37
+main := fn() -> u64 { m::f() + u64(N) }
+EOF
+  held_program issue2422_constant_brand 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+@@ m.al
+T := brand(u64)
+N : T = T(5)
+pub f := fn() -> u64 { u64(N) }
+@@ main.al
+N : u64 = 37
+main := fn() -> u64 { m::f() + u64(N) }
+EOF
+  held_program issue2422_constant_place 42 x86_64 aarch64 riscv64 <<'EOF'
+@@ m.al
+T := u32
+N : T = 21
+pub f := fn() -> u64 { u64(deref(ptr(N))) }
+@@ main.al
+T := u64
+N : T = 21
+main := fn() -> u64 { m::f() + u64(N) }
+EOF
+  held_program issue2422_equal_literals 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+@@ m.al
+ON := true
+NAME : str = "abcde"
+KEY : char = '*'
+PAIR : [u64; 2] = [2, 3]
+pub on := fn() -> u64 { if ON { 5 } else { 1 } }
+pub name := fn() -> u64 { u64(NAME.len) }
+pub key := fn() -> u64 { u64(u32(KEY)) - 37 }
+pub pair := fn() -> u64 { PAIR[0] + PAIR[1] }
+@@ main.al
+ON := true
+NAME : str = "abcde"
+KEY : char = '*'
+PAIR : [u64; 2] = [2, 3]
+main := fn() -> u64 {
+  if m::on() != 5 { return 1 }
+  if m::name() != 5 { return 2 }
+  if m::key() != 5 { return 3 }
+  if m::pair() != 5 { return 4 }
+  n := u64(NAME.len)
+  k := u64(u32(KEY))
+  if not ON or n != 5 { return 5 }
+  k + PAIR[1] - 3
+}
+EOF
+  held_program issue2422_constant_shadowed 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+@@ m.al
+N : u64 = 5
+g := fn(N : u64) -> u64 { N }
+pub f := fn() -> u64 {
+  mut s : u64 = 0
+  for N in 0..3 { s += u64(N) }
+  s + g(30)
+}
+@@ main.al
+N : u64 = 9
+main := fn() -> u64 { m::f() + u64(N) }
+EOF
 }
 ## #2382 (Modules §3, Declarations §6.1): a bare call through a brand that a listed projection, the calling
 ## module or its ancestor binds, beside a function of that name elsewhere; and a call after `..`.
@@ -6075,6 +6199,79 @@ pub run := fn(x : u64) -> u64 { h : f64 = 2.0
   f(x) }
 @@ main.al
 main := fn() -> u64 { geo::child::run(10) }
+EOF
+}
+## #2422: a default whose names the calling function may read otherwise, on `aarch64-ir`: beside a named call, an omitted
+## allocator, a positional call that shares the default with a named one, and an operator that a rewrite made a call.
+## A default that names a parameter of its own function is refused.
+issue2422_a64_ir_defaults_held_test() {
+  held_program issue2422_ir_default_named 42 x86_64 aarch64-ir <<'EOF'
+K : u64 = 2
+f := fn(a : u64, b : u64 = K) -> u64 { a * 10 + b }
+main := fn() -> u64 {
+  K : u64 = 9
+  if K != 9 { return 1 }
+  f(a = 4)
+}
+EOF
+  held_program issue2422_ir_default_allocator 42 x86_64 aarch64-ir <<'EOF'
+K : u64 = 2
+take := fn(ar : ptr(mut Arena), x : u64, y : u64 = K) -> u64 { x + y }
+outer := fn(ar : ptr(mut Arena), K : u64) -> u64 { take(40) + K - K }
+main := fn() -> u64 {
+  mut ar := Arena(base = unchecked bitcast(ptr(mut bits8), usize(4096)), cap = 0, off = 0)
+  outer(ptr(mut ar), 7)
+}
+EOF
+  held_program issue2422_ir_default_shared 42 x86_64 aarch64-ir <<'EOF'
+K : u64 = 2
+f := fn(a : u64, b : u64 = K) -> u64 { a * 10 + b }
+g := fn() -> u64 { f(a = 1) }
+main := fn() -> u64 {
+  K : u64 = 9
+  if K != 9 or g() != 12 { return 1 }
+  f(4)
+}
+EOF
+  held_refused issue2422_ir_default_param 'this default reads a name that means something else here, or a parameter of its own function' x86_64 aarch64-ir <<'EOF'
+f := fn(a : u64, b : u64 = a + 1) -> u64 { a * 10 + b }
+main := fn() -> u64 { a : u64 = 9
+  if a != 9 { return 1 }
+  f(a = 4) }
+EOF
+  held_program issue2422_ir_default_at 42 x86_64 aarch64-ir <<'EOF'
+K : u64 = 2
+A := struct { x : u64 }
+at := fn(self : A, i : usize, k : u64 = K) -> u64 { self.x + u64(i) * k }
+main := fn() -> u64 {
+  K : u64 = 9
+  if K != 9 { return 1 }
+  a := A(x = 40)
+  a[1]
+}
+EOF
+  held_program issue2422_ir_default_index_set 42 x86_64 aarch64-ir <<'EOF'
+K : u64 = 2
+A := struct { x : u64 }
+index_set := fn(in out self : A, i : usize, v : u64, k : u64 = K) { self.x = v + k }
+main := fn() -> u64 {
+  K : u64 = 9
+  if K != 9 { return 1 }
+  mut a := A(x = 1)
+  a[1] = 40
+  a.x
+}
+EOF
+  held_program issue2422_ir_default_index_range 42 x86_64 aarch64-ir <<'EOF'
+A := struct { x : u64 }
+K : u64 = 2
+index_range := fn(self : A, lo : usize, hi : usize, k : u64 = K) -> u64 { self.x + k }
+main := fn() -> u64 {
+  K : u64 = 9
+  if K != 9 { return 1 }
+  a := A(x = 40)
+  a[0..1]
+}
 EOF
 }
 ## #2379 (Functions §1.4 FN-7, Modules §4.1): one generic type name and one method name in two modules. The
@@ -6475,6 +6672,123 @@ pub id := fn(T : type, b : Box(T)) -> u64 { 7 }
 main := fn() -> u64 { x := b::mkb(u64, 1)
   y := z::mkb(u64, 1)
   x.id() * 10 + y.id() + 15 }
+EOF
+  ## a nearer function or alias that cannot take the call hides the generic all the same (Declarations §6.1)
+  held_refused issue2379_nearer_takes_none 'a surplus argument binds no parameter' x86_64 <<'EOF'
+@@ b.al
+pub Box := fn(T : type) -> type { struct { v : T } }
+pub mk := fn(T : type, x : T) -> Box(T) { Box(T)(v = x) }
+pub id := fn(T : type, b : Box(T)) -> u64 { 2 }
+@@ z.al
+pub Box := fn(T : type) -> type { struct { v : T } }
+pub mk := fn(T : type, x : T) -> Box(T) { Box(T)(v = x) }
+pub id := fn(T : type, b : Box(T)) -> u64 { 7 }
+@@ main.al
+id := fn() -> u64 { 42 }
+main := fn() -> u64 {
+  s := b::mk(u64, 1)
+  id(s)
+}
+EOF
+  held_refused issue2379_nearer_takes_none_method 'unbound name' x86_64 <<'EOF'
+@@ b.al
+pub Box := fn(T : type) -> type { struct { v : T } }
+pub mk := fn(T : type, x : T) -> Box(T) { Box(T)(v = x) }
+pub id := fn(T : type, b : Box(T)) -> u64 { 2 }
+@@ z.al
+pub Box := fn(T : type) -> type { struct { v : T } }
+pub mk := fn(T : type, x : T) -> Box(T) { Box(T)(v = x) }
+pub id := fn(T : type, b : Box(T)) -> u64 { 7 }
+@@ main.al
+id := fn() -> u64 { 42 }
+main := fn() -> u64 {
+  s := b::mk(u64, 1)
+  s.id()
+}
+EOF
+  held_refused issue2379_nearer_takes_more 'parameter `b` unbound' x86_64 <<'EOF'
+@@ b.al
+pub Box := fn(T : type) -> type { struct { v : T } }
+pub mk := fn(T : type, x : T) -> Box(T) { Box(T)(v = x) }
+pub id := fn(T : type, b : Box(T)) -> u64 { 2 }
+@@ z.al
+pub Box := fn(T : type) -> type { struct { v : T } }
+pub mk := fn(T : type, x : T) -> Box(T) { Box(T)(v = x) }
+pub id := fn(T : type, b : Box(T)) -> u64 { 7 }
+@@ main.al
+id := fn(a : b::Box(u64), b : u64) -> u64 { b }
+main := fn() -> u64 {
+  s := b::mk(u64, 1)
+  id(s)
+}
+EOF
+  held_refused issue2379_nearer_takes_more_method 'unbound name' x86_64 <<'EOF'
+@@ b.al
+pub Box := fn(T : type) -> type { struct { v : T } }
+pub mk := fn(T : type, x : T) -> Box(T) { Box(T)(v = x) }
+pub id := fn(T : type, b : Box(T)) -> u64 { 2 }
+@@ z.al
+pub Box := fn(T : type) -> type { struct { v : T } }
+pub mk := fn(T : type, x : T) -> Box(T) { Box(T)(v = x) }
+pub id := fn(T : type, b : Box(T)) -> u64 { 7 }
+@@ main.al
+id := fn(a : b::Box(u64), b : u64) -> u64 { b }
+main := fn() -> u64 {
+  s := b::mk(u64, 1)
+  s.id()
+}
+EOF
+  held_refused issue2379_nearer_alias_takes_none 'a surplus argument binds no parameter' x86_64 <<'EOF'
+@@ b.al
+pub Box := fn(T : type) -> type { struct { v : T } }
+pub mk := fn(T : type, x : T) -> Box(T) { Box(T)(v = x) }
+pub id := fn(T : type, b : Box(T)) -> u64 { 2 }
+@@ z.al
+pub Box := fn(T : type) -> type { struct { v : T } }
+pub mk := fn(T : type, x : T) -> Box(T) { Box(T)(v = x) }
+pub id := fn(T : type, b : Box(T)) -> u64 { 7 }
+@@ o.al
+pub h := fn() -> u64 { 42 }
+@@ main.al
+id := o::h
+main := fn() -> u64 {
+  s := b::mk(u64, 1)
+  id(s)
+}
+EOF
+  held_refused issue2379_nearer_alias_takes_none_method 'a surplus argument binds no parameter' x86_64 <<'EOF'
+@@ b.al
+pub Box := fn(T : type) -> type { struct { v : T } }
+pub mk := fn(T : type, x : T) -> Box(T) { Box(T)(v = x) }
+pub id := fn(T : type, b : Box(T)) -> u64 { 2 }
+@@ z.al
+pub Box := fn(T : type) -> type { struct { v : T } }
+pub mk := fn(T : type, x : T) -> Box(T) { Box(T)(v = x) }
+pub id := fn(T : type, b : Box(T)) -> u64 { 7 }
+@@ o.al
+pub h := fn() -> u64 { 42 }
+@@ main.al
+id := o::h
+main := fn() -> u64 {
+  s := b::mk(u64, 1)
+  s.id()
+}
+EOF
+  held_refused issue2379_nearer_module_takes_none 'a surplus argument binds no parameter' x86_64 <<'EOF'
+@@ b.al
+pub Box := fn(T : type) -> type { struct { v : T } }
+pub mk := fn(T : type, x : T) -> Box(T) { Box(T)(v = x) }
+pub id := fn(T : type, b : Box(T)) -> u64 { 2 }
+@@ z.al
+pub Box := fn(T : type) -> type { struct { v : T } }
+pub mk := fn(T : type, x : T) -> Box(T) { Box(T)(v = x) }
+pub id := fn(T : type, b : Box(T)) -> u64 { 7 }
+@@ k.al
+id := fn() -> u64 { 5 }
+@@ k/c.al
+pub r := fn(p : b::Box(u64)) -> u64 { id(p) }
+@@ main.al
+main := fn() -> u64 { k::c::r(b::mk(u64, 1)) }
 EOF
 }
 ## #2297 (Declarations §6.1): an inner declaration hides the outer name inside its own scope only. In a function
@@ -30009,22 +30323,13 @@ run_a64_ir ir_a64_named_calls 42
 run_a64_ir issue2584_named_arg_order 42
 run_a64_ir package/issue2584_named_callee_module/package 42
 ir_a64_call_module_held_test
-## a default whose names the calling function may read otherwise (#2422): beside a named call, an omitted allocator, and
-## a positional call that shares the default with a named one; and a default that names a parameter
-check_a64_ir_refusal default_named 'this call takes a default .*(#2422).*' 'K : u64 = 2\nf := fn(a : u64, b : u64 = K) -> u64 { a * 10 + b }\nmain := fn() -> u64 {\n  K : u64 = 9\n  if K != 9 { return 1 }\n  f(a = 4)\n}\n'
-check_a64_ir_refusal default_allocator 'this call takes a default .*(#2422).*' 'K : u64 = 2\ntake := fn(ar : ptr(mut Arena), x : u64, y : u64 = K) -> u64 { x + y }\nouter := fn(ar : ptr(mut Arena), K : u64) -> u64 { take(40) + K - K }\nmain := fn() -> u64 {\n  mut ar := Arena(base = unchecked bitcast(ptr(mut bits8), usize(4096)), cap = 0, off = 0)\n  outer(ptr(mut ar), 7)\n}\n'
-check_a64_ir_refusal default_shared 'this call takes a default .*(#2422).*' 'K : u64 = 2\nf := fn(a : u64, b : u64 = K) -> u64 { a * 10 + b }\ng := fn() -> u64 { f(a = 1) }\nmain := fn() -> u64 {\n  K : u64 = 9\n  if K != 9 or g() != 12 { return 1 }\n  f(4)\n}\n'
-check_a64_ir_refusal default_param 'this call takes a default .*(#2422).*' 'f := fn(a : u64, b : u64 = a + 1) -> u64 { a * 10 + b }\nmain := fn() -> u64 { a : u64 = 9\n  if a != 9 { return 1 }\n  f(a = 4) }\n'
+issue2422_a64_ir_defaults_held_test
 ## a call that may omit its allocator, where the function it means cannot be told before the types are known
 check_a64_ir_refusal method_same 'this call may leave out arguments, and more than one function may be the one it calls (Functions §1.4).* pass every argument' 'A := struct { v : u64 }\nB := struct { v : u64 }\nput := fn(self : A, ar : ptr(mut Arena)) -> u64 { self.v }\nput := fn(self : A, k : u64, ar : ptr(mut Arena)) -> u64 { self.v + k }\ng := fn(ar : ptr(mut Arena)) -> u64 {\n  x := A(v = 40)\n  x.put(2)\n}\nmain := fn() -> u64 {\n  mut ar := Arena(base = unchecked bitcast(ptr(mut bits8), usize(4096)), cap = 0, off = 0)\n  g(ptr(mut ar))\n}\n'
 check_a64_ir_refusal method_branch 'this call may leave out arguments, and more than one function may be the one it calls (Functions §1.4).* pass every argument' 'A := struct { v : u64 }\nB := struct { v : u64 }\nput := fn(self : A, ar : ptr(mut Arena), y : u64 = 2) -> u64 { self.v + y }\nput := fn(self : B, ar : ptr(mut Arena), y : u64 = 9) -> u64 { self.v + y }\ng := fn(ar : ptr(mut Arena)) -> u64 {\n  x := if true { A(v = 40) } else { A(v = 1) }\n  x.put()\n}\nmain := fn() -> u64 {\n  mut ar := Arena(base = unchecked bitcast(ptr(mut bits8), usize(4096)), cap = 0, off = 0)\n  g(ptr(mut ar))\n}\n'
 check_a64_ir_refusal method_generic 'this call may leave out arguments, and more than one function may be the one it calls (Functions §1.4).* pass every argument' 'A := struct { v : u64 }\nB := struct { v : u64 }\nput := fn(self : A, ar : ptr(mut Arena), y : u64 = 2) -> u64 { self.v + y }\nput := fn(self : B, ar : ptr(mut Arena), y : u64 = 9) -> u64 { self.v + y }\nh := fn(T : type, x : T, ar : ptr(mut Arena)) -> u64 { x.put() }\ng := fn(ar : ptr(mut Arena)) -> u64 {\n  x := A(v = 40)\n  h(A, x, ar)\n}\nmain := fn() -> u64 {\n  mut ar := Arena(base = unchecked bitcast(ptr(mut bits8), usize(4096)), cap = 0, off = 0)\n  g(ptr(mut ar))\n}\n'
 check_a64_ir_refusal method_shared 'more than one function may be the one this call means, and a local that has the name of a module-level value .*(#432); .* pass every argument' 'A := struct { v : u64 }\nB := struct { v : u64 }\nx : u64 = 5\nput := fn(self : A, ar : ptr(mut Arena), y : u64 = 2) -> u64 { self.v + y }\nput := fn(self : B, ar : ptr(mut Arena), y : u64 = 9) -> u64 { self.v + y }\ng := fn(ar : ptr(mut Arena), o : Option(A)) -> u64 { match o { Some(x) => { x.put() }; None => { 1 } } }\nmain := fn() -> u64 {\n  mut ar := Arena(base = unchecked bitcast(ptr(mut bits8), usize(4096)), cap = 0, off = 0)\n  g(ptr(mut ar), Option(A).Some(A(v = 40)))\n}\n'
 check_a64_ir_refusal method_free 'this call may leave out arguments, and more than one function may be the one it calls (Functions §1.4).* pass every argument' 'A := struct { v : u64 }\nB := struct { v : u64 }\nf := fn(ar : ptr(mut Arena), a : u64, b : u64 = 2) -> u64 { a + b }\nf := fn(a : str) -> u64 { 1 }\ng := fn(ar : ptr(mut Arena)) -> u64 { f(40) }\nmain := fn() -> u64 {\n  mut ar := Arena(base = unchecked bitcast(ptr(mut bits8), usize(4096)), cap = 0, off = 0)\n  g(ptr(mut ar))\n}\n'
-## an operator that a rewrite made a call is refused where it stands in the source
-check_a64_ir_refusal default_at 'this call takes a default .*(#2422).* by its name, with every argument' 'K : u64 = 2\nA := struct { x : u64 }\nat := fn(self : A, i : usize, k : u64 = K) -> u64 { self.x + u64(i) * k }\nmain := fn() -> u64 {\n  K : u64 = 9\n  if K != 9 { return 1 }\n  a := A(x = 40)\n  a[1]\n}\n'
-check_a64_ir_refusal default_index_set 'this call takes a default .*(#2422).* by its name, with every argument' 'K : u64 = 2\nA := struct { x : u64 }\nindex_set := fn(in out self : A, i : usize, v : u64, k : u64 = K) { self.x = v + k }\nmain := fn() -> u64 {\n  K : u64 = 9\n  if K != 9 { return 1 }\n  mut a := A(x = 1)\n  a[1] = 40\n  a.x\n}\n'
-check_a64_ir_refusal default_index_range 'this call takes a default .*(#2422).* by its name, with every argument' 'A := struct { x : u64 }\nK : u64 = 2\nindex_range := fn(self : A, lo : usize, hi : usize, k : u64 = K) -> u64 { self.x + k }\nmain := fn() -> u64 {\n  K : u64 = 9\n  if K != 9 { return 1 }\n  a := A(x = 40)\n  a[0..1]\n}\n'
 check_a64_ir_refusal label 'another symbol of the program has the same name' 'pick := fn(T : type, v : T) -> T { v }\npick__u64 := fn(v : u64) -> u64 { v + 1 }\nmain := fn() -> u64 { pick(u64, 20) + pick__u64(21) }\n'
 ## #2194 — a result of more than eight words is written through x8.
 run_a64_ir ir_a64_wide_result 42

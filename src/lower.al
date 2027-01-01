@@ -37795,75 +37795,8 @@ emit_syscall_fn := fn(d : Decl, src : ptr(u8), in out sb : strbuf::StrBuf) {
   push_str(sb, "  syscall\n  ret\n")
 }
 
-## The module of the function being lowered, and the module that declares the default written into it. `values`:
-## a value's name is as good as a literal where both read the same declaration.
-DefaultAt := struct { ms : usize, ml : usize, ds : usize, dl : usize, values : bool }
-## Is the function that a default calls as `[cs, cs+cl)` the same one from the caller's module as from the
-## default's own? A local or a module-level value of that name would be called instead (Declarations §6.1).
-default_call_same := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, at : DefaultAt) -> bool {
-  if cl == 0 or driver::d_colon_pos(src, cs, cl) >= 0 { return false }
-  if driver::d_ovl_bind_count(cs, cl, src) != 0 or walk_module_value(decls, src, CSpan(s = cs, n = cl)) { return false }
-  own := callee_decl_idx(decls, src, cs, cl, at.ds, at.dl)
-  own >= 0 and own == callee_decl_idx(decls, src, cs, cl, at.ms, at.ml)
-}
-## Does the value name `[vs, vs+vl)` of a default mean the same module-level value in the function being lowered?
-## It does in the default's own module, unless the function binds the name (Declarations §6.1). A name of no
-## module-level value is a parameter of the callee.
-default_value_same := fn(decls : ptr(rt::Vec), src : ptr(u8), vs : usize, vl : usize, at : DefaultAt) -> bool {
-  if not at.values or driver::d_colon_pos(src, vs, vl) >= 0 or driver::d_ovl_bind_count(vs, vl, src) != 0 { return false }
-  if not lower_ctx::streq(src, at.ms, at.ml, at.ds, at.dl) { return false }
-  nv : NamedValue = named_value(decls, src, vs, vl, at.ms, at.ml, 0)
-  match nv { NamedValue::NvAt(_i) => { true }; NamedValue::NvNone | NamedValue::NvMany => { false } }
-}
-## Does the default `e` mean in the function `d`, which has it as an argument, what it means where it is written?
-pub default_same_in := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool {
-  driver::d_ovl_enter(d, src)
-  same := default_closed(e, decls, src, DefaultAt(ms = d.mod_start, ml = d.mod_len, ds = 0, dl = 0, values = true))
-  driver::d_ovl_leave()
-  same
-}
-## `at` for the name at `s` of a default: a default can hold another function's, so with `values` the module is the
-## one whose text spells the name.
-default_home := fn(at : DefaultAt, src : ptr(u8), s : usize) -> DefaultAt {
-  if not at.values { return at }
-  match lower_layout::spelling_module_at(src, s) {
-    Some(m) => { DefaultAt(ms = at.ms, ml = at.ml, ds = m.s, dl = m.l, values = true) }
-    None => { DefaultAt(ms = at.ms, ml = at.ml, ds = at.ds, dl = at.dl, values = false) }
-  }
-}
-## Does the default `e` mean the same in every module: a literal, or operators, conversions to an integer
-## type and constructors over such values? A type name is resolved where it is spelled (#1829); a value or a
-## function name is resolved in the module of the function being lowered, so a call is as good only when its
-## name is the same function there (`default_call_same`).
-default_closed := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), at : DefaultAt) -> bool {
-  match deref(e) {
-    Expr::Num | Expr::BoolLit | Expr::StrLit | Expr::FloatLit => { true }
-    Expr::Bin(op, l, r) => { default_closed(l, decls, src, at) and default_closed(r, decls, src, at) }
-    Expr::Unchecked(inner) => { default_closed(inner, decls, src, at) }
-    Expr::Bitcast(inner, ts, tl) => { default_closed(inner, decls, src, at) }
-    Expr::Call(cs, cl, na, ah) => { (lower_layout::scalar_name_is_int_conv(str_at((src + cs), cl)) or default_call_same(decls, src, cs, cl, default_home(at, src, cs))) and default_args_closed(ah, decls, src, at) }
-    Expr::StructLit(cs, cl, nf, fh) => { default_args_closed(fh, decls, src, at) }
-    Expr::EnumLit(es, el, vs, vl, np, ph) => { default_args_closed(ph, decls, src, at) }
-    Expr::ArrayLit(ne, eh) => { default_args_closed(eh, decls, src, at) }
-    Expr::Var(vs, vl) => { default_value_same(decls, src, vs, vl, default_home(at, src, vs)) }
-    Expr::If | Expr::Match | Expr::Field | Expr::AddrOf | Expr::Deref | Expr::Index | Expr::Try
-      | Expr::Slice | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Loop => { false }
-  }
-}
-default_args_closed := fn(head : Option(ptr(mut Arg)), decls : ptr(rt::Vec), src : ptr(u8), at : DefaultAt) -> bool {
-  mut g : Option(ptr(mut Arg)) = head
-  loop {
-    match g {
-      Some(gq) => {
-        ga := deref(arg_p(gq))
-        if not default_closed(ga.e, decls, src, at) { return false }
-        g = ga.next
-      }
-      None => { break }
-    }
-  }
-  true
-}
+## The module of the function being lowered, and the module that declares the default written into it.
+DefaultAt := struct { ms : usize, ml : usize, ds : usize, dl : usize }
 ## What a name that a default reads means in the function being lowered: what it means in the module that
 ## declares the default, something else (or nothing), or an alias this does not follow.
 DefName := enum { Same, Hidden, Other, Unread }
@@ -38053,18 +37986,21 @@ default_value_lost := fn(ns : usize, nl : usize, spot : DefaultSpot, decls : ptr
   }
   false
 }
-## The argument that the default `e` is for the call `[cs, cs+cl)` in module `[ms, ms+ml)`: the expression
-## itself where each name in it means the same as in the module that declares it, the call of the default's own
-## function (`driver::d_lift_defaults`) where one does not, and a refusal where it has no such function.
-default_for := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, ms : usize, ml : usize) -> ptr(Expr) {
+## What the default `e` is as an argument of a call in module `[ms, ms+ml)`: the expression itself where each
+## name in it means the same as in the module that declares it, or what was made of it for a caller where one
+## does not (`driver::d_lift_defaults`). Without that: `Open` where a name may mean something else and the
+## x86_64, aarch64, riscv64 and wasm emitters still read the module's value, `Scope` where they do not, and
+## `Whole` where the default takes a module's aggregate, which no emitter copies.
+DefaultPick := enum { Itself, Made(ptr(Expr)), Open, Scope, Whole }
+default_pick := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, ms : usize, ml : usize) -> DefaultPick {
   r0 : Option(ast::DefaultRow) = ast::default_row(e)
   match r0 {
-    None => { return e }   ## it reads no name
+    None => { return DefaultPick.Itself }   ## it reads no name
     Some(row) => {
       pm := deref(param_p(row.pm))
-      if row.reads { reject_default_scope(src, cs, cl, pm) }
-      at := DefaultAt(ms = ms, ml = ml, ds = row.ds, dl = row.dl, values = false)
-      if default_loses_value(e, DefaultSpot.Whole, decls, src, at) or default_part_lost(e, pm, decls, src, at) { reject_default_value(src, cs, cl, pm) }
+      if row.reads { return DefaultPick.Scope }
+      at := DefaultAt(ms = ms, ml = ml, ds = row.ds, dl = row.dl)
+      if default_loses_value(e, DefaultSpot.Whole, decls, src, at) or default_part_lost(e, pm, decls, src, at) { return DefaultPick.Whole }
       t := lower_layout::default_text(src, pm.ts + pm.tl)
       te := t.s + t.n
       mut p := t.s
@@ -38093,15 +38029,47 @@ default_for := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), cs : usize
           }
         }
       }
-      if same { return e }
+      if same { return DefaultPick.Itself }
       match row.call {
-        Some(ce) => { return ce }
+        Some(ce) => { return DefaultPick.Made(ce) }
         None => {}
       }
-      if not reads { reject_default_scope(src, cs, cl, pm) }
+      return if reads { DefaultPick.Open } else { DefaultPick.Scope }
     }
   }
+  DefaultPick.Itself
+}
+## The argument that the default `e` is for the call `[cs, cs+cl)` in module `[ms, ms+ml)`, or a refusal.
+## `aarch64-ir` resolves a name by its declaration, so it takes no `Open` one.
+default_for := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, ms : usize, ml : usize) -> ptr(Expr) {
+  pick : DefaultPick = default_pick(e, decls, src, cs, cl, ms, ml)
+  match pick {
+    DefaultPick::Itself => { return e }
+    DefaultPick::Made(ce) => { return ce }
+    DefaultPick::Open => { if not driver::a64_ir_only() { return e } }
+    DefaultPick::Scope | DefaultPick::Whole => {}
+  }
+  whole := match pick { DefaultPick::Whole => { true }; DefaultPick::Itself | DefaultPick::Made | DefaultPick::Open | DefaultPick::Scope => { false } }
+  r0 : Option(ast::DefaultRow) = ast::default_row(e)
+  match r0 {
+    Some(row) => {
+      pm := deref(param_p(row.pm))
+      if whole { reject_default_value(src, cs, cl, pm) }
+      reject_default_scope(src, cs, cl, pm)
+    }
+    None => {}
+  }
   e
+}
+## The same, asked by the driver before the types are known: what was made of the default, or the default. A
+## refusal waits for `default_for`. The default's own node is so never given a type in a function where one of
+## its names means something else.
+pub default_taken := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, ms : usize, ml : usize) -> ptr(Expr) {
+  pick : DefaultPick = default_pick(e, decls, src, cs, cl, ms, ml)
+  match pick {
+    DefaultPick::Made(ce) => { ce }
+    DefaultPick::Itself | DefaultPick::Open | DefaultPick::Scope | DefaultPick::Whole => { e }
+  }
 }
 ## The defaults that the driver's rewrites wrote into the call `[cs, cs+cl)`, chosen as `fill_call` chooses.
 fill_written_defaults := fn(head : Option(ptr(mut Arg)), decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, ms : usize, ml : usize, mar : ptr(mut rt::Arena)) {
@@ -38205,7 +38173,8 @@ fill_call := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), ms : usize, 
                 pm := deref(param_p(ppq))
                 ## an omitted (index >= nargs) NON-pointer value param with a stored default (`pps != 0`).
                 if k >= nargs and str_at((src + pm.ts), pm.tl) != "ptr" and pm.pps != 0 {
-                  defp := driver::named_call::nc_take_default(deref(decls), unchecked bitcast(ptr(Expr), pm.pps), cs)
+                  ## unchecked-ok: the parser keeps a default's arena-linked `Expr` in `pps`
+                  defp := unchecked bitcast(ptr(Expr), pm.pps)
                   h := mk_arg(deref(mar), Arg(e = default_for(defp, decls, src, cs, cl, ms, ml), next = Option.None))
                   match tail {
                     Some(tl0) => {

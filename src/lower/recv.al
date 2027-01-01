@@ -145,7 +145,7 @@ one_name := fn(decls : ptr(rt::Vec), src : ptr(u8), x : usize, y : usize) -> boo
 ## arguments are written too where the receiver's type spells plain ones. A receiver whose type is not read
 ## here (`id(x + 1)`, or `p : U` before an instance gives `U`) leaves the call as it is: the resolvers compare
 ## the declarations once they know the type (`self_is_recv`). So does a name that something nearer than the
-## generic answers (`meant_elsewhere`).
+## generic answers (`near_meaning`).
 pub fill_namesake_callee := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : usize, mar : ptr(mut rt::Arena)) {
   cp := call_parts(e)
   if not cp.is_call or cp.na == 0 or cp.cl == 0 or driver::d_colon_pos(src, cp.cs, cp.cl) >= 0 { return }
@@ -157,7 +157,12 @@ pub fill_namesake_callee := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8
   mut rd : usize = 0
   match lower_layout::type_head_decl(decls, src, r.s, r.n) { Some(x) => { rd = x + 1 }; None => { return } }
   nk := namesakes_of(decls, src, nm, cp.na, rd, a)
-  if not nk.twins or nk.hits > 1 or meant_elsewhere(e, cp, decls, src, ms, ml, rd - 1, nk, a) { return }
+  if not nk.twins or nk.hits > 1 { return }
+  match near_meaning(e, cp, decls, src, ms, ml, rd - 1, nk, a) {
+    Near::Free => {}
+    Near::Keep => { return }
+    Near::Hidden => { refuse_namesake(src, cp.cs, cp.cl) }
+  }
   own := generic_decl_of(decls, src, cp.cs, cp.cl, ms, ml, cp.na, cp.ah, a)
   if nk.hits == 1 {
     ## Written also where the bare name already means `hit`: an emitter takes a bare `len` for the built-in one.
@@ -168,14 +173,27 @@ pub fill_namesake_callee := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8
   if nk.open or not method and bare_callee_own(decls, src, cp.cs, cp.cl, ms, ml, own) { return }
   refuse_namesake(src, cp.cs, cp.cl)
 }
-## May the call `e` mean something other than the one generic `nk.hit` on the receiver's type `rd`, or have a
-## meaning where `nk` has none? In the order of the scopes (Declarations §6.1): what the function being walked
-## binds the name to; what its module or an enclosing one binds it to; a function that takes the call. Where
-## this cannot tell, it answers yes, and the call stays with the resolvers of `lower.al`.
-meant_elsewhere := fn(e : ptr(Expr), cp : CallParts, decls : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : usize, rd : usize, nk : Namesakes, a : rt::Arena) -> bool {
-  if local_callable(e, cp, src) { return true }
-  hit : i64 = if nk.hits == 1 { i64(nk.hit) } else { -1 }
-  if binding_takes(cp, decls, src, ms, ml, rd, hit, a) { return true }
+## What stands nearer to the call `e` than the one generic `nk.hit` on the receiver's type `rd`, in the order of
+## the scopes (Declarations §6.1): what the function being walked binds the name to, and what its module or an
+## enclosing one binds it to. `Free`: nothing. `Keep`: a binding that hides the generic, whether it can take the
+## call or not, or a function that takes the call, or one this cannot judge; the call stays with the resolvers of
+## `lower.al`, which call it or refuse its arguments. `Hidden`: the function of a namesake type, which a bare call
+## would have to mean; a method goes by the receiver's type instead.
+Near := enum { Free, Keep, Hidden }
+near_keeps := fn(n : Near) -> bool { match n { Near::Keep => { true }; Near::Free | Near::Hidden => { false } } }
+near_hides := fn(n : Near) -> bool { match n { Near::Hidden => { true }; Near::Free | Near::Keep => { false } } }
+near_meaning := fn(e : ptr(Expr), cp : CallParts, decls : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : usize, rd : usize, nk : Namesakes, a : rt::Arena) -> Near {
+  if local_callable(e, cp, src) { return Near.Keep }
+  mut hit : i64 = -1
+  ## the rank of the module on the chain that gives the name to `hit`
+  mut hr : i64 = -1
+  if nk.hits == 1 {
+    hit = i64(nk.hit)
+    hr = callee_bind_rank(decls, src, cp.cs, cp.cl, ms, ml, hit, deref(lower_ctx::decl_get(decls, nk.hit)))
+  }
+  nb : Near = near_binding(cp, decls, src, ms, ml, rd, hit, hr, a)
+  if near_keeps(nb) { return nb }
+  mut hidden := near_hides(nb)
   cnt := rt::vec_len(deref(decls))
   th := name_hash(src, cp.cs, cp.cl)
   je := dni_hi(cnt, th)
@@ -185,17 +203,34 @@ meant_elsewhere := fn(e : ptr(Expr), cp : CallParts, decls : ptr(rt::Vec), src :
     j += 1
     if dnh_skip(cnt, i, th) == false and i64(i) != hit {
       d := deref(lower_ctx::decl_get(decls, i))
-      if lower_ctx::streq(src, d.name_start, d.name_len, cp.cs, cp.cl) {
-        match takes_recv(decls, src, i, cp.na, rd, a) {
-          Takes::Yes => { return true }
-          ## a parameter of any type takes the receiver too, where the call can name the function bare
-          Takes::Any => { if mod_anc_rank_from(src, d.mod_start, d.mod_len, ms, ml) >= 0 { return true } }
-          Takes::No => {}
-        }
+      if d.is_fn and lower_ctx::streq(src, d.name_start, d.name_len, cp.cs, cp.cl) {
+        n : Near = near_function(cp, decls, src, i, mod_anc_rank_from(src, d.mod_start, d.mod_len, ms, ml), rd, hr, a)
+        if near_keeps(n) { return n }
+        if near_hides(n) { hidden = true }
       }
     }
   }
-  false
+  if hidden { Near.Hidden } else { Near.Free }
+}
+## The same of the function `i`, which the module at rank `r` of the chain (-1: none) gives the callee's name to.
+near_function := fn(cp : CallParts, decls : ptr(rt::Vec), src : ptr(u8), i : usize, r : i64, rd : usize, hr : i64, a : rt::Arena) -> Near {
+  match takes_recv(decls, src, i, cp.na, rd, a) {
+    Takes::Yes => { return Near.Keep }
+    ## a parameter of any type takes the receiver too, where the call can name the function bare
+    Takes::Any => { return if r >= 0 { Near.Keep } else { Near.Free } }
+    Takes::No => {}
+  }
+  if r < 0 or r <= hr { return Near.Free }
+  match omitted_self_decl(decls, src, i, cp.na, a) {
+    Some(x) => {
+      if one_name(decls, src, rd + 1, x + 1) {
+        method := cp.cs != 0 and str_at((src + cp.cs - 1), 1) == "."
+        return if method { Near.Free } else { Near.Hidden }
+      }
+    }
+    None => {}
+  }
+  Near.Keep
 }
 ## Does the function being walked bind the callee's name where the call `e` stands? A local or parameter of
 ## any type shadows the module's functions; even an ill-formed call stays with the resolvers, as on `main`.
@@ -231,32 +266,37 @@ local_callable := fn(e : ptr(Expr), cp : CallParts, src : ptr(u8)) -> bool {
     None => { true }
   }
 }
-## Does the module `[ms, ms+ml)`, or one around it, bind the callee's name by an import, an alias or a value
-## that may take the call, and that is not `hit` itself?
-binding_takes := fn(cp : CallParts, decls : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : usize, rd : usize, hit : i64, a : rt::Arena) -> bool {
+## The same of the nearest import, alias or value that the module `[ms, ms+ml)`, or one around it, binds the
+## callee's name by.
+near_binding := fn(cp : CallParts, decls : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : usize, rd : usize, hit : i64, hr : i64, a : rt::Arena) -> Near {
   mut t : i64 = -1
+  mut r : i64 = -1
+  nb : Option(CSpan) = shadowing_binding_mod(decls, src, cp.cs, cp.cl, ms, ml, -1)
+  match nb { Some(m) => { r = mod_anc_rank_from(src, m.s, m.n, ms, ml) }; None => {} }
   own : Option(usize) = lower_layout::name_bound_in(decls, src, ms, ml, cp.cs, cp.cl)
   mut bound := false
   match own {
     Some(i) => {
       bound = true
       d := deref(lower_ctx::decl_get(decls, i))
+      ## a listed projection gives a name of another module, which is not on the chain
+      dr := mod_anc_rank_from(src, d.mod_start, d.mod_len, ms, ml)
+      if dr > r { r = dr }
       v := alias_path(src, d)
       if v.n != 0 { t = fill_callee_idx(decls, src, v.s, v.n, Option(ptr(mut Arg)).None, d.mod_start, d.mod_len) }
     }
     None => {}
   }
   if t < 0 {
-    nb : Option(CSpan) = shadowing_binding_mod(decls, src, cp.cs, cp.cl, ms, ml, -1)
     match nb {
       Some(m) => { bound = true ; t = binding_callee_idx(decls, src, cp.cs, cp.cl, m.s, m.n) }
       None => {}
     }
   }
-  if not bound { return false }
-  if t < 0 { return true }
-  if t == hit { return false }
-  match takes_recv(decls, src, usize(t), cp.na, rd, a) { Takes::Yes | Takes::Any => { true }; Takes::No => { false } }
+  if not bound or r < hr { return Near.Free }
+  if t < 0 { return Near.Keep }
+  if t == hit { return Near.Free }
+  near_function(cp, decls, src, usize(t), r, rd, hr, a)
 }
 ## The name or path that the alias `d` stands for, or 0/0 for a value: in its `ret` span, or the `alias` one.
 alias_path := fn(src : ptr(u8), d : Decl) -> CSpan {
