@@ -400,9 +400,9 @@ fv_no := fn(bp : ptr(mut IbB), e : ptr(Expr), c : Construct) -> CallOut {
   CallOut.CoRefused
 }
 ## #2531: whether the instance `own`, which calls a function value, answers what a caller the legacy x86_64
-## emitter builds may not take from it. That caller takes an enum of the program's own wrongly as a payload, and
-## is refused for most uses of a value wider than 7 words, or uses it wrongly where it is not. Left to legacy, such an
-## instance keeps its programs as they were. `Option` and `Result`, instances of a generic enum, are taken rightly.
+## emitter builds may not take from it: an enum of the program's own, an enum that holds another of more than one
+## word (`Option(E)`, `Result(E, u8)`), or a value wider than 7 words. That caller uses each wrongly in some places,
+## or is refused. Left to legacy, such an instance keeps its programs as they were.
 fv_result_held := fn(bp : ptr(mut IbB), in out a : rt::Arena, own : Decl) -> bool {
   if own.ret_tl == 0 { return false }
   ro : Option(IbSpan) = ib_sp(bp, a, own.ret_ts, own.ret_tl)
@@ -412,13 +412,42 @@ fv_result_held := fn(bp : ptr(mut IbB), in out a : rt::Arena, own : Decl) -> boo
       so : Option(IbSt) = ib_agg_named(bp, a, r.s, r.n)
       match so {
         None => { false }
-        Some(st) => {
-          d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), st.di))
-          st.size > 56 or (ib_st_is_enum(bp, st) and not d.is_generic)
-        }
+        Some(st) => { st.size > 56 or (ib_st_is_enum(bp, st) and fv_enum_held(bp, a, st)) }
       }
     }
   }
+}
+## Whether the enum `st` is the program's own (not an instance of a generic one) or holds an enum of more than
+## one word.
+fv_enum_held := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt) -> bool {
+  decls := ib_b_decls(bp)
+  src := ib_b_src(bp)
+  d : Decl = deref(ib_decl_ptr(decls, st.di))
+  if not d.is_generic { return true }
+  mut f := d.fields_head
+  loop {
+    match f {
+      None => { break }
+      Some(fq) => {
+        fd := deref(ast::fld_p(fq))
+        mut i : usize = 0
+        while i < fd.arity {
+          co : Option(IbSpan) = ib_variant_comp_span_in(decls, src, a, st, fq, i)
+          match co {
+            None => { return true }
+            Some(c) => {
+              mut fc := false
+              eo : Option(IbSt) = ib_enum_named_in(decls, src, a, c.s, c.n, fc)
+              match eo { Some(es) => { if es.size > 8 { return true } }; None => {} }
+            }
+          }
+          i = i + 1
+        }
+        f = fd.next
+      }
+    }
+  }
+  false
 }
 ## A call through the function value `cv`: the callee first, then the arguments in source order (OP-10), each
 ## passed as a direct call's (`ib_arg`), then `call_ind`.
