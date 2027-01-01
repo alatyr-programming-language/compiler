@@ -399,12 +399,18 @@
 # x86_64 selector places its arguments and result by System V AMD64. Measured on omen with this change's own
 # compiler (`scripts/ir_census.sh --gate --targets --jobs 4`), with main 67c31d660 (seed 0.10.0) merged:
 # corpus 1074 -> 1037; src, lib, pilots and refused do not move.
+# With #2531 merged (main 6a42cadb), measured on forest the same way: corpus 1073 -> 1036; the others do not move.
 #
-# #1992, raw machine instructions and naked functions: @@MEASURE@@
+# #1992, raw machine instructions and naked functions: one `raw` op for each
+# instruction, where they stand together. Measured on omen with this change's own compiler (`scripts/ir_census.sh
+# --gate --targets`), with #2605 merged: lib 195 -> 194, corpus 1036 -> 1018; the others do not move.
 #
-# #1992, atomics, fences and volatile accesses: @@MEASURE2@@
+# #1992, atomics, fences and volatile accesses: built by
+# the IR at the natural width. Measured on omen with this change's own compiler (`scripts/ir_census.sh --gate
+# --targets`), with the raw instructions above merged: lib 194 -> 189, corpus 1018 -> 1007, pilots 39 -> 34; the
+# others do not move.
 src=4
-lib=195
-corpus=1036
-pilots=39
+lib=189
+corpus=1007
+pilots=34
 refused=313
