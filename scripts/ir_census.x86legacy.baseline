@@ -392,7 +392,7 @@
 #
 # #1992, calls of `@extern` functions and `@abi(c)` signatures with floats: the IR builder builds the call and the
 # x86_64 selector places its arguments and result by System V AMD64. Measured on omen with this change's own
-# compiler (`scripts/ir_census.sh --gate --targets --jobs 4`), with main 800d2274 (seed 0.10.0) merged:
+# compiler (`scripts/ir_census.sh --gate --targets --jobs 4`), with main 67c31d660 (seed 0.10.0) merged:
 # corpus 1074 -> 1037; src, lib, pilots and refused do not move.
 src=4
 lib=219
