@@ -6566,11 +6566,12 @@ pub d_ovl_struct_before := fn(decls : ptr(rt::Vec), vs : usize, vl : usize, befo
   D_BC_STRUCTS = Option(ptr(rt::Vec)).None
   held
 }
-## Does it bind one there, or a parameter, that a bare read of the name may answer in code made of the tree? An
-## `Option` or another enum value does not, nor does the index of a loop over a range.
-pub d_ovl_value_before := fn(vs : usize, vl : usize, before : usize, src : ptr(u8)) -> bool {
+## Does it bind one there, or a parameter, that a bare read of the name may answer in code made of the tree? The
+## index of a loop over a range does not, nor, without `enums`, an `Option` or another enum value.
+pub d_ovl_value_before := fn(vs : usize, vl : usize, before : usize, enums : bool, src : ptr(u8)) -> bool {
   if d_bind_count_params(D_QUAL_PH, vs, vl, src) != 0 { return true }
   D_BC_VALUES = true
+  D_BC_ENUMS = enums
   held := d_ovl_local_before(vs, vl, before, src)
   D_BC_VALUES = false
   held
@@ -6585,6 +6586,7 @@ pub d_ovl_local_before := fn(vs : usize, vl : usize, before : usize, src : ptr(u
 mut D_BC_STRUCTS : Option(ptr(rt::Vec)) = Option(ptr(rt::Vec)).None
 mut D_BC_BEFORE : usize = 0
 mut D_BC_VALUES : bool = false
+mut D_BC_ENUMS : bool = false
 d_bind_struct := fn(decls : ptr(rt::Vec), ns : usize, nl : usize, src : ptr(u8)) -> bool {
   at := local_type_span(src, ns, nl)
   if at.n != 0 {
@@ -6602,6 +6604,7 @@ d_bind_struct := fn(decls : ptr(rt::Vec), ns : usize, nl : usize, src : ptr(u8))
 d_bind_index := fn() -> bool { match D_BC_STRUCTS { Some(dp) => { false }; None => { not D_BC_VALUES } } }
 d_bind_shown := fn(ns : usize, nl : usize, v : ptr(Expr), src : ptr(u8)) -> bool {
   if D_BC_VALUES {
+    if D_BC_ENUMS { return true }
     t := local_type_span(src, ns, nl)
     if t.n > 7 and str_at((src + t.s), 7) == "Option(" { return false }
     return not lower_ctx::expr_is_enum_lit(v)

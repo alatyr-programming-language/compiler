@@ -38164,7 +38164,7 @@ twin_pick := fn(row : ast::DefaultRow, ce : ptr(Expr), decls : ptr(rt::Vec), src
           if not owner and driver::d_ovl_struct_before(decls, w.s, w.n, 4611686018427387904, src) { over = true }
         }
         if not called {
-          reads := if owner { driver::d_ovl_struct_before(decls, w.s, w.n, cs, src) } else { not near or driver::d_ovl_value_before(w.s, w.n, cs, src) }
+          reads := if owner { driver::d_ovl_struct_before(decls, w.s, w.n, cs, src) } else { not near or driver::d_ovl_value_before(w.s, w.n, cs, written, src) }
           if reads { stands = false }
         }
       }
