@@ -2532,8 +2532,8 @@ d_iterfor_arms := fn(ah : Option(ptr(mut Arm)), body : Option(ptr(mut Stmt)), ph
 ## riscv64, WAT) receive the already-decided statement and none of them needs an iterator arm. The
 ## formatter's path deliberately does NOT run it — `fmt` must reprint the author's `for`, not this
 ## desugar.
-d_desugar_iter_for := fn(decls : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8)) {
-  mut i : usize = 0
+d_desugar_iter_for := fn(decls : rt::Vec, from : usize, na : ptr(mut rt::Arena), src : ptr(u8)) {
+  mut i := from
   while i < rt::vec_len(decls) {
     d := deref(decl_at(Decl, rt::vec_get(decls, i)))
     if d.is_fn { d_iterfor_stmts(d.body_stmts, d.body_stmts, d.params_head, decls, src, na) }
@@ -2585,12 +2585,12 @@ d_idxop_base := fn(b : ptr(Expr), name : str, decls : rt::Vec, src : ptr(u8), bo
 }
 
 ## The call `name(a0, a1[, a2])` — the node a UFCS `a0.name(a1[, a2])` parses to. `at` is where the operator stands,
-## which `aarch64-ir` names in a refusal of the call.
+## which a refusal of the call names.
 d_idxop_call := fn(na : ptr(mut rt::Arena), src : ptr(u8), name : str, a0 : ptr(Expr), a1 : ptr(Expr), a2 : Option(ptr(Expr)), at : Option(u64)) -> Expr {
   mut cl := 0
   ## unchecked-ok: a synthesized name is addressed relative to the source base, as `d_iterfor_rewrite` does.
   cs := d_iterfor_lit(na, unchecked bitcast(usize, src), name, ptr(cl))
-  if D_A64_IR { match at { Some(p) => { ast::synth_origin_mark(cs, usize(p)) }; None => {} } }
+  if D_A64_IR or ast::default_any_held() { match at { Some(p) => { ast::synth_origin_mark(cs, usize(p)) }; None => {} } }
   mut nargs : usize = 2
   mut tail : Option(ptr(mut Arg)) = Option.None
   match a2 {
@@ -2600,6 +2600,12 @@ d_idxop_call := fn(na : ptr(mut rt::Arena), src : ptr(u8), name : str, a0 : ptr(
   g1 := parser::gnode(na, Arg(e = a1, next = tail))
   g0 := parser::gnode(na, Arg(e = a0, next = Option.Some(g1)))
   Expr.Call(cs, cl, nargs, Option.Some(g0))
+}
+
+## The call that an index operator on `b` is rewritten to, where `b` is a library aggregate that declares `name`.
+pub d_idxop_written := fn(name : str, b : ptr(Expr), a1 : ptr(Expr), a2 : Option(ptr(Expr)), body : Option(ptr(mut Stmt)), ph : Option(ptr(mut Param)), decls : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : usize, na : ptr(mut rt::Arena)) -> Option(ptr(Expr)) {
+  if not d_idxop_base(b, name, deref(decls), src, body, ph, DModQ(on = true, s = ms, n = ml), na) { return Option(ptr(Expr)).None }
+  Option(ptr(Expr)).Some(parser::newnode(na, d_idxop_call(na, src, name, b, a1, a2, ir::expr_span(b))))
 }
 
 ## Rewrite every library-aggregate index inside expression `e`, children first.
@@ -2739,8 +2745,8 @@ d_idxop_stmts := fn(head : Option(ptr(mut Stmt)), body : Option(ptr(mut Stmt)), 
 
 ## Entry point, run beside `d_desugar_iter_for` in each front-end path (and, like it, not by `fmt`,
 ## which reprints the author's `a[i]`).
-d_desugar_index_ops := fn(decls : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8)) {
-  mut i : usize = 0
+d_desugar_index_ops := fn(decls : rt::Vec, from : usize, na : ptr(mut rt::Arena), src : ptr(u8)) {
+  mut i := from
   while i < rt::vec_len(decls) {
     d := deref(decl_at(Decl, rt::vec_get(decls, i)))
     if d.is_fn {
@@ -3063,9 +3069,7 @@ d_lift_defaults_of := fn(d : Decl, in out decls : rt::Vec, na : ptr(mut rt::Aren
           ## unchecked-ok: the parser keeps a default's arena-linked `Expr` in `pps` (`lower::fill_call` reads it the same way)
           e : ptr(Expr) = unchecked bitcast(ptr(Expr), pm.pps)
           t := lower_layout::default_text(src, pm.ts + pm.tl)
-          known : Option(ast::DefaultRow) = ast::default_row(e)
-          mut seen := false
-          match known { Some(row) => { seen = true }; None => {} }
+          seen := match ast::default_at(e) { Some(i) => { true }; None => { false } }
           reads := not seen and t.n != 0 and d_default_reads_param(decls, na, src, t.s, t.s + t.n, d.params_head)
           if not seen and t.n != 0 and (reads or d_default_names(t.s, t.s + t.n, d.mod_start, d.mod_len, decls, src)) {
             ty := lower_layout::type_path_whole(src, pm.ts, pm.tl)
@@ -3119,7 +3123,8 @@ d_lift_defaults := fn(in out decls : rt::Vec, na : ptr(mut rt::Arena), tar : ptr
 ## Declare the functions of the defaults that the calls written from the declaration `from` on omit and need. `early`:
 ## the calls are as the source has them, before the named ones are written out.
 d_want_defaults := fn(in out decls : rt::Vec, from : usize, early : bool, na : ptr(mut rt::Arena), src : ptr(u8)) {
-  if ast::default_any_held() { lower::want_defaults(ptr(decls), from, early, src, na) }
+  ## the emitters that build a function from its tree need its types, which are recorded after the early asking
+  if ast::default_any_held() and (early or not D_TWIN) { lower::want_defaults(ptr(decls), from, early, src, na) }
   ast::default_drain(decls)
 }
 
@@ -3140,6 +3145,9 @@ d_lift_lambdas := fn(in out decls : rt::Vec, na : ptr(mut rt::Arena), tar : ptr(
       if asked == i { break }
       from := asked
       asked = i
+      ## an operator written out as a call may omit an argument, too
+      d_desugar_iter_for(decls, from, na, src)
+      d_desugar_index_ops(decls, from, na, src)
       d_want_defaults(decls, from, false, na, src)
       if i == rt::vec_len(decls) { break }
     }
@@ -3263,8 +3271,6 @@ pub compile := fn(src : str, in out a : Arena) -> strbuf::StrBuf {
   ## label is `main__main` (the `main` fn in the `main` module — or in the implicit default
   ## module, which lower maps to the `main` prefix), so a single-source program still works.
   d_lift_lambdas(decls, ptr(na), ptr(tar), srcb)
-  d_desugar_iter_for(decls, ptr(na), srcb)
-  d_desugar_index_ops(decls, ptr(na), srcb)
   mut sb := strbuf::strbuf(tar, 4194304)
   ## Synthesize the `_start` → `main` wrapper ONLY when the program does not define its own `_start`
   ## (else the lower emits the user's `_start` as the ELF entry — a synthesized one would duplicate it).
@@ -3461,8 +3467,6 @@ pub compile_program := fn(names : ptr(rt::Vec), srcs : ptr(rt::Vec), in out a : 
     k += 1
   }
   d_lift_lambdas(decls, ptr(na), ptr(tar), srcb)
-  d_desugar_iter_for(decls, ptr(na), srcb)
-  d_desugar_index_ops(decls, ptr(na), srcb)
   ## --- emit the runnable program (bld stays alive: emit reads spans off its base) ---
   mut gas := strbuf::strbuf(tar, 16777216)
   strbuf::push_str(gas, ".global _start\n_start:\n  call main__main\n  movq %rax, %rdi\n  movq $60, %rax\n  syscall\n")
@@ -6129,8 +6133,6 @@ compile_files_mode := fn(paths : str, in out a : Arena, test_mode : bool, entry 
   if root_k < n { d_manifest_drop_root_decl(decls, rt::vec_get(name_start, root_k), rt::vec_get(name_len, root_k)) }
   d_drop_excluded_twins(decls, srcb, false)   ## #2280
   d_lift_lambdas(decls, ptr(na), ptr(tar), srcb)
-  d_desugar_iter_for(decls, ptr(na), srcb)
-  d_desugar_index_ops(decls, ptr(na), srcb)
   d_manifest_module_decls(pv, name_start, name_len, decls, na, tar, nstr)
   d_manifest_rewrite_decls(decls, pv, name_start, name_len, srcb, nstr, ptr(na))
   ## TOOL-6 — lower groups the final declaration vector, including manifest/synthetic declarations, by
@@ -8470,8 +8472,6 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
   ## nodes they add.
   if D_A64_IR {
     d_lift_lambdas(decls, ptr(na), ptr(tar), srcb)
-    d_desugar_iter_for(decls, ptr(na), srcb)
-    d_desugar_index_ops(decls, ptr(na), srcb)
     lower::collect_program(ptr(decls), srcb, ptr(na), na)
     io := lower::mono_insts_opt()
     match io { Some(iv) => { sih := sema::set_insts(iv) }; None => {} }
@@ -8495,8 +8495,6 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
   ## through unchanged, while compile/compile_program/compile_files_mode all lift exactly once.
   if not D_A64_IR {
     d_lift_lambdas(decls, ptr(na), ptr(tar), srcb)
-    d_desugar_iter_for(decls, ptr(na), srcb)
-    d_desugar_index_ops(decls, ptr(na), srcb)
   }
   ## §5.1 fill omitted trailing parameter-defaults (same filler the x86_64 emit runs) so defaults are
   ## uniform across backends. No-op for a program with no defaults.
@@ -9361,8 +9359,6 @@ pub check_files := fn(paths : str, in out a : Arena, ceiling : str) -> usize {
   if root_k < n { d_manifest_drop_root_decl(decls, rt::vec_get(name_start, root_k), rt::vec_get(name_len, root_k)) }
   d_drop_excluded_twins(decls, srcb, false)   ## #2280
   d_lift_lambdas(decls, ptr(na), ptr(tar), srcb)
-  d_desugar_iter_for(decls, ptr(na), srcb)
-  d_desugar_index_ops(decls, ptr(na), srcb)
   d_manifest_module_decls(pv, name_start, name_len, decls, na, tar, nstr)
   d_manifest_rewrite_decls(decls, pv, name_start, name_len, srcb, nstr, ptr(na))
   d_manifest_set_sema_modules(pv, name_start, name_len, tar)
@@ -9765,8 +9761,6 @@ pub check := fn(src : str, in out a : Arena) -> usize {
           ## assignment lowering and step-2 ambient injection do not happen, and sema rejects
           ## well-formed programs. `check_files` calls the same three at line 8189.
           d_lift_lambdas(decls, ptr(na), ptr(tar), srcb)
-          d_desugar_iter_for(decls, ptr(na), srcb)
-          d_desugar_index_ops(decls, ptr(na), srcb)
           ## IR prerequisite e2 (docs/ir-slice-1.md §8.1): collect and hand over the instance set, as
           ## `build` does, so `check` and `build` reach the same per-instance verdict.
           ca := pass_arena()

@@ -1160,30 +1160,27 @@ pub default_mark := fn(r : DefaultRow) {
   rt::wtab_set(DEFAULT_IX, rt::wtab_at(default_place(r.e, DEFAULT_IX_N), 1, 0), i + 1)
   DEFAULT_N = i + 1
 }
-## The number + 1 of the row of `e`, or 0.
-default_row_at := fn(e : ptr(Expr)) -> usize {
-  if DEFAULT_N == 0 { return 0 }
+## The number of the row of `e`.
+pub default_at := fn(e : ptr(Expr)) -> Option(usize) {
+  if DEFAULT_N == 0 { return Option(usize).None }
   ## unchecked-ok: the node's address is the table's key
-  rt::wtab_get(DEFAULT_IX, rt::wtab_at(default_place(unchecked bitcast(usize, e), DEFAULT_IX_N), 1, 0))
+  x := rt::wtab_get(DEFAULT_IX, rt::wtab_at(default_place(unchecked bitcast(usize, e), DEFAULT_IX_N), 1, 0))
+  if x == 0 { Option(usize).None } else { Option(usize).Some(x - 1) }
 }
-pub default_row := fn(e : ptr(Expr)) -> Option(DefaultRow) {
-  at := default_row_at(e)
-  if at == 0 { return Option(DefaultRow).None }
-  i := at - 1
+pub default_row := fn(i : usize) -> DefaultRow {
   cw := default_word(i, 4)
   mut call : Option(ptr(Expr)) = Option(ptr(Expr)).None
   ## unchecked-ok: the address of the arena-linked node that `default_mark` kept
   if cw != 0 { call = Option(ptr(Expr)).Some(unchecked bitcast(ptr(Expr), cw)) }
   ## unchecked-ok: the address of the arena-linked node that `default_mark` kept
   pm := unchecked bitcast(ptr(mut Param), default_word(i, 1))
-  Option(DefaultRow).Some(DefaultRow(e = default_word(i, 0), pm = pm, ds = default_word(i, 2), dl = default_word(i, 3), call = call, reads = default_word(i, 5) != 0, generic = default_word(i, 6) != 0, wanted = default_word(i, 7) != 0))
+  DefaultRow(e = default_word(i, 0), pm = pm, ds = default_word(i, 2), dl = default_word(i, 3), call = call, reads = default_word(i, 5) != 0, generic = default_word(i, 6) != 0, wanted = default_word(i, 7) != 0)
 }
 ## The call at `cs` omits the argument whose default is `e`, and needs the function made of it. Where that is refused,
 ## it is refused at this call.
 pub default_want := fn(e : ptr(Expr), cs : usize) {
-  at := default_row_at(e)
-  if at == 0 { return }
-  i := at - 1
+  mut i : usize = 0
+  match default_at(e) { Some(at) => { i = at }; None => { return } }
   if default_word(i, 7) != 0 { return }
   default_set(i, 7, 1)
   for k in default_word(i, 8)..default_word(i, 9) { synth_origin_mark(rt::wtab_get(DEFAULT_HELD, rt::wtab_at(k, 2, 1)), cs) }

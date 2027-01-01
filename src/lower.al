@@ -32963,13 +32963,14 @@ mut FILL_TARGS_ON : bool = false
 ## (`fill_namesake_callee`, #2379) and fills nothing else.
 mut FILL_NAMESAKES_ON : bool = false
 ## #2422 — set by `want_defaults` alone: the walk writes nothing and asks for the function of each default that a
-## call needs. `Early`: the calls are as the source has them, the named ones and the lambdas among them; `Lambda`: it
-## is inside such a lambda, whose locals are not published, so each default a call omits is asked for.
-FillAsk := enum { No, Calls, Early, Lambda }
-mut FILL_ASK : FillAsk = FillAsk.No
-fill_asks := fn() -> bool { match FILL_ASK { FillAsk::No => { false }; FillAsk::Calls | FillAsk::Early | FillAsk::Lambda => { true } } }
-fill_asks_early := fn() -> bool { match FILL_ASK { FillAsk::Early | FillAsk::Lambda => { true }; FillAsk::No | FillAsk::Calls => { false } } }
-fill_asks_any := fn() -> bool { match FILL_ASK { FillAsk::Lambda => { true }; FillAsk::No | FillAsk::Calls | FillAsk::Early => { false } } }
+## call needs. `FILL_ASK_EARLY`: the calls are as the source has them, the named ones and the lambdas among them; `FILL_ASK_LAMBDA`:
+## it is inside such a lambda, whose locals are not published, so each default a call omits is asked for.
+mut FILL_ASK : bool = false
+mut FILL_ASK_EARLY : bool = false
+mut FILL_ASK_LAMBDA : bool = false
+## The body and the parameters of that lambda.
+mut ASK_LAMBDA_BODY : Option(ptr(mut Stmt)) = Option.None
+mut ASK_LAMBDA_PARAMS : Option(ptr(mut Param)) = Option.None
 
 
 
@@ -38076,10 +38077,10 @@ arg_keeps_locals := fn(e : ptr(Expr)) -> bool {
   }
 }
 default_pick := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, ms : usize, ml : usize, c : DefaultCall) -> DefaultPick {
-  r0 : Option(ast::DefaultRow) = ast::default_row(e)
-  match r0 {
+  match ast::default_at(e) {
     None => { return DefaultPick.Itself }   ## it reads no name
-    Some(row) => {
+    Some(at0) => {
+      row := ast::default_row(at0)
       pm := deref(param_p(row.pm))
       pathed := driver::d_colon_pos(src, cs, cl) >= 0
       at := DefaultAt(ms = ms, ml = ml, ds = row.ds, dl = row.dl)
@@ -38178,16 +38179,16 @@ twin_pick := fn(row : ast::DefaultRow, ce : ptr(Expr), decls : ptr(rt::Vec), src
 ## `aarch64-ir` resolves a name by its declaration, so it takes no `Open` one. `written` as in `twin_pick`.
 default_for := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, ms : usize, ml : usize, c : DefaultCall, written : bool) -> ptr(Expr) {
   pick : DefaultPick = default_pick(e, decls, src, cs, cl, ms, ml, c)
-  if fill_asks() {
+  if FILL_ASK {
     match pick { DefaultPick::Made => { ast::default_want(e, cs) }; DefaultPick::Itself | DefaultPick::Open | DefaultPick::Scope | DefaultPick::Whole => {} }
     return e
   }
   match pick {
     DefaultPick::Itself => { return e }
     DefaultPick::Made(ce) => {
-      o : Option(ast::DefaultRow) = ast::default_row(e)
-      match o {
-        Some(row) => {
+      match ast::default_at(e) {
+        Some(i) => {
+          row := ast::default_row(i)
           tw : TwinPick = twin_pick(row, ce, decls, src, cs, ms, ml, written)
           ## one that no call was seen to need was not declared
           match tw { TwinPick::Call => { if row.wanted { return ce } }; TwinPick::Stands => { return e }; TwinPick::Neither => {} }
@@ -38199,9 +38200,9 @@ default_for := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), cs : usize
     DefaultPick::Scope | DefaultPick::Whole => {}
   }
   whole := match pick { DefaultPick::Whole => { true }; DefaultPick::Itself | DefaultPick::Made | DefaultPick::Open | DefaultPick::Scope => { false } }
-  r0 : Option(ast::DefaultRow) = ast::default_row(e)
-  match r0 {
-    Some(row) => {
+  match ast::default_at(e) {
+    Some(i) => {
+      row := ast::default_row(i)
       pm := deref(param_p(row.pm))
       if whole { reject_default_value(src, cs, cl, pm) }
       reject_default_scope(src, cs, cl, pm)
@@ -38211,12 +38212,11 @@ default_for := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), cs : usize
   e
 }
 default_wanted := fn(e : ptr(Expr)) -> bool {
-  o : Option(ast::DefaultRow) = ast::default_row(e)
-  match o { Some(row) => { row.wanted }; None => { false } }
+  match ast::default_at(e) { Some(i) => { ast::default_row(i).wanted }; None => { false } }
 }
 default_stands := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, ms : usize, ml : usize, c : DefaultCall, made : bool) -> bool {
   pick : DefaultPick = default_pick(e, decls, src, cs, cl, ms, ml, c)
-  match pick { DefaultPick::Itself => { true }; DefaultPick::Made => { made and (fill_asks() or default_wanted(e)) }; DefaultPick::Open | DefaultPick::Scope | DefaultPick::Whole => { false } }
+  match pick { DefaultPick::Itself => { true }; DefaultPick::Made => { made and (FILL_ASK or default_wanted(e)) }; DefaultPick::Open | DefaultPick::Scope | DefaultPick::Whole => { false } }
 }
 ## The same, asked by the driver before the types are known: what was made of the default, or the default. A
 ## refusal waits for `default_for`. The default's own node is so never given a type in a function where one of
@@ -38225,11 +38225,12 @@ pub default_taken := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), cs :
   pick : DefaultPick = default_pick(e, decls, src, cs, cl, ms, ml, default_call_unread())
   match pick {
     DefaultPick::Made(ce) => {
-      o : Option(ast::DefaultRow) = ast::default_row(e)
-      match o {
-        Some(row) => {
+      match ast::default_at(e) {
+        Some(i) => {
+          row := ast::default_row(i)
           tw : TwinPick = twin_pick(row, ce, decls, src, cs, ms, ml, true)
-          match tw { TwinPick::Call => {}; TwinPick::Stands | TwinPick::Neither => { return e } }
+          ## a function asked for after the types were recorded has no record for those emitters
+          match tw { TwinPick::Call => { if driver::twin_fills() and not row.wanted { return e } }; TwinPick::Stands | TwinPick::Neither => { return e } }
         }
         None => {}
       }
@@ -38247,10 +38248,9 @@ fill_written_defaults := fn(head : Option(ptr(mut Arg)), decls : ptr(rt::Vec), s
     match g {
       Some(gq) => {
         ga := deref(arg_p(gq))
-        r0 : Option(ast::DefaultRow) = ast::default_row(ga.e)
-        match r0 {
-          Some(row) => {
-            if row.reads and not param_any(c.params) {
+        match ast::default_at(ga.e) {
+          Some(k) => {
+            if ast::default_row(k).reads and not param_any(c.params) {
               i := fill_callee_idx(decls, src, cs, cl, head, ms, ml)
               if i >= 0 { c = DefaultCall(params = deref(lower_ctx::decl_get(decls, usize(i))).params_head, args = head) }
             }
@@ -38334,6 +38334,14 @@ ask_call := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), ms : usize, m
     }
   }
 }
+## Ask for the defaults that an index operator on `b` omits: `a[i]` is the call `at(a, i)` of a library's function.
+ask_operator := fn(name : str, b : ptr(Expr), a1 : ptr(Expr), a2 : Option(ptr(Expr)), decls : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : usize, mar : ptr(mut rt::Arena)) {
+  mut ce := Option(ptr(Expr)).None
+  if FILL_ASK_LAMBDA { ce = driver::d_idxop_written(name, b, a1, a2, ASK_LAMBDA_BODY, ASK_LAMBDA_PARAMS, decls, src, ms, ml, mar) }
+  known := match ce { Some(c) => { true }; None => { false } }
+  if not known { ce = driver::d_idxop_written(name, b, a1, a2, FILL_FN_BODY, FILL_FN_PARAMS, decls, src, ms, ml, mar) }
+  match ce { Some(c) => { ask_call(c, decls, src, ms, ml, mar) }; None => {} }
+}
 ## Ask for the defaults of the parameters that the named call `[cs, cs+cl)(…)` does not name.
 ask_named := fn(cs : usize, cl : usize, fhead : Option(ptr(mut Arg)), decls : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : usize, mar : ptr(mut rt::Arena)) {
   t := driver::d_span_tail(src, cs, cl)
@@ -38364,7 +38372,7 @@ ask_named := fn(cs : usize, cl : usize, fhead : Option(ptr(mut Arg)), decls : pt
   }
 }
 ask_default := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, ms : usize, ml : usize, c : DefaultCall) {
-  if fill_asks_any() { ast::default_want(e, cs) } else { same := default_for(e, decls, src, cs, cl, ms, ml, c, false) }
+  if FILL_ASK_LAMBDA { ast::default_want(e, cs) } else { same := default_for(e, decls, src, cs, cl, ms, ml, c, false) }
 }
 ## Does a call with the arguments `ah` leave out the type arguments of the generic `d`: is the first one a value?
 call_infers_types := fn(d : Decl, ah : Option(ptr(mut Arg)), decls : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : usize) -> bool {
@@ -38461,7 +38469,7 @@ fill_omitted := fn(e : ptr(Expr), idx : usize, decls : ptr(rt::Vec), src : ptr(u
                 defp := unchecked bitcast(ptr(Expr), pm.pps)
                 ## nothing says that such a call omits this argument: it is given as it stands or not at all
                 if guess and k >= given and not default_stands(defp, decls, src, cs, cl, ms, ml, dc, unread) { break }
-                if fill_asks() {
+                if FILL_ASK {
                   if k >= given { ask_default(defp, decls, src, cs, cl, ms, ml, dc) }
                   k += 1
                   pp = pm.next
@@ -38748,8 +38756,8 @@ fill_expr := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), ms : usize, 
         }
       }
       ## the omitted type arguments first, so the defaults below are counted against a complete list
-      if fill_asks() {
-        if not fill_asks_any() { fill_written_defaults(args_head, decls, src, cs, cl, ms, ml, mar) }
+      if FILL_ASK {
+        if not FILL_ASK_LAMBDA { fill_written_defaults(args_head, decls, src, cs, cl, ms, ml, mar) }
         ask_call(e, decls, src, ms, ml, mar)
       }
       else if FILL_NAMESAKES_ON { fill_namesake_callee(e, decls, src, ms, ml, mar) }
@@ -38762,7 +38770,7 @@ fill_expr := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), ms : usize, 
     Expr::StructLit(cs, cl, nf, fhead) => {
       mut g : Option(ptr(mut Arg)) = fhead
       loop { match g { Some(gq) => { ga := deref(arg_p(gq)); fill_expr(ga.e, decls, src, ms, ml, mar); g = ga.next }; None => { break } } }
-      if fill_asks_early() { ask_named(cs, cl, fhead, decls, src, ms, ml, mar) }
+      if FILL_ASK_EARLY { ask_named(cs, cl, fhead, decls, src, ms, ml, mar) }
     }
     Expr::Field(base, fs, fl) => { fill_expr(base, decls, src, ms, ml, mar) }
     Expr::EnumLit(es, el, vs, vl, np, phead) => {
@@ -38775,21 +38783,36 @@ fill_expr := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), ms : usize, 
       mut g : Option(ptr(mut Arg)) = ehead
       loop { match g { Some(gq) => { ga := deref(arg_p(gq)); fill_expr(ga.e, decls, src, ms, ml, mar); g = ga.next }; None => { break } } }
     }
-    Expr::Index(base, ix) => { fill_expr(base, decls, src, ms, ml, mar); fill_expr(ix, decls, src, ms, ml, mar) }
-    Expr::Slice(base, lo, hi) => { fill_expr(base, decls, src, ms, ml, mar); fill_expr(lo, decls, src, ms, ml, mar); fill_expr(hi, decls, src, ms, ml, mar) }
+    Expr::Index(base, ix) => {
+      fill_expr(base, decls, src, ms, ml, mar)
+      fill_expr(ix, decls, src, ms, ml, mar)
+      if FILL_ASK_EARLY { ask_operator("at", base, ix, Option(ptr(Expr)).None, decls, src, ms, ml, mar) }
+    }
+    Expr::Slice(base, lo, hi) => {
+      fill_expr(base, decls, src, ms, ml, mar)
+      fill_expr(lo, decls, src, ms, ml, mar)
+      fill_expr(hi, decls, src, ms, ml, mar)
+      if FILL_ASK_EARLY { ask_operator("index_range", base, lo, Option(ptr(Expr)).Some(hi), decls, src, ms, ml, mar) }
+    }
     Expr::Try(inner) => { fill_expr(inner, decls, src, ms, ml, mar) }
     Expr::Unchecked(inner) => { fill_expr(inner, decls, src, ms, ml, mar) }
     Expr::Bitcast(inner, _bcs, _bcl) => { fill_expr(inner, decls, src, ms, ml, mar) }
     Expr::CompField(base, ix) => { fill_expr(base, decls, src, ms, ml, mar); fill_expr(ix, decls, src, ms, ml, mar) }
     Expr::Loop(body) => { fill_stmts(body, decls, src, ms, ml, mar) }
     Expr::Lambda(fnpos, ph, rts, rtl, bh, val) => {
-      if fill_asks_early() {
-        nested := fill_asks_any()
-        FILL_ASK = FillAsk.Lambda
+      if FILL_ASK_EARLY {
+        nested := FILL_ASK_LAMBDA
+        obh := ASK_LAMBDA_BODY
+        oph := ASK_LAMBDA_PARAMS
+        FILL_ASK_LAMBDA = true
+        ASK_LAMBDA_BODY = bh
+        ASK_LAMBDA_PARAMS = ph
         fill_stmts(bh, decls, src, ms, ml, mar)
         ## null-ok: a body that ends in a statement has no value
         if unchecked bitcast(usize, val) != 0 { fill_expr(val, decls, src, ms, ml, mar) }
-        if not nested { FILL_ASK = FillAsk.Early }
+        FILL_ASK_LAMBDA = nested
+        ASK_LAMBDA_BODY = obh
+        ASK_LAMBDA_PARAMS = oph
       }
     }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::StrLit | Expr::FloatLit | Expr::FnRef => {}
@@ -38815,7 +38838,13 @@ fill_stmts := fn(head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), src : ptr(u
           Stmt::FieldPathAssign(pl, fpv, nx) => { fill_expr(pl, decls, src, ms, ml, mar); fill_expr(fpv, decls, src, ms, ml, mar); s = nx }
           Stmt::Return(rv, nx) => { fill_expr(rv, decls, src, ms, ml, mar); s = nx }
           Stmt::DerefAssign(dp, val, nx) => { fill_expr(dp, decls, src, ms, ml, mar); fill_expr(val, decls, src, ms, ml, mar); s = nx }
-          Stmt::IndexAssign(ib, ii, iv, nx) => { fill_expr(ib, decls, src, ms, ml, mar); fill_expr(ii, decls, src, ms, ml, mar); fill_expr(iv, decls, src, ms, ml, mar); s = nx }
+          Stmt::IndexAssign(ib, ii, iv, nx) => {
+            fill_expr(ib, decls, src, ms, ml, mar)
+            fill_expr(ii, decls, src, ms, ml, mar)
+            fill_expr(iv, decls, src, ms, ml, mar)
+            if FILL_ASK_EARLY { ask_operator("index_set", ib, ii, Option(ptr(Expr)).Some(iv), decls, src, ms, ml, mar) }
+            s = nx
+          }
           Stmt::IndexFieldAssign(fia, fii, ifs, ifl, fiv, nx) => { fill_expr(fia, decls, src, ms, ml, mar); fill_expr(fii, decls, src, ms, ml, mar); fill_expr(fiv, decls, src, ms, ml, mar); s = nx }
           Stmt::If(c, th, el, nx) => { fill_expr(c, decls, src, ms, ml, mar); fill_stmts(th, decls, src, ms, ml, mar); fill_stmts(el, decls, src, ms, ml, mar); s = nx }
           Stmt::Match(sc, ah, nx) => {
@@ -38845,10 +38874,11 @@ pub want_defaults := fn(decls : ptr(rt::Vec), from : usize, early : bool, src : 
   mono := MONO_DECLS
   lower_layout::layout_decls_lend(decls)
   build_decl_name_hash(decls, src, deref(mar))
-  FILL_ASK = FillAsk.Calls
-  if early { FILL_ASK = FillAsk.Early }
+  FILL_ASK = true
+  FILL_ASK_EARLY = early
   fill_from(decls, from, src, mar)
-  FILL_ASK = FillAsk.No
+  FILL_ASK = false
+  FILL_ASK_EARLY = false
   drop_decl_name_index()
   MONO_DECLS = mono
   lower_layout::layout_decls_back()

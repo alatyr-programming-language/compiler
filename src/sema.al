@@ -22432,9 +22432,10 @@ sema_record_defaults := fn(d : Decl, decls : ptr(rt::Vec), upto : usize, src : p
         pm := deref(param_p(pq))
         if ast::param_has_default(pm, src) {
           ## unchecked-ok: the parser keeps a default's arena-linked `Expr` in `pps` (`lower::fill_call` reads it the same way)
-          r0 : Option(ast::DefaultRow) = ast::default_row(unchecked bitcast(ptr(Expr), pm.pps))
-          match r0 {
-            Some(row) => {
+          at := ast::default_at(unchecked bitcast(ptr(Expr), pm.pps))
+          match at {
+            Some(i) => {
+              row := ast::default_row(i)
               ## a function that no call needs is not declared
               mut made := Option(ptr(Expr)).None
               if row.wanted { made = row.call }

@@ -6491,7 +6491,7 @@ main := fn() -> u64 { a : u64 = 9
   if a != 9 { return 1 }
   f(a = 4) }
 EOF
-  held_program issue2422_ir_default_at 42 x86_64 aarch64-ir <<'EOF'
+  held_program issue2422_ir_default_at 42 x86_64 aarch64 riscv64 wasm aarch64-ir <<'EOF'
 K : u64 = 2
 A := struct { x : u64 }
 at := fn(self : A, i : usize, k : u64 = K) -> u64 { self.x + u64(i) * k }
@@ -6502,7 +6502,7 @@ main := fn() -> u64 {
   a[1]
 }
 EOF
-  held_program issue2422_ir_default_index_set 42 x86_64 aarch64-ir <<'EOF'
+  held_program issue2422_ir_default_index_set 42 x86_64 aarch64 riscv64 wasm aarch64-ir <<'EOF'
 K : u64 = 2
 A := struct { x : u64 }
 index_set := fn(in out self : A, i : usize, v : u64, k : u64 = K) { self.x = v + k }
@@ -6514,7 +6514,7 @@ main := fn() -> u64 {
   a.x
 }
 EOF
-  held_program issue2422_ir_default_index_range 42 x86_64 aarch64-ir <<'EOF'
+  held_program issue2422_ir_default_index_range 42 x86_64 aarch64 riscv64 wasm aarch64-ir <<'EOF'
 A := struct { x : u64 }
 K : u64 = 2
 index_range := fn(self : A, lo : usize, hi : usize, k : u64 = K) -> u64 { self.x + k }
@@ -6523,6 +6523,19 @@ main := fn() -> u64 {
   if K != 9 { return 1 }
   a := A(x = 40)
   a[0..1]
+}
+EOF
+  held_program issue2422_default_of_an_imported_operator 42 x86_64 aarch64 riscv64 wasm aarch64-ir <<'EOF'
+@@ m.al
+K : u64 = 2
+pub A := struct { x : u64 }
+pub at := fn(self : A, i : usize, k : u64 = K) -> u64 { self.x + u64(i) * k }
+@@ main.al
+m := import("m")
+main := fn() -> u64 {
+  K : u64 = 9
+  a := m::A(x = 40)
+  a[1] + K - 9
 }
 EOF
 }
