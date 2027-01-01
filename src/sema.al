@@ -10824,13 +10824,31 @@ ordering_rank := fn(o : str) -> i64 {
   if o == "seq_cst" { return 3 }
   -1
 }
+## The index of the first ordering argument of the built-in `nm`, or -1 when it takes none. Only a
+## compare-and-swap takes a second one, right after it.
+atomic_ordering_at := fn(nm : str) -> i64 {
+  if nm == "fence" { return 0 }
+  if nm == "atomic::load" { return 1 }
+  if nm == "atomic::store" or nm == "atomic::swap" { return 2 }
+  if nm == "atomic::fetch_add" or nm == "atomic::fetch_sub" { return 2 }
+  if nm == "atomic::fetch_and" or nm == "atomic::fetch_or" or nm == "atomic::fetch_xor" { return 2 }
+  if nm == "atomic::cas_strong" or nm == "atomic::cas_weak" { return 3 }
+  -1
+}
+## Whether argument `i` is an ordering literal whose name is no ordering of Concurrency §2.
+ordering_unknown := fn(ah : Option(ptr(mut Arg)), i : usize, src : ptr(u8), a : ptr(mut rt::Arena)) -> bool {
+  o := ordering_arg_name(ah, i, src, a)
+  o != "" and ordering_rank(o) < 0
+}
 ## True if the atomic call `[cs,cl)(…)` uses an ILLEGAL ordering for its operation (spec ch.110 §2/§3,
 ## same constraints as C11): `atomic::load` ∈ {relaxed,acquire,seq_cst}; `atomic::store` ∈
 ## {relaxed,release,seq_cst}; `fence` ∈ {acquire,release,acq_rel,seq_cst} (relaxed illegal); a CAS
-## FAILURE ordering ∈ {relaxed,acquire,seq_cst} and MUST NOT be stronger than success; RMW = any. An
-## unrecognized / non-literal ordering is left unchecked — only clear violations are rejected.
+## FAILURE ordering ∈ {relaxed,acquire,seq_cst} and MUST NOT be stronger than success; RMW = any. A literal
+## that names no ordering (`Ordering.bogus`) is rejected; an ordering that is no literal is left unchecked.
 atomic_ordering_bad := fn(cs : usize, cl : usize, ah : Option(ptr(mut Arg)), src : ptr(u8), a : ptr(mut rt::Arena)) -> bool {
   nm := str_at((src + cs), cl)
+  of := atomic_ordering_at(nm)
+  if of >= 0 and (ordering_unknown(ah, usize(of), src, a) or ordering_unknown(ah, usize(of) + 1, src, a)) { return true }
   if nm == "atomic::load" {
     o := ordering_arg_name(ah, 1, src, a)
     return o == "release" or o == "acq_rel"
@@ -14365,13 +14383,55 @@ sema_spell_tuple_part := fn(sp0 : ir::TySpell, i : ptr(Expr), decls : ptr(rt::Ve
 }
 ## Component `k` of the tuple literal `sp` spells (`SfTupleLit`): what that component was recorded with, and the
 ## native signed integer for a literal-only one (Types §9.1).
-sema_spell_lit_part := fn(sp : ir::TySpell, k : usize, src : ptr(u8)) -> ir::TySpell {
+sema_spell_lit_part := fn(sp : ir::TySpell, k : usize, decls : ptr(rt::Vec), src : ptr(u8)) -> ir::TySpell {
   match sp.call {
-    Some(e) => { sema_spell_lit_part_at(e, k, src) }
+    Some(e) => { sema_spell_lit_part_at(e, k, decls, src) }
     None => { sema_spell_none() }
   }
 }
-sema_spell_lit_part_at := fn(e : ptr(Expr), k : usize, src : ptr(u8)) -> ir::TySpell {
+## Component `k` of the `(T, bool)` a compare-and-swap with the arguments `ah` returns (Concurrency §2): `T` is
+## what its pointer points to. The `bool` has no text to spell (`sema_cas_ok_part`).
+sema_spell_cas_part := fn(k : usize, ah : Option(ptr(mut Arg)), decls : ptr(rt::Vec), src : ptr(u8)) -> ir::TySpell {
+  if k != 0 { return sema_spell_none() }
+  match ah {
+    Some(aq) => { a0 := deref(arg_p(aq)); sema_spell_pointee(sema_spell_norm(sema_sty_spell_get(a0.e), decls, src), decls, src) }
+    None => { sema_spell_none() }
+  }
+}
+## Is `ix` component 1 of a value spelled `sp`, the pair of a compare-and-swap?
+sema_cas_ok_part := fn(sp : ir::TySpell, ix : ptr(Expr)) -> bool {
+  if not ir::spell_tuple_lit(sp) { return false }
+  match sp.call {
+    Some(e) => { sema_is_call(e) and sema_is_num(ix, 1) }
+    None => { false }
+  }
+}
+## Is `e` a call expression? The argument accessor recognizes calls with arguments; a zero-argument
+## call also has no argument list, so the fallback keeps the exhaustive shape answer for that case.
+sema_is_call := fn(e : ptr(Expr)) -> bool {
+  match lower_layout::ex_call_argh(e) {
+    Some(aq) => { true }
+    None => {
+      match deref(e) {
+        Expr::Call(cs, cl, na, ah) => { true }
+        Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::StructLit | Expr::Field
+          | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+          | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
+          | Expr::Loop => { false }
+      }
+    }
+  }
+}
+sema_is_num := fn(e : ptr(Expr), want : i64) -> bool {
+  match deref(e) {
+    Expr::Num(v, s, n) => { v == want }
+    Expr::Call | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
+      | Expr::Loop => { false }
+  }
+}
+sema_spell_lit_part_at := fn(e : ptr(Expr), k : usize, decls : ptr(rt::Vec), src : ptr(u8)) -> ir::TySpell {
   match deref(e) {
     Expr::ArrayLit(cnt, ah) => {
       mut g : Option(ptr(mut Arg)) = ah
@@ -14394,7 +14454,8 @@ sema_spell_lit_part_at := fn(e : ptr(Expr), k : usize, src : ptr(u8)) -> ir::TyS
       }
       sema_spell_none()
     }
-    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
+    Expr::Call(cs, cl, na, ah) => { sema_spell_cas_part(k, ah, decls, src) }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match
       | Expr::StructLit | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit
       | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
       | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { sema_spell_none() }
@@ -14403,7 +14464,7 @@ sema_spell_lit_part_at := fn(e : ptr(Expr), k : usize, src : ptr(u8)) -> ir::TyS
 ## Component `k` of a value of tuple type `sp` (none when `sp` is no tuple literal nor spelled `( … )`).
 sema_spell_tuple_at := fn(sp0 : ir::TySpell, k : usize, decls : ptr(rt::Vec), src : ptr(u8)) -> ir::TySpell {
   sp : ir::TySpell = sema_spell_norm(sp0, decls, src)
-  if ir::spell_tuple_lit(sp) { return sema_spell_lit_part(sp, k, src) }
+  if ir::spell_tuple_lit(sp) { return sema_spell_lit_part(sp, k, decls, src) }
   if sp.n < 2 or not sema_spell_text(sp) or str_at((src + sp.s), 1) != "(" { return sema_spell_none() }
   ta := typearg_at(src, sp.s, 0, k)
   if ta.n == 0 { return sema_spell_none() }
@@ -14452,6 +14513,7 @@ sema_spell_call_more := fn(e : ptr(Expr), cs : usize, cl : usize, na : usize, ah
         if nm == "load" or nm == "swap" or nm == "fetch_add" or nm == "fetch_sub" or nm == "fetch_and" or nm == "fetch_or" or nm == "fetch_xor" {
           return sema_spell_pointee(rsp, decls, src)
         }
+        if nm == "cas_strong" or nm == "cas_weak" { return sema_spell_tuple_lit(e) }
         return sema_spell_none()
       }
       ## `volatile::load(p)` reads the pointee too (Memory: a volatile access is an ordinary typed one)
@@ -14766,6 +14828,7 @@ sema_vty_builtin := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8)) -> ir
     }
     Expr::Index(ib, ii) => {
       isp : ir::TySpell = sema_sty_spell_get(ib)
+      if sema_cas_ok_part(isp, ii) { return ir::vty_bool() }
       if ir::spell_bytes_view(isp) or (sema_spell_text(isp) and isp.n == 3 and str_at((src + isp.s), 3) == "str") { return ir::vty_u(1) }
       ir::vty_unknown()
     }

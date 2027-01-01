@@ -401,6 +401,8 @@
 # corpus 1074 -> 1037; src, lib, pilots and refused do not move.
 #
 # #1992, raw machine instructions and naked functions: @@MEASURE@@
+#
+# #1992, atomics, fences and volatile accesses: @@MEASURE2@@
 src=4
 lib=195
 corpus=1036

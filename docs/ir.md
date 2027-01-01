@@ -267,12 +267,21 @@ Arithmetic ops carry a **mode**, which is where the checked/unchecked decision l
 | compare | `cmp eq ne lt le gt ge` ·`s/u` → `bool`; `fcmp` → `bool` |
 | float | `fadd fsub fmul fdiv`, `fneg`, `itof`·`s/u`, `ftoi`·`s/u`·mode, `fext fdemote`, `bits` (int↔float reinterpret) |
 | memory | `load T [a + off]` (width from `T`, extension from its sign), `store T [a + off], v`, `bswap T` (for `@endian(big)`), `copy dst, src, n, align`, `zero dst, n` |
+| atomic | `atomic k T [a], args → old`, `k` one of `load store swap add sub and or xor cas fence` (one indivisible access, below) |
 | address | `gep a, idx, stride` (no check), `bound idx, len` (`trap bounds` if `idx ≥ len`) |
 | calls | `call f(args) → rets`, `call_ind v(args) → rets`, `call_c f(args)` (foreign ABI), `syscall nr, args → ret`, `raw` (one machine instruction of the source, §3.5) |
 | control | `block L { … }`, `loop L { … }`, `if c { … } else { … }`, `br L`, `br_if c L`, `switch v [k → L…] default L`, `ret [v]`, `trap kind`, `trap_if c kind` |
 
 `switch` is the `match` dispatch primitive: the selector may lower it to a compare chain, a jump table,
 or wasm's `br_table`, but its semantics (source order, first match wins, `default`) are fixed here.
+
+`atomic` is one indivisible access of a location, with exactly the width of its type `T` (Concurrency §2, #1992).
+Its result is the value the location held before; `cas` gives that value too, and the builder compares it with the
+expected one for the `bool` of the spec's pair. `add` and `sub` wrap and never trap. The op names no ordering:
+every selector gives it `seq_cst`, which meets whatever the program wrote. A `fence` touches no location.
+`volatile::load` and `volatile::store` (Concurrency §4) are ordinary `load` and `store` ops, each emitted once in
+program order; an optimisation that would drop, join or reorder memory ops has to mark them first. x86_64 selects
+`atomic`; the other selectors refuse it, and with it the function.
 
 ### 3.5 Control flow is structured
 
@@ -1019,6 +1028,8 @@ census says in advance whether it does.
 | `str` literal | `addr @str<k>` + length, as a two-word aggregate (§3.3); `s[i]` adds the code-point-boundary half of the bounds guard (`trap_if … bounds`, Stdlib appendix §3.6) |
 | `@abi(syscall)` call | `syscall` |
 | `extern` call | `call_c` |
+| `atomic::*`, `fence` | `atomic`; a compare-and-swap adds `cmp eq old, expected` for its `bool` |
+| `volatile::load`, `volatile::store` | `load`, `store` |
 | `asm`, instruction calls on registers, `@abi(naked)` | `raw`, one for each instruction (§3.5) |
 | `jmp`, `@label` | **not IR.** A function containing them is emitted by its target's raw path; on wasm it is a located compile-time refusal (a target capability the backend lacks) |
 
@@ -1040,7 +1051,7 @@ lowering therefore becomes a refusal on all four targets at once instead of a wr
 | V5 definite assignment | every vreg is assigned on every path that reaches a read (a structured forward dataflow) |
 | V6 memory | `load`/`store` widths ∈ {1,2,4,8}; a frame-object access lies inside the object; `copy`/`zero` sizes are non-negative constants or vregs |
 | V7 control | every `br` targets an enclosing region; labels are unique; nothing follows a terminator in a sequence; a function with a result returns or traps on every path |
-| V8 calls | arity and types match the callee's IR signature; an sret callee receives a frame-object address; a `call_c` names a symbol, passes scalars and addresses, and receives a scalar or a frame object; how many registers its arguments fill is the selector's question; a `raw` names its instruction and stands in the function's one run, outside every loop (§3.5) |
+| V8 calls | arity and types match the callee's IR signature; an sret callee receives a frame-object address; a `call_c` names a symbol, passes scalars and addresses, and receives a scalar or a frame object; how many registers its arguments fill is the selector's question; a `raw` names its instruction and stands in the function's one run, outside every loop (§3.5); an `atomic` has the address, the values and the result its kind takes, all of type `T`, an integer or, for the kinds that do not compute, a pointer |
 | V9 traps | every `trap`/`trap_if`, and every `chk` op, carries a kind and a source span |
 | V10 checked scope | a `chk` op never appears inside a region the builder marked `unchecked`, and a `wrap`/`hw` arithmetic op on a checked type appears only inside one |
 

@@ -36,6 +36,8 @@
 (sxc_call, sxc_extern, sxc_idx, sxc_is_c, sxc_params, sxc_pool, sxc_takes) := ccall
 ## Raw machine instructions and naked functions (`src/lower/isel/rawsel.al`).
 (SXR_KEEP, sxr_any, sxr_keep, sxr_naked, sxr_raw) := rawsel
+## Indivisible memory operations (`src/lower/isel/atomsel.al`).
+(sxa_atomic) := atomsel
 
 ## What one function is selected against: the IR, the program its symbols index, the source, the
 ## declaration list, a per-program function number for local labels, the function's own name span
@@ -183,7 +185,7 @@ sx_op_is_const := fn(o : ir::Op) -> bool {
     OpFConst | OpAddrSym | OpAddrFrame | OpFnAddr | OpMov | OpAdd | OpSub | OpMul | OpDiv | OpRem | OpAnd | OpOr
       | OpXor | OpNot | OpNeg | OpShl | OpShr | OpRotl | OpRotr | OpExt | OpFit | OpTrunc | OpCmp | OpFCmp | OpFAdd
       | OpFSub | OpFMul | OpFDiv | OpFNeg | OpIToF | OpFToI | OpFExt | OpFDemote | OpBits | OpLoad | OpStore | OpBSwap
-      | OpCopy | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall | OpRaw | OpBlock | OpLoop | OpIf | OpElse
+      | OpCopy | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall | OpRaw | OpAtomic | OpBlock | OpLoop | OpIf | OpElse
       | OpUnch | OpEnd | OpBr | OpBrIf | OpSwitch | OpRet | OpTrap | OpTrapIf => { false }
   }
 }
@@ -1302,7 +1304,7 @@ sx_region := fn(x : SxX, k : SxAt) -> Option(SxRegion) {
     OpConst | OpFConst | OpAddrSym | OpAddrFrame | OpFnAddr | OpMov | OpAdd | OpSub | OpMul | OpDiv | OpRem
       | OpAnd | OpOr | OpXor | OpNot | OpNeg | OpShl | OpShr | OpRotl | OpRotr | OpExt | OpFit | OpTrunc | OpCmp
       | OpFCmp | OpFAdd | OpFSub | OpFMul | OpFDiv | OpFNeg | OpIToF | OpFToI | OpFExt | OpFDemote | OpBits
-      | OpLoad | OpStore | OpBSwap | OpCopy | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall | OpRaw
+      | OpLoad | OpStore | OpBSwap | OpCopy | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall | OpRaw | OpAtomic
       | OpEnd | OpBr | OpBrIf | OpSwitch | OpRet | OpTrap | OpTrapIf => { Option(SxRegion).None }
   }
 }
@@ -1486,6 +1488,7 @@ sx_inst := fn(in out sb : rt::StrBuf, x : SxX, in out a : rt::Arena, i : usize, 
     OpCallC => { sxc_extern(sb, x, ip, a) }
     OpSyscall => { sx_syscall(sb, x, ip) }
     OpRaw => { sxr_raw(sb, x, ip, a) }
+    OpAtomic => { sxa_atomic(sb, x, ip) }
     OpFnAddr => { sx_fn_addr(sb, x, ip) }
     OpCallInd => { sx_call_ind(sb, x, ip) }
     OpNot | OpNeg | OpTrunc | OpSwitch => { false }
