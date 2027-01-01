@@ -17206,6 +17206,43 @@ EOF
   check_ir_took ir_inst_fn call__u64 call__u8 call__i32 call__ir_inst_fn__P conv__u64__bool conv__str__u64 conv__ir_inst_fn__P__i64 opt__i64__i64 both__u64 pass__u64 twice__u64 own__u8 each__u64
   ir_cross ir_inst_fn 42 inc half neg odd len_of swap sum pos lt
   ir_cross ir_inst_fn 42 conv opt both twice own each
+  ## A legacy generic passes the struct result of one generic call on to another as an address it is not. `call` built
+  ## here alone would make this program link and answer 9: under such a caller it stays with the legacy emitter, whose
+  ## program does not link. Once the caller is built here too, it answers 42.
+  cat > "$d/ir_inst_fn_nest.al" <<'EOF'
+S := struct { p : ptr(u64), n : u64 }
+nxt := fn(x : S) -> S { S(p = x.p, n = x.n + 1) }
+call := fn(T : type, f : fn(x : T) -> T, v : T) -> T { f(v) }
+mid := fn(T : type, v : T) -> T { call(T, nxt, v) }
+outer := fn(T : type, v : T) -> T { mid(T, call(T, nxt, v)) }
+main := fn() -> u64 {
+  c : [u64; 4] = [3, 8, 5, 6]
+  r := outer(S, S(p = ptr(c[0]), n = 40))
+  r.n
+}
+## expect: run 42
+EOF
+  run_x86 ir_inst_fn_nest 42
+  awk '{ print } /^outer := / { exit }' "$d/ir_inst_fn_nest.al" | sed '$d' > "$d/held.al"
+  cat >> "$d/held.al" <<'EOF'
+outer := fn(T : type, v : T) -> T {
+  mut zz_cell : u64 = 0
+  zz_legacy := atomic::fetch_add(ptr(mut zz_cell), 1, Ordering.seq_cst)
+  mid(T, call(T, nxt, v))
+}
+main := fn() -> u64 {
+  c : [u64; 4] = [3, 8, 5, 6]
+  r := outer(S, S(p = ptr(c[0]), n = 40))
+  r.n
+}
+EOF
+  local got
+  if "$CC" -o "$d/held" "$d/held.al" > "$d/held.log" 2>&1; then
+    _e2e_exec "$d/held" >/dev/null 2>&1; got=$?
+    if _e2e_runtime_failure "ir_inst_fn_nest(held)" "$got"; then return; fi
+    if [ "$got" = 42 ]; then echo "ok   ir_inst_fn_nest(held): 42"; else echo "FAIL ir_inst_fn_nest(held): got $got want 42, or no program"; fail=1; fi
+  elif grep -q "undefined reference" "$d/held.log"; then echo "ok   ir_inst_fn_nest(held): no program under a legacy caller"
+  else echo "FAIL ir_inst_fn_nest(held): refused for another reason"; sed 's/^/     /' "$d/held.log"; fail=1; fi
 }
 ## A pointer as a type argument, and the one-word `Option` of one (Types §6.2), in instances the shared IR
 ## builds. Both ways across the emitters: `shared` on the legacy one reads what the instances answer, and the

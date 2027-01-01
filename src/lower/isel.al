@@ -1819,7 +1819,55 @@ pub x86_isel_try_inst := fn(decls : ptr(rt::Vec), gi : usize, ii : usize, t : ir
   }
   p := ir::prog_new(ia)
   si : ir::SelIn = ir::select_input_inst(p, decls, src, gi, ii, t, ia)
+  match si {
+    SiBuilt(f) => {
+      if ir::fn_ind_agg(f) and not SX_IND_TRIAL and sx_ind_held(decls, gi, sb, src, ia) {
+        x86_inst_why(decls, src, gi, t, "instance: an aggregate through a function value, under a legacy generic caller")
+        return false
+      }
+    }
+    SiLegacy => {}
+  }
   x86fn_selected(sx_sel_in(decls, d, p, si, sb, src, ia, SxLbl.SlInst, t))
+}
+## #2531: an instance that calls a function value answering a struct or an enum is built here only when every generic
+## instance that may reach it is. The legacy emitter calls a function named like the value, so the program does not
+## link. In a generic it also passes the struct result of one generic call on to another as an address it is not
+## (`call(T, f, call(T, f, v))`). Building the callee alone would let such a program link and answer a wrong value.
+## `SX_IND_TRIAL` is on while the callers are tried: one held by this rule has a legacy caller above it, which the
+## walk below meets itself.
+mut SX_IND_TRIAL : bool = false
+## Whether an instance of a declaration that may reach `gi` (`ir::text_reaching`) is emitted the legacy way; the
+## trials are rewound. Another instance of `gi` counts only when `gi` may reach itself.
+sx_ind_held := fn(decls : ptr(rt::Vec), gi : usize, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena) -> bool {
+  mut m := a
+  seen := sx_words0(m, rt::vec_len(deref(decls)))
+  if not ir::text_reaching(decls, src, m, gi, seen) { return true }
+  io : Option(ptr(mut lower_layout::IVec)) = mono_insts_opt()
+  match io {
+    Some(iv) => {
+      n := lower_layout::ivec_len(iv)
+      mut j : usize = 0
+      while j < n {
+        t : lower_layout::Inst = lower_layout::ivec_at(iv, j)
+        if ir::wb_get(seen, t.gi) == 3 and not sx_ind_trial(decls, t, j, sb, src, m) { return true }
+        j = j + 1
+      }
+      false
+    }
+    None => { true }
+  }
+}
+## Whether the selector takes instance `ii` of mono's list, this rule aside; the trial is rewound.
+sx_ind_trial := fn(decls : ptr(rt::Vec), e : lower_layout::Inst, ii : usize, in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena) -> bool {
+  fn0 := SX_FN
+  mark := sb.len
+  SX_IND_TRIAL = true
+  ok := x86_isel_try_inst(decls, e.gi, ii, ir::IrTArgs(ts = e.ts, tl = e.tl, ts2 = e.ts2, tl2 = e.tl2, ts3 = e.ts3, tl3 = e.tl3), sb, src, a)
+  SX_IND_TRIAL = false
+  sb.len = mark
+  SX_FN = fn0
+  ok
 }
 x86_inst_why := fn(decls : ptr(rt::Vec), src : ptr(u8), gi : usize, t : ir::IrTArgs, cause : str) {
   if ir::x86why_open() { ir::x86why_note(src, deref(lower_ctx::decl_get(decls, gi)), t, cause) }

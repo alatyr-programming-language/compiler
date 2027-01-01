@@ -485,6 +485,7 @@ pub ib_fn_call := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cv 
   it.n = na
   match agg {
     Some(st) => {
+      if own.is_generic { fn_set_ind_agg(f) }
       rf := ib_new_obj(bp, a, st)
       set_dst_frame(it, rf)
       ia := emit(f, a, it)
