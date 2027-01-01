@@ -6566,6 +6566,15 @@ pub d_ovl_struct_before := fn(decls : ptr(rt::Vec), vs : usize, vl : usize, befo
   D_BC_STRUCTS = Option(ptr(rt::Vec)).None
   held
 }
+## Does it bind one there, or a parameter, that a bare read of the name may answer in code made of the tree? An
+## `Option` or another enum value does not, nor does the index of a loop over a range.
+pub d_ovl_value_before := fn(vs : usize, vl : usize, before : usize, src : ptr(u8)) -> bool {
+  if d_bind_count_params(D_QUAL_PH, vs, vl, src) != 0 { return true }
+  D_BC_VALUES = true
+  held := d_ovl_local_before(vs, vl, before, src)
+  D_BC_VALUES = false
+  held
+}
 ## Does the function being walked bind a local `[vs, vs+vl)` before `before`?
 pub d_ovl_local_before := fn(vs : usize, vl : usize, before : usize, src : ptr(u8)) -> bool {
   D_BC_BEFORE = before
@@ -6575,6 +6584,7 @@ pub d_ovl_local_before := fn(vs : usize, vl : usize, before : usize, src : ptr(u
 }
 mut D_BC_STRUCTS : Option(ptr(rt::Vec)) = Option(ptr(rt::Vec)).None
 mut D_BC_BEFORE : usize = 0
+mut D_BC_VALUES : bool = false
 d_bind_struct := fn(decls : ptr(rt::Vec), ns : usize, nl : usize, src : ptr(u8)) -> bool {
   at := local_type_span(src, ns, nl)
   if at.n != 0 {
@@ -6588,7 +6598,14 @@ d_bind_struct := fn(decls : ptr(rt::Vec), ns : usize, nl : usize, src : ptr(u8))
   t : ir::VTy = ir::sty_bind_get(ns)
   not (ir::vty_is_int(t) or ir::vty_is_lit(t) or ir::vty_is_bool(t) or ir::vty_is_ptr(t) or ir::vty_is_float(t))
 }
+## Is the index of a loop over a range counted? It is no struct.
+d_bind_index := fn() -> bool { match D_BC_STRUCTS { Some(dp) => { false }; None => { not D_BC_VALUES } } }
 d_bind_shown := fn(ns : usize, nl : usize, v : ptr(Expr), src : ptr(u8)) -> bool {
+  if D_BC_VALUES {
+    t := local_type_span(src, ns, nl)
+    if t.n > 7 and str_at((src + t.s), 7) == "Option(" { return false }
+    return not lower_ctx::expr_is_enum_lit(v)
+  }
   match D_BC_STRUCTS { Some(dp) => { local_type_span(src, ns, nl).n != 0 or lower_layout::ex_struct_lit_nl(v) != 0 }; None => { true } }
 }
 mut D_BC_S : [usize; 512] = [0; 512]
@@ -6724,7 +6741,7 @@ d_bind_count_stmts := fn(head : Option(ptr(mut Stmt)), vs : usize, vl : usize, s
           Stmt::If(c, th, el, nx) => { n += d_bind_count_expr(c, vs, vl, src); n += d_bind_count_stmts(th, vs, vl, src); n += d_bind_count_stmts(el, vs, vl, src) }
           Stmt::While(c, b, nx) => { n += d_bind_count_expr(c, vs, vl, src); n += d_bind_count_stmts(b, vs, vl, src) }
           Stmt::For(ns, nl, lo, hi, b, nx) => {
-            if d_bind_counts(ns, nl, vs, vl, src) { n += 1 }
+            if d_bind_index() and d_bind_counts(ns, nl, vs, vl, src) { n += 1 }
             n += d_bind_count_expr(lo, vs, vl, src)
             n += d_bind_count_expr(hi, vs, vl, src)
             n += d_bind_count_stmts(b, vs, vl, src)

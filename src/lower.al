@@ -38140,6 +38140,7 @@ twin_pick := fn(row : ast::DefaultRow, ce : ptr(Expr), decls : ptr(rt::Vec), src
   ## aarch64 passes a struct or enum that a call gives to a function with type parameters wrong
   lost := driver::twin_fills_a64() and row.generic and call_parts(ce).is_call and not lower_layout::type_is_scalar_or_str(decls, src, pm.ts, pm.tl) and str_at((src + pm.ts), pm.tl) != "fn"
   if not lost and not written { return TwinPick.Call }
+  near := lower_ctx::streq(src, ms, ml, row.ds, row.dl)
   at := DefaultAt(ms = ms, ml = ml, ds = row.ds, dl = row.dl)
   t := lower_layout::default_text(src, pm.ts + pm.tl)
   te := t.s + t.n
@@ -38157,17 +38158,20 @@ twin_pick := fn(row : ast::DefaultRow, ce : ptr(Expr), decls : ptr(rt::Vec), src
         owner := p + 1 < te and str_at((src + p), 1) == "." and str_at((src + p), 2) != ".."
         ## a local with this name may be written over the module's value in such a function (#432); in the default's
         ## own module that is later than the call where the local is declared behind it
-        if written and default_value_named(decls, src, w.s, w.n, at) and driver::d_ovl_local_count(w.s, w.n, src) != 0 {
-          if driver::d_ovl_local_before(w.s, w.n, cs, src) or not lower_ctx::streq(src, at.ms, at.ml, at.ds, at.dl) { return TwinPick.Neither }
+        if written and not lost and default_value_named(decls, src, w.s, w.n, at) and driver::d_ovl_local_count(w.s, w.n, src) != 0 {
+          if driver::d_ovl_local_before(w.s, w.n, cs, src) or not near { return TwinPick.Neither }
           if not owner and driver::d_ovl_struct_before(decls, w.s, w.n, 4611686018427387904, src) { return TwinPick.Neither }
         }
-        if not called and not (owner and not driver::d_ovl_struct_before(decls, w.s, w.n, cs, src)) { stands = false }
+        if not called {
+          over := if owner { driver::d_ovl_struct_before(decls, w.s, w.n, cs, src) } else { not near or driver::d_ovl_value_before(w.s, w.n, cs, src) }
+          if over { stands = false }
+        }
       }
       DefName::Other | DefName::Unread => { stands = false }
     }
   }
   if not lost { return TwinPick.Call }
-  if stands and not written { TwinPick.Stands } else { TwinPick.Neither }
+  if stands and (near or not written) { TwinPick.Stands } else { TwinPick.Neither }
 }
 ## The argument that the default `e` is for the call `[cs, cs+cl)` in module `[ms, ms+ml)`, or a refusal.
 ## `aarch64-ir` resolves a name by its declaration, so it takes no `Open` one. `written` as in `twin_pick`.

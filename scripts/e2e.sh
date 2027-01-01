@@ -5690,6 +5690,18 @@ par := fn(K : u64) -> u64 { take(u64, 20) + K - 9 }
 main := fn() -> u64 { K : u64 = 9
   par(9) + take(u64, 18) + K - 9 }
 EOF
+  held_program issue2422_generic_enum_default_beside_a_later_local 42 x86_64 aarch64 riscv64 wasm aarch64-ir <<'EOF'
+K : u64 = 1
+take := fn(T : type, a : T, d : Option(u64) = Option(u64).Some(K + 1)) -> u64 {
+  u64(a) + (match d { Some(z) => { z }; None => { 7 } })
+}
+later := fn() -> u64 { w := take(T = u64, a = 8)
+  K : u64 = 9
+  w + K - 9 }
+main := fn() -> u64 { mut w : u64 = 0
+  for K in 0..2 { w += take(u64, 14) }
+  w + later() }
+EOF
   held_refused issue2422_generic_enum_default_beside_a_struct 'this default reads a name that means something else here' aarch64 <<'EOF'
 S := struct { p : u64, q : u64 }
 K : S = S(p = 2, q = 5)
