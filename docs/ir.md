@@ -1361,8 +1361,8 @@ An instance that calls a function value answering a struct is not built at all, 
 emitter does not link such a call. Built here alone, the callee would hand its struct to callers that emitter built,
 and in some places those use the struct result of a generic call wrongly, in plain functions as in generics: a
 program that does not link would answer a wrong value or crash. A call answering an enum is built, unless the
-instance itself answers an enum of the program or a value wider than 7 words (`fv_result_held`): a caller that
-emitter built may take such a result wrongly.
+instance itself answers an enum of the program, an enum that holds another of more than one word, or a value wider
+than 7 words (`fv_result_held`): a caller that emitter built may take such a result wrongly.
 
 **Functions that never return, and the process entry.** The builder's divergence rule was made for `panic`: a
 sub-build that answers no value with `term` set, and nothing refused, has diverged. A call of a function of type
