@@ -389,8 +389,13 @@
 # (3 in issue2584_closure_callee_module, 2 in issue2584_elided_callee_module, 2 in issue2584_named_arg_names, 1 in
 # issue2584_named_arg_nested). With #2577 merged, and a view named by an alias left as main passes it, corpus 1074;
 # the other counts do not move (omen, `scripts/ir_census.sh --gate --targets`).
+#
+# #1992, calls of `@extern` functions and `@abi(c)` signatures with floats: the IR builder builds the call and the
+# x86_64 selector places its arguments and result by System V AMD64. Measured on omen with this change's own
+# compiler (`scripts/ir_census.sh --gate --targets --jobs 4`), with main 800d2274 (seed 0.10.0) merged:
+# corpus 1074 -> 1037; src, lib, pilots and refused do not move.
 src=4
 lib=219
-corpus=1074
+corpus=1037
 pilots=39
 refused=313
