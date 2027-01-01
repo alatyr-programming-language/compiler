@@ -2,9 +2,9 @@
 ## scalar fields only with one narrower than a word, as `K`) passed BY VALUE. The x86_64 caller passes
 ## the address of its §6.1 image (Types §6.1); the shared IR receives it by copying that image into a
 ## local of the struct's size, so x86_64 selects `get` and `gk` from the IR. The twins decline them
-## (`ir::fn_byte_param`): their legacy callers do not always pass that image (#2018). The callers here
-## stay legacy (a BYTE-tier argument is not passed by the builder yet): a local (`main`) and a parameter
-## passed on (`fwd`), each image read at the §6.1 offsets. The call after `s.y = 9` reads the caller's
+## (`ir::fn_byte_param`): their legacy callers do not always pass that image (#2018). The callers pass
+## a local (`main`) and a parameter passed on (`fwd`), each image read at the §6.1 offsets; since #2456
+## x86_64 selects them from the IR too. The call after `s.y = 9` reads the caller's
 ## new value.
 S := struct { x : u8, buf : [u8; 3], y : u32, z : i16, w : i8 }
 K := struct { kind : u8, start : usize, len : u32 }

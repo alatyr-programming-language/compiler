@@ -43,12 +43,14 @@
 # Deliberate target-specific copies: S3(d)'s byte-tier array-element loads and stores must spell the
 # selected ISA/WASM memory operations in each emitter; the layout decision and byte offsets remain
 # shared in lower_layout.al. These are an extension of the already reviewed emit_* backend cluster.
+CACHE	src/ir/build.al	_spo	a,d,m	-
 CACHE	src/lower.al	_mcv	ctx,ml,ms,n,r,s,src	-
 CACHE	src/lower.al	_mgv	ctx,ml,ms,n,r,s,src	-
 CACHE	src/lower.al	_mn	ml,ms,n,s,src	-
 CACHE	src/lower_layout.al	_ctb	nl,ns,val	-
 CACHE	src/lower_layout.al	_edc	ctx,i,ml,ms,n,s,src	-
 CACHE	src/lower_layout.al	_sdc	ctx,i,ml,ms,n,s,src	-
+CACHE	src/lower_layout.al	_wgh	l,s	-
 DROPPED	src/cli.al	rt::sys_write	6	-
 DROPPED	src/driver.al	rt::sb_flush	4	-
 DROPPED	src/lower.al	rt::sys_write	2	-

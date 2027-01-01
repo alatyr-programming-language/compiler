@@ -64,10 +64,10 @@ ecallee_is := ast::ecallee_is
 ## the WHOLE assignment subsystem in one leaf rather than two files a lane must own together.
 ## Each is called from exactly ONE place (`emit_stmts`); the bare-name import keeps that call site
 ## unchanged and the boundary `@inline`-transparent.
-(emit_packed_load, emit_packed_load_rax, emit_packed_store_rax, emit_packed_assign, emit_struct_assign, emit_standard_value, emit_standard_copy, emit_st_field_assign, emit_st_deref_assign, emit_st_field_path_assign, emit_st_index_field_assign, emit_st_index_assign, emit_st_assign, aggregate_bitcast_width_bytes) := assign
+(emit_packed_load, emit_packed_load_rax, emit_packed_store_rax, emit_image_f32_widen, emit_place_load, emit_place_store, emit_packed_assign, struct_const_lit, emit_struct_var_addr, emit_struct_assign, emit_standard_value, emit_standard_copy, emit_st_field_assign, emit_st_deref_assign, emit_st_field_path_assign, emit_st_index_field_assign, emit_st_index_assign, emit_st_assign, aggregate_bitcast_width_bytes) := assign
 ## FN-6 CALLS THROUGH A FUNCTION VALUE (`src/lower/fnval.al`) — a CHILD module under MOD-12; the seven
 ## `FNVR_*` memo globals travelled WITH it (nothing outside the band named them). Imported by BARE NAME.
-(fnty_skip_ws, fnty_ret_span, fnval_ty_pos, ind_call_ret_span, ind_call_ret_enum, ind_call_ret_struct_words, fnfield_call_ret_span, fnfield_call_ret_enum, fnval_call_ret_float, fnval_param_fmask, emit_ecallee_call, call_has_float_param, call_param_is_float, fn_field_call_ret_float, dyn_user_arg_is_float, lam_cap_is_float, fn_field_param_fmask) := fnval
+(fnty_skip_ws, fnty_ret_span, fnval_ty_pos, ind_call_ret_span, ind_call_ret_tuple, ind_call_ret_enum, ind_call_ret_struct_words, fnfield_call_ret_span, fnfield_call_ret_enum, fnval_call_ret_float, fnval_param_fmask, emit_ecallee_call, call_has_float_param, call_param_is_float, fn_field_call_ret_float, dyn_user_arg_is_float, lam_cap_is_float, fn_field_param_fmask) := fnval
 ## The FRAME-SLOT COLLECTOR (`src/lower/collect_slots.al`) — a CHILD module under MOD-12, imported by
 ## BARE NAME so its 43 call sites are unchanged and the boundary stays `@inline`-transparent.
 (collect_loop_body, collect_slots, collect_value_slots) := collect_slots
@@ -182,14 +182,20 @@ ecallee_is := ast::ecallee_is
 ## `pps`/`ppl` (#1254): the RESOLVED pointee type span of a pointer local bound from a call
 ## (`slot := dq_elem(T, ptr(d), i)` at `T = u8`), read by `slot_ptr_pointee_span` alone. It is its own
 ## field because an ek-0 slot's `sns`/`snl` is the local's VALUE type (`operand_type_from_slots`), so a
-## pointee there would type the pointer as its element (strict form 11). Zero everywhere else.
+## pointee there would type the pointer as its element (strict form 11). On an ek-5 slot it is the bracketed
+## type argument (`[T]`, `[T; N]`) that bound a generic parameter: such a slot holds the address of the elements,
+## which `emit_view_field_store` must not take for a pair. Zero everywhere else.
 ## `is_param` marks an entry `bind_param` created: a PARAMETER of the function being lowered. A
 ## `Slice(T)` parameter's slot holds a POINTER to the caller's `{ptr, len}` block, while a view LOCAL
 ## (`xs := t[0..2]` or `xs : Slice(P) = t[0..2]`) holds the pair itself; for an aggregate element both
 ## carry the element type span in `sns`/`snl`, so only this field tells them apart (#1182). It used
 ## to be guessed from the source text (an annotated name was taken for a parameter), which read an
 ## annotated view local as a parameter. Every other binder leaves it at its declared default.
-pub SlotEntry := struct { ns : usize, nl : usize, off : usize, sns : usize, snl : usize, ek : u8, estride : usize, eek : u8, is_ref : bool, tmod_s : usize = 0, tmod_l : usize = 0, pps : usize = 0, ppl : usize = 0, is_param : bool = false }
+## `elems_copy` marks a pair local that copies a view under an annotation (`z : Slice(T) = t`), or copies such a local.
+## A by-value parameter that takes the address of the elements is given the pair's first word for it (#2519).
+## `param_copy` marks an annotated copy of a parameter, and every copy of that one: there it is given the pair's address,
+## as for the parameter itself.
+pub SlotEntry := struct { ns : usize, nl : usize, off : usize, sns : usize, snl : usize, ek : u8, estride : usize, eek : u8, is_ref : bool, tmod_s : usize = 0, tmod_l : usize = 0, pps : usize = 0, ppl : usize = 0, is_param : bool = false, elems_copy : bool = false, param_copy : bool = false }
 
 ## `SVec` — a `SlotEntry` vector backed by a plain bump arena (the lean replacement for
 ## `alloc::SVec` fixpoint). The self-host lower cannot compile the
@@ -562,7 +568,7 @@ slice_variadic_callee_idx := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize,
 ## The SURFACE SYMBOL of a binary operator opcode (`""` for a non-routable op — the boolean
 ## short-circuits 40/41 and `not` 42 are control flow, never library operators). Used to match an
 ## `@inline` operator fn whose DECL NAME is the symbol (`@inline + := fn(a, b) { … }`).
-op_symbol := fn(op : i64) -> str {
+pub op_symbol := fn(op : i64) -> str {
   if op == 16 { return "+" }
   if op == 17 { return "-" }
   if op == 18 { return "*" }
@@ -1348,6 +1354,60 @@ binding_head_span := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : us
   BindHead(s = hs, n = hl, ts = ts, tn = tl)
 }
 
+## The module-level value that `[s, s+n)`, bare or a path, names in the module `[ms, ms+ml)` (Modules §3, §4.1):
+## the declaration it is found at, through the aliases on the way. `NvMany`: this does not tell which one.
+pub NamedValue := enum { NvNone, NvAt(usize), NvMany }
+pub named_value := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, ms : usize, ml : usize, depth : usize) -> NamedValue {
+  if depth > 8 { return NamedValue.NvMany }
+  g := gref_split(src, s, n)
+  if g.nl == 0 { return NamedValue.NvNone }
+  cnt := rt::vec_len(deref(decls))
+  mut best : i64 = 0 - 1
+  mut at := cnt
+  mut some := false
+  for i in 0..cnt {
+    dp : ptr(Decl) = lower_ctx::decl_get(decls, i)
+    if deref(dp).name_len == g.nl and not deref(dp).is_fn {
+      d := deref(dp)
+      if d.kind == lower_layout::DECL_KIND_VALUE and d.arity == 0 and lower_ctx::streq(src, d.name_start, d.name_len, g.ns, g.nl) {
+        some = true
+        mut r : i64 = 0 - 1
+        if not g.qual { r = mod_anc_rank_from(src, d.mod_start, d.mod_len, ms, ml) }
+        else if mod_seg_eq(src, d.mod_start, d.mod_len, g.ms, g.ml) { r = 0 }
+        if r > best { best = r ; at = i }
+      }
+    }
+  }
+  if not g.qual {
+    ## a listed projection `(NAME) := m`, in this module or an ancestor nearer than the declaration
+    b := shadowing_binding_in(decls, src, g.ns, g.nl, ms, ml, BindRank(rank = best, s = 0, n = 0), true)
+    if b.rank > best {
+      h := binding_head_span(decls, src, g.ns, g.nl, b.s, b.n)
+      if h.n == 0 { return NamedValue.NvMany }
+      mut hit := cnt
+      for i in 0..cnt {
+        d := deref(lower_ctx::decl_get(decls, i))
+        if not d.is_fn and d.kind == lower_layout::DECL_KIND_VALUE and d.arity == 0 and lower_ctx::streq(src, d.name_start, d.name_len, h.ts, h.tn) and mod_seg_eq(src, d.mod_start, d.mod_len, h.s, h.n) { hit = i }
+      }
+      if hit == cnt { return NamedValue.NvMany }
+      return named_value_through(decls, src, hit, depth)
+    }
+  }
+  if at == cnt { if some { return NamedValue.NvMany } ; return NamedValue.NvNone }
+  named_value_through(decls, src, at, depth)
+}
+## Declaration `i`, or what it is another name of.
+named_value_through := fn(decls : ptr(rt::Vec), src : ptr(u8), i : usize, depth : usize) -> NamedValue {
+  d := deref(lower_ctx::decl_get(decls, i))
+  if d.ret_tl != 0 { return named_value(decls, src, d.ret_ts, d.ret_tl, d.mod_start, d.mod_len, depth + 1) }
+  if ast::local_is_mut(src, d.name_start) { return NamedValue.NvAt(i) }
+  ## null-ok: a declaration may carry no value expression, as in `gref_names_global`
+  if unchecked bitcast(usize, d.value) == 0 { return NamedValue.NvAt(i) }
+  v := var_name_span(d.value)
+  if v.n != 0 { return named_value(decls, src, v.s, v.n, d.mod_start, d.mod_len, depth + 1) }
+  NamedValue.NvAt(i)
+}
+
 ## The complete RHS of a NAMED qualified binding in module `[cs, cl)`, or 0/0. `binding_head_span`
 ## intentionally splits `M::g` into the module head and member tail for bare-call resolution; a
 ## qualified call through a MODULE alias needs the original full path (`geo::child`) so navigation can
@@ -1959,7 +2019,10 @@ slice_view_cmp_kind := fn(e : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> usize
   ## `[1,2,3]` vs `[1,9,3]` compared three bytes of word 0 and read EQUAL.
   if is_slice_expr(e) {
     st := slice_arr_stride(e, cx.slots, cx.src)
-    if st == 0 { return 0 }
+    if st == 0 {
+      go : Option(GView) = global_view_of(e, cx.slots, cx.decls, cx.src, a)
+      match go { Some(g) => { return 2 }; None => { return 0 } }
+    }
     if st != 1 { return 2 }
     if slice_arr_eek(e, cx.slots, cx.src) != 0 { return 2 }
     return 1
@@ -2144,7 +2207,7 @@ variadic_hole_place_span := fn(e : ptr(Expr), body : Option(ptr(mut Stmt)), tail
     Expr::Index(base, idx) => {
       ## A fixed-array parameter is stored as its element type (`ast::param_is_array`), a local as `[T; N]`.
       bn := var_name_span(base)
-      if bn.n != 0 and not ast::span_is_synthetic(bn.s) and fixed_array_param_len(bn.s, bn.n, params, src) != 0 {
+      if bn.n != 0 and ast::is_source_name(bn.s) and fixed_array_param_len(bn.s, bn.n, params, src) != 0 {
         fbb : Option(UfcsBind) = ufcs_scope_body(body, tail, bn.s, bn.n, src)
         if ufcs_is_outer(fbb) { return param_type_of(bn.s, bn.n, params, src, a) }
       }
@@ -2166,7 +2229,7 @@ variadic_hole_place_span := fn(e : ptr(Expr), body : Option(ptr(mut Stmt)), tail
       | Expr::Bitcast | Expr::Loop => {}
   }
   vn := var_name_span(e)
-  if vn.n == 0 or ast::span_is_synthetic(vn.s) { return none }
+  if vn.n == 0 or not ast::is_source_name(vn.s) { return none }
   fb : Option(UfcsBind) = ufcs_scope_body(body, tail, vn.s, vn.n, src)
   match fb {
     Some(b) => {
@@ -2514,7 +2577,7 @@ mod_anc_rank := fn(src : ptr(u8), ms : usize, ml : usize) -> i64 {
 ## lowered. Every declaration kind other than a module global is checked from a site that knows its
 ## naming module outright (the declaration whose signature or body spells the reference), so the
 ## ranking rule lives here once and `mod_anc_rank` is the published-module wrapper over it.
-mod_anc_rank_from := fn(src : ptr(u8), ms : usize, ml : usize, cs : usize, cl : usize) -> i64 {
+pub mod_anc_rank_from := fn(src : ptr(u8), ms : usize, ml : usize, cs : usize, cl : usize) -> i64 {
   if ml == cl and mod_seg_eq(src, ms, ml, cs, cl) { return i64(ml) }
   if is_root_mod(ms, ml) { return 0 }
   if ml == 0 { return -1 }
@@ -2538,7 +2601,7 @@ gref_decl_visible := fn(src : ptr(u8), d : Decl) -> bool {
 ## The same question asked from an EXPLICIT naming module — the predicate every non-global
 ## declaration kind shares (Modules §3). `decl_is_pub` is the ONE `pub` reader (it handles both
 ## `pub mut NAME` and a first-line `pub`, which is why this no longer needs a local copy).
-decl_visible_from := fn(src : ptr(u8), d : Decl, cs : usize, cl : usize) -> bool {
+pub decl_visible_from := fn(src : ptr(u8), d : Decl, cs : usize, cl : usize) -> bool {
   if mod_anc_rank_from(src, d.mod_start, d.mod_len, cs, cl) >= 0 { return true }
   decl_is_pub(src, d.name_start)
 }
@@ -3288,6 +3351,11 @@ global_arr_value := fn(slots : ptr(SVec), decls : ptr(rt::Vec), src : ptr(u8), s
   mut gv := mut_global_value(decls, src, s, n)
   if unchecked bitcast(usize, gv) == 0 { gv = const_array_value(decls, src, s, n) }
   gv
+}
+## Does the name `[s,n)` read a module-global array here: is there a value `global_arr_value` answers with?
+names_global_arr := fn(slots : ptr(SVec), decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
+  ## null-ok: global_arr_value — it answers with a null `Expr` for a name that is no such array.
+  n != 0 and unchecked bitcast(usize, global_arr_value(slots, decls, src, s, n)) != 0
 }
 ## Resolve the declaration selected by the module-global rules for an ARRAY name. The old callers
 ## walked every declaration and let `global_ref_candidate` repeat its binding/projection scans for
@@ -4612,6 +4680,8 @@ ptr_target_is_agg := fn(inner : ptr(Expr), cx : ptr(LCtx)) -> bool {
       ent.ek == 6 or ent.ek == 7
     }
     Expr::Field(base, fs, fl) => {
+      vp := view_ptr_pointee_span(inner, cx.slots, cx.src)
+      if vp.n != 0 { return not is_niche_folded(cx.src, vp.s, vp.n) }
       bi := base_struct_span(base, cx)
       if bi.n == 0 { false }
       else {
@@ -5356,6 +5426,18 @@ emit_arg := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt
     }
     return
   }
+  ## #1992: a struct or enum field of a module global, by value: a copy in an agg-temp block, as a whole global
+  ## is passed. (`emit_param_arg` hands an `in out` parameter the place itself.)
+  gfv := global_agg_place(e, cx, a)
+  if gfv.found {
+    gfw := lower_layout::agg_words(cx.decls, cx.src, gfv.ts, gfv.tl, a)
+    gfb := agg_alloc_words(cx, gfw)
+    emit_global_place_base(gfv, sb, cx)
+    emit_place_copy_out(gfv.ts, gfv.tl, gfv.byte, gfv.bo, gfw, gfb, sb, cx, a)
+    emit_agg_base_addr(SlotEntry(ns = 0, nl = 0, off = usize(gfb), sns = 0, snl = 0, ek = 2, estride = 1, eek = 0, is_ref = false), sb)
+    push_str(sb, "  pushq %rax\n")
+    return
+  }
   ## AGGREGATE ARRAY-ELEMENT argument (`take(ps[i])` over `[P; N]` / `[E; N]`, or over a by-ref array
   ## PARAM / a `Slice(P)` PARAM) — pass the ELEMENT'S ADDRESS by reference, exactly like every other
   ## by-value aggregate argument. Without this the operand fell to the scalar default at the bottom of
@@ -5405,7 +5487,7 @@ emit_arg := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt
           push_str(sb, "  leaq ")
           emit_global_label(sb, cx.decls, cx.src, gpa.gs, gpa.gn)
           push_str(sb, "+")
-          push_int(sb, gpa.off * 8)
+          push_int(sb, gpa.bo)
           push_str(sb, "(%rip), %rax\n  popq %rcx\n")
           gnel := parse_arr_len(cx.src, gpa.ts, gpa.tl)
           if cx.vchk and gnel > 0 { push_str(sb, "  cmpq $"); push_int(sb, i64(gnel)); push_str(sb, ", %rcx\n  jb 1f\n  ud2\n1:\n") }
@@ -6029,6 +6111,28 @@ callee_out_scalar := fn(decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, cidx
   false
 }
 
+## Is parameter `pidx` of the callee at `cidx` passed `out` / `in out`? True for an unknown callee, whose
+## parameter may be one.
+callee_param_is_out := fn(decls : ptr(rt::Vec), cidx : i64, pidx : usize) -> bool {
+  if cidx < 0 { return true }
+  mut pp := (deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), usize(cidx))))).params_head
+  mut k : usize = 0
+  loop {
+    match pp {
+      Some(ppq) => {
+        if k == pidx {
+          pm := deref(param_p(ppq))
+          return pm.pmode == 2 or ast::param_array_by_place(pm)
+        }
+        k += 1
+        pp = deref(param_p(ppq)).next
+      }
+      None => { break }
+    }
+  }
+  false
+}
+
 ## #789 — the declared type span of parameter `pidx` (full param-list index) of the callee at `cidx`;
 ## 0/0 for an unknown callee or an index past the list. Mirrors the walk in `callee_out_scalar`.
 callee_param_ty_span := fn(decls : ptr(rt::Vec), cidx : i64, pidx : usize) -> CSpan {
@@ -6122,19 +6226,814 @@ emit_byte_array_lit_arg := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : pt
   push_str(sb, "  pushq %rax\n")
 }
 
+## #1992: a place whose ADDRESS `emit_place_addr` left in %rax: its type (0/0 when nothing names it) and whether it
+## lies inside a §6.1 image, where a value holds its own bytes and no whole word.
+AddrPlace := struct { ok : bool, byte : bool, ts : usize, tl : usize }
+no_addr_place := fn() -> AddrPlace { AddrPlace(ok = false, byte = false, ts = 0, tl = 0) }
+## A place reached through a pointer: the address is the word %rax points at, the type what the pointer names.
+emit_place_through_ptr := fn(p : AddrPlace, in out sb : strbuf::StrBuf, cx : ptr(LCtx)) -> AddrPlace {
+  ps := lower_layout::ptr_target_pointee_s(cx.src, p.ts, p.tl)
+  pn := lower_layout::ptr_target_pointee_n(cx.src, p.ts, p.tl)
+  if pn == 0 { return p }
+  push_str(sb, "  movq (%rax), %rax\n")
+  AddrPlace(ok = true, byte = false, ts = ps, tl = pn)
+}
+## The type of an element of the array or view variable `arr`, as `idx_field_hop` reads it; 0/0 for a scalar one.
+place_elem_span := fn(ent : SlotEntry, idx : ptr(Expr), cx : ptr(LCtx)) -> CSpan {
+  tc := tcomp_find(cx, ent.off, usize(num_lit_value(idx)))
+  if tc.estride != 0 and tc.snl != 0 { return CSpan(s = tc.sns, n = tc.snl) }
+  ann := slice_ann_elem_span(cx.src, ent.ns, ent.nl)
+  if ann.n != 0 { return inst_tparam_cx(ann.s, ann.n, cx) }
+  if ent.ek == 5 and (ent.eek == 2 or ent.eek == 3) and ent.snl != 0 { return CSpan(s = ent.sns, n = ent.snl) }
+  held_view_elem(ent, cx.src)
+}
+## The element type of a view that a type argument names (`s : U`): its slot is held as a
+## struct whose type is the view's. 0/0 for any other slot.
+held_view_elem := fn(ent : SlotEntry, src : ptr(u8)) -> CSpan {
+  if ent.ek != 2 { return CSpan(s = 0, n = 0) }
+  bn := base_type_name(src, ent.sns, ent.snl)
+  if str_at((src + bn.s), bn.n) != "Slice" { return CSpan(s = 0, n = 0) }
+  et := typearg_at(src, bn.s, bn.n, 0)
+  CSpan(s = et.s, n = et.n)
+}
+## The element type of the view the variable `base` holds that way, when it is a struct, an enum or a `str`; else 0/0.
+held_view_agg_elem := fn(base : ptr(Expr), slots : ptr(SVec), decls : ptr(rt::Vec), src : ptr(u8)) -> CSpan {
+  none := CSpan(s = 0, n = 0)
+  vn := var_name_span(base)
+  if vn.n == 0 { return none }
+  match local_entry(slots, src, vn.s, vn.n) {
+    None => { none }
+    Some(i) => {
+      et := held_view_elem(deref(svec_at(SlotEntry, slots, usize(i))), src)
+      if et.n == 0 { return none }
+      eb := base_type_name(src, et.s, et.n)
+      if struct_decl_of(decls, src, eb.s, eb.n) >= 0 or enum_decl_of(decls, src, eb.s, eb.n) >= 0 { return et }
+      if str_at((src + et.s), et.n) == "str" { et } else { none }
+    }
+  }
+}
+## The address of element `idx` of such a view into %rax, stepping by the whole element. False, with nothing
+## emitted, for any other base.
+pub emit_held_view_elem_addr := fn(base : ptr(Expr), idx : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) -> bool {
+  et := held_view_agg_elem(base, cx.slots, cx.decls, cx.src)
+  if et.n == 0 { return false }
+  vn := var_name_span(base)
+  emit_agg_base_addr(deref(svec_at(SlotEntry, cx.slots, entry_of(cx.slots, cx.src, vn.s, vn.n))), sb)
+  ep := emit_view_elem(et.s, et.n, idx, sb, cx, a, nl)
+  ep.ok
+}
+## The address of the variable `[s, s+n)`: a local or parameter first, else a mutable module global.
+emit_place_var := fn(s : usize, n : usize, in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena) -> AddrPlace {
+  le := local_entry(cx.slots, cx.src, s, n)
+  match le {
+    Some(i) => {
+      ent := deref(svec_at(SlotEntry, cx.slots, usize(i)))
+      if ent.ek == 7 or ent.ek == 6 {
+        push_str(sb, "  movq -")
+        push_int(sb, i64((ent.off + 1) * 8))
+        push_str(sb, "(%rbp), %rax\n")
+        return AddrPlace(ok = true, byte = false, ts = ent.sns, tl = ent.snl)
+      }
+      if ent.ek == 2 or ent.ek == 3 {
+        emit_agg_base_addr(ent, sb)
+        return AddrPlace(ok = true, byte = false, ts = ent.sns, tl = ent.snl)
+      }
+      return no_addr_place()
+    }
+    None => {}
+  }
+  if not is_module_mut_global(cx.decls, cx.src, s, n) { return no_addr_place() }
+  ## null-ok: mut_global_value answers a null `Expr` for a name that is no mutable global.
+  gv := mut_global_value(cx.decls, cx.src, s, n)
+  if unchecked bitcast(usize, gv) == 0 { return no_addr_place() }
+  gsl := struct_lit_info(gv)
+  gel := enum_lit_full(gv)
+  push_str(sb, "  leaq ")
+  emit_global_label(sb, cx.decls, cx.src, s, n)
+  push_str(sb, "(%rip), %rax\n")
+  if gsl.is_s { return AddrPlace(ok = true, byte = false, ts = gsl.ss, tl = gsl.sl) }
+  if gel.is_e { return AddrPlace(ok = true, byte = false, ts = gel.es, tl = gel.el) }
+  AddrPlace(ok = array_lit_info(gv).is_a, byte = false, ts = 0, tl = 0)
+}
+## The address of the field `[fs, fs+fl)` of the place in %rax.
+emit_place_hop := fn(p0 : AddrPlace, fs : usize, fl : usize, in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena) -> AddrPlace {
+  if not p0.ok or p0.tl == 0 { return no_addr_place() }
+  p := emit_place_through_ptr(p0, sb, cx)
+  bn := base_type_name(cx.src, p.ts, p.tl)
+  if bn.n == 0 or struct_decl_of(cx.decls, cx.src, bn.s, bn.n) < 0 or is_packed(cx.decls, cx.src, p.ts, p.tl) { return no_addr_place() }
+  ft := field_type_span(cx.decls, cx.src, p.ts, p.tl, fs, fl, a)
+  h := lower_layout::path_hop(cx.decls, cx.src, p.ts, p.tl, p.byte, fs, fl, a)
+  if ft.n == 0 or not h.ok { return no_addr_place() }
+  if h.off != 0 { push_str(sb, "  addq $"); push_int(sb, h.off); push_str(sb, ", %rax\n") }
+  AddrPlace(ok = true, byte = h.byte, ts = ft.s, tl = ft.n)
+}
+## A store finds its place, then its value, then checks the index of the element it stores, and no other step (Types
+## §6.4). The place waits in a frame block and not on the machine stack, which a value that leaves the statement
+## (`continue`, `return`, `?`) would never pop: the address at slot `at`, the note of a failed check below it
+## when one waits (`late`). `pidx`/`pslot` are the outer store's, for a store inside an index.
+HeldPlace := struct { at : i64, late : bool, pidx : usize, pslot : i64 }
+## The identity of an index expression, for `LCtx.late_idx`.
+## unchecked-ok: the node's address, compared and never read through.
+index_key := fn(idx : ptr(Expr)) -> usize { unchecked bitcast(usize, idx) }
+## `idx` is the index of the stored element, `None` when the place ends in another step.
+emit_store_place_begin := fn(idx : Option(ptr(Expr)), in out sb : strbuf::StrBuf, cx : ptr(LCtx)) -> HeldPlace {
+  ## Never the first block of the pool: that is `agg_tmp`, where a statement inside the value may build its own.
+  if cx.agg_next >= 0 and cx.agg_next <= cx.agg_tmp { cx.agg_next = cx.agg_tmp + 1 }
+  at := agg_alloc_words(cx, 2)
+  key := match idx { Some(e) => { index_key(e) }; None => { 0 } }
+  late := cx.vchk and key != 0
+  h := HeldPlace(at = at, late = late, pidx = cx.late_idx, pslot = cx.late_slot)
+  if late {
+    cx.late_idx = key
+    cx.late_slot = at - 1
+    push_str(sb, "  movq $0, -")
+    push_int(sb, at * 8)
+    push_str(sb, "(%rbp)\n")
+  }
+  h
+}
+## Keep the address in %rax as the place of the store.
+emit_store_place_keep := fn(h : HeldPlace, in out sb : strbuf::StrBuf, cx : ptr(LCtx)) {
+  cx.late_idx = h.pidx
+  cx.late_slot = h.pslot
+  push_str(sb, "  movq %rax, -")
+  push_int(sb, (h.at + 1) * 8)
+  push_str(sb, "(%rbp)\n")
+}
+## The value is there: the check that waited, then the kept address into %rax. Touches no other register.
+emit_store_place_end := fn(h : HeldPlace, in out sb : strbuf::StrBuf) {
+  if h.late { push_str(sb, "  cmpq $0, -"); push_int(sb, h.at * 8); push_str(sb, "(%rbp)\n  je 1f\n  ud2\n1:\n") }
+  push_str(sb, "  movq -")
+  push_int(sb, (h.at + 1) * 8)
+  push_str(sb, "(%rbp), %rax\n")
+}
+## The end of the bounds check of index `idx`, after its `cmpq`: a trap, or a note for the store that waits.
+emit_index_trap := fn(idx : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx)) {
+  if cx.late_idx != 0 and cx.late_idx == index_key(idx) {
+    push_str(sb, "  jb 1f\n  movq $1, -")
+    push_int(sb, (cx.late_slot + 1) * 8)
+    push_str(sb, "(%rbp)\n1:\n")
+    return
+  }
+  push_str(sb, "  jb 1f\n  ud2\n1:\n")
+}
+## %rax = %rax + index * `stride`, the index `idx` on the stack, checked against `len` (0: unknown).
+emit_place_scale := fn(idx : ptr(Expr), len : usize, stride : usize, in out sb : strbuf::StrBuf, cx : ptr(LCtx)) {
+  push_str(sb, "  popq %rcx\n")
+  if cx.vchk and len != 0 { push_str(sb, "  cmpq $"); push_int(sb, i64(len)); push_str(sb, ", %rcx\n"); emit_index_trap(idx, sb, cx) }
+  push_str(sb, "  imulq $")
+  push_int(sb, i64(stride))
+  push_str(sb, ", %rcx\n  addq %rcx, %rax\n")
+}
+## The address of element `idx` of the module-global array `[s, s+n)`: the strides of its cells.
+emit_place_global_elem := fn(s : usize, n : usize, idx : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) -> AddrPlace {
+  gv := global_arr_value(cx.slots, cx.decls, cx.src, s, n)
+  ali := array_lit_info(gv)
+  if not ali.is_a or ali.nel == 0 or not is_module_mut_global(cx.decls, cx.src, s, n) { return no_addr_place() }
+  if global_array_byte_eek(cx.decls, cx.src, s, n) != 0 { return no_addr_place() }
+  ge := struct_lit_info(arg_expr_at(ali.ehead, 0, a))
+  en := global_arr_enum(cx.decls, cx.src, s, n, gv, a)
+  mut stride : usize = 8
+  mut ts : usize = 0
+  mut tl : usize = 0
+  if ge.is_s { stride = struct_words(cx.decls, cx.src, ge.ss, ge.sl, a) * 8; ts = ge.ss; tl = ge.sl }
+  if en.is_e { stride = en.stride * 8; ts = en.es; tl = en.el }
+  if global_arr_str(gv, a).is_s { stride = 16 }
+  if array_lit_info(arg_expr_at(ali.ehead, 0, a)).is_a { return no_addr_place() }
+  emit_gas(idx, sb, cx, a, nl)
+  push_str(sb, "  leaq ")
+  emit_global_label(sb, cx.decls, cx.src, s, n)
+  push_str(sb, "(%rip), %rax\n")
+  emit_place_scale(idx, ali.nel, stride, sb, cx)
+  AddrPlace(ok = true, byte = false, ts = ts, tl = tl)
+}
+## The bytes from one element of type `[es, es+en)` to the next in a view, the §6.4 stride: a byte-layout struct's
+## own, whole words for the rest.
+view_stride_bytes := fn(es : usize, en : usize, cx : ptr(LCtx), a : rt::Arena) -> usize {
+  if std_array_elem_byte_tier(cx.decls, cx.src, es, en, a) { return lower_layout::layout_elem_stride_bytes(cx.decls, cx.src, es, en, a) }
+  field_words(cx.decls, cx.src, es, en, 1, a) * 8
+}
+## The address of element `idx`, of type `[es, es+en)`, of the view whose pair is at (%rax).
+emit_view_elem := fn(es : usize, en : usize, idx : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) -> AddrPlace {
+  stride := view_stride_bytes(es, en, cx, a)
+  ## The pair stays on the stack, its length above its pointer, until the index is known.
+  push_str(sb, "  pushq (%rax)\n  pushq 8(%rax)\n")
+  emit_gas(idx, sb, cx, a, nl)
+  push_str(sb, "  popq %rcx\n  popq %rdx\n  popq %rax\n")
+  if cx.vchk { push_str(sb, "  cmpq %rdx, %rcx\n"); emit_index_trap(idx, sb, cx) }
+  push_str(sb, "  pushq %rcx\n")
+  emit_place_scale(idx, 0, stride, sb, cx)
+  AddrPlace(ok = true, byte = false, ts = es, tl = en)
+}
+## The address of element `idx` of the array or view whose place is in %rax. `far`: the place is what a pointer
+## points at. An array of byte-layout structs lies at their own stride in a local and on whole words in a module
+## global, and a pointer to it does not say which, so where the two differ there is no address.
+emit_place_elem := fn(p0 : AddrPlace, far : bool, idx : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) -> AddrPlace {
+  if not p0.ok or p0.tl == 0 { return no_addr_place() }
+  p := emit_place_through_ptr(p0, sb, cx)
+  view := view_elem_type(p.ts, p.tl, cx)
+  mut es := view
+  if view.n == 0 {
+    fe := lower_layout::arr_field_elem_span(cx.src, p.ts, p.tl)
+    es = CSpan(s = fe.s, n = fe.n)
+  }
+  if es.n == 0 or str_at((cx.src + es.s), 1) == "[" or str_at((cx.src + es.s), 1) == "(" { return no_addr_place() }
+  bytes := lower_layout::layout_byte_type_eek(cx.src, es.s, es.n) != 0
+  if view.n != 0 {
+    if bytes { return no_addr_place() }
+    return emit_view_elem(es.s, es.n, idx, sb, cx, a, nl)
+  }
+  len := parse_arr_len(cx.src, p.ts, p.tl)
+  if len == 0 or (bytes and not p.byte) { return no_addr_place() }
+  mut stride := field_words(cx.decls, cx.src, es.s, es.n, 1, a) * 8
+  if far or lower_layout::ptr_target_pointee_n(cx.src, p0.ts, p0.tl) != 0 {
+    if std_array_elem_byte_tier(cx.decls, cx.src, es.s, es.n, a) and lower_layout::layout_elem_stride_bytes(cx.decls, cx.src, es.s, es.n, a) != stride { return no_addr_place() }
+  }
+  if p.byte {
+    al := lower_layout::standard_type_byte_align(cx.decls, cx.src, es.s, es.n, 1, a)
+    stride = (lower_layout::standard_type_byte_size(cx.decls, cx.src, es.s, es.n, 1, a) + al - 1) / al * al
+  }
+  push_str(sb, "  pushq %rax\n")
+  emit_gas(idx, sb, cx, a, nl)
+  push_str(sb, "  popq %rcx\n  popq %rax\n  pushq %rcx\n")
+  emit_place_scale(idx, len, stride, sb, cx)
+  AddrPlace(ok = true, byte = p.byte, ts = es.s, tl = es.n)
+}
+## The address of the place `e` into %rax, hop by hop, whatever it starts at: a variable, a global, an element,
+## a field, a pointer. `ok = false` when this emitter has no address for it; the caller then refuses, so what was
+## emitted on the way never runs.
+emit_place_addr := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) -> AddrPlace {
+  match deref(e) {
+    Expr::Var(s, n) => { return emit_place_var(s, n, sb, cx, a) }
+    Expr::Field(base, fs, fl) => {
+      bp := emit_place_addr(base, sb, cx, a, nl)
+      return emit_place_hop(bp, fs, fl, sb, cx, a)
+    }
+    Expr::CompField(base, ci) => {
+      cvn := var_name_span(ci)
+      if cx.cf_var_l == 0 or not lower_ctx::streq(cx.src, cvn.s, cvn.n, cx.cf_var_s, cx.cf_var_l) { return no_addr_place() }
+      if str_at((cx.src + cx.it_s), 1) == "(" or str_at((cx.src + cx.it_s), 1) == "[" { return no_addr_place() }
+      cp := emit_place_addr(base, sb, cx, a, nl)
+      return emit_place_hop(cp, cx.cf_fld_s, cx.cf_fld_l, sb, cx, a)
+    }
+    Expr::Index(arr, idx) => {
+      vn := var_name_span(arr)
+      if vn.n != 0 {
+        le := local_entry(cx.slots, cx.src, vn.s, vn.n)
+        match le {
+          Some(i) => {
+            ent := deref(svec_at(SlotEntry, cx.slots, usize(i)))
+            if ent.ek == 5 or slice_var_ref(arr, cx).ok {
+              if index_base_is_byte(arr, cx, a) { return no_addr_place() }
+              es := place_elem_span(ent, idx, cx)
+              ## A `Slice(T)` value of structs or enums steps by the element, not by the word its scalars take.
+              if slice_var_ref(arr, cx).ok and es.n != 0 {
+                eb := base_type_name(cx.src, es.s, es.n)
+                if struct_decl_of(cx.decls, cx.src, eb.s, eb.n) >= 0 or enum_decl_of(cx.decls, cx.src, eb.s, eb.n) >= 0 {
+                  emit_agg_base_addr(ent, sb)
+                  return emit_view_elem(es.s, es.n, idx, sb, cx, a, nl)
+                }
+              }
+              emit_index_addr(arr, idx, sb, cx, a, nl)
+              return AddrPlace(ok = true, byte = false, ts = es.s, tl = es.n)
+            }
+          }
+          None => { return emit_place_global_elem(vn.s, vn.n, idx, sb, cx, a, nl) }
+        }
+      }
+      ap := emit_place_addr(arr, sb, cx, a, nl)
+      return emit_place_elem(ap, is_pointee_place(arr), idx, sb, cx, a, nl)
+    }
+    Expr::Deref(p) => {
+      emit_gas(p, sb, cx, a, nl)
+      push_str(sb, "  popq %rax\n")
+      pt := place_pointee_span(p, cx)
+      return AddrPlace(ok = true, byte = false, ts = pt.s, tl = pt.n)
+    }
+    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::EnumLit | Expr::AddrOf | Expr::StrLit | Expr::ArrayLit | Expr::Try | Expr::FloatLit
+      | Expr::Slice | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { return no_addr_place() }
+  }
+}
+## The type the pointer `p` points at, inside the current instance: the slot of a pointer variable, the pointer's
+## own spelling, or what sema recorded for it. 0/0 when none names it.
+place_pointee_span := fn(p : ptr(Expr), cx : ptr(LCtx)) -> CSpan {
+  vn := var_name_span(p)
+  if vn.n != 0 {
+    ent := deref(svec_at(SlotEntry, cx.slots, entry_of(cx.slots, cx.src, vn.s, vn.n)))
+    if (ent.ek == 7 or ent.ek == 6) and ent.snl != 0 and lower_ctx::streq(cx.src, ent.ns, ent.nl, vn.s, vn.n) { return CSpan(s = ent.sns, n = ent.snl) }
+  }
+  dp := deref_dest_pointee_span(p, cx)
+  if dp.n != 0 { return dp }
+  sp : ir::TySpell = sema::sema_ptr_pointee(p, cx.src)
+  if not ir::spell_is_text(sp) { return CSpan(s = 0, n = 0) }
+  inst_tparam_cx(sp.s, sp.n, cx)
+}
+## Is `e` the whole place a pointer points at, `deref(p)`?
+is_pointee_place := fn(e : ptr(Expr)) -> bool {
+  match deref(e) {
+    Expr::Deref => { true }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
+      | Expr::Loop => { false }
+  }
+}
+## The element type of the view type `[ts, ts+tl)`, a writable view's `mut` left out; 0/0 for no view.
+view_elem_type := fn(ts : usize, tl : usize, cx : ptr(LCtx)) -> CSpan {
+  es := lower_layout::view_elem_span(cx.src, ts, tl)
+  if es.n > 4 and str_at((cx.src + es.s), 4) == "mut " { return CSpan(s = es.s + 4, n = es.n - 4) }
+  CSpan(s = es.s, n = es.n)
+}
+## Does `e` name a mutable module global that holds an enum?
+names_enum_global := fn(e : ptr(Expr), cx : ptr(LCtx)) -> bool {
+  if not names_mut_global(e, cx) { return false }
+  vn := var_name_span(e)
+  enum_lit_full(mut_global_value(cx.decls, cx.src, vn.s, vn.n)).is_e
+}
+## Does `e` name a mutable module global, no local of that name in sight?
+names_mut_global := fn(e : ptr(Expr), cx : ptr(LCtx)) -> bool {
+  vn := var_name_span(e)
+  if vn.n == 0 or not is_module_mut_global(cx.decls, cx.src, vn.s, vn.n) { return false }
+  match local_entry(cx.slots, cx.src, vn.s, vn.n) { Some(i) => { false }; None => { true } }
+}
+## An array parameter reads its elements at their §6.4 stride, a byte-layout struct's own; an array in a module
+## global or in a field of whole words keeps each on words of its own, and one inside a §6.1 image is dense for
+## every element type. Where the two strides of element type `[es, es+en)` differ the callee would read or write
+## between the elements, so the argument `e` is refused with its line. `byte`: the array lies inside an image.
+refuse_array_stride := fn(e : ptr(Expr), es : usize, en : usize, byte : bool, cx : ptr(LCtx), a : rt::Arena) {
+  if en == 0 or lower_layout::layout_byte_type_eek(cx.src, es, en) != 0 { return }
+  if byte == std_array_elem_byte_tier(cx.decls, cx.src, es, en, a) { return }
+  if lower_layout::standard_type_byte_size(cx.decls, cx.src, es, en, 1, a) == field_words(cx.decls, cx.src, es, en, 1, a) * 8 { return }
+  bls := index_base_blame_off(e)
+  if bls != 0 { lower_show_src_line(cx.src, bls) }
+  panic("selfhost: this array argument (the source line above) keeps its elements at another distance than an array parameter reads them — copy the elements into a local array and pass that")
+}
+## The same question of an argument named by a global array or a path of fields, for an array parameter.
+refuse_array_arg_stride := fn(e : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) {
+  if names_mut_global(e, cx) {
+    vn := var_name_span(e)
+    ali := array_lit_info(global_arr_value(cx.slots, cx.decls, cx.src, vn.s, vn.n))
+    if not ali.is_a or ali.nel == 0 { return }
+    ge := struct_lit_info(arg_expr_at(ali.ehead, 0, a))
+    if ge.is_s { refuse_array_stride(e, ge.ss, ge.sl, false, cx, a) }
+    return
+  }
+  p := field_path_type(e, cx, a)
+  if not p.ok or p.tl == 0 { return }
+  es := lower_layout::arr_field_elem_span(cx.src, p.ts, p.tl)
+  refuse_array_stride(e, es.s, es.n, p.byte, cx, a)
+}
+## What `emit_place_addr` answers for the element `arr[idx]`, with nothing emitted.
+elem_path_type := fn(arr : ptr(Expr), idx : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> AddrPlace {
+  vn := var_name_span(arr)
+  if vn.n != 0 {
+    match local_entry(cx.slots, cx.src, vn.s, vn.n) {
+      Some(i) => {
+        ent := deref(svec_at(SlotEntry, cx.slots, usize(i)))
+        if ent.ek == 5 or slice_var_ref(arr, cx).ok {
+          if index_base_is_byte(arr, cx, a) { return no_addr_place() }
+          le := place_elem_span(ent, idx, cx)
+          return AddrPlace(ok = true, byte = false, ts = le.s, tl = le.n)
+        }
+      }
+      None => {
+        gv := global_arr_value(cx.slots, cx.decls, cx.src, vn.s, vn.n)
+        ali := array_lit_info(gv)
+        if not ali.is_a or ali.nel == 0 or not is_module_mut_global(cx.decls, cx.src, vn.s, vn.n) { return no_addr_place() }
+        ge := struct_lit_info(arg_expr_at(ali.ehead, 0, a))
+        if ge.is_s { return AddrPlace(ok = true, byte = false, ts = ge.ss, tl = ge.sl) }
+        en := global_arr_enum(cx.decls, cx.src, vn.s, vn.n, gv, a)
+        return AddrPlace(ok = en.is_e, byte = false, ts = en.es, tl = en.el)
+      }
+    }
+  }
+  b := field_path_type(arr, cx, a)
+  if not b.ok or b.tl == 0 { return no_addr_place() }
+  mut ts := b.ts
+  mut tl := b.tl
+  mut byte := b.byte
+  pn := lower_layout::ptr_target_pointee_n(cx.src, b.ts, b.tl)
+  if pn != 0 { ts = lower_layout::ptr_target_pointee_s(cx.src, b.ts, b.tl); tl = pn; byte = false }
+  vs := view_elem_type(ts, tl, cx)
+  if vs.n != 0 { return AddrPlace(ok = true, byte = false, ts = vs.s, tl = vs.n) }
+  es := lower_layout::arr_field_elem_span(cx.src, ts, tl)
+  AddrPlace(ok = es.n != 0, byte = byte, ts = es.s, tl = es.n)
+}
+## What `emit_place_addr` answers for a path of fields and elements from a variable or from what a pointer points
+## at, with nothing emitted.
+field_path_type := fn(e : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> AddrPlace {
+  ix := field_base_index(e)
+  if ix.is_ix { return elem_path_type(ix.arr, ix.idx, cx, a) }
+  fp := field_place_parts(e)
+  if fp.fl != 0 {
+    b := field_path_type(fp.base, cx, a)
+    if not b.ok or b.tl == 0 { return no_addr_place() }
+    mut ts := b.ts
+    mut tl := b.tl
+    mut byte := b.byte
+    pn := lower_layout::ptr_target_pointee_n(cx.src, b.ts, b.tl)
+    if pn != 0 { ts = lower_layout::ptr_target_pointee_s(cx.src, b.ts, b.tl); tl = pn; byte = false }
+    if is_packed(cx.decls, cx.src, ts, tl) { return no_addr_place() }
+    ft := field_type_span(cx.decls, cx.src, ts, tl, fp.fs, fp.fl, a)
+    h := lower_layout::path_hop(cx.decls, cx.src, ts, tl, byte, fp.fs, fp.fl, a)
+    return AddrPlace(ok = h.ok and ft.n != 0, byte = h.byte, ts = ft.s, tl = ft.n)
+  }
+  if is_pointee_place(e) {
+    pt := place_pointee_span(deref_inner_expr(e), cx)
+    return AddrPlace(ok = pt.n != 0, byte = false, ts = pt.s, tl = pt.n)
+  }
+  vn := var_name_span(e)
+  if vn.n == 0 { return no_addr_place() }
+  if names_mut_global(e, cx) {
+    gsl := struct_lit_info(mut_global_value(cx.decls, cx.src, vn.s, vn.n))
+    return AddrPlace(ok = gsl.is_s, byte = false, ts = gsl.ss, tl = gsl.sl)
+  }
+  match local_entry(cx.slots, cx.src, vn.s, vn.n) {
+    Some(i) => {
+      ent := deref(svec_at(SlotEntry, cx.slots, usize(i)))
+      return AddrPlace(ok = ent.ek == 2 or ent.ek == 7, byte = false, ts = ent.sns, tl = ent.snl)
+    }
+    None => {}
+  }
+  no_addr_place()
+}
+## Is `e` a struct or enum reached through two steps or more, a step being a field or an element, or an element of
+## a module global? `emit_arg` has an arm for one step from a local.
+deep_agg_path := fn(e : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> bool {
+  fp := field_place_parts(e)
+  ix := field_base_index(e)
+  mut base := fp.base
+  if ix.is_ix { base = ix.arr }
+  else if fp.fl == 0 { return false }
+  deep := field_place_parts(base).fl != 0 or field_base_index(base).is_ix or (ix.is_ix and names_mut_global(base, cx))
+  if not deep { return false }
+  p := field_path_type(e, cx, a)
+  if not p.ok or p.tl == 0 or names_a_view(cx.decls, cx.src, p.ts, p.tl) { return false }
+  bn := base_type_name(cx.src, p.ts, p.tl)
+  if struct_decl_of(cx.decls, cx.src, bn.s, bn.n) >= 0 { return true }
+  not p.byte and enum_decl_of(cx.decls, cx.src, bn.s, bn.n) >= 0
+}
+## Is `[s, s+n)` a view, written as one or named by an alias? A copy of one and an argument holding one keep the form
+## `emit_arg` and the scalar slots give them, never a struct's two words (#2519).
+pub names_a_view := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
+  is_view_type(src, s, n) or names_slice_head(src, s, n) or names_view_alias(decls, src, s, n)
+}
+is_view_place := fn(e : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> bool {
+  p := field_path_type(e, cx, a)
+  p.ok and p.tl != 0 and names_a_view(cx.decls, cx.src, p.ts, p.tl)
+}
+## Is `e` a view in a field, an element or a pointer's pointee, or `unchecked` of one or of a view local? An
+## `in out s : T` whose `T` names a view reads like a scalar parameter, yet it takes the address of the elements, the
+## word `emit_gas` loads, not that of the pair.
+holds_a_view := fn(e : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> bool {
+  match deref(e) {
+    Expr::Unchecked(inner) => { view_var_kind(inner, cx.slots, cx.src) != 0 or holds_a_view(inner, cx, a) }
+    Expr::Deref => { is_view_place(e, cx, a) or deref_view_span_cx(e, cx).n != 0 or deref_addr_view_ptr_local(e, cx.slots, cx.src) }
+    Expr::Field | Expr::Index | Expr::CompField => { is_view_place(e, cx, a) }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::EnumLit | Expr::AddrOf | Expr::StrLit | Expr::ArrayLit | Expr::Try | Expr::FloatLit | Expr::Slice
+      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { false }
+  }
+}
+## Copy the struct or enum at the place `e` into a block of its own words in the frame.
+PlaceCopy := struct { base : i64, nw : usize }
+emit_place_value_copy := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) -> PlaceCopy {
+  p := emit_place_addr(e, sb, cx, a, nl)
+  if not p.ok or p.tl == 0 {
+    blm := index_base_blame_off(e)
+    if blm != 0 { lower_show_src_line(cx.src, blm) }
+    panic("selfhost: this struct or enum (the source line above) is a place this backend cannot read whole — bind it to a local and use the local")
+  }
+  nw := lower_layout::agg_words(cx.decls, cx.src, p.ts, p.tl, a)
+  blk := agg_alloc_words(cx, nw)
+  emit_place_copy_out(p.ts, p.tl, p.byte, 0, nw, blk, sb, cx, a)
+  PlaceCopy(base = blk, nw = nw)
+}
+## Return the struct or enum at the place `e`: its words in the result registers.
+emit_place_value_regs := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) {
+  save := cx.agg_next
+  pc := emit_place_value_copy(e, sb, cx, a, nl)
+  if pc.nw > 7 {
+    blm := index_base_blame_off(e)
+    if blm != 0 { lower_show_src_line(cx.src, blm) }
+    panic("selfhost: a struct of more than seven words (the source line above) returned from this place is not lowered — bind it to a local and return that")
+  }
+  for k in 0..pc.nw {
+    push_str(sb, "  movq -")
+    push_int(sb, (pc.base - i64(k) + 1) * 8)
+    push_str(sb, "(%rbp), ")
+    emit_retreg(sb, k)
+    push_str(sb, "\n")
+  }
+  cx.agg_next = save
+}
+## Pass the struct or enum at the place `e` by value: the address of a copy. The callee may write the place through
+## another name, so it never gets the place itself.
+emit_place_value_arg := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) {
+  pc := emit_place_value_copy(e, sb, cx, a, nl)
+  emit_agg_base_addr(SlotEntry(ns = 0, nl = 0, off = usize(pc.base), sns = 0, snl = 0, ek = 2, estride = 1, eek = 0, is_ref = false), sb)
+  push_str(sb, "  pushq %rax\n")
+}
+## Is parameter `pidx` of the callee at `cidx` a fixed array?
+callee_param_is_fixed_array := fn(decls : ptr(rt::Vec), cidx : i64, pidx : usize) -> bool {
+  if cidx < 0 { return false }
+  mut pp := (deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), usize(cidx))))).params_head
+  for k in 0..pidx {
+    match pp { Some(q) => { pp = deref(param_p(q)).next }; None => {} }
+  }
+  match pp {
+    Some(q) => { pm := deref(param_p(q)); return param_is_array(pm) and pm.pps != 0 }
+    None => { return false }
+  }
+}
+## Is `e` written as a place that is more than a name: a field, an element, what a pointer points at?
+expr_is_place_path := fn(e : ptr(Expr)) -> bool {
+  match deref(e) {
+    Expr::Field | Expr::CompField | Expr::Index | Expr::Deref => { true }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::EnumLit | Expr::AddrOf | Expr::StrLit | Expr::ArrayLit | Expr::Try | Expr::FloatLit | Expr::Slice
+      | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { false }
+  }
+}
+## Push the address of the place `e` names for an `out` / `in out` parameter (Functions §2.3, §4.1): the callee
+## writes there. Never a loaded value or a copy; a place with no address of the parameter's form is refused. Inside
+## a §6.1 image that form is a struct that is the same bytes on its own, or a value of whole words.
+emit_out_place_arg := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) {
+  p := emit_place_addr(e, sb, cx, a, nl)
+  mut fits := p.ok
+  if p.ok and p.byte {
+    bn := base_type_name(cx.src, p.ts, p.tl)
+    if struct_decl_of(cx.decls, cx.src, bn.s, bn.n) >= 0 {
+      fits = lower_layout::struct_is_byte_image(cx.decls, cx.src, p.ts, p.tl, a) or std_struct_is_word_granular(cx.decls, cx.src, p.ts, p.tl, a)
+    } else {
+      ae := lower_layout::arr_field_elem_span(cx.src, p.ts, p.tl)
+      if ae.n != 0 {
+        fits = true
+      } else if enum_decl_of(cx.decls, cx.src, bn.s, bn.n) >= 0 { fits = false }
+      else if not is_view_type(cx.src, p.ts, p.tl) { fits = scalar_byte_size(cx.src, p.ts, p.tl) == 8 }
+    }
+  }
+  if p.ok and p.tl != 0 { refuse_array_stride(e, lower_layout::arr_field_elem_span(cx.src, p.ts, p.tl).s, lower_layout::arr_field_elem_span(cx.src, p.ts, p.tl).n, p.byte, cx, a) }
+  if not fits {
+    blm := index_base_blame_off(e)
+    if blm != 0 { lower_show_src_line(cx.src, blm) }
+    panic("selfhost: this `out`/`in out` argument (the source line above) is a place this backend cannot pass by its address — bind it to a local, pass the local, and store it back")
+  }
+  push_str(sb, "  pushq %rax\n")
+}
+
+## Is parameter `pidx` (full param-list index) of the callee at `cidx` bound by PLACE (`out` / `in out`,
+## Functions §2.1)? false for an unknown callee or an index past the list.
+callee_param_by_place := fn(decls : ptr(rt::Vec), cidx : i64, pidx : usize) -> bool {
+  if cidx < 0 { return false }
+  d := deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), usize(cidx))))
+  mut pp := d.params_head
+  mut k : usize = 0
+  loop {
+    match pp {
+      Some(ppq) => {
+        pm := deref(param_p(ppq))
+        if k == pidx { return param_by_place(pm) }
+        k += 1
+        pp = pm.next
+      }
+      None => { break }
+    }
+  }
+  false
+}
+
+## Push the ADDRESS of the `{ptr, len}` pair the place `e` denotes, for an `out` / `in out` parameter
+## (Functions §2.3: the callee reads and writes the place itself). `emit_arg` answers the same places
+## with a COPY of the pair (`view_temp_arg`), which an `in` parameter cannot tell from the place, but
+## which loses every store a by-place callee makes: `cut(deref(p))` left `deref(p)` unchanged. Returns
+## false, with nothing emitted, for an argument `emit_arg` already passes in place.
+emit_view_place_arg := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) -> bool {
+  ## `xs[i].key`, a `str` field of an array-of-struct element.
+  sae := str_field_arr_elem(e, cx, a)
+  if sae.found {
+    emit_idx_field_addr(sae.arr, sae.idx, sae.woff * 8, sb, cx, nl)
+    push_str(sb, "  pushq %rax\n")
+    return true
+  }
+  match deref(e) {
+    Expr::Deref(inner) => {
+      ## the pointer's own value IS the address of the pair
+      emit_gas(inner, sb, cx, a, nl)
+      return true
+    }
+    Expr::Index(base, idx) => {
+      if call_arg_is_str_elem(e, cx) {
+        emit_index_addr(base, idx, sb, cx, a, nl)
+        push_str(sb, "  pushq %rax\n")
+        return true
+      }
+      if global_str_elem(e, cx, a).is_s {
+        bvn := var_name_span(base)
+        lower_show_src_line(cx.src, bvn.s)
+        panic("selfhost: an out/in-out argument is an element of a module-global `[str; N]` (the source line above) — a module-global array element is not supported as an out/in-out place argument on x86_64 yet (#1684); copy it to a local, pass the local, and store it back")
+      }
+    }
+    Expr::Var(s, n) => {
+      if slot_of(cx.slots, cx.src, s, n) >= 0 { return false }
+      if not is_mut_str_global(s, n, cx) { return false }
+      push_str(sb, "  leaq ")
+      emit_global_label(sb, cx.decls, cx.src, s, n)
+      push_str(sb, "(%rip), %rax\n  pushq %rax\n")
+      return true
+    }
+    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::StrLit | Expr::ArrayLit | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
+      | Expr::Bitcast | Expr::Loop => {}
+  }
+  false
+}
+
+## Is parameter `pidx` of the callee at `cidx` written `ptr(S)` / `ptr(E)`, a pointer to a struct or an enum? Its
+## slot holds the pointer itself even when it is `in out` (`bind_param_shape`), so the argument is the loaded
+## pointer, never the address of the place that holds it (#2519).
+callee_param_holds_ptr := fn(cidx : i64, pidx : usize, cx : ptr(LCtx), a : rt::Arena) -> bool {
+  t := callee_param_ty_span(cx.decls, cidx, pidx)
+  if t.n == 0 { return false }
+  h := base_type_name(cx.src, t.s, t.n)
+  str_at((cx.src + h.s), h.n) == "ptr" and not callee_out_scalar(cx.decls, cx.src, a, cidx, pidx)
+}
+
+## Is the type of parameter `pidx` of the callee at `cidx` WRITTEN as a view held as a pair (`str`, `[T]`,
+## `Slice(T)`)? A view named by an alias or by a type argument answers false: its slot is not the pair's
+## (#2519).
+callee_param_is_view := fn(cidx : i64, pidx : usize, cx : ptr(LCtx)) -> bool {
+  t := callee_param_ty_span(cx.decls, cidx, pidx)
+  if cidx < 0 or t.n == 0 { return false }
+  if is_view_type(cx.src, t.s, t.n) { return true }
+  h := base_type_name(cx.src, t.s, t.n)
+  str_at((cx.src + h.s), h.n) == "Slice"
+}
+
+## Is the type `[s, s+n)` a view named by an alias (`V := Slice(T)`), rather than written as one?
+names_view_alias := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
+  if n == 0 or is_view_type(src, s, n) { return false }
+  h := base_type_name(src, s, n)
+  if str_at((src + h.s), h.n) == "Slice" { return false }
+  u := lower_layout::targ_unalias(decls, src, s, n)
+  if is_view_type(src, u.s, u.n) { return true }
+  uh := base_type_name(src, u.s, u.n)
+  str_at((src + uh.s), uh.n) == "Slice" and not lower_layout::own_slice_struct(src, uh.s)
+}
+
+## Is the element `t` of a type argument in brackets followed by a count (`[T; 1]`)?
+counted_array_type := fn(t : ptr(Expr), src : ptr(u8)) -> bool {
+  vn := var_name_span(t)
+  if vn.n == 0 { return false }
+  mut i := vn.s + vn.n
+  while str_at((src + i), 1) == " " { i += 1 }
+  str_at((src + i), 1) == ";"
+}
+
+## Does the instance being emitted bind a type parameter to a view by the address of its elements: an alias of a view
+## or `[T]`? A pointer taken to its `s : U` holds no pair, unless the pointer's type says so.
+instance_binds_elems := fn(cx : ptr(LCtx)) -> bool {
+  binds_elems(cx, cx.it_s, cx.it_l) or binds_elems(cx, cx.it2_s, cx.it2_l) or binds_elems(cx, cx.it3_s, cx.it3_l)
+}
+binds_elems := fn(cx : ptr(LCtx), s : usize, n : usize) -> bool {
+  if n == 0 { return false }
+  if names_view_alias(cx.decls, cx.src, s, n) or names_bracket_alias(cx, s, n) { return true }
+  is_view_type(cx.src, s, n) and str_at((cx.src + s), n) != "str"
+}
+## Is `[s, s+n)` a name for `[T]` (`W := [u64]`)? The parser reads that right side as an array literal of one element.
+names_bracket_alias := fn(cx : ptr(LCtx), s : usize, n : usize) -> bool { is_bracket_alias(cx.decls, cx.src, s, n, deref(cx.mar)) }
+is_bracket_alias := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, a : rt::Arena) -> bool {
+  for i in 0..rt::vec_len(deref(decls)) {
+    d := deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), i)))
+    ## kind-literal-ok: a value's decl kind, as in mark_name
+    if d.is_fn or d.kind != 0 or not lower_ctx::streq(src, d.name_start, d.name_len, s, n) { continue }
+    ali := array_lit_info(d.value)
+    return ali.is_a and ali.nel == 1 and not counted_array_type(arg_expr_at(ali.ehead, 0, a), src)
+  }
+  false
+}
+## Is `[s, s+n)` a name for a view (`V := Slice(T)`, `W := [T]`)? A parameter of that type takes the address of the
+## elements, not that of the pair (#2519).
+pub names_elems_alias := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, a : rt::Arena) -> bool {
+  names_view_alias(decls, src, s, n) or is_bracket_alias(decls, src, s, n, a)
+}
+
+## Is `e` a dereference of a pointer to a parameter bound by a type argument (`q := ptr(s)`)? Its pointee type is
+## unknown here or is the type argument's own spelling at the call, never one this function writes.
+derefs_untyped_ptr := fn(e : ptr(Expr), cx : ptr(LCtx)) -> bool {
+  match deref(e) {
+    Expr::Deref(inner) => {
+      if expr_is_call(inner) { return true }
+      pt := deref_dest_pointee_span(inner, cx)
+      pt.n == 0 or (cx.it_l != 0 and pt.s == cx.it_s) or (cx.it2_l != 0 and pt.s == cx.it2_s) or (cx.it3_l != 0 and pt.s == cx.it3_s)
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
+      | Expr::Bitcast | Expr::Loop => { false }
+  }
+}
+
+## Does the package declare an alias of a view? A generic function called there with `Slice(T)` may hand its
+## parameter on to one that takes the elements, so the call keeps the form it had (#2519).
+pub package_names_view_alias := fn(decls : ptr(rt::Vec), src : ptr(u8)) -> bool {
+  for i in 0..rt::vec_len(deref(decls)) {
+    d := deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), i)))
+    if not d.is_fn and names_view_alias(decls, src, d.name_start, d.name_len) { return true }
+  }
+  false
+}
+
+## Is the type `[s, s+n)` written with the head `Slice`, not the package's own struct of that name?
+names_slice_head := fn(src : ptr(u8), s : usize, n : usize) -> bool {
+  if n == 0 { return false }
+  h := base_type_name(src, s, n)
+  str_at((src + h.s), h.n) == "Slice" and not lower_layout::own_slice_struct(src, h.s)
+}
+
+## How parameter `pidx` of the callee at `cidx` names a view: not at all, or not by a name of its own; by a type argument
+## written `Slice(T)`; by an alias or a type argument in brackets. An `in out` parameter of the last two takes the
+## address of the elements, not that of the pair, and a by-value one of the last (#2519).
+ViewBy := enum { VbNone, VbWritten, VbElems }
+callee_param_view_by := fn(cidx : i64, pidx : usize, args_head : Option(ptr(mut Arg)), skip : i64, skip2 : i64, skip3 : i64, cx : ptr(LCtx), a : rt::Arena) -> ViewBy {
+  t := callee_param_ty_span(cx.decls, cidx, pidx)
+  if cidx < 0 or t.n == 0 { return ViewBy.VbNone }
+  at := lower_layout::param_pos(cx.decls, usize(cidx), cx.src, t.s, t.n, a)
+  if at < 0 or (at != skip and at != skip2 and at != skip3) {
+    if names_view_alias(cx.decls, cx.src, t.s, t.n) { return ViewBy.VbElems }
+    return ViewBy.VbNone
+  }
+  ali := array_lit_info(arg_expr_at(args_head, usize(at), a))
+  if ali.is_a {
+    if ali.nel == 1 and not counted_array_type(arg_expr_at(ali.ehead, 0, a), cx.src) { return ViewBy.VbElems }
+    return ViewBy.VbNone
+  }
+  w := type_arg_full_at(args_head, usize(at), cx.decls, cx.src, a)
+  g := call_targ_span(cx, w.s, w.n)
+  if names_elems_alias(cx.decls, cx.src, g.s, g.n, a) { return ViewBy.VbElems }
+  if names_a_view(cx.decls, cx.src, g.s, g.n) { return ViewBy.VbWritten }
+  ViewBy.VbNone
+}
+## Is `e` anything but a name or an element?
+is_no_name_place := fn(e : ptr(Expr)) -> bool { var_name_span(e).n == 0 and not field_base_index(e).is_ix }
+
+## Is `e` a local that copies a view and is a pair only here (`SlotEntry.elems_copy`)? A by-value parameter that takes the
+## elements is given their address, the pair's first word (#2519).
+is_annotated_copy := fn(e : ptr(Expr), cx : ptr(LCtx)) -> bool {
+  vn := var_name_span(e)
+  if vn.n == 0 or slot_of(cx.slots, cx.src, vn.s, vn.n) < 0 { return false }
+  deref(svec_at(SlotEntry, cx.slots, entry_of(cx.slots, cx.src, vn.s, vn.n))).elems_copy
+}
+
+## Is `[s, n)` a `mut` module global whose initial value is a `str` literal?
+is_mut_str_global := fn(s : usize, n : usize, cx : ptr(LCtx)) -> bool {
+  if not is_module_mut_global(cx.decls, cx.src, s, n) { return false }
+  str_lit_info(mut_global_value(cx.decls, cx.src, s, n)).is_s
+}
+
 ## The ONE per-parameter argument dispatch of `emit_call_args`, for its stack-arg and register-arg
 ## loops alike: an out-scalar parameter takes the argument's address, a folded `Option(ptr(T))`
 ## parameter a staged word, a byte-packed array parameter a staged byte block (#795), and every other
 ## argument the shape-driven `emit_arg`.
-emit_param_arg := fn(e : ptr(Expr), cidx : i64, pidx : usize, tmp_off : i64, in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) {
+emit_param_arg := fn(e : ptr(Expr), cidx : i64, pidx : usize, vb : ViewBy, tmp_off : i64, in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) {
   reject_scalar_str_elem_arg(e, cx, cidx, pidx)
-  if callee_out_scalar(cx.decls, cx.src, a, cidx, pidx) {
+  named := match vb { VbNone => { false }; VbWritten => { true }; VbElems => { true } }
+  by_elems := match vb { VbNone => { false }; VbWritten => { false }; VbElems => { true } }
+  view := callee_param_by_place(cx.decls, cidx, pidx) and callee_param_is_view(cidx, pidx, cx)
+  if view {
+    if instance_binds_elems(cx) and derefs_untyped_ptr(e, cx) { emit_arg(e, sb, cx, a, nl, tmp_off); return }
+    if emit_view_place_arg(e, sb, cx, a, nl) { return }
+  }
+  if callee_param_is_fixed_array(cx.decls, cidx, pidx) { refuse_array_arg_stride(e, cx, a) }
+  if callee_out_scalar(cx.decls, cx.src, a, cidx, pidx) and (holds_a_view(e, cx, a) or (named and is_no_name_place(e))) {
+    emit_gas(e, sb, cx, a, nl)
+  } else if callee_out_scalar(cx.decls, cx.src, a, cidx, pidx) {
     opts := callee_param_ty_span(cx.decls, cidx, pidx)
     emit_out_scalar_arg(e, byte_type_eek(cx.src, opts.s, opts.n) != 0, sb, cx, a, nl)
   } else if callee_folded_arg(e, cidx, pidx, cx, a) {
     emit_folded_arg(e, sb, cx, a, nl)
+  } else if callee_param_holds_ptr(cidx, pidx, cx, a) {
+    emit_arg(e, sb, cx, a, nl, tmp_off)
+  } else if cidx >= 0 and callee_param_is_out(cx.decls, cidx, pidx) and (view or not is_view_place(e, cx, a)) and (expr_is_place_path(e) or names_mut_global(e, cx)) {
+    emit_out_place_arg(e, sb, cx, a, nl)
+  } else if callee_param_is_out(cx.decls, cidx, pidx) and global_agg_place(e, cx, a).found {
+    ## #1992: `f(G.s)` for an `in out` parameter: the callee writes the global's own field.
+    ogp := global_agg_place(e, cx, a)
+    if ogp.byte { need_whole_image(ogp.ts, ogp.tl, cx, a) }
+    emit_global_place_base(ogp, sb, cx)
+    push_str(sb, "  addq $")
+    push_int(sb, ogp.bo)
+    push_str(sb, ", %rax\n  pushq %rax\n")
+  } else if deep_agg_path(e, cx, a) or names_enum_global(e, cx) {
+    ## #1992: `f(v.w.s)`, `f(g[1])`: a loaded word is never the address of the value.
+    emit_place_value_arg(e, sb, cx, a, nl)
   } else if array_lit_info(e).is_a and cx.agg_tmp >= 0 and is_byte_array_eek(callee_byte_array_param_eek(cidx, pidx, cx)) {
     emit_byte_array_lit_arg(e, sb, cx, a, nl)
+  } else if by_elems and not callee_param_is_out(cx.decls, cidx, pidx) and is_annotated_copy(e, cx) {
+    emit_arg(e, sb, cx, a, nl, tmp_off)
+    push_str(sb, "  popq %rax\n  movq (%rax), %rax\n  pushq %rax\n")
   } else {
     emit_arg(e, sb, cx, a, nl, tmp_off)
   }
@@ -6253,7 +7152,8 @@ reject_scalar_str_elem_arg := fn(e : ptr(Expr), cx : ptr(LCtx), cidx : i64, pidx
 ##       - an element of a MODULE-GLOBAL array, which has no frame place for `emit_index_addr`.
 ## A name that is neither a frame place nor a mutable module global is not a mutable place: §2.3
 ## makes passing it ill-formed, so it is refused located rather than lowered as frame slot 0.
-## A non-place argument (a literal, a call result) keeps the value path — §2.3 refuses it upstream.
+## A field, a pointee and an element of anything but a named array take `emit_out_place_arg`. A non-place argument
+## is refused: §2.3 refuses it upstream.
 emit_out_scalar_arg := fn(e : ptr(Expr), byte_param : bool, in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) {
   match deref(e) {
     Expr::Var(s, n) => {
@@ -6278,6 +7178,7 @@ emit_out_scalar_arg := fn(e : ptr(Expr), byte_param : bool, in out sb : strbuf::
     }
     Expr::Index(base, idx) => {
       bvn := var_name_span(base)
+      if bvn.n == 0 { emit_out_place_arg(e, sb, cx, a, nl); return }
       if bvn.n != 0 and is_module_mut_global(cx.decls, cx.src, bvn.s, bvn.n) {
         ble := local_entry(cx.slots, cx.src, bvn.s, bvn.n)
         match ble {
@@ -6296,10 +7197,14 @@ emit_out_scalar_arg := fn(e : ptr(Expr), byte_param : bool, in out sb : strbuf::
       emit_index_addr(base, idx, sb, cx, a, nl)   ## the element's address → %rax
       push_str(sb, "  pushq %rax\n")
     }
+    Expr::Field | Expr::Deref | Expr::CompField => { emit_out_place_arg(e, sb, cx, a, nl) }
     Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
-      | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
-      | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
-      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { emit_gas(e, sb, cx, a, nl) }
+      | Expr::EnumLit | Expr::AddrOf | Expr::StrLit | Expr::ArrayLit | Expr::Try | Expr::FloatLit
+      | Expr::Slice | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {
+      blo := index_base_blame_off(e)
+      if blo != 0 { lower_show_src_line(cx.src, blo) }
+      panic("selfhost: an out/in-out argument is no place (the source line above) — Functions §2.3 requires a mutable place")
+    }
   }
 }
 
@@ -6339,13 +7244,15 @@ emit_call_args := fn(args_head : Option(ptr(mut Arg)), skip : i64, skip2 : i64, 
   while k > reg_cap {
     k = k - 1
     ea := arg_expr_at(args_head, arg_src_idx(k, skip, skip2, skip3), a)
-    emit_param_arg(ea, cidx, arg_src_idx(k, skip, skip2, skip3), str_arg_tmp_off(args_head, skip, skip2, skip3, k, cx, a), sb, cx, a, nl)
+    ei := arg_src_idx(k, skip, skip2, skip3)
+    emit_param_arg(ea, cidx, ei, callee_param_view_by(cidx, ei, args_head, skip, skip2, skip3, cx, a), str_arg_tmp_off(args_head, skip, skip2, skip3, k, cx, a), sb, cx, a, nl)
   }
   ## register args (indices 0..min(nvals,6)-1): lower onto the stack, then pop in reverse
   nreg := if nvals > reg_cap { reg_cap } else { nvals }
   for i in 0..nreg {
     ra := arg_expr_at(args_head, arg_src_idx(i, skip, skip2, skip3), a)
-    emit_param_arg(ra, cidx, arg_src_idx(i, skip, skip2, skip3), str_arg_tmp_off(args_head, skip, skip2, skip3, i, cx, a), sb, cx, a, nl)
+    ri := arg_src_idx(i, skip, skip2, skip3)
+    emit_param_arg(ra, cidx, ri, callee_param_view_by(cidx, ri, args_head, skip, skip2, skip3, cx, a), str_arg_tmp_off(args_head, skip, skip2, skip3, i, cx, a), sb, cx, a, nl)
   }
   ## Pop the register args (in reverse — top of stack = the last arg) into their SysV registers.
   ## INTEGER-ONLY callees (the entire self-host source + any all-int call) take the byte-identical
@@ -6462,16 +7369,6 @@ expr_is_call := fn(e : ptr(Expr)) -> bool {
       | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
       | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { false }
   }
-}
-## True iff `v` is a struct literal `S(f0, …)` whose EVERY field is exactly ONE WORD (a scalar TYPE) —
-## checked by the struct's total word count equalling its field count, so word index k == field index k.
-## This is TYPE-based (not value-based): a `str` field (2 words) or a nested-struct field is caught even
-## when its value is a plain VAR, so the DerefAssign fast path never mis-stores a wide field (deferred).
-slit_scalar_fields := fn(v : ptr(Expr), cx : ptr(LCtx)) -> bool {
-  si := struct_lit_info(v)
-  if si.is_s == false { return false }
-  nw := struct_words(cx.decls, cx.src, si.ss, si.sl, deref(cx.mar))
-  nw == struct_lit_nf(v)
 }
 ## True iff `v` is an enum literal `E.V(p0, …)` whose EVERY payload is ONE plain word — the case the
 ## one-push-per-payload pointer-store and wide-return fast paths handle. Every other payload is stored by
@@ -7239,6 +8136,91 @@ aggregate_words := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize,
   struct_words(decls, src, s, n, a)
 }
 
+## #1992: the §6.1 image of the module-global value `e` of type `[ts, ts+tl)`, `ws` its field's word size:
+## exactly the type's bytes. A struct's fields at their byte offsets with zeroes between and after them, a
+## byte array's elements, a scalar's low bytes lowest first, an `f32`'s four and an `f64`'s eight. A value
+## that has no static bytes here is refused, with its line.
+emit_global_image := fn(e : ptr(Expr), ts : usize, tl : usize, ws : usize, in out sb : strbuf::StrBuf, decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) {
+  size := lower_layout::standard_type_byte_size(decls, src, ts, tl, ws, a)
+  aes := lower_layout::arr_field_elem_span(src, ts, tl)
+  sbn := base_type_name(src, ts, tl)
+  di := struct_decl_of(decls, src, sbn.s, sbn.n)
+  mut at : usize = 0
+  if aes.n != 0 {
+    ali := array_lit_info(e)
+    if not ali.is_a or ali.nel != ws { refuse_global_image(src, ts) }
+    for k in 0..ali.nel { emit_global_image(arg_expr_at(ali.ehead, k, a), aes.s, aes.n, 1, sb, decls, src, a) }
+    return
+  }
+  if di >= 0 {
+    if not struct_lit_info(e).is_s { refuse_global_image(src, ts) }
+    mut f := (deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), usize(di))))).fields_head
+    for k in 0..struct_lit_nf(e) {
+      match f {
+        Some(fq) => {
+          fd := deref(fld_p(fq))
+          fp := lower_layout::field_byte_place(decls, src, ts, tl, fd.ns, fd.nl, a)
+          if not fp.addressable { refuse_global_image(src, ts) }
+          while at < usize(fp.off) { push_str(sb, "  .byte 0\n"); at = at + 1 }
+          ft := subst_field_ty(decls, src, ts, tl, fd.ts, fd.tl, a)
+          fw := eff_field_wsize(decls, src, ts, tl, fd.ts, fd.tl, fd.wsize, a)
+          emit_global_image(arg_expr_at(struct_lit_fields(e), k, a), ft.s, ft.n, fw, sb, decls, src, a)
+          at = at + lower_layout::standard_type_byte_size(decls, src, ft.s, ft.n, fw, a)
+          f = fd.next
+        }
+        None => { refuse_global_image(src, ts) }
+      }
+    }
+    while at < size { push_str(sb, "  .byte 0\n"); at = at + 1 }
+    return
+  }
+  if lower_layout::scalar_name_is_float(src, ts, tl) {
+    mut ca := a
+    bo : Option(i64) = ir::fglobal::fglobal_bits(ca, decls, src, e, size == 8)
+    match bo {
+      Some(b) => { emit_global_image_word(b, size, sb) }
+      None => { refuse_global_image(src, ts) }
+    }
+    return
+  }
+  if size == 8 { emit_global_data_cells(e, sb, decls, src, a) } else { emit_global_image_word(global_init_value(e, decls, src), size, sb) }
+}
+## The low `w` bytes of `v`, lowest first.
+emit_global_image_word := fn(v : i64, w : usize, in out sb : strbuf::StrBuf) {
+  ## unchecked-ok: the word's bit pattern, split into bytes; every i64 has one.
+  mut u := unchecked bitcast(usize, v)
+  for b in 0..w {
+    push_str(sb, "  .byte ")
+    push_int(sb, i64(u % 256))
+    push_str(sb, "\n")
+    u = u / 256
+  }
+}
+refuse_global_image := fn(src : ptr(u8), at : usize) {
+  lower_show_src_line(src, at)
+  panic("selfhost: a value of this type (the source line above) inside a module global has no static bytes here: write it as a literal, or assign it at run time")
+}
+## One of the `np` payload values of an enum global: a struct as its own cells, anything else one word. Answers
+## the words. A variant of several values holds one word for each (`enum_inst_words`, and an arm binds them so):
+## a longer struct there has no place (#1344, #2334), and is refused with its line.
+emit_global_payload := fn(e : ptr(Expr), np : usize, in out sb : strbuf::StrBuf, decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> usize {
+  sli := struct_lit_info(e)
+  if sli.is_s {
+    pw := struct_words(decls, src, sli.ss, sli.sl, a)
+    own := lower_layout::enum_payload_own_words(np, pw)
+    if pw > own {
+      lower_show_src_line(src, sli.ss)
+      panic("selfhost: a struct of more than one word (the source line above) beside another payload value of a module global's enum has no place here; give the variant one payload, a struct of all its values")
+    }
+    emit_global_data_cells(e, sb, decls, src, a)
+    for z in pw..own { push_str(sb, "  .quad 0\n") }
+    return own
+  }
+  push_str(sb, "  .quad ")
+  push_int(sb, global_init_value(e, decls, src))
+  push_str(sb, "\n")
+  1
+}
 ## Emit the `.data` cells of a mutable-global aggregate INITIALIZER, RECURSIVELY: a struct literal emits
 ## its fields in order (a nested struct field recurses — so `[a, b, q]` for `Outer(Inner(a,b), q)`); a
 ## float literal is a `.double`; anything else a `.quad` of its comptime integer value. Iterating by
@@ -7246,6 +8228,12 @@ aggregate_words := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize,
 ## struct (`struct_words` counts nested words but there are fewer args). Ptr-param recursion.
 emit_global_data_cells := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) {
   sli := struct_lit_info(e)
+  if sli.is_s and lower_layout::struct_is_byte_image(decls, src, sli.ss, sli.sl, a) {
+    ## The image, then zeroes up to the whole words a copy of it moves (`struct_words`).
+    emit_global_image(e, sli.ss, sli.sl, 1, sb, decls, src, a)
+    for b in lower_layout::standard_type_byte_size(decls, src, sli.ss, sli.sl, 1, a)..struct_words(decls, src, sli.ss, sli.sl, a) * 8 { push_str(sb, "  .byte 0\n") }
+    return
+  }
   sti := str_lit_info(e)
   ali := array_lit_info(e)
   if sli.is_s {
@@ -7324,14 +8312,13 @@ emit_global_data_cells := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, decls : 
       push_int(sb, variant_index(decls, src, ef.es, ef.el, ef.vs, ef.vl, a))
       push_str(sb, "\n")
       mut pk : usize = 0
+      mut pkw : usize = 0
       while pk < ef.np {
-        push_str(sb, "  .quad ")
-        push_int(sb, global_init_value(arg_expr_at(ef.phead, pk, a), decls, src))
-        push_str(sb, "\n")
+        pkw = pkw + emit_global_payload(arg_expr_at(ef.phead, pk, a), ef.np, sb, decls, src, a)
         pk += 1
       }
       emxw := enum_inst_words(decls, src, ef.es, ef.el, a)
-      mut padk := ef.np
+      mut padk := pkw
       while padk < emxw {
         push_str(sb, "  .quad 0\n")
         padk += 1
@@ -8098,12 +9085,19 @@ fixed_arr_copy_len := fn(v : ptr(Expr), slots : ptr(SVec), src : ptr(u8), ns : u
 ## reassignment form moved one word into the array's block too. A SILENT WRONG VALUE (I11).
 ##
 ## THE one answer the slot binder (`collect_slots`) and the emitter (`emit_st_assign`) both take, so the
-## words reserved and the elements moved cannot disagree: `Some` when the value is a `deref(…)` and the
+## words reserved and the elements moved cannot disagree: not `DacNone` when the value is a `deref(…)` and the
 ## target's declared type `ats` is `[T; N]` with a literal `N`, carrying the element count, the pointee
 ## element size and the frame element kind (`eek` 0 = a word per element, or the byte-packed tier of
 ## `fixed_array_byte_eek`). A byte or word integer `T` is the element this copy takes; any other `T` in
 ## that shape is refused here, at the assignment (`reject_deref_arr_elem`), rather than copied wrong.
-DerefArrCopy := struct { nel : usize, esz : usize, eek : u8 }
+DerefArrCopy := enum {
+  DacNone,              ## not this copy's shape
+  DacBytes(usize, u8),  ## that many 1-byte elements, into the byte-packed frame tier of that `eek`
+  DacWords(usize),      ## that many 8-byte elements, a frame word each
+}
+## The element count of `dac`, and the frame element kind its array entry must have.
+dac_nel := fn(dac : DerefArrCopy) -> usize { match dac { DacNone => { 0 }; DacBytes(n, k) => { n }; DacWords(n) => { n } } }
+dac_eek := fn(dac : DerefArrCopy) -> u8 { match dac { DacNone | DacWords => { 0 }; DacBytes(n, k) => { k } } }
 
 ## The declared type of the assignment target `ns..ns+nl` as the copy reads it: the binding's own `: T`
 ## when it has one, else `decl` (the caller's answer for the target's declaration, {0,0} when it has none).
@@ -8544,7 +9538,7 @@ x86_deref_arr_slot_fits := fn(slots : ptr(SVec), src : ptr(u8), ns : usize, nl :
   match le {
     Some(i) => {
       e := deref(svec_at(SlotEntry, slots, usize(i)))
-      if e.ek == 5 and e.eek == dac.eek and e.snl == dac.nel { return }
+      if e.ek == 5 and e.eek == dac_eek(dac) and e.snl == dac_nel(dac) { return }
     }
     None => {}
   }
@@ -8573,9 +9567,9 @@ reject_deref_arr_inferred := fn(src : ptr(u8), ns : usize) {
   panic("selfhost: a fixed array copied out of a pointer into a local declared without a type (`v = deref(p)` over `v := …`) is not supported on this backend yet (#1844): declare it `v : [T; N] = …` with a literal `N`; refused rather than moving one word of the array")
 }
 
-deref_arr_copy := fn(v : ptr(Expr), src : ptr(u8), ns : usize, ats0 : CSpan) -> Option(DerefArrCopy) {
+deref_arr_copy := fn(v : ptr(Expr), src : ptr(u8), ns : usize, ats0 : CSpan) -> DerefArrCopy {
   if is_deref_value(v) and deref_arr_attr_unread(src, ats0) { reject_deref_arr_attr(src, ns) }
-  if not deref_arr_shape(v, src, ats0) { return Option(DerefArrCopy).None }
+  if not deref_arr_shape(v, src, ats0) { return DerefArrCopy.DacNone }
   ats := deref_arr_ann_core(src, ats0)
   lo := deref_arr_len(src, ats)
   mut nel : usize = 0
@@ -8585,13 +9579,13 @@ deref_arr_copy := fn(v : ptr(Expr), src : ptr(u8), ns : usize, ats0 : CSpan) -> 
   }
   es := array_elem_span(src, ats.s, ats.n)
   beek := byte_type_eek(src, es.s, es.n)
-  if beek != 0 { return Option(DerefArrCopy).Some(DerefArrCopy(nel = nel, esz = 1, eek = beek)) }
+  if beek != 0 { return DerefArrCopy.DacBytes(nel, beek) }
   t := str_at((src + es.s), es.n)
   if t == "u64" or t == "i64" or t == "usize" or t == "isize" {
-    return Option(DerefArrCopy).Some(DerefArrCopy(nel = nel, esz = 8, eek = 0))
+    return DerefArrCopy.DacWords(nel)
   }
   reject_deref_arr_elem(src, ns)
-  Option(DerefArrCopy).None
+  DerefArrCopy.DacNone
 }
 
 ## The located refusal of `deref_arr_copy` for an element type it does not take. A 2- or 4-byte integer
@@ -8788,8 +9782,8 @@ x86_refuse_place_arr_arm := fn(v : ptr(Expr), cx : ptr(LCtx), ns : usize, nl : u
 ## The branch test over `deref_arr_copy` for the binder's and the emitter's `else if` chains.
 is_deref_arr_copy := fn(v : ptr(Expr), src : ptr(u8), ns : usize, ats : CSpan) -> bool {
   match deref_arr_copy(v, src, ns, ats) {
-    Some(d) => { true }
-    None => { false }
+    DacBytes | DacWords => { true }
+    DacNone => { false }
   }
 }
 
@@ -8948,24 +9942,6 @@ slice_arr_espan := fn(v : ptr(Expr), slots : ptr(SVec), src : ptr(u8)) -> CSpan 
   }
 }
 
-## Recover the element type from a PARAMETER written `name : Slice(T)` without widening
-## `SlotEntry`/`LCtx`. The parser stores generic parameter types as the bare head (`Slice`), so this
-## source scan supplies the erased `T` where the lower needs aggregate stride/field metadata.
-## Is the binding at name span `s`/`n` an ANNOTATED declaration (`name : T`, a parameter or a typed
-## local) rather than an inferred one (`name := <value>`)? A source-scan past the name: the next
-## non-space byte is `:` AND the one after it is not `=`. It answers a question about the SPELLING
-## only. Whether a slot is a parameter is `SlotEntry.is_param` (#1182): a typed local
-## `xs : Slice(P) = t[0..2]` is annotated and is not a parameter. Same source-scan technique as
-## `slice_ann_elem_span` / `local_is_mut`.
-slot_name_is_annotated := fn(src : ptr(u8), s : usize, n : usize) -> bool {
-  mut p := s + n
-  end := LOWER_SRC_N
-  while p < end and lower_ctx::slice_scan_ws(src, end, p) { p = p + 1 }
-  if lower_ctx::slice_scan_has(src, end, p, ":") == false { return false }
-  p = p + 1
-  lower_ctx::slice_scan_has(src, end, p, "=") == false
-}
-
 ## Does `ent` hold a POINTER to a caller's `{ptr, len}` Slice block — a by-reference `Slice(T)`
 ## PARAMETER — rather than the view's own data pointer (a range-view LOCAL, whose slot IS word 0) or
 ## element 0 (a fixed-array `[T; N]` parameter)? Every address path that starts from such a slot must
@@ -8981,9 +9957,12 @@ slot_is_slice_param := fn(ent : SlotEntry, src : ptr(u8)) -> bool {
   ent.sns == 1 or (ent.is_param and (ent.eek == 2 or ent.eek == 3) and slice_ann_elem_span(src, ent.ns, ent.nl).n != 0)
 }
 
+## Recover the element type from a PARAMETER written `name : Slice(T)` without widening
+## `SlotEntry`/`LCtx`. The parser stores generic parameter types as the bare head (`Slice`), so this
+## source scan supplies the erased `T` where the lower needs aggregate stride/field metadata.
 slice_ann_elem_span := fn(src : ptr(u8), s : usize, n : usize) -> CSpan {
   mut p := s + n
-  end := LOWER_SRC_N
+  end := ast::scan_end(s)
   while p < end and lower_ctx::slice_scan_ws(src, end, p) { p = p + 1 }
   if lower_ctx::slice_scan_has(src, end, p, ":") == false { return CSpan(s = 0, n = 0) }
   p = p + 1
@@ -9006,13 +9985,21 @@ slice_ann_elem_span := fn(src : ptr(u8), s : usize, n : usize) -> CSpan {
     }
     return CSpan(s = 0, n = 0)
   }
-  es := p + 6
+  if lower_layout::own_slice_struct(src, p) { return CSpan(s = 0, n = 0) }
+  mut es := p + 6
   mut ee := es
   while ee < end {
     if str_at((src + ee), 1) == ")" { break }
     ee = ee + 1
   }
   if ee >= end { return CSpan(s = 0, n = 0) }
+  ## A scalar whose local array keeps one word an element where `Slice(u32)` steps by its own bytes keeps the
+  ## `mut `, and with it the step of the array (#1559).
+  if lower_ctx::slice_scan_has(src, ee, es, "mut ") {
+    mt := str_at((src + es + 4), ee - es - 4)
+    word := mt == "u16" or mt == "i16" or mt == "bits16" or mt == "u32" or mt == "i32" or mt == "bits32" or mt == "f32" or mt == "char" or mt == "bool"
+    if not word { es = es + 4 }
+  }
   if ee == es { return CSpan(s = 0, n = 0) }
   CSpan(s = es, n = ee - es)
 }
@@ -9319,6 +10306,21 @@ is_ecallee_call := fn(e : ptr(Expr)) -> bool {
   }
 }
 
+## Where the `{ptr, len}` pair of a `str` / slice slot (`ek` 4 / 5) is: behind the pointer the slot holds
+## (true), or in the slot's own two words (false). One answer for the `.ptr` / `.len` read and for the store
+## (`assign::emit_view_field_store`), so a store lands where the next read looks.
+## A `str` or slice PARAMETER holds a pointer to the caller's pair. Three slice LOCALS hold the pair itself:
+## a scalar-element array slice (§4, `snl == 1` and `sns == 0`; a parameter has `sns == 1`), a slice of pointers
+## (`eek == 7`, whose `sns`/`snl` name the pointee struct), and a struct/enum-element slice (`eek` 2/3, whose
+## `sns`/`snl` name the element, so only `is_param` tells it from a parameter, #1182). Read through a pointer they do
+## not hold, their `.len` was a word of the data.
+pub view_slot_by_ref := fn(se : SlotEntry) -> bool {
+  if not se.is_ref { return false }
+  if se.ek != 5 { return true }
+  if (se.snl == 1 and se.sns == 0) or se.eek == 7 { return false }
+  not ((se.eek == 2 or se.eek == 3) and se.is_param == false)
+}
+
 ## Types §7 — is `e` a two-word `{ptr, len}` VIEW VALUE with no frame home, i.e. a view that
 ## `emit_str_pair` can materialize but that is NOT a place with its own read arms? A str LITERAL, the
 ## `sub(…)` / `str_at(…)` / `bytes(…)` view builtins, and a range sub-view. A `Var` / FIELD / INDEX
@@ -9460,11 +10462,11 @@ emit_str_pair := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a
     push_str(sb, "  movq ")
     emit_global_label(sb, cx.decls, cx.src, gsp.gs, gsp.gn)
     push_str(sb, "+")
-    push_int(sb, gsp.off * 8)
+    push_int(sb, gsp.bo)
     push_str(sb, "(%rip), %rax\n  pushq %rax\n  movq ")
     emit_global_label(sb, cx.decls, cx.src, gsp.gs, gsp.gn)
     push_str(sb, "+")
-    push_int(sb, (gsp.off + 1) * 8)
+    push_int(sb, gsp.bo + 8)
     push_str(sb, "(%rip), %rax\n  pushq %rax\n")
     return
   }
@@ -9533,8 +10535,9 @@ emit_str_pair := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a
       ## the DIRECT two-word read too. Without it `s.len()` double-deref'd and returned `8(data_ptr)` =
       ## the first element's SECOND word (a silent WRONG length). A slice/array PARAM (whose slot holds a
       ## POINTER to the caller's {ptr,len} block) is told apart by `is_param` (#1182; an annotated
-      ## `s : Slice(P) = …` local is a local) and keeps the by-ref branch below.
-      slice_view_local := ent.ek == 5 and ent.is_ref and (ent.eek == 2 or ent.eek == 3) and ent.is_param == false
+      ## `s : Slice(P) = …` local is a local) and keeps the by-ref branch below. A view of pointers to a struct
+      ## (eek 7) holds its pair the same way (`view_slot_by_ref`).
+      slice_view_local := ent.ek == 5 and ent.is_ref and (ent.eek == 2 or ent.eek == 3 or ent.eek == 7) and ent.is_param == false
       if (ent.ek == 5 and ent.is_ref and ent.snl == 1 and ent.sns == 0) or slice_view_local {
         ## a TYPED ARRAY-SLICE local VIEW (§4, `sns == 0`): word 0 = the data pointer, word 1 = the runtime
         ## len — both stored directly in frame slots (the slice's len is materialized, not derived). Emit
@@ -9691,6 +10694,66 @@ is_slice_expr := fn(e : ptr(Expr)) -> bool {
   }
 }
 
+## The base and the bounds of a range slice.
+SliceParts := struct { base : ptr(Expr), lo : ptr(Expr), hi : ptr(Expr) }
+slice_parts := fn(e : ptr(Expr)) -> Option(SliceParts) {
+  match deref(e) {
+    Expr::Slice(b, lo, hi) => { Option(SliceParts).Some(SliceParts(base = b, lo = lo, hi = hi)) }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
+      | Expr::StructLit | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit
+      | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit | Expr::CompField | Expr::Unchecked
+      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { Option(SliceParts).None }
+  }
+}
+## The view `G[lo..hi]` of a module-global array of structs or enums: the element type `[es, es+en)`, its kind (2 a
+## struct, 3 an enum), its words and the count of the array. None for any other base. A view steps by the §6.4
+## stride and a global keeps each element on whole words; where the two differ there is no view, and the slice is
+## refused with its line.
+GView := struct { es : usize, en : usize, eek : usize, words : usize, nel : usize }
+global_view_of := fn(e : ptr(Expr), slots : ptr(SVec), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> Option(GView) {
+  po : Option(SliceParts) = slice_parts(e)
+  match po {
+    None => { Option(GView).None }
+    Some(sp) => {
+      vn := var_name_span(sp.base)
+      if not names_global_arr(slots, decls, src, vn.s, vn.n) { return Option(GView).None }
+      gv := global_arr_value(slots, decls, src, vn.s, vn.n)
+      ali := array_lit_info(gv)
+      if not ali.is_a or ali.nel == 0 { return Option(GView).None }
+      ge := struct_lit_info(arg_expr_at(ali.ehead, 0, a))
+      if ge.is_s {
+        w := struct_words(decls, src, ge.ss, ge.sl, a)
+        if std_array_elem_byte_tier(decls, src, ge.ss, ge.sl, a) and lower_layout::layout_elem_stride_bytes(decls, src, ge.ss, ge.sl, a) != w * 8 {
+          lower_show_src_line(src, vn.s)
+          panic("selfhost: this view of a module-global array (the source line above) steps by another distance than the array keeps its elements at — copy the elements into a local array and slice that")
+        }
+        return Option(GView).Some(GView(es = ge.ss, en = ge.sl, eek = 2, words = w, nel = ali.nel))
+      }
+      en := global_arr_enum(decls, src, vn.s, vn.n, gv, a)
+      if not en.is_e { return Option(GView).None }
+      Option(GView).Some(GView(es = en.es, en = en.el, eek = 3, words = en.stride, nel = ali.nel))
+    }
+  }
+}
+## The pair of the view `g` that `e` is, as `emit_slice_pair` leaves one: the address of element `lo`, then the count.
+emit_global_view := fn(e : ptr(Expr), g : GView, in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) {
+  po : Option(SliceParts) = slice_parts(e)
+  match po {
+    None => {}
+    Some(sp) => {
+      vn := var_name_span(sp.base)
+      emit_gas(sp.lo, sb, cx, a, nl)
+      emit_gas(sp.hi, sb, cx, a, nl)
+      push_str(sb, "  popq %rbx\n  popq %rcx\n")
+      if cx.vchk { push_str(sb, "  cmpq $"); push_int(sb, i64(g.nel)); push_str(sb, ", %rbx\n  jbe 1f\n  ud2\n1:\n  cmpq %rbx, %rcx\n  jbe 1f\n  ud2\n1:\n") }
+      push_str(sb, "  subq %rcx, %rbx\n  leaq ")
+      emit_global_label(sb, cx.decls, cx.src, vn.s, vn.n)
+      push_str(sb, "(%rip), %rax\n  imulq $")
+      push_int(sb, i64(g.words * 8))
+      push_str(sb, ", %rcx\n  addq %rcx, %rax\n  pushq %rax\n  pushq %rbx\n")
+    }
+  }
+}
 ## Emit the {ptr, len} pair for a range slice `base[lo..hi]` — the SAME stack shape `emit_sub_pair`
 ## produces (ptr deeper, len on top). Semantically `sub(base, lo, hi - lo)`:
 ##   (1) push the SOURCE str's pair (`emit_str_pair` on `base` — a str `Var`/`StrLit`/nested view);
@@ -9699,6 +10762,11 @@ is_slice_expr := fn(e : ptr(Expr)) -> bool {
 ## The bounds are re-evaluated where needed (they are pure in every use — vars / `s.len` / literals),
 ## mirroring the desugar `sub(base, lo, hi - lo)`. NO bounds check (the `unchecked` toy grammar).
 emit_slice_pair := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) {
+  go : Option(GView) = global_view_of(e, cx.slots, cx.decls, cx.src, a)
+  match go {
+    Some(g) => { emit_global_view(e, g, sb, cx, a, nl); return }
+    None => {}
+  }
   ## Types §9.4 — a range slice whose base is a raw ARRAY local (`xs : [T; N]`, `xs[lo..hi]`) is a
   ## TYPED array-slice VIEW, not a str BYTE view: its data pointer is element 0's ADDRESS advanced by
   ## `lo * stride * 8`, whereas the str path below reads the base's word-0 VALUE and adds `lo` bytes.
@@ -9921,14 +10989,55 @@ field_slot := fn(base : ptr(Expr), fs : usize, fl : usize, cx : ptr(LCtx)) -> i6
       inner := field_slot(ib, ifs, ifl, cx)
       ibt := base_struct_span(ib, cx)
       ift := field_type_span(cx.decls, cx.src, ibt.s, ibt.n, ifs, ifl, deref(cx.mar))
-      fi := field_word_offset(cx.decls, cx.src, ift.s, ift.n, fs, fl, deref(cx.mar))
-      if inner < 0 or fi < 0 { -1 } else { inner - fi }
+      if inner < 0 { return -1 }
+      h := lower_layout::path_hop(cx.decls, cx.src, ift.s, ift.n, false, fs, fl, deref(cx.mar))
+      if not h.ok { return -1 }
+      ## A scalar at a byte offset is `frame_path`'s; anything else needs a word of its own.
+      if h.off % 8 != 0 {
+        lower_show_src_line(cx.src, fs)
+        panic("selfhost: this field of a nested byte-layout struct (the source line above) does not start on a word and has no whole-word place; bind the inner struct to a local first")
+      }
+      inner - h.off / 8
     }
     Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
       | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index
       | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda
       | Expr::FnRef | Expr::Bitcast | Expr::Loop => { -1 }
   }
+}
+
+## #1992: the place `x.f1.f2…` in the frame of an INLINE struct local `x`, hop by hop in the form each struct is
+## written in (`lower_layout::path_hop`). The place starts at `-disp(%rbp)` and ascends; `byte` says it lies
+## in a byte-layout image, where a scalar has its own width; `ts`/`tl` is its type. `ok = false` for any other
+## root and for a `@packed` struct on the way.
+FramePath := struct { ok : bool, disp : i64, byte : bool, ts : usize, tl : usize }
+frame_path := fn(e : ptr(Expr), cx : ptr(LCtx)) -> FramePath {
+  none := FramePath(ok = false, disp = 0, byte = false, ts = 0, tl = 0)
+  match deref(e) {
+    Expr::Var(s, n) => {
+      ent := deref(svec_at(SlotEntry, cx.slots, entry_of(cx.slots, cx.src, s, n)))
+      if not lower_ctx::streq(cx.src, ent.ns, ent.nl, s, n) or ent.ek != 2 or ent.is_ref or ent.snl == 0 { return none }
+      FramePath(ok = true, disp = i64((ent.off + 1) * 8), byte = false, ts = ent.sns, tl = ent.snl)
+    }
+    Expr::Field(base, fs, fl) => {
+      p := frame_path(base, cx)
+      if not p.ok or struct_decl_of(cx.decls, cx.src, p.ts, p.tl) < 0 or is_packed(cx.decls, cx.src, p.ts, p.tl) { return none }
+      ft := field_type_span(cx.decls, cx.src, p.ts, p.tl, fs, fl, deref(cx.mar))
+      h := lower_layout::path_hop(cx.decls, cx.src, p.ts, p.tl, p.byte, fs, fl, deref(cx.mar))
+      if ft.n == 0 or not h.ok { return none }
+      FramePath(ok = true, disp = p.disp - h.off, byte = h.byte, ts = ft.s, tl = ft.n)
+    }
+    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index
+      | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda
+      | Expr::FnRef | Expr::Bitcast | Expr::Loop => { none }
+  }
+}
+## `frame_path` of `e` where it answers a SCALAR inside a byte-layout image; `ok = false` leaves the place to
+## the word resolvers.
+frame_byte_scalar := fn(e : ptr(Expr), cx : ptr(LCtx)) -> FramePath {
+  p := frame_path(e, cx)
+  FramePath(ok = p.ok and p.byte and not std_idx_leaf_is_agg(cx.decls, cx.src, p.ts, p.tl), disp = p.disp, byte = p.byte, ts = p.ts, tl = p.tl)
 }
 
 ## FN-10 — resolve `o.f(args)` (the parser desugars it to a UFCS `Call(f, [o, args…])`) to an INDIRECT
@@ -10106,9 +11215,10 @@ str_field_place := fn(base : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> StrFld
 ## the field's WORD offset within `g`'s `.data`. Used by the `Index` arm to read `g.xs[i]` (an ARRAY
 ## field of a global struct): the element sits at `LABEL + (off + i)*8(%rip)`. Any field type (the
 ## caller applies index semantics); `found`=false ⇒ base is not a global-struct field.
-GFldOff := struct { found : bool, gs : usize, gn : usize, off : i64, flen : i64 }
+## #1992: `bo` is in bytes; `eek` is the byte-element kind of an array in a §6.1 image, else 0.
+GFldOff := struct { found : bool, gs : usize, gn : usize, bo : i64, eek : u8, flen : i64 }
 global_field_off := fn(base : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> GFldOff {
-  mut res := GFldOff(found = false, gs = 0, gn = 0, off = 0, flen = 0)
+  mut res := GFldOff(found = false, gs = 0, gn = 0, bo = 0, eek = 0, flen = 0)
   fp := field_place_parts(base)
   if unchecked bitcast(usize, fp.base) == 0 { return res }
   bv := field_base_var(fp.base)
@@ -10118,8 +11228,8 @@ global_field_off := fn(base : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> GFldO
   if unchecked bitcast(usize, mgv) == 0 { return res }
   gsli := struct_lit_info(mgv)
   if not gsli.is_s { return res }
-  fwo := field_word_offset(cx.decls, cx.src, gsli.ss, gsli.sl, fp.fs, fp.fl, a)
-  if fwo < 0 { return res }
+  h := lower_layout::path_hop(cx.decls, cx.src, gsli.ss, gsli.sl, false, fp.fs, fp.fl, a)
+  if not h.ok { return res }
   ## The field's STATIC element count `[T; N]` -> N, for the Types 6.4 checked-default bounds check
   ## (I11 358). Recovered from the field's declared type span exactly as the `Var`-rooted
   ## `field_index_base` does, including a comptime-value length (`[T; <expr>]`) folded against the
@@ -10128,7 +11238,9 @@ global_field_off := fn(base : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> GFldO
   fts := field_type_span(cx.decls, cx.src, gsli.ss, gsli.sl, fp.fs, fp.fl, a)
   mut fln := i64(parse_arr_len(cx.src, fts.s, fts.n))
   if fln == 0 { fln = i64(ct_arr_len(cx.decls, cx.src, gsli.ss, gsli.sl, fts.s, fts.n, a)) }
-  res = GFldOff(found = true, gs = bv.s, gn = bv.n, off = fwo, flen = fln)
+  aes := lower_layout::arr_field_elem_span(cx.src, fts.s, fts.n)
+  eek := if h.byte and aes.n != 0 { lower_layout::layout_byte_type_eek(cx.src, aes.s, aes.n) } else { u8(0) }
+  res = GFldOff(found = true, gs = bv.s, gn = bv.n, bo = h.off, eek = eek, flen = fln)
   res
 }
 
@@ -10139,36 +11251,38 @@ global_field_off := fn(base : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> GFldO
 ## a mut-global struct or any intermediate link is not a struct field. The `ts`/`tl` span is the type
 ## AT the resolved place (the final field's type), so the caller can gate on scalar-vs-aggregate.
 ## Arms are if/else (NOT early `return`, which is dead inside a match arm under the seed).
-GPlace := struct { found : bool, gs : usize, gn : usize, off : i64, ts : usize, tl : usize }
-global_place := fn(e : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> GPlace {
-  z := GPlace(found = false, gs = 0, gn = 0, off = 0, ts = 0, tl = 0)
+## #1992: `bo` is in bytes and `byte` says the place lies in a §6.1 image (`lower_layout::path_hop`).
+GPlace := struct { found : bool, gs : usize, gn : usize, bo : i64, byte : bool, ts : usize, tl : usize }
+global_place := fn(e : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> GPlace { global_place_in(e, cx.decls, cx.src, a) }
+global_place_in := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> GPlace {
+  z := GPlace(found = false, gs = 0, gn = 0, bo = 0, byte = false, ts = 0, tl = 0)
   match deref(e) {
     Expr::Var(s, n) => {
-      mgv := mut_global_value(cx.decls, cx.src, s, n)
+      mgv := mut_global_value(decls, src, s, n)
       if unchecked bitcast(usize, mgv) == 0 { z }
       else {
         gsli := struct_lit_info(mgv)
-        if gsli.is_s { GPlace(found = true, gs = s, gn = n, off = 0, ts = gsli.ss, tl = gsli.sl) }
+        if gsli.is_s { GPlace(found = true, gs = s, gn = n, bo = 0, byte = false, ts = gsli.ss, tl = gsli.sl) }
         else {
           ## A raw-union global is initialized from a constructor literal but has no discriminant.
           ## Carry the declared union type so a later `.member.field` path can use the normal union
           ## offset/type machinery rather than falling back to a frame load.
           gei := enum_lit_full(mgv)
-          if gei.is_e and is_union_decl(cx.decls, cx.src, gei.es, gei.el) {
-            GPlace(found = true, gs = s, gn = n, off = 0, ts = gei.es, tl = gei.el)
+          if gei.is_e and is_union_decl(decls, src, gei.es, gei.el) {
+            GPlace(found = true, gs = s, gn = n, bo = 0, byte = false, ts = gei.es, tl = gei.el)
           } else { z }
         }
       }
     }
     Expr::Field(base, fs, fl) => {
-      pb := global_place(base, cx, a)
-      if not pb.found or pb.tl == 0 or (struct_decl_of(cx.decls, cx.src, pb.ts, pb.tl) < 0 and not is_union_decl(cx.decls, cx.src, pb.ts, pb.tl)) { z }
+      pb := global_place_in(base, decls, src, a)
+      if not pb.found or pb.tl == 0 or (struct_decl_of(decls, src, pb.ts, pb.tl) < 0 and not is_union_decl(decls, src, pb.ts, pb.tl)) { z }
       else {
-        fwo := field_word_offset(cx.decls, cx.src, pb.ts, pb.tl, fs, fl, a)
-        if fwo < 0 { z }
+        h := lower_layout::path_hop(decls, src, pb.ts, pb.tl, pb.byte, fs, fl, a)
+        if not h.ok { z }
         else {
-          fts := field_type_span(cx.decls, cx.src, pb.ts, pb.tl, fs, fl, a)
-          GPlace(found = true, gs = pb.gs, gn = pb.gn, off = pb.off + fwo, ts = fts.s, tl = fts.n)
+          fts := field_type_span(decls, src, pb.ts, pb.tl, fs, fl, a)
+          GPlace(found = true, gs = pb.gs, gn = pb.gn, bo = pb.bo + h.off, byte = h.byte, ts = fts.s, tl = fts.n)
         }
       }
     }
@@ -10177,6 +11291,73 @@ global_place := fn(e : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> GPlace {
       | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda
       | Expr::FnRef | Expr::Bitcast | Expr::Loop => { z }
   }
+}
+## #1992: copy the struct or enum of type `[ts, ts+tl)`, `nw` words long, from `off(%rax)` into the frame block
+## whose first slot is `base`. A place in a §6.1 image (`byte`) gives exactly the type's bytes, the rest of the
+## block zeroed; every other place gives its words. %rcx is spent.
+emit_place_copy_out := fn(ts : usize, tl : usize, byte : bool, off : i64, nw : usize, base : i64, in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena) {
+  if not byte {
+    for k in 0..nw {
+      push_str(sb, "  movq ")
+      push_int(sb, off + i64(k * 8))
+      push_str(sb, "(%rax), %rcx\n  movq %rcx, -")
+      push_int(sb, (base - i64(k) + 1) * 8)
+      push_str(sb, "(%rbp)\n")
+    }
+    return
+  }
+  need_whole_image(ts, tl, cx, a)
+  for k in 0..nw { push_str(sb, "  movq $0, -"); push_int(sb, (base - i64(k) + 1) * 8); push_str(sb, "(%rbp)\n") }
+  for k in 0..lower_layout::standard_type_byte_size(cx.decls, cx.src, ts, tl, 1, a) {
+    push_str(sb, "  movzbq ")
+    push_int(sb, off + i64(k))
+    push_str(sb, "(%rax), %rcx\n  movb %cl, -")
+    push_int(sb, (base + 1) * 8 - i64(k))
+    push_str(sb, "(%rbp)\n")
+  }
+}
+## A struct inside an image is the same bytes outside it only when it is an image itself, or when its words
+## and its bytes coincide. Any other one is refused, with the line of its type.
+need_whole_image := fn(ts : usize, tl : usize, cx : ptr(LCtx), a : rt::Arena) {
+  if lower_layout::struct_is_byte_image(cx.decls, cx.src, ts, tl, a) or std_struct_is_word_granular(cx.decls, cx.src, ts, tl, a) { return }
+  lower_show_src_line(cx.src, ts)
+  panic("selfhost: a struct of this type (the source line above) inside a byte-layout module global has no whole-value copy here: read or write its fields one by one")
+}
+## A struct or enum place of a module global used whole; a view field keeps its own two-word route.
+global_agg_place := fn(e : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> GPlace {
+  z := GPlace(found = false, gs = 0, gn = 0, bo = 0, byte = false, ts = 0, tl = 0)
+  if field_place_parts(e).fl == 0 { return z }
+  gp := global_place(e, cx, a)
+  if not gp.found or gp.tl == 0 or is_view_type(cx.src, gp.ts, gp.tl) { return z }
+  bn := base_type_name(cx.src, gp.ts, gp.tl)
+  if struct_decl_of(cx.decls, cx.src, bn.s, bn.n) < 0 and enum_decl_of(cx.decls, cx.src, bn.s, bn.n) < 0 { return z }
+  gp
+}
+## A struct field of a global's §6.1 image where one word is wanted (a one-word struct as a payload, a field
+## value or a store through a pointer): its bytes, zero-extended; the first word of a longer one. False, with
+## nothing emitted, for any other place.
+emit_image_field_word := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena) -> bool {
+  gp := global_agg_place(e, cx, a)
+  if not gp.found or not gp.byte { return false }
+  need_whole_image(gp.ts, gp.tl, cx, a)
+  size := lower_layout::standard_type_byte_size(cx.decls, cx.src, gp.ts, gp.tl, 1, a)
+  emit_global_place_base(gp, sb, cx)
+  if size >= 8 { emit_packed_load_rax(sb, 8, false, gp.bo, false); return true }
+  push_str(sb, "  pushq $0\n")
+  for k in 0..size {
+    push_str(sb, "  movzbq ")
+    push_int(sb, gp.bo + i64(k))
+    push_str(sb, "(%rax), %rcx\n  movb %cl, ")
+    push_int(sb, i64(k))
+    push_str(sb, "(%rsp)\n")
+  }
+  true
+}
+## The address of a module global's place into %rax, its byte offset left to the caller.
+emit_global_place_base := fn(gp : GPlace, in out sb : strbuf::StrBuf, cx : ptr(LCtx)) {
+  push_str(sb, "  leaq ")
+  emit_global_label(sb, cx.decls, cx.src, gp.gs, gp.gn)
+  push_str(sb, "(%rip), %rax\n")
 }
 
 ## Is the type span `[ts, ts+tl)` a SCALAR (not a user struct/enum, not str)? A scalar place is a
@@ -10189,18 +11370,400 @@ global_place_scalar := fn(ts : usize, tl : usize, cx : ptr(LCtx)) -> bool {
   true
 }
 
+## Store the low `n` bytes of %rax (the whole word at eight or more) at `off(%rbx)`; %rax is spent.
+emit_word_part_store := fn(in out sb : strbuf::StrBuf, off : i64, n : usize) {
+  if n >= 8 { push_str(sb, "  movq %rax, "); push_int(sb, off); push_str(sb, "(%rbx)\n"); return }
+  mut at := off
+  if n % 8 >= 4 { push_str(sb, "  movl %eax, "); push_int(sb, at); push_str(sb, "(%rbx)\n  shrq $32, %rax\n"); at = at + 4 }
+  if n % 4 >= 2 { push_str(sb, "  movw %ax, "); push_int(sb, at); push_str(sb, "(%rbx)\n  shrq $16, %rax\n"); at = at + 2 }
+  if n % 2 == 1 { push_str(sb, "  movb %al, "); push_int(sb, at); push_str(sb, "(%rbx)\n") }
+}
+
+## The bytes a whole value of type `[ts, ts+tl)` takes in a place that borders others: the size of its §6.1 image
+## when it is one, else its `nw` whole words. A store through a pointer moves exactly these.
+whole_value_bytes := fn(ts : usize, tl : usize, nw : usize, cx : ptr(LCtx), a : rt::Arena) -> usize {
+  if tl == 0 { return nw * 8 }
+  bn := base_type_name(cx.src, ts, tl)
+  if struct_decl_of(cx.decls, cx.src, bn.s, bn.n) < 0 or not lower_layout::struct_is_byte_image(cx.decls, cx.src, ts, tl, a) { return nw * 8 }
+  lower_layout::standard_type_byte_size(cx.decls, cx.src, ts, tl, 1, a)
+}
+## Copy `nb` bytes from (%rbx) to `off(%rax)`, spending %rcx.
+emit_bytes_to_place := fn(in out sb : strbuf::StrBuf, off : i64, nb : usize) {
+  mut k : usize = 0
+  while k < nb {
+    left := nb - k
+    mut w : usize = 8
+    if left < 8 { w = 4 }
+    if left < 4 { w = 2 }
+    if left < 2 { w = 1 }
+    if w == 8 { push_str(sb, "  movq ") }
+    if w == 4 { push_str(sb, "  movl ") }
+    if w == 2 { push_str(sb, "  movw ") }
+    if w == 1 { push_str(sb, "  movb ") }
+    push_int(sb, i64(k))
+    if w == 8 { push_str(sb, "(%rbx), %rcx\n  movq %rcx, ") }
+    if w == 4 { push_str(sb, "(%rbx), %ecx\n  movl %ecx, ") }
+    if w == 2 { push_str(sb, "(%rbx), %cx\n  movw %cx, ") }
+    if w == 1 { push_str(sb, "(%rbx), %cl\n  movb %cl, ") }
+    push_int(sb, off + i64(k))
+    push_str(sb, "(%rax)\n")
+    k += w
+  }
+}
+## The address of the frame block at `base` (word 0 at slot `base`) into %rbx.
+emit_frame_block_rbx := fn(in out sb : strbuf::StrBuf, base : i64) {
+  push_str(sb, "  leaq -")
+  push_int(sb, (base + 1) * 8)
+  push_str(sb, "(%rbp), %rbx\n")
+}
+## Store the struct value `fv` of type `ft` at byte `off` of the struct whose address the slot `ent` holds: its
+## own bytes, from the variable, the literal's block or the one word a call or a load leaves. A value of several
+## words from anything else has no writer here and is refused with its line.
+emit_struct_through_slot := fn(fv : ptr(Expr), ft : CSpan, ent : SlotEntry, off : i64, at : usize, in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) {
+  nw := struct_words(cx.decls, cx.src, ft.s, ft.n, a)
+  nb := whole_value_bytes(ft.s, ft.n, nw, cx, a)
+  save := cx.agg_next
+  mut staged := emit_struct_var_addr(fv, sb, cx)
+  if staged { push_str(sb, "  movq %rax, %rbx\n") }
+  else if struct_lit_info(fv).is_s and cx.agg_tmp >= 0 and nw != 0 {
+    base := emit_agg_lit_temp(fv, nw, sb, cx, a, nl)
+    emit_frame_block_rbx(sb, base)
+    staged = true
+  }
+  if staged {
+    emit_agg_base_addr_of_ptr(ent, sb)
+    emit_bytes_to_place(sb, off, nb)
+  } else {
+    if nw > 1 {
+      lower_show_src_line(cx.src, at)
+      panic("selfhost: a multi-word struct field (the source line above) written through a pointer takes a struct variable or literal here; bind the value to a local first")
+    }
+    emit_store_value(fv, ft, sb, cx, a, nl)
+    emit_agg_base_addr_of_ptr(ent, sb)
+    push_str(sb, "  movq %rax, %rbx\n  popq %rax\n")
+    emit_word_part_store(sb, off, nb)
+  }
+  cx.agg_next = save
+}
+## The place a statement stores into, as an expression: `x.f`, `xs[i]` and `xs[i].f`.
+field_store_place := fn(bs : usize, bn : usize, fs : usize, fl : usize, cx : ptr(LCtx)) -> ptr(Expr) {
+  vp := node_ptr(Expr, deref(cx.mar), mk_expr(deref(cx.mar), Expr.Var(bs, bn)))
+  node_ptr(Expr, deref(cx.mar), mk_expr(deref(cx.mar), Expr.Field(vp, fs, fl)))
+}
+elem_store_place := fn(arr : ptr(Expr), idx : ptr(Expr), cx : ptr(LCtx)) -> ptr(Expr) {
+  node_ptr(Expr, deref(cx.mar), mk_expr(deref(cx.mar), Expr.Index(arr, idx)))
+}
+elem_field_store_place := fn(arr : ptr(Expr), idx : ptr(Expr), fs : usize, fl : usize, cx : ptr(LCtx)) -> ptr(Expr) {
+  ep := elem_store_place(arr, idx, cx)
+  node_ptr(Expr, deref(cx.mar), mk_expr(deref(cx.mar), Expr.Field(ep, fs, fl)))
+}
+## How `emit_agg_value_addr` reaches a struct or enum value.
+AggSrc := enum { Unknown, Place, Literal, StructCall, EnumCall, Branch }
+agg_value_src := fn(v : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> AggSrc {
+  if struct_lit_info(v).is_s or enum_lit_info(v).is_e { return AggSrc.Literal }
+  vn := var_name_span(v)
+  if vn.n != 0 {
+    if names_mut_global(v, cx) and (struct_lit_info(mut_global_value(cx.decls, cx.src, vn.s, vn.n)).is_s or names_enum_global(v, cx)) { return AggSrc.Place }
+    ek := var_agg_info(v, cx.slots, cx.src).ek
+    if ek == 2 or ek == 3 { return AggSrc.Place }
+    return AggSrc.Unknown
+  }
+  p := field_path_type(v, cx, a)
+  if p.ok and p.tl != 0 { return AggSrc.Place }
+  if struct_ret_call(v, cx.decls, cx.src, a) {
+    if sret_ret_call(v, cx.decls, cx.src, a) { return AggSrc.Unknown }
+    return AggSrc.StructCall
+  }
+  if enum_ret_call_d(v, cx.decls, cx.src, a) {
+    if enum_sret_ret_call(v, cx.decls, cx.src, a) { return AggSrc.Unknown }
+    return AggSrc.EnumCall
+  }
+  ## kind-literal-ok: `match_if_agg_kind` answers an integer kind, 0 for a value that is no aggregate
+  if match_if_agg_kind(v, cx.decls, cx.src, a).kind != 0 { return AggSrc.Branch }
+  if struct_branch_span(v, cx.slots, cx.decls, cx.src, a).n != 0 { return AggSrc.Branch }
+  AggSrc.Unknown
+}
+## The address of the `nw` words of the struct or enum value `v` into %rax: its own place, else a frame block
+## built for it. False when the value has no address; the caller then refuses.
+emit_agg_value_addr := fn(v : ptr(Expr), how : AggSrc, nw : usize, in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) -> bool {
+  mut base := i64(0)
+  match how {
+    AggSrc::Unknown => { return false }
+    AggSrc::Place => {
+      p := emit_place_addr(v, sb, cx, a, nl)
+      if p.ok and p.byte and p.tl != 0 { need_whole_image(p.ts, p.tl, cx, a) }
+      return p.ok
+    }
+    AggSrc::Literal => { base = emit_agg_lit_temp(v, nw, sb, cx, a, nl) }
+    AggSrc::StructCall => {
+      base = agg_alloc_words(cx, nw)
+      emit_struct_value(v, sb, cx, a, nl)
+      emit_result_words(base, nw, sb)
+    }
+    AggSrc::EnumCall => {
+      base = agg_alloc_words(cx, nw)
+      emit_enum_value(v, sb, cx, a, nl)
+      emit_result_words(base, nw, sb)
+    }
+    AggSrc::Branch => {
+      base = agg_alloc_words(cx, nw)
+      mi := match_info(v)
+      if mi.is_m { emit_val_match_to_local(mi.scrut, mi.head, base, sb, cx, a, nl) }
+      else { ii := if_info(v); emit_val_if_to_local(ii.cond, ii.then_e, ii.else_e, base, sb, cx, a, nl) }
+    }
+  }
+  push_str(sb, "  leaq -")
+  push_int(sb, (base + 1) * 8)
+  push_str(sb, "(%rbp), %rax\n")
+  true
+}
+## Push the one word of the struct `v` an `if` or `match` yields: its branches deliver a block, and as a scalar the
+## branch's literal is no value. False, with nothing emitted, for a value of another kind.
+emit_branch_struct_word := fn(v : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) -> bool {
+  how := agg_value_src(v, cx, a)
+  match how {
+    AggSrc::Branch => {}
+    AggSrc::Unknown | AggSrc::Place | AggSrc::Literal | AggSrc::StructCall | AggSrc::EnumCall => { return false }
+  }
+  save := cx.agg_next
+  if save < 0 or not emit_agg_value_addr(v, how, 1, sb, cx, a, nl) { refuse_agg_store(v, cx) }
+  push_str(sb, "  pushq (%rax)\n")
+  cx.agg_next = save
+  true
+}
+## The struct type of the value `e` when `e` names a place that holds one, and its words; none (0 words) otherwise.
+StructPlace := struct { ok : bool, ts : usize, tl : usize, words : usize }
+pub struct_place_type := fn(e : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> StructPlace {
+  none := StructPlace(ok = false, ts = 0, tl = 0, words = 0)
+  match agg_value_src(e, cx, a) {
+    AggSrc::Place => {}
+    AggSrc::Unknown | AggSrc::Literal | AggSrc::StructCall | AggSrc::EnumCall | AggSrc::Branch => { return none }
+  }
+  p := field_path_type(e, cx, a)
+  if not p.ok or p.tl == 0 or is_view_type(cx.src, p.ts, p.tl) or is_packed(cx.decls, cx.src, p.ts, p.tl) { return none }
+  bn := base_type_name(cx.src, p.ts, p.tl)
+  if str_at((cx.src + bn.s), bn.n) == "Slice" { return none }
+  if struct_decl_of(cx.decls, cx.src, bn.s, bn.n) < 0 { return none }
+  StructPlace(ok = true, ts = p.ts, tl = p.tl, words = lower_layout::agg_words(cx.decls, cx.src, p.ts, p.tl, a))
+}
+## Copy the struct at the place `e` (`struct_place_type`) into the frame block at `base`.
+pub emit_struct_place_at := fn(e : ptr(Expr), base : i64, in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) {
+  p := emit_place_addr(e, sb, cx, a, nl)
+  if not p.ok or p.tl == 0 { refuse_agg_store(e, cx) }
+  emit_place_copy_out(p.ts, p.tl, p.byte, 0, lower_layout::agg_words(cx.decls, cx.src, p.ts, p.tl, a), base, sb, cx, a)
+}
+## Save the `nw` result registers of a call into the frame block at `base`.
+emit_result_words := fn(base : i64, nw : usize, in out sb : strbuf::StrBuf) {
+  for k in 0..nw {
+    push_str(sb, "  movq ")
+    emit_retreg(sb, k)
+    push_str(sb, ", -")
+    push_int(sb, (base - i64(k) + 1) * 8)
+    push_str(sb, "(%rbp)\n")
+  }
+}
+## `<place> = v` for a struct, or for an enum of several words, in a field or an element: the place first, then the
+## value (Memory §1.6), then exactly the bytes of the type. False, with nothing emitted, for a store of another kind.
+emit_agg_place_store := fn(place : ptr(Expr), v0 : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) -> bool {
+  if cx.agg_next < 0 { return false }
+  t := field_path_type(place, cx, a)
+  if not t.ok or t.tl == 0 or is_view_type(cx.src, t.ts, t.tl) or is_packed(cx.decls, cx.src, t.ts, t.tl) { return false }
+  bn := base_type_name(cx.src, t.ts, t.tl)
+  is_s := struct_decl_of(cx.decls, cx.src, bn.s, bn.n) >= 0
+  if not is_s and (t.byte or enum_decl_of(cx.decls, cx.src, bn.s, bn.n) < 0) { return false }
+  nw := lower_layout::agg_words(cx.decls, cx.src, t.ts, t.tl, a)
+  if not is_s and nw < 2 { return false }
+  v := struct_const_lit(v0, cx)
+  how := agg_value_src(v, cx, a)
+  if nw != 0 { match how { AggSrc::Unknown => { return false }; AggSrc::Place | AggSrc::Literal | AggSrc::StructCall | AggSrc::EnumCall | AggSrc::Branch => {} } }
+  if t.byte { need_whole_image(t.ts, t.tl, cx, a) }
+  save := cx.agg_next
+  ix := field_base_index(place)
+  h := emit_store_place_begin(if ix.is_ix { Option(ptr(Expr)).Some(ix.idx) } else { Option(ptr(Expr)).None }, sb, cx)
+  p := emit_place_addr(place, sb, cx, a, nl)
+  if not p.ok { refuse_agg_store(place, cx) }
+  emit_store_place_keep(h, sb, cx)
+  if nw == 0 {
+    ## An empty struct has no bytes; the value still runs for its effects.
+    emit_gas(v, sb, cx, a, nl)
+    push_str(sb, "  popq %rbx\n")
+  } else {
+    if not emit_agg_value_addr(v, how, nw, sb, cx, a, nl) { refuse_agg_store(place, cx) }
+    push_str(sb, "  movq %rax, %rbx\n")
+  }
+  emit_store_place_end(h, sb)
+  nb := if is_s { whole_value_bytes(t.ts, t.tl, nw, cx, a) } else { nw * 8 }
+  emit_bytes_to_place(sb, 0, nb)
+  cx.agg_next = save
+  true
+}
+## Does evaluating `e` run nothing and change nothing: a literal, a variable, a field of one, arithmetic on them?
+store_expr_inert := fn(e : ptr(Expr)) -> bool {
+  match deref(e) {
+    Expr::Num | Expr::BoolLit | Expr::FloatLit | Expr::StrLit | Expr::Var | Expr::FnRef => { true }
+    Expr::Field(b, fs, fl) => { store_expr_inert(b) }
+    Expr::Bin(op, l, r) => { if store_expr_inert(l) { store_expr_inert(r) } else { false } }
+    Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::EnumLit | Expr::AddrOf | Expr::Deref
+      | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::Slice | Expr::CompField | Expr::Unchecked
+      | Expr::Lambda | Expr::Bitcast | Expr::Loop => { false }
+  }
+}
+## How the address of a stored place comes about: always the same one; read from a variable that the value of the
+## store may change (an index, a pointer); or found by running code of its own.
+StorePlace := enum { Fixed, Read, Runs }
+store_place_kind := fn(e : ptr(Expr), cx : ptr(LCtx)) -> StorePlace {
+  match deref(e) {
+    Expr::Field(b, fs, fl) => { store_place_kind(b, cx) }
+    Expr::CompField(b, ci) => { store_place_kind(b, cx) }
+    Expr::Index(b, i) => {
+      if not store_expr_inert(i) { return StorePlace.Runs }
+      k := store_place_kind(b, cx)
+      match k {
+        StorePlace::Fixed => { if expr_is_numlit(i) { StorePlace.Fixed } else { StorePlace.Read } }
+        StorePlace::Read | StorePlace::Runs => { k }
+      }
+    }
+    Expr::Var(s, n) => {
+      match local_entry(cx.slots, cx.src, s, n) {
+        Some(i) => { if deref(svec_at(SlotEntry, cx.slots, usize(i))).ek == 7 { StorePlace.Read } else { StorePlace.Fixed } }
+        None => { StorePlace.Fixed }
+      }
+    }
+    Expr::Deref(p) => { if store_expr_inert(p) { StorePlace.Read } else { StorePlace.Runs } }
+    Expr::Num | Expr::BoolLit | Expr::FloatLit | Expr::StrLit | Expr::FnRef | Expr::Bin | Expr::If | Expr::Match
+      | Expr::Call | Expr::StructLit | Expr::EnumLit | Expr::AddrOf | Expr::ArrayLit | Expr::Try
+      | Expr::Slice | Expr::Unchecked | Expr::Lambda | Expr::Bitcast | Expr::Loop => { StorePlace.Runs }
+  }
+}
+## Can a program tell which side of `<place> = v` ran first?
+store_order_shows := fn(place : ptr(Expr), v : ptr(Expr), cx : ptr(LCtx)) -> bool {
+  match store_place_kind(place, cx) {
+    StorePlace::Fixed => { false }
+    StorePlace::Read => { not store_expr_inert(v) }
+    StorePlace::Runs => { not expr_is_numlit(v) }
+  }
+}
+## `<place> = v` for a plain scalar when the order of the two sides can be told apart: the place first, then the
+## value (Memory §1.6). False, with nothing emitted, when it cannot, or when the place has no address here.
+emit_scalar_place_store := fn(place : ptr(Expr), v : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) -> bool {
+  if cx.agg_next < 0 or not store_order_shows(place, v, cx) { return false }
+  t := field_path_type(place, cx, a)
+  if not t.ok or t.tl == 0 { return false }
+  ## The names `std_direct_scalar_byte_width` gives no width.
+  tn := str_at((cx.src + t.ts), t.tl)
+  if tn != "i64" and tn != "u64" and tn != "f64" and tn != "bits64" and lower_layout::std_direct_scalar_byte_width(cx.src, t.ts, t.tl) == 0 { return false }
+  ## An element outside a byte image has the width its array gives it: a word in an array field, while the type
+  ## alone does not say it for a variable or a view.
+  ix := field_base_index(place)
+  if not t.byte and ix.is_ix {
+    at := field_path_type(ix.arr, cx, a)
+    if not at.ok or at.tl == 0 or lower_layout::parse_arr_len(cx.src, at.ts, at.tl) == 0 { return false }
+  }
+  mark := sb.len
+  save := cx.agg_next
+  h := emit_store_place_begin(if ix.is_ix { Option(ptr(Expr)).Some(ix.idx) } else { Option(ptr(Expr)).None }, sb, cx)
+  p := emit_place_addr(place, sb, cx, a, nl)
+  emit_store_place_keep(h, sb, cx)
+  if not p.ok or p.tl == 0 or p.byte != t.byte {
+    sb.len = mark
+    cx.agg_next = save
+    return false
+  }
+  emit_store_value(v, CSpan(s = t.ts, n = t.tl), sb, cx, a, nl)
+  emit_store_place_end(h, sb)
+  emit_place_store(sb, cx.src, p.ts, p.tl, p.byte, 0)
+  cx.agg_next = save
+  true
+}
+refuse_agg_store := fn(place : ptr(Expr), cx : ptr(LCtx)) {
+  blm := index_base_blame_off(place)
+  if blm != 0 { lower_show_src_line(cx.src, blm) }
+  panic("selfhost: this store of a whole struct or enum (the source line above) has no address here — bind the value to a local, or store the fields one by one")
+}
+## The address a pointer or by-reference slot holds, into %rax.
+emit_agg_base_addr_of_ptr := fn(ent : SlotEntry, in out sb : strbuf::StrBuf) {
+  push_str(sb, "  movq -")
+  push_int(sb, i64((ent.off + 1) * 8))
+  push_str(sb, "(%rbp), %rax\n")
+}
+## The type a `deref(p) = v` stores: what `p` points at, else the type the value itself names.
+deref_store_type := fn(p : ptr(Expr), v : ptr(Expr), cx : ptr(LCtx)) -> CSpan {
+  pt := place_pointee_span(p, cx)
+  if pt.n != 0 { return pt }
+  sl := struct_lit_info(v)
+  if sl.is_s { return inst_struct_span_cx(sl.ss, sl.sl, cx) }
+  av := var_agg_info(v, cx.slots, cx.src)
+  if av.ek == 2 {
+    vn := var_name_span(v)
+    ent := deref(svec_at(SlotEntry, cx.slots, entry_of(cx.slots, cx.src, vn.s, vn.n)))
+    return CSpan(s = ent.sns, n = ent.snl)
+  }
+  CSpan(s = 0, n = 0)
+}
+## The pointer `p` of a store through it, kept as the place of the store.
+emit_deref_place_keep := fn(p : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) -> HeldPlace {
+  h := emit_store_place_begin(Option(ptr(Expr)).None, sb, cx)
+  emit_gas(p, sb, cx, a, nl)
+  push_str(sb, "  popq %rax\n")
+  emit_store_place_keep(h, sb, cx)
+  h
+}
+## `deref(p) = v` where `v` names a struct or enum by a place: the pointer first, then the value (Memory §1.6), and
+## exactly the bytes of the type `ty` move. False, with
+## nothing emitted, for a value the word store of the caller delivers; a longer one that is no place is refused.
+emit_deref_place_copy := fn(p : ptr(Expr), v : ptr(Expr), ty : CSpan, in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) -> bool {
+  if ty.n == 0 { return false }
+  bn := base_type_name(cx.src, ty.s, ty.n)
+  is_s := struct_decl_of(cx.decls, cx.src, bn.s, bn.n) >= 0
+  if not is_s and enum_decl_of(cx.decls, cx.src, bn.s, bn.n) < 0 { return false }
+  nw := lower_layout::agg_words(cx.decls, cx.src, ty.s, ty.n, a)
+  if not is_s and nw < 2 { return false }
+  how := agg_value_src(v, cx, a)
+  mut one_word := false
+  mut addressed := true
+  match how {
+    AggSrc::Place => {}
+    AggSrc::Unknown => { one_word = nw < 2; addressed = false }
+    AggSrc::Literal | AggSrc::StructCall | AggSrc::EnumCall | AggSrc::Branch => { one_word = nw < 2 }
+  }
+  if one_word { return false }
+  save := cx.agg_next
+  if addressed {
+    mark := sb.len
+    h := emit_deref_place_keep(p, sb, cx, a, nl)
+    if not emit_agg_value_addr(v, how, nw, sb, cx, a, nl) {
+      if nw >= 2 { refuse_agg_store(v, cx) }
+      ## One word at a place with no address: the word store of the caller, from a clean buffer.
+      sb.len = mark
+      cx.agg_next = save
+      return false
+    }
+    push_str(sb, "  movq %rax, %rbx\n")
+    emit_store_place_end(h, sb)
+    nb := if is_s { whole_value_bytes(ty.s, ty.n, nw, cx, a) } else { nw * 8 }
+    emit_bytes_to_place(sb, 0, nb)
+    cx.agg_next = save
+    return true
+  }
+  blm := index_base_blame_off(v)
+  if blm != 0 { lower_show_src_line(cx.src, blm) }
+  panic("selfhost: a struct or enum of more than one word (the source line above) stored through a pointer from this value is not lowered — bind the value to a local first and store that")
+}
 ## Store a MULTI-WORD aggregate value `fv` into a mutable-global's `.data` at `LABEL + off*8` ASCENDING:
 ## an enum (`[disc, payload…]`), a str (`{ptr, len}`), or a struct (its field words). Materialize `fv`
 ## into the match scratch (same down-growing layout for all: word `j` at `-(base+1+j)*8`), then copy
 ## `nw` words up to `.data`. Returns true if `[ts, ts+tl)` is one of those aggregate kinds (else false
-## → the caller uses its scalar / default path). Only a LITERAL `fv` materializes, as in the local
-## field-write path; a non-literal is a no-op. Shared by the 1-level `FieldAssign` and the nested
+## → the caller uses its scalar / default path). Shared by the 1-level `FieldAssign` and the nested
 ## `FieldPathAssign` global-write paths (any depth). `nw` uses STATEMENT-form assignment — a chained
 ## `if/else if/else` VALUE expression mis-lowers its middle arm under the seed (garbage → runaway loop).
-emit_global_agg_store := fn(fv : ptr(Expr), gs : usize, gn : usize, off : i64, ts : usize, tl : usize, in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) -> bool {
+## A struct value reaches the global as its words from the address of a struct variable, or through the scratch
+## block of a literal; any other struct value has no writer here and is refused, never dropped.
+emit_global_agg_store := fn(fval : ptr(Expr), gs : usize, gn : usize, bo : i64, byte : bool, ts : usize, tl : usize, in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) -> bool {
+  fv := struct_const_lit(fval, cx)
   mut is_enum := false
   mut is_str := false
   mut is_struct := false
+  mut from_var := false
   if enum_decl_of(cx.decls, cx.src, ts, tl) >= 0 { is_enum = true }
   else if str_at((cx.src + ts), tl) == "str" { is_str = true }
   else if struct_decl_of(cx.decls, cx.src, ts, tl) >= 0 { is_struct = true }
@@ -10209,22 +11772,40 @@ emit_global_agg_store := fn(fv : ptr(Expr), gs : usize, gn : usize, off : i64, t
     mut nw : usize = 2
     if is_enum { nw = 1 + enum_inst_words(cx.decls, cx.src, ts, tl, a) }
     else if is_struct { nw = struct_words(cx.decls, cx.src, ts, tl, a) }
-    tb := usize(cx.tslot) + cx.mdepth * cx.swidth + cx.swidth - 1
+    ## Staged in the agg pool, whose blocks grow to the value: the match scratch is as wide as a declared payload,
+    ## and an instance such as `Option(W)` is wider.
+    save := cx.agg_next
+    mut tb := usize(cx.tslot) + cx.mdepth * cx.swidth + cx.swidth - 1
+    if save >= 0 and nw != 0 { tb = usize(agg_alloc_words(cx, nw)) }
     if is_enum { emit_enum_assign(fv, i64(tb), sb, cx, a, nl) }
-    else if is_struct { emit_struct_assign(fv, i64(tb), sb, cx, a, nl) }
+    else if is_struct and struct_lit_info(fv).is_s { emit_struct_assign(fv, i64(tb), sb, cx, a, nl) }
+    else if is_struct and nw == 0 {
+      ## An empty struct has no bytes to store; the value still runs for its effects.
+      emit_gas(fv, sb, cx, a, nl)
+      push_str(sb, "  popq %rax\n")
+    }
+    else if is_struct {
+      from_var = emit_struct_var_addr(fv, sb, cx)
+      if not from_var {
+        lower_show_src_line(cx.src, gs)
+        panic("selfhost: a struct field of a module global (the global on the source line above) takes a struct literal or a struct variable here; bind the value to a local first")
+      }
+      push_str(sb, "  movq %rax, %rcx\n")
+    }
     else { refuse_loop_base(fv, cx) ; emit_str_assign(fv, i64(tb), sb) }
     push_str(sb, "  leaq ")
     emit_global_label(sb, cx.decls, cx.src, gs, gn)
     push_str(sb, "(%rip), %rbx\n")
+    ## Inside a §6.1 image the struct's own bytes and no more: a neighbour may share its last word.
+    nb := if byte and is_struct { lower_layout::standard_type_byte_size(cx.decls, cx.src, ts, tl, 1, a) } else { nw * 8 }
     mut j : usize = 0
     while j < nw {
-      push_str(sb, "  movq -")
-      push_int(sb, i64((tb - j + 1) * 8))
-      push_str(sb, "(%rbp), %rax\n  movq %rax, ")
-      push_int(sb, (off + i64(j)) * 8)
-      push_str(sb, "(%rbx)\n")
+      if from_var { push_str(sb, "  movq "); push_int(sb, i64(j * 8)); push_str(sb, "(%rcx), %rax\n") }
+      else { push_str(sb, "  movq -"); push_int(sb, i64((tb - j + 1) * 8)); push_str(sb, "(%rbp), %rax\n") }
+      emit_word_part_store(sb, bo + i64(j * 8), nb - j * 8)
       j += 1
     }
+    if save >= 0 { cx.agg_next = save }
     done = true
   }
   done
@@ -10251,8 +11832,8 @@ emit_global_agg_store := fn(fv : ptr(Expr), gs : usize, gn : usize, off : i64, t
 ## call) — into an agg-temp block, and the block is then copied word by word. The per-component scalar
 ## pushes these stores used before stored the `$0` placeholder for every aggregate component and
 ## shifted every later word: `deref(p) = E.V(1, Option.Some(q))` stored `None`, and a wide
-## `W(…, p = P.V(…), …)` return read `PN`. The scalar fast paths remain only where every component is
-## provably one word (`slit_scalar_fields`, `elit_word_payloads`).
+## `W(…, p = P.V(…), …)` return read `PN`. A store through a pointer always takes the block: a component may read
+## the old pointee or leave the statement (#1992). A wide enum return keeps `elit_word_payloads`.
 ##
 ## `nw` words starting at the returned block base (word k at slot `base - k`): one `agg_alloc` block,
 ## or several adjacent blocks for a value wider than the scanned block width (`agg_alloc` hands them
@@ -10294,21 +11875,29 @@ emit_frame_words_to_r11 := fn(base : i64, nw : usize, in out sb : strbuf::StrBuf
 ## The word count of the aggregate literal `v` as stored into a destination of type `dt` (`{0,0}` when
 ## the destination type is not known): the destination's instance width when it names the aggregate,
 ## so a generic literal (`Option.Some(S(…))` into an `Option(S)`) takes its substituted width; else the
-## literal's own declared width. 0 when neither resolves.
+## literal's own declared width. 0 when neither resolves. Inside a generic instance either type may still
+## name the function's own type parameter (`Bx(T)`); its argument is put in first, as the literal's writer
+## does, or a `T` of several words would be counted as one and the block built past its end.
 agg_lit_store_words := fn(v : ptr(Expr), dt : CSpan, cx : ptr(LCtx), a : rt::Arena) -> usize {
   sli := struct_lit_info(v)
   if sli.is_s {
     if dt.n != 0 and struct_decl_of(cx.decls, cx.src, base_type_name(cx.src, dt.s, dt.n).s, base_type_name(cx.src, dt.s, dt.n).n) >= 0 {
-      return struct_words(cx.decls, cx.src, dt.s, dt.n, a)
+      di := inst_struct_span_cx(dt.s, dt.n, cx)
+      return struct_words(cx.decls, cx.src, di.s, di.n, a)
     }
-    return struct_words(cx.decls, cx.src, sli.ss, sli.sl, a)
+    si := inst_struct_span_cx(sli.ss, sli.sl, cx)
+    return struct_words(cx.decls, cx.src, si.s, si.n, a)
   }
   eli := enum_lit_info(v)
   if eli.is_e {
     if dt.n != 0 and enum_decl_of(cx.decls, cx.src, base_type_name(cx.src, dt.s, dt.n).s, base_type_name(cx.src, dt.s, dt.n).n) >= 0 {
-      return 1 + enum_inst_words(cx.decls, cx.src, dt.s, dt.n, a)
+      di := inst_enum_span_cx(dt.s, dt.n, cx)
+      return 1 + enum_inst_words(cx.decls, cx.src, di.s, di.n, a)
     }
-    if enum_decl_of(cx.decls, cx.src, eli.es, eli.el) >= 0 { return 1 + enum_inst_words(cx.decls, cx.src, eli.es, eli.el, a) }
+    if enum_decl_of(cx.decls, cx.src, eli.es, eli.el) >= 0 {
+      ei := inst_enum_span_cx(eli.es, eli.el, cx)
+      return 1 + enum_inst_words(cx.decls, cx.src, ei.s, ei.n, a)
+    }
   }
   0
 }
@@ -10494,47 +12083,60 @@ field_base_index := fn(base : ptr(Expr)) -> FBIx {
   }
 }
 
-## Resolve `a[i].f`'s field index — `f`'s declaration-order index within the array's ELEMENT
-## struct type (the base array slot's `sns`/`snl` element-type span). The caller scales it by 8
-## for the byte offset. Isolated from `emit_idx_field_addr` to keep the emit signature within
-## the argument-register budget (the field byte offset is passed pre-computed).
-idx_field_index := fn(arr : ptr(Expr), idx : ptr(Expr), fs : usize, fl : usize, cx : ptr(LCtx)) -> i64 {
+## #1992: where `a[i].f` lies inside its element: the byte offset from the element's address, whether the element
+## is a §6.1 image (`lower_layout::path_hop`), and the field's own type, which gives the width in an image.
+IdxFieldHop := struct { off : i64, byte : bool, ts : usize, tl : usize }
+idx_field_hop := fn(arr : ptr(Expr), idx : ptr(Expr), fs : usize, fl : usize, cx : ptr(LCtx)) -> IdxFieldHop {
+  a := deref(cx.mar)
   ent := deref(svec_at(SlotEntry, cx.slots, index_base_entry(arr, cx.slots, cx.src)))
   fib := field_index_base(arr, cx)
   if fib.is_fld {
     fent := deref(svec_at(SlotEntry, cx.slots, fib.ent_idx))
     afp := field_place_parts(arr)
-    aft := field_type_span(cx.decls, cx.src, fent.sns, fent.snl, afp.fs, afp.fl, deref(cx.mar))
+    aft := field_type_span(cx.decls, cx.src, fent.sns, fent.snl, afp.fs, afp.fl, a)
     aet := array_elem_span(cx.src, aft.s, aft.n)
-    rr := field_word_offset(cx.decls, cx.src, aet.s, aet.n, fs, fl, deref(cx.mar))
-    if rr < 0 { panic("selfhost: array-field element field not resolvable") }
-    return rr
+    fh := lower_layout::path_hop(cx.decls, cx.src, aet.s, aet.n, false, fs, fl, a)
+    if not fh.ok { panic("selfhost: array-field element field not resolvable") }
+    fft := field_type_span(cx.decls, cx.src, aet.s, aet.n, fs, fl, a)
+    return IdxFieldHop(off = fh.off, byte = fh.byte, ts = fft.s, tl = fft.n)
   }
   ## MIXED-KIND tuple: element N has its OWN struct/enum type (from `tcomps`), not the uniform first-
   ## component type — so `t.N.field` resolves the field within element N's actual type. Uniform tuples /
   ## arrays have no `tcomps` entry (`estride == 0` sentinel) → the uniform `ent.sns/snl` path (unchanged).
   tc := tcomp_find(cx, ent.off, usize(num_lit_value(idx)))
-  mut r := field_word_offset(cx.decls, cx.src, ent.sns, ent.snl, fs, fl, deref(cx.mar))
-  if tc.estride != 0 and tc.snl != 0 { r = field_word_offset(cx.decls, cx.src, tc.sns, tc.snl, fs, fl, deref(cx.mar)) }
-  if r < 0 and ent.ek == 5 and ent.is_ref {
+  mut es := ent.sns
+  mut en := ent.snl
+  if tc.estride != 0 and tc.snl != 0 { es = tc.sns; en = tc.snl }
+  if field_word_offset(cx.decls, cx.src, es, en, fs, fl, a) < 0 and ent.ek == 5 and ent.is_ref {
     eta := slice_ann_elem_span(cx.src, ent.ns, ent.nl)
-    if eta.n != 0 { r = field_word_offset(cx.decls, cx.src, eta.s, eta.n, fs, fl, deref(cx.mar)) }
+    if eta.n != 0 { es = eta.s; en = eta.n }
   }
-  ## SOUNDNESS (§8): a NEGATIVE offset means the field is not resolvable in the resolved element type —
-  ## the element type is WRONG (the uniform first-component type, e.g. a mixed-kind tuple PARAM, which
-  ## has no per-component `tcomps` entry). Fail LOUDLY rather than emit a bad `-1*8` offset (silent
-  ## miscompile). A LOCAL mixed tuple resolves via `tcomps` (r >= 0); a homogeneous array resolves
-  ## normally. Workaround for a mixed-kind tuple PARAM: pass its components separately / via a struct.
-  if r < 0 { panic("selfhost: tuple/array element field not resolvable — mixed-kind tuple PARAM field access not yet supported (pass components separately or via a struct)") }
-  r
+  ## SOUNDNESS (§8): a field not resolvable in the resolved element type means the element type is WRONG
+  ## (the uniform first-component type, e.g. a mixed-kind tuple PARAM, which has no per-component `tcomps`
+  ## entry). Fail LOUDLY rather than emit a bad offset. A LOCAL mixed tuple resolves via `tcomps`; a
+  ## homogeneous array resolves normally. Workaround for a mixed-kind tuple PARAM: pass its components
+  ## separately / via a struct.
+  h := lower_layout::path_hop(cx.decls, cx.src, es, en, false, fs, fl, a)
+  if not h.ok { panic("selfhost: tuple/array element field not resolvable — mixed-kind tuple PARAM field access not yet supported (pass components separately or via a struct)") }
+  ft := field_type_span(cx.decls, cx.src, es, en, fs, fl, a)
+  IdxFieldHop(off = h.off, byte = h.byte, ts = ft.s, tl = ft.n)
 }
 
+## Is element `idx` of the array, tuple or view variable `arr` a pointer to a struct (`[ptr(P); N]`, eek 7)?
+elem_is_struct_ptr := fn(arr : ptr(Expr), idx : ptr(Expr), cx : ptr(LCtx)) -> bool {
+  vn := var_name_span(arr)
+  if vn.n == 0 { return false }
+  ent := deref(svec_at(SlotEntry, cx.slots, entry_of(cx.slots, cx.src, vn.s, vn.n)))
+  if ent.ek != 5 or ent.eek != 7 or not lower_ctx::streq(cx.src, ent.ns, ent.nl, vn.s, vn.n) { return false }
+  tc := tcomp_find(cx, ent.off, usize(num_lit_value(idx)))
+  tc.estride == 0
+}
 ## Emit the ADDRESS of an array-of-struct element field `a[i].f` into %rax: compute the element
 ## base address (`emit_index_addr` → %rax), then subtract `foff` (the precomputed field byte
 ## offset `field_index * 8`). The frame grows DOWN — field `f` of an element is at the element
 ## address MINUS `foff`, matching the struct field layout where field `i` is at slot
 ## `base_off + i` = a deeper/more-negative byte offset. Leaves the field address in %rax (no
-## load). `foff` is precomputed (via `idx_field_index`) by the caller so this stays at 6 params
+## load). `foff` is precomputed (via `idx_field_hop`) by the caller so this stays at 6 params
 ## (two `in out` must land in argument registers — the documented budget).
 emit_idx_field_addr := fn(arr : ptr(Expr), idx : ptr(Expr), foff : i64, in out sb : strbuf::StrBuf, cx : ptr(LCtx), in out nl : usize) {
   a := arena_of(cx)
@@ -10573,6 +12175,8 @@ emit_idx_field_addr := fn(arr : ptr(Expr), idx : ptr(Expr), foff : i64, in out s
     }
   }
   emit_index_addr(arr, idx, sb, cx, a, nl)   ## element base address → %rax
+  ## An element that is a pointer to a struct (eek 7): the field is in what it points at.
+  if elem_is_struct_ptr(arr, idx, cx) { push_str(sb, "  movq (%rax), %rax\n") }
   ## field address = element address - field_offset (the frame grows down)
   push_str(sb, "  addq $")
   push_int(sb, foff)
@@ -10589,7 +12193,9 @@ emit_idx_field_addr := fn(arr : ptr(Expr), idx : ptr(Expr), foff : i64, in out s
 ## PANICS (fail loud, NEVER a silent bad offset / silent init) when the shape MATCHES but is unsupported:
 ## a non-plain-struct intermediate field (str/enum/union/slice), a MULTI-WORD leaf (str/struct/enum), or an
 ## unresolvable field. The 4-word result mirrors `StrArrElem` (within the ≤3-register struct-return budget).
-DeepIdxField := struct { found : bool, arr : ptr(Expr), idx : ptr(Expr), woff : i64 }
+## #1992: `bo` is in bytes and `ts`/`tl` is the leaf's type; `byte` says the leaf lies in a byte-layout image
+## (`lower_layout::path_hop`), where it has its own width.
+DeepIdxField := struct { found : bool, arr : ptr(Expr), idx : ptr(Expr), bo : i64, byte : bool, ts : usize, tl : usize }
 
 ## The struct TYPE span of a place `e` rooted at an array-of-struct ELEMENT (`Index(arr, idx)` with a
 ## struct element `eek == 2`) followed by ZERO or more plain-struct field hops, plus the ASCENDING
@@ -10629,7 +12235,7 @@ deep_idx_arr := fn(e : ptr(Expr)) -> FBIx {
 resolve_deep_idx_field := fn(base : ptr(Expr), fs : usize, fl : usize, cx : ptr(LCtx)) -> DeepIdxField {
   a := deref(cx.mar)
   z := unchecked bitcast(ptr(Expr), 0)
-  mut res := DeepIdxField(found = false, arr = z, idx = z, woff = 0)
+  mut res := DeepIdxField(found = false, arr = z, idx = z, bo = 0, byte = false, ts = 0, tl = 0)
   ## `base` must itself be a `Field` chain (the whole read/write is depth >= 2); a bare `Index` base
   ## (depth-1 `arr[i].f`) is handled by the `fbi.is_ix` arm, not here.
   ip := field_place_parts(base)                    ## base == Field(inner_base, agg) → (inner_base, "agg")
@@ -10641,11 +12247,11 @@ resolve_deep_idx_field := fn(base : ptr(Expr), fs : usize, fl : usize, cx : ptr(
   if str_at((cx.src + lft.s), lft.n) == "str" or struct_decl_of(cx.decls, cx.src, lft.s, lft.n) >= 0 or enum_decl_of(cx.decls, cx.src, lft.s, lft.n) >= 0 {
     panic("selfhost: `arr[i].field…leaf` — a MULTI-WORD (str/struct/enum) leaf is not yet supported (bind the intermediate struct to a local, then read/write the leaf)")
   }
-  wleaf := field_word_offset(cx.decls, cx.src, pl.tys, pl.tyn, fs, fl, a)
-  if wleaf < 0 { panic("selfhost: `arr[i].field…leaf` — leaf field not resolvable in the innermost struct type") }
   di := deep_idx_arr(base)
   if di.is_ix == false { return res }
-  res = DeepIdxField(found = true, arr = di.arr, idx = di.idx, woff = pl.woff + i64(wleaf))
+  h := lower_layout::path_hop(cx.decls, cx.src, pl.tys, pl.tyn, false, fs, fl, a)
+  if not h.ok { panic("selfhost: `arr[i].field…leaf` — leaf field not resolvable in the innermost struct type") }
+  res = DeepIdxField(found = true, arr = di.arr, idx = di.idx, bo = pl.woff * 8 + h.off, byte = h.byte, ts = lft.s, tl = lft.n)
   res
 }
 
@@ -10657,29 +12263,33 @@ resolve_deep_idx_field := fn(base : ptr(Expr), fs : usize, fl : usize, cx : ptr(
 ## local → the direct-frame `field_slot` path stays authoritative → fixpoint-neutral). Fails LOUD on a
 ## non-plain-struct / @packed intermediate (never a silent bad offset). Fixes depth>=2 `deref(p).b.pb`
 ## and by-ref `a.b.pb`, whose depth-1 forms are handled by the `dsb` / `bref` arms respectively.
-PtrPlace := struct { found : bool, ent_idx : usize, tys : usize, tyn : usize, woff : i64 }
+## #1992: the offset `bo` is in bytes, each hop in the form its struct is written in
+## (`lower_layout::path_hop`); `byte` says the place lies in a byte-layout image, where a scalar has its own
+## width.
+PtrPlace := struct { found : bool, ent_idx : usize, tys : usize, tyn : usize, bo : i64, byte : bool }
 ptr_place_root := fn(e : ptr(Expr), cx : ptr(LCtx)) -> PtrPlace {
   match deref(e) {
     Expr::Var(s, n) => {
       ix := entry_of(cx.slots, cx.src, s, n)
       ent := deref(svec_at(SlotEntry, cx.slots, ix))
-      ## a BY-REF struct PARAM only (ek 2 + is_ref); an INLINE struct local (ek 2, not ref) is NOT a
+      ## a BY-REF struct PARAM (ek 2 + is_ref); an INLINE struct local (ek 2, not ref) is NOT a
       ## pointer — it uses the direct-frame `field_slot` path (so this stays fixpoint-neutral).
-      if ent.ek == 2 and ent.is_ref and ent.snl != 0 { return PtrPlace(found = true, ent_idx = ix, tys = ent.sns, tyn = ent.snl, woff = 0) }
-      return PtrPlace(found = false, ent_idx = 0, tys = 0, tyn = 0, woff = 0)
+      ## The bare `p.f…` of a pointer local or param (ek 7) is `deref(p).f…`: its slot holds the same address.
+      if (ent.ek == 2 and ent.is_ref or ent.ek == 7) and ent.snl != 0 and lower_ctx::streq(cx.src, ent.ns, ent.nl, s, n) { return PtrPlace(found = true, ent_idx = ix, tys = ent.sns, tyn = ent.snl, bo = 0, byte = false) }
+      return PtrPlace(found = false, ent_idx = 0, tys = 0, tyn = 0, bo = 0, byte = false)
     }
     Expr::Deref(inner) => {
       vs := var_name_span(inner)
-      if vs.n == 0 { return PtrPlace(found = false, ent_idx = 0, tys = 0, tyn = 0, woff = 0) }
+      if vs.n == 0 { return PtrPlace(found = false, ent_idx = 0, tys = 0, tyn = 0, bo = 0, byte = false) }
       ix := entry_of(cx.slots, cx.src, vs.s, vs.n)
       ent := deref(svec_at(SlotEntry, cx.slots, ix))
-      if ent.ek != 7 or ent.snl == 0 { return PtrPlace(found = false, ent_idx = 0, tys = 0, tyn = 0, woff = 0) }
-      return PtrPlace(found = true, ent_idx = ix, tys = ent.sns, tyn = ent.snl, woff = 0)
+      if ent.ek != 7 or ent.snl == 0 { return PtrPlace(found = false, ent_idx = 0, tys = 0, tyn = 0, bo = 0, byte = false) }
+      return PtrPlace(found = true, ent_idx = ix, tys = ent.sns, tyn = ent.snl, bo = 0, byte = false)
     }
     Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
       | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::StrLit | Expr::ArrayLit | Expr::Index
       | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda
-      | Expr::FnRef | Expr::Bitcast | Expr::Loop => { return PtrPlace(found = false, ent_idx = 0, tys = 0, tyn = 0, woff = 0) }
+      | Expr::FnRef | Expr::Bitcast | Expr::Loop => { return PtrPlace(found = false, ent_idx = 0, tys = 0, tyn = 0, bo = 0, byte = false) }
   }
 }
 ptr_place := fn(e : ptr(Expr), cx : ptr(LCtx)) -> PtrPlace {
@@ -10687,7 +12297,7 @@ ptr_place := fn(e : ptr(Expr), cx : ptr(LCtx)) -> PtrPlace {
   match deref(e) {
     Expr::Field(ib, fs, fl) => {
       inner := ptr_place(ib, cx)
-      if inner.found == false { return PtrPlace(found = false, ent_idx = 0, tys = 0, tyn = 0, woff = 0) }
+      if inner.found == false { return PtrPlace(found = false, ent_idx = 0, tys = 0, tyn = 0, bo = 0, byte = false) }
       if struct_decl_of(cx.decls, cx.src, inner.tys, inner.tyn) < 0 {
         panic("selfhost: nested field through a pointer where an intermediate field is not a plain struct is not yet supported (bind it to a local first)")
       }
@@ -10695,10 +12305,10 @@ ptr_place := fn(e : ptr(Expr), cx : ptr(LCtx)) -> PtrPlace {
         panic("selfhost: nested field through a pointer into a @packed struct is not yet supported (word-offset math would mis-address the packed layout)")
       }
       fty := field_type_span(cx.decls, cx.src, inner.tys, inner.tyn, fs, fl, a)
-      if fty.n == 0 { return PtrPlace(found = false, ent_idx = 0, tys = 0, tyn = 0, woff = 0) }
-      wf := field_word_offset(cx.decls, cx.src, inner.tys, inner.tyn, fs, fl, a)
-      if wf < 0 { panic("selfhost: nested field through a pointer — intermediate field not resolvable") }
-      return PtrPlace(found = true, ent_idx = inner.ent_idx, tys = fty.s, tyn = fty.n, woff = inner.woff + i64(wf))
+      if fty.n == 0 { return PtrPlace(found = false, ent_idx = 0, tys = 0, tyn = 0, bo = 0, byte = false) }
+      h := lower_layout::path_hop(cx.decls, cx.src, inner.tys, inner.tyn, inner.byte, fs, fl, a)
+      if not h.ok { panic("selfhost: nested field through a pointer — intermediate field not resolvable") }
+      return PtrPlace(found = true, ent_idx = inner.ent_idx, tys = fty.s, tyn = fty.n, bo = inner.bo + h.off, byte = h.byte)
     }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
       | Expr::StructLit | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
@@ -10706,13 +12316,17 @@ ptr_place := fn(e : ptr(Expr), cx : ptr(LCtx)) -> PtrPlace {
       | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { return ptr_place_root(e, cx) }
   }
 }
+## Is `[ts, ts+tl)` a struct of no words? A value of it has no bytes to load or store.
+pub empty_struct_type := fn(ts : usize, tl : usize, cx : ptr(LCtx)) -> bool {
+  struct_decl_of(cx.decls, cx.src, ts, tl) >= 0 and struct_words(cx.decls, cx.src, ts, tl, deref(cx.mar)) == 0
+}
 ## Resolve a DEPTH>=2 nested-field READ/WRITE `<ptr-root>.f1…leaf` (`base` a `Field` chain rooted at a
 ## by-ref struct param or `deref(ek-7 ptr)`), returning the root slot index + the ASCENDING word offset
-## to the SCALAR leaf. `found`=false for a non-pointer root (→ `field_slot`) OR a depth-1 base (→ the
+## to the SCALAR leaf and the leaf's type. `found`=false for a non-pointer root (→ `field_slot`) OR a depth-1 base (→ the
 ## `dsb`/`bref`/`p7` arms). Fails LOUD on a MULTI-WORD leaf / @packed / unresolvable field.
 resolve_nested_ptr_field := fn(base : ptr(Expr), fs : usize, fl : usize, cx : ptr(LCtx)) -> PtrPlace {
   a := deref(cx.mar)
-  mut nf := PtrPlace(found = false, ent_idx = 0, tys = 0, tyn = 0, woff = 0)
+  mut nf := PtrPlace(found = false, ent_idx = 0, tys = 0, tyn = 0, bo = 0, byte = false)
   ## depth>=2 only: `base` must itself be a `Field` (a `Var`/`Deref` base = depth-1).
   ip := field_place_parts(base)
   if unchecked bitcast(usize, ip.base) == 0 { return nf }
@@ -10724,12 +12338,13 @@ resolve_nested_ptr_field := fn(base : ptr(Expr), fs : usize, fl : usize, cx : pt
   }
   lft := field_type_span(cx.decls, cx.src, pl.tys, pl.tyn, fs, fl, a)
   if lft.n == 0 { return nf }
-  if str_at((cx.src + lft.s), lft.n) == "str" or struct_decl_of(cx.decls, cx.src, lft.s, lft.n) >= 0 or enum_decl_of(cx.decls, cx.src, lft.s, lft.n) >= 0 {
+  if not empty_struct_type(lft.s, lft.n, cx) and (str_at((cx.src + lft.s), lft.n) == "str" or struct_decl_of(cx.decls, cx.src, lft.s, lft.n) >= 0 or enum_decl_of(cx.decls, cx.src, lft.s, lft.n) >= 0) {
+    lower_show_src_line(cx.src, fs)
     panic("selfhost: a MULTI-WORD (str/struct/enum) leaf of a nested field through a pointer is not yet supported (bind the inner struct to a local, then read the leaf)")
   }
-  wleaf := field_word_offset(cx.decls, cx.src, pl.tys, pl.tyn, fs, fl, a)
-  if wleaf < 0 { panic("selfhost: nested field through a pointer — leaf field not resolvable") }
-  nf = PtrPlace(found = true, ent_idx = pl.ent_idx, tys = pl.tys, tyn = pl.tyn, woff = pl.woff + i64(wleaf))
+  h := lower_layout::path_hop(cx.decls, cx.src, pl.tys, pl.tyn, pl.byte, fs, fl, a)
+  if not h.ok { panic("selfhost: nested field through a pointer — leaf field not resolvable") }
+  nf = PtrPlace(found = true, ent_idx = pl.ent_idx, tys = lft.s, tyn = lft.n, bo = pl.bo + h.off, byte = h.byte)
   nf
 }
 
@@ -12168,7 +13783,7 @@ subst_inst_struct_span := fn(s : usize, n : usize, decls : ptr(rt::Vec), src : p
     ta := typearg_at(src, bn.s, bn.n, k)
     if ta.n == 0 { go = false }
     else {
-      r := subst3_ty(src, ta.s, ta.n, sub.gps, sub.gpl, sub.its, sub.itl, sub.gps2, sub.gpl2, sub.its2, sub.itl2, sub.gps3, sub.gpl3, sub.its3, sub.itl3)
+      r := subst_targ_span(src, ta.s, ta.n, synth, sub.gps, sub.gpl, sub.its, sub.itl, sub.gps2, sub.gpl2, sub.its2, sub.itl2, sub.gps3, sub.gpl3, sub.its3, sub.itl3)
       if r.s != ta.s and ty_is_agg_span(decls, src, r.s, r.n) { anyp = true }
       k += 1
     }
@@ -12186,7 +13801,7 @@ subst_inst_struct_span := fn(s : usize, n : usize, decls : ptr(rt::Vec), src : p
     if ta.n == 0 { go2 = false }
     else {
       if k2 > 0 { push_str(msb, ", ") }
-      r := subst3_ty(src, ta.s, ta.n, sub.gps, sub.gpl, sub.its, sub.itl, sub.gps2, sub.gpl2, sub.its2, sub.itl2, sub.gps3, sub.gpl3, sub.its3, sub.itl3)
+      r := subst_targ_span(src, ta.s, ta.n, synth, sub.gps, sub.gpl, sub.its, sub.itl, sub.gps2, sub.gpl2, sub.its2, sub.itl2, sub.gps3, sub.gpl3, sub.its3, sub.itl3)
       fa := full_app_span(src, r.s, r.n)
       push_str(msb, str_at((src + fa.s), fa.n))
       k2 += 1
@@ -12400,7 +14015,74 @@ inst_struct_span_cx := fn(s : usize, n : usize, cx : ptr(LCtx)) -> CSpan {
   sub := cx_subst(cx)
   r := subst_inst_struct_span(s, n, cx.decls, cx.src, cx.mar, ptr(sub))
   if r.n != 0 { return r }
+  al := alias_app_span(s, n, cx)
+  if al.n != 0 {
+    ab := base_type_name(cx.src, al.s, al.n)
+    ## The head alone, its arguments following in the text: the shape the lookup above answers.
+    if struct_decl_of(cx.decls, cx.src, ab.s, ab.n) >= 0 { return CSpan(s = ab.s, n = ab.n) }
+  }
   CSpan(s = s, n = n)
+}
+
+## The application that a bare alias `[s, s+n)` names (`BB := Bx(P)`), or {0,0} when the name is no such alias. The
+## name alone carries no type argument, so a layout read through it counts a `T` of several words as one.
+## What follows the name is not asked: after a literal's head it is the field list (`BB(v = x)`).
+alias_app_span := fn(s : usize, n : usize, cx : ptr(LCtx)) -> CSpan {
+  bn := base_type_name(cx.src, s, n)
+  if bn.n == 0 { return CSpan(s = 0, n = 0) }
+  al := lower_layout::targ_unalias(cx.decls, cx.src, bn.s, bn.n)
+  ab := base_type_name(cx.src, al.s, al.n)
+  if ab.s == bn.s or typearg_at(cx.src, ab.s, ab.n, 0).n == 0 { return CSpan(s = 0, n = 0) }
+  app_args_unaliased(al.s, al.n, cx)
+}
+
+## The application `[s, s+n)` with every alias among its arguments spelled as the type it names (`Bx(BP)` with
+## `BP := Bx(P)` is `Bx(Bx(P))`), or the same span where there is none.
+app_args_unaliased := fn(s : usize, n : usize, cx : ptr(LCtx)) -> CSpan {
+  mut any := false
+  mut i : usize = 0
+  while i < n and not any {
+    w := type_text_word(cx.src, s + i, n - i)
+    if lower_layout::ll_ident_byte(cx.src, s + i) {
+      ua := mono_targ_unalias(cx.src, s + i, w)
+      any = ua.s != s + i or ua.n != w
+    }
+    i = i + w
+  }
+  if not any { return CSpan(s = s, n = n) }
+  mut sb := rt::strbuf(deref(cx.mar), targ_spell_cap() + 10)
+  ## Two leading blanks, as in `subst_targ_span`.
+  push_str(sb, "  ")
+  push_targ_spelled(sb, cx.src, s, n, 0, s)
+  ## unchecked-ok: the synthesized text's address read as an integer to rebase it on `src`
+  base_abs := unchecked bitcast(usize, rt::strbuf_base(sb))
+  ## unchecked-ok: INTENTIONAL modular underflow, the rebase seam
+  CSpan(s = unchecked (base_abs + 2 - bitcast(usize, cx.src)), n = sb.len - 2)
+}
+
+## The enum counterpart: the application `[s, s+n)` (`E(T)`) with the enclosing instance's arguments in place of
+## its type parameters. An alias of an application (`EE := E(P)`) answers that application; a bare enum name, and
+## one that names no parameter, comes back unchanged.
+inst_enum_span_cx := fn(s : usize, n : usize, cx : ptr(LCtx)) -> CSpan {
+  bn := base_type_name(cx.src, s, n)
+  if typearg_at(cx.src, bn.s, bn.n, 0).n == 0 {
+    al := alias_app_span(bn.s, bn.n, cx)
+    if al.n != 0 {
+      ab := base_type_name(cx.src, al.s, al.n)
+      if enum_decl_of(cx.decls, cx.src, ab.s, ab.n) >= 0 { return al }
+    }
+    return CSpan(s = s, n = n)
+  }
+  full := full_app_span(cx.src, bn.s, bn.n)
+  call_targ_span(cx, full.s, full.n)
+}
+
+## `payload_folded_ty` of a literal `E(T).V(…)`: the enclosing instance's arguments are put in first, or a
+## `T` of `Option(ptr(U))` would not be seen as the one folded word it is.
+lit_payload_folded_ty := fn(es : usize, el : usize, vs : usize, vl : usize, k : usize, cx : ptr(LCtx)) -> CSpan {
+  t := inst_enum_span_cx(es, el, cx)
+  f := payload_folded_ty(cx.decls, cx.src, t.s, t.n, vs, vl, k, deref(cx.mar))
+  CSpan(s = f.s, n = f.n)
 }
 
 ## The PARAM dual of `subst_enum_ret_span`: given a PARAM's type span `[pts, pts+ptl)` and the 3-way
@@ -13497,7 +15179,7 @@ emit_enum_value := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx),
       mut pderef := false
       ## #852 — a payload declared `Option(ptr(T))` is one folded word: it takes the scalar register
       ## path with `emit_store_value`, never the multi-word enum shift.
-      pf0 := payload_folded_ty(cx.decls, cx.src, es, el, vs, vl, 0, deref(cx.mar))
+      pf0 := lit_payload_folded_ty(es, el, vs, vl, 0, cx)
       if arg_any(phead) and np == 1 and pf0.n == 0 {
         ga0 := deref(arg_at(phead, "argument list ended early"))
         reject_unsupported_enum_call_payload(es, el, vs, vl, ga0.e, cx, a)
@@ -13657,7 +15339,7 @@ emit_enum_value := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx),
           match gs {
             Some(gsq) => {
               gsa := deref(arg_p(gsq))
-              gsf := payload_folded_ty(cx.decls, cx.src, es, el, vs, vl, usize(cnt), deref(cx.mar))
+              gsf := lit_payload_folded_ty(es, el, vs, vl, usize(cnt), cx)
               if gsf.n == 0 and (payload_agg_words(gsa.e, cx, a) != 0 or payload_enum_words(gsa.e, cx, a) != 0) { allscalar = false }
               cnt += 1
               gs = gsa.next
@@ -13673,7 +15355,7 @@ emit_enum_value := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx),
           match gp {
             Some(gpq) => {
               gpa := deref(arg_p(gpq))
-              gpf := payload_folded_ty(cx.decls, cx.src, es, el, vs, vl, gk, deref(cx.mar))
+              gpf := lit_payload_folded_ty(es, el, vs, vl, gk, cx)
               emit_store_value(gpa.e, CSpan(s = gpf.s, n = gpf.n), sb, cx, a, nl)
               gk += 1
               gp = gpa.next
@@ -14962,6 +16644,10 @@ emit_struct_value := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx
       ## fallback, which writes `$0` into %rax/%rdx: a SILENT ZERO struct return. Gated on the field's
       ## type resolving to a STRUCT — every other `Field` (scalar / `str` / unresolvable) keeps the
       ## byte-identical fallback, so `src/`+`lib/` are untouched.
+      if deep_agg_path(e, cx, a) or (names_mut_global(fbase, cx) and struct_place_type(e, cx, a).words != 0 and struct_place_type(e, cx, a).words < 8) {
+        emit_place_value_regs(e, sb, cx, a, nl)
+        return
+      }
       ## #791 — a struct field straight off a struct-returning CALL: from the result registers.
       scaf := call_agg_field(e, cx.decls, cx.src, deref(cx.mar))
       if scaf.ok {
@@ -15014,8 +16700,13 @@ emit_struct_value := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx
         }
       }
     }
+    Expr::Index(_ia, _ii) => {
+      ip := field_path_type(e, cx, a)
+      if ip.ok and ip.tl != 0 { emit_place_value_regs(e, sb, cx, a, nl) }
+      else { push_str(sb, "  movq $0, %rax\n  movq $0, %rdx\n") }
+    }
     Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::EnumLit | Expr::AddrOf
-      | Expr::StrLit | Expr::Index | Expr::Try | Expr::FloatLit | Expr::CompField | Expr::Unchecked
+      | Expr::StrLit | Expr::Try | Expr::FloatLit | Expr::CompField | Expr::Unchecked
       | Expr::Lambda | Expr::FnRef | Expr::Bitcast => { push_str(sb, "  movq $0, %rax\n  movq $0, %rdx\n") }
     Expr::Loop(b) => { refuse_aggregate_loop(b, cx) }
   }
@@ -15419,41 +17110,19 @@ expr_is_enum := fn(e : ptr(Expr), cx : ptr(LCtx)) -> bool {
 ## bogus offset that tripped the compiler's own checked arithmetic — a `ud2` SIGILL with NO diagnostic.
 FieldAgg := struct { kind : u8, s : usize, n : usize, boff : usize, fwo : i64, isr : bool }
 
-## The GLOBAL-base dual of `field_read_agg`: `x := STATE.f` where STATE is a mutable-global struct and
-## `f` is a struct/enum field. Reports the field's aggregate kind + type span + the global's name span
-## (for the `.data` label) + the field's word offset. The emit copies the field's words from `.data`
-## (ASCENDING: `LABEL + (fwo+k)*8`). kind 0 for anything else.
-GFieldAgg := struct { kind : u8, s : usize, n : usize, gs : usize, gn : usize, fwo : i64 }
+## The GLOBAL-base dual of `field_read_agg`: `x := STATE.f` or `x := STATE.g.f`, where STATE is a mutable-global
+## struct and `f` is a struct/enum field. Reports the field's aggregate kind and type; `emit_place_copy_out` copies
+## the value from its `global_place`. kind 0 for anything else.
+GFieldAgg := struct { kind : u8, s : usize, n : usize }
 global_field_agg := fn(v : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> GFieldAgg {
-  mut r := GFieldAgg(kind = 0, s = 0, n = 0, gs = 0, gn = 0, fwo = 0)
-  match deref(v) {
-    Expr::Field(base, fs, fl) => {
-      bvn := var_name_span(base)
-      if bvn.n != 0 {
-        gmv := mut_global_value(decls, src, bvn.s, bvn.n)
-        if unchecked bitcast(usize, gmv) != 0 {
-          gsli := struct_lit_info(gmv)
-          if gsli.is_s {
-            ft := field_type_span(decls, src, gsli.ss, gsli.sl, fs, fl, a)
-            if ft.n != 0 {
-              ftb := base_type_name(src, ft.s, ft.n)
-              fwo := field_word_offset(decls, src, gsli.ss, gsli.sl, fs, fl, a)
-              if fwo >= 0 {
-                if is_union_decl(decls, src, ftb.s, ftb.n) { r = GFieldAgg(kind = 2, s = ft.s, n = ft.n, gs = bvn.s, gn = bvn.n, fwo = fwo) }
-                else if struct_decl_of(decls, src, ftb.s, ftb.n) >= 0 { r = GFieldAgg(kind = 2, s = ft.s, n = ft.n, gs = bvn.s, gn = bvn.n, fwo = fwo) }
-                else if enum_decl_of(decls, src, ftb.s, ftb.n) >= 0 { r = GFieldAgg(kind = 3, s = ft.s, n = ft.n, gs = bvn.s, gn = bvn.n, fwo = fwo) }
-              }
-            }
-          }
-        }
-      }
-    }
-    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
-      | Expr::StructLit | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
-      | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
-      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
+  gp := global_place_in(v, decls, src, a)
+  mut kind : u8 = 0
+  if gp.found and gp.tl != 0 and field_place_parts(v).fl != 0 {
+    ftb := base_type_name(src, gp.ts, gp.tl)
+    if is_union_decl(decls, src, ftb.s, ftb.n) or struct_decl_of(decls, src, ftb.s, ftb.n) >= 0 { kind = 2 }
+    else if enum_decl_of(decls, src, ftb.s, ftb.n) >= 0 { kind = 3 }
   }
-  r
+  GFieldAgg(kind = kind, s = gp.ts, n = gp.tl)
 }
 
 VarAgg := struct { ek : u8, s : usize, n : usize }
@@ -15801,6 +17470,27 @@ ptr_ann_pointee := fn(src : ptr(u8), ts : usize, tn : usize) -> CSpan {
   CSpan(s = ps, n = pl)
 }
 
+## The pointee `[s, s+n)` cut at the `)` that closes its `ptr(`: the type span of a PARAMETER runs on over
+## what follows it. A span with no such `)` comes back whole.
+ptr_pointee_cut := fn(src : ptr(u8), s : usize, n : usize) -> CSpan {
+  mut depth := 0
+  for k in 0..n {
+    c := str_at((src + s + k), 1)
+    if c == ")" {
+      if depth == 0 { return CSpan(s = s, n = k) }
+      depth -= 1
+    } else if c == "(" { depth += 1 }
+  }
+  CSpan(s = s, n = n)
+}
+
+## Whether the cut above must not be used, its resolved pointee `r` being a scalar narrower than a word: this
+## emitter keeps such a parameter's cell as a whole word (an `f32` as a double), and reads it as one through
+## the pointer.
+ptr_cut_narrow := fn(src : ptr(u8), whole : usize, cut : usize, r : CSpan) -> bool {
+  cut != whole and scalar_byte_size(src, r.s, r.n) != 8
+}
+
 ## Recover the pointee name of a pointer local. An annotated local is covered by `local_type_span`;
 ## an inferred local needs the source spelling of the preserved `bitcast(ptr(T), …)` target because
 ## `Stmt::Assign` deliberately carries no type field. This is intentionally limited to the exact
@@ -15861,6 +17551,27 @@ slot_ptr_pointee_span := fn(slots : ptr(SVec), src : ptr(u8), s : usize, n : usi
   CSpan(s = ps2, n = pl2)
 }
 
+## The pointee of `<view>.ptr`: the element type of a local or parameter bound as a view (`ek` 5) of an
+## enum (`eek` 3). The slot carries the element type; without this answer `y := deref(q.ptr)` bound one
+## scalar word and handed the variant's tag to a by-reference reader as an address. {0,0} for any
+## other expression.
+view_ptr_pointee_span := fn(p : ptr(Expr), slots : ptr(SVec), src : ptr(u8)) -> CSpan {
+  match deref(p) {
+    Expr::Field(b, fs, fl) => {
+      vn := var_name_span(b)
+      if vn.n == 0 or str_at((src + fs), fl) != "ptr" { return CSpan(s = 0, n = 0) }
+      ent := deref(svec_at(SlotEntry, slots, entry_of(slots, src, vn.s, vn.n)))
+      if ent.ek != 5 or not ent.is_ref or ent.eek != 3 { return CSpan(s = 0, n = 0) }
+      if not lower_ctx::streq(src, ent.ns, ent.nl, vn.s, vn.n) { return CSpan(s = 0, n = 0) }
+      CSpan(s = ent.sns, n = ent.snl)
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
+      | Expr::StructLit | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
+      | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
+      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { CSpan(s = 0, n = 0) }
+  }
+}
+
 ## The pointee TYPE span of a `deref(p)` PLACE (a `deref(p) = v` destination, or the pointer of a
 ## `deref(p)` READ), resolved THROUGH the enclosing generic instance. Inside `Vec(T)`'s `push` the
 ## destination is `elem := bitcast(ptr(mut T), …)`, whose SOURCE spelling is the type-PARAMETER `T`;
@@ -15878,12 +17589,17 @@ slot_ptr_pointee_span := fn(slots : ptr(SVec), src : ptr(u8), s : usize, n : usi
 deref_dest_pointee_span := fn(p : ptr(Expr), cx : ptr(LCtx)) -> CSpan {
   vn := var_name_span(p)
   if vn.n == 0 {
+    vp := view_ptr_pointee_span(p, cx.slots, cx.src)
+    if vp.n != 0 { return vp }
     cp := call_ret_pointee_span(p, cx.decls, cx.src, deref(cx.mar), cx.gp_s, cx.gp_l, cx.it_s, cx.it_l, cx.gp2_s, cx.gp2_l, cx.it2_s, cx.it2_l, cx.gp3_s, cx.gp3_l, cx.it3_s, cx.it3_l)
     return cp
   }
   pt := local_ptr_pointee_span(cx, vn.s, vn.n)
   if pt.n == 0 { return CSpan(s = 0, n = 0) }
-  inst_tparam_cx(pt.s, pt.n, cx)
+  ct := ptr_pointee_cut(cx.src, pt.s, pt.n)
+  r := inst_tparam_cx(ct.s, ct.n, cx)
+  if ptr_cut_narrow(cx.src, pt.n, ct.n, r) { return pt }
+  r
 }
 
 ## A type span written inside the current monomorphization instance, with a bare type PARAMETER
@@ -15995,7 +17711,7 @@ ufcs_type_targ := fn(t : CSpan, tpos : usize, hs : usize, hn : usize, decls : pt
 ufcs_recv_targ_at := fn(e : ptr(Expr), tpos : usize, body : Option(ptr(mut Stmt)), tail : Option(ptr(Expr)), params : Option(ptr(mut Param)), hs : usize, hn : usize, decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, depth : usize) -> UfcsTarg {
   vn := var_name_span(e)
   if vn.n == 0 or depth > 8 { return UfcsTarg.Unread }
-  if not ast::span_is_synthetic(vn.s) {
+  if ast::is_source_name(vn.s) {
     fb : Option(UfcsBind) = ufcs_scope_body(body, tail, vn.s, vn.n, src)
     match fb {
       Some(b) => {
@@ -16239,9 +17955,84 @@ ufcs_bind_expr := fn(e : ptr(Expr), ns : usize, nl : usize, tpos : usize, hs : u
 ## when it declares the name `[ts, ts+tn)`, else `cur` unchanged.
 ufcs_scope_decl := fn(ans : usize, anl : usize, v : ptr(Expr), ts : usize, tn : usize, cur : UfcsBind, src : ptr(u8)) -> UfcsBind {
   if not (lower_ctx::streq(src, ans, anl, ts, tn) and assign_is_decl(src, ans, anl)) { return cur }
+  if ast::local_is_mut(src, ans) { SCOPE_SAW_MUT = true }
   lt := local_type_span(src, ans, anl)
-  if lt.n != 0 { return UfcsBind.Typed(lt.s, lt.n) }
+  if lt.n != 0 and not (SCOPE_READS_LIT and not ast::local_is_uninit(src, ans, anl) and lower_layout::ex_is_num_lit(v)) { return UfcsBind.Typed(lt.s, lt.n) }
   UfcsBind.Init(v)
+}
+
+## The local a name is bound to where it stands. `bound` is false for a parameter of the function, for a
+## module-level name, and for a name that was not found. `fixed`: no binding of the name on the way there is
+## `mut` or a by-place parameter of a lambda. The type is its annotation, and then `init` is its initialiser only
+## when that is a literal number. Without an annotation the type is 0/0, and `init` is its initialiser, if this
+## reads one, or the bound that gives a `for` variable its type. `top`: no value of the name exceeds what `init`
+## is, nor is below zero when `init` is not. A `for` variable's may be: `-3..2`. `below`: every value is less than
+## `init`, which is the end of the range.
+pub LocalName := struct { seen : bool, bound : bool, fixed : bool, ts : usize, tn : usize, init : Option(ptr(Expr)), top : bool, below : bool }
+## Set by `ufcs_scope_decl` and by a lambda's parameters, cleared by `local_name`.
+mut SCOPE_SAW_MUT : bool = false
+## Is a declaration with a type and a literal number to be answered by the number? Set by `scope_literal` alone.
+mut SCOPE_READS_LIT : bool = false
+## Set around the body of a `for` over a range that binds the name, dropped by any other binding of an unread type.
+mut SCOPE_FOR_BOUND : Option(ptr(Expr)) = Option.None
+## Set with it: does that range start at a number that is not negative, and end at the bound?
+mut SCOPE_FOR_TOP : bool = false
+## The bound of `lo..hi` that types the loop variable (CF-13): the one that is not a bare literal, or the upper of
+## two literals. Of two others the wider one does, which is not read here.
+for_typing_bound := fn(lo : ptr(Expr), hi : ptr(Expr)) -> Option(ptr(Expr)) {
+  ## null-ok: #1069 — the parser gives a `for` over a container no upper bound
+  if unchecked bitcast(usize, hi) == 0 { return Option(ptr(Expr)).None }
+  if lower_layout::ex_is_num_lit(lo) { return Option(ptr(Expr)).Some(hi) }
+  if lower_layout::ex_is_num_lit(hi) { return Option(ptr(Expr)).Some(lo) }
+  Option(ptr(Expr)).None
+}
+## Is no value of the variable of `lo..hi` negative, and none above `hi`? A literal's bits are signed: one written
+## below zero is, and one past the signed range, which reads so too, is no bound here.
+for_top_known := fn(lo : ptr(Expr), hi : ptr(Expr)) -> bool {
+  ## null-ok: #1069 — the parser gives a `for` over a container no upper bound
+  if unchecked bitcast(usize, hi) == 0 { return false }
+  lower_layout::ex_is_num_lit(lo) and lower_ctx::num_lit_value(lo) >= 0
+}
+## The literal number that initialises the annotated binding which the occurrence `[ts, ts+tn)` sees, if one does.
+scope_literal := fn(head : Option(ptr(mut Stmt)), tail : ptr(Expr), ts : usize, tn : usize, src : ptr(u8)) -> Option(ptr(Expr)) {
+  SCOPE_READS_LIT = true
+  r : Option(UfcsBind) = ufcs_scope_body(head, Option(ptr(Expr)).Some(tail), ts, tn, src)
+  SCOPE_READS_LIT = false
+  match r {
+    Some(b) => {
+      match b {
+        UfcsBind::Init(e) => { Option(ptr(Expr)).Some(e) }
+        UfcsBind::Outer | UfcsBind::Typed | UfcsBind::Unread => { Option(ptr(Expr)).None }
+      }
+    }
+    None => { Option(ptr(Expr)).None }
+  }
+}
+## What the name `[ts, ts+tn)`, which stands as an `Expr.Var` in the function whose statements are `head` and
+## whose result is `tail`, is bound to there.
+pub local_name := fn(head : Option(ptr(mut Stmt)), tail : ptr(Expr), ts : usize, tn : usize, src : ptr(u8)) -> LocalName {
+  SCOPE_SAW_MUT = false
+  r : Option(UfcsBind) = ufcs_scope_body(head, Option(ptr(Expr)).Some(tail), ts, tn, src)
+  mut l := LocalName(seen = false, bound = false, fixed = not SCOPE_SAW_MUT, ts = 0, tn = 0, init = Option(ptr(Expr)).None, top = false, below = false)
+  match r {
+    Some(b) => {
+      l.seen = true
+      match b {
+        UfcsBind::Outer => {}
+        UfcsBind::Typed(s, n) => {
+          l.bound = true
+          l.ts = s
+          l.tn = n
+          l.init = scope_literal(head, tail, ts, tn, src)
+          match l.init { Some(_v) => { l.top = true }; None => {} }
+        }
+        UfcsBind::Init(e) => { l.bound = true ; l.init = Option(ptr(Expr)).Some(e) ; l.top = true }
+        UfcsBind::Unread => { l.bound = true ; l.init = SCOPE_FOR_BOUND ; l.top = SCOPE_FOR_TOP ; l.below = SCOPE_FOR_TOP }
+      }
+    }
+    None => {}
+  }
+  l
 }
 
 ## #1230 — the binding the occurrence `[ts, ts+tn)` sees in a fn body: its statement list `head`, then
@@ -16307,7 +18098,14 @@ ufcs_scope_stmts := fn(head : Option(ptr(mut Stmt)), ts : usize, tn : usize, cur
             if fns == ts and fnl == tn { return Option(UfcsBind).Some(cur) }
             r = ufcs_scope_expr(lo, ts, tn, cur, src)
             if not ufcs_found(r) { r = ufcs_scope_expr(hi, ts, tn, cur, src) }
-            if not ufcs_found(r) { r = ufcs_scope_stmts(fb, ts, tn, ufcs_scope_hide(fns, fnl, ts, tn, cur, src), src) }
+            if not ufcs_found(r) {
+              was : Option(ptr(Expr)) = SCOPE_FOR_BOUND
+              was_top := SCOPE_FOR_TOP
+              inner : UfcsBind = ufcs_scope_hide(fns, fnl, ts, tn, cur, src)
+              if lower_ctx::streq(src, fns, fnl, ts, tn) { SCOPE_FOR_BOUND = for_typing_bound(lo, hi) ; SCOPE_FOR_TOP = for_top_known(lo, hi) }
+              r = ufcs_scope_stmts(fb, ts, tn, inner, src)
+              if not ufcs_found(r) { SCOPE_FOR_BOUND = was ; SCOPE_FOR_TOP = was_top }
+            }
           }
           Stmt::Loop(lb, _nx) => { r = ufcs_scope_stmts(lb, ts, tn, cur, src) }
           Stmt::Unchecked(ub, _nx) => { r = ufcs_scope_stmts(ub, ts, tn, cur, src) }
@@ -16388,7 +18186,7 @@ ufcs_scope_or := fn(r : Option(UfcsBind), blk : Option(ptr(mut Stmt)), ts : usiz
 ## #1230 — the binding inside a scope that binds `[bs, bs+bl)` with a type this does not read (a `for`
 ## or `comptime for` variable): unread when it is the name looked for, else `cur`.
 ufcs_scope_hide := fn(bs : usize, bl : usize, ts : usize, tn : usize, cur : UfcsBind, src : ptr(u8)) -> UfcsBind {
-  if lower_ctx::streq(src, bs, bl, ts, tn) { return UfcsBind.Unread }
+  if lower_ctx::streq(src, bs, bl, ts, tn) { SCOPE_FOR_BOUND = Option(ptr(Expr)).None ; return UfcsBind.Unread }
   cur
 }
 
@@ -16501,7 +18299,10 @@ ufcs_scope_expr := fn(e : ptr(Expr), ts : usize, tn : usize, cur : UfcsBind, src
         match q {
           Some(qq) => {
             qm := deref(param_p(qq))
-            if lower_ctx::streq(src, qm.ns, qm.nl, ts, tn) { lcur = UfcsBind.Typed(qm.ts, qm.tl) }
+            if lower_ctx::streq(src, qm.ns, qm.nl, ts, tn) {
+              lcur = UfcsBind.Typed(qm.ts, qm.tl)
+              if ast::param_by_place(qm) or ast::param_array_by_place(qm) { SCOPE_SAW_MUT = true }
+            }
             q = qm.next
           }
           None => { break }
@@ -16633,7 +18434,7 @@ deref_pointee_bytes := fn(p : ptr(Expr), cx : ptr(LCtx)) -> usize {
     ## (mod 256 = the first byte), while `if deref(q) != 104` compared the full word and took the WRONG
     ## branch — two spellings disagreeing on the same read, plus a 7-byte OVER-READ past a short str.
     ## `byte_ptr_local` recovers the pointee by SOURCE-SCANNING the binding (the established
-    ## `local_type_span` / `slot_name_is_annotated` idiom) — it fires only for an INFERRED `q := <view>.ptr`
+    ## `local_type_span` idiom) — it fires only for an INFERRED `q := <view>.ptr`
     ## local, and neither `src/` nor `lib/` binds one → fixpoint-neutral.
     Expr::Var(vs, vn) => { if byte_ptr_local(cx, vs, vn) { w = 1 } }
     ## #1254 — a pointer a CALL returns, declared `-> ptr(mut T)` (`deref(dq_elem(T, d, i))` in
@@ -16654,8 +18455,8 @@ deref_pointee_bytes := fn(p : ptr(Expr), cx : ptr(LCtx)) -> usize {
 }
 
 ## Is the local named `[s, n)` bound as `q := <view>.ptr`, where `<view>` is a `str` / byte-element
-## view — i.e. is `q` a `ptr(u8)`? SOURCE-SCAN from the slot's DECLARATION name span (`ent.ns`/`ent.nl`,
-## the same anchor `slot_name_is_annotated` uses): the next non-space bytes must be `:=`, then an
+## view — i.e. is `q` a `ptr(u8)`? SOURCE-SCAN from the slot's DECLARATION name span (`ent.ns`/`ent.nl`):
+## the next non-space bytes must be `:=`, then an
 ## IDENTIFIER, then `.ptr`, then a terminator. The identifier's own slot decides: `ek == 4` is a `str`
 ## local/param/view (`str` IS `[u8]`, appendix 160 §3.5); an `ek == 2` `Slice(u8)` value and an `ek == 5`
 ## byte-element slice are the `Slice` duals. Anything else (a `ptr(u64)`-yielding `.ptr`, an annotated
@@ -16710,7 +18511,7 @@ byte_ptr_local := fn(cx : ptr(LCtx), s : usize, n : usize) -> bool {
 
 ## WHICH LOCAL does the INFERRED pointer `q := ptr(<view local>)` hold the ADDRESS OF — the span of
 ## that identifier, or {0,0} when `[s, n)` is not that shape? SOURCE-SCAN from the slot's DECLARATION
-## name span (`ent.ns`/`ent.nl`), the same anchor `byte_ptr_local` and `slot_name_is_annotated` use:
+## name span (`ent.ns`/`ent.nl`), the same anchor `byte_ptr_local` uses:
 ## the next non-space bytes must be `:=`, then `ptr(`, an optional `mut `, an IDENTIFIER, `)`, and a
 ## terminator — the RHS must be EXACTLY `ptr(<ident>)`, so `ptr(s) + k` or `ptr(s.f)` is not this
 ## shape. The identifier's own slot decides whether it qualifies: `view_dest_is_local` is the existing
@@ -16925,6 +18726,156 @@ addr_struct_span := fn(e : ptr(Expr), slots : ptr(SVec), src : ptr(u8)) -> CSpan
   CSpan(s = ent.sns, n = ent.snl)
 }
 
+## The struct `ptr(<place>)` points at, for a global, a field or an element: what a local bound to it must carry,
+## so that `p.f` and `deref(p)` go through the pointer. 0/0 for any other pointer, and for a struct whose bytes
+## in that place differ from its bytes alone.
+addr_place_struct_span := fn(e : ptr(Expr), slots : ptr(SVec), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> CSpan {
+  none := CSpan(s = 0, n = 0)
+  match deref(e) {
+    Expr::AddrOf(inner) => {
+      vn := var_name_span(inner)
+      if vn.n != 0 { match local_entry(slots, src, vn.s, vn.n) { Some(i) => { return none }; None => {} } }
+      ix := field_base_index(inner)
+      hv := if ix.is_ix { held_view_agg_elem(ix.arr, slots, decls, src) } else { none }
+      p := if hv.n != 0 { AddrPlace(ok = true, byte = true, ts = hv.s, tl = hv.n) } else { place_type_in(inner, slots, decls, src, a) }
+      if not p.ok or p.tl == 0 { return none }
+      bn := base_type_name(src, p.ts, p.tl)
+      if struct_decl_of(decls, src, bn.s, bn.n) < 0 or is_view_type(src, p.ts, p.tl) { return none }
+      if p.byte and not lower_layout::struct_is_byte_image(decls, src, p.ts, p.tl, a) and not std_struct_is_word_granular(decls, src, p.ts, p.tl, a) { return none }
+      CSpan(s = p.ts, n = p.tl)
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
+      | Expr::StructLit | Expr::Field | Expr::EnumLit | Expr::Deref | Expr::StrLit | Expr::ArrayLit
+      | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
+      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { none }
+  }
+}
+## The type of the place `e` from the slots alone, a pointer on the way followed.
+place_type_in := fn(e : ptr(Expr), slots : ptr(SVec), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> AddrPlace {
+  dv := deref_var_span(e)
+  vn := if dv.n != 0 { dv } else { var_name_span(e) }
+  if vn.n != 0 {
+    match local_entry(slots, src, vn.s, vn.n) {
+      Some(i) => {
+        ent := deref(svec_at(SlotEntry, slots, usize(i)))
+        return AddrPlace(ok = ent.ek == 7 or (ent.ek == 2 and dv.n == 0), byte = false, ts = ent.sns, tl = ent.snl)
+      }
+      None => {}
+    }
+    if dv.n != 0 or not is_module_mut_global(decls, src, vn.s, vn.n) { return no_addr_place() }
+    gsl := struct_lit_info(mut_global_value(decls, src, vn.s, vn.n))
+    return AddrPlace(ok = gsl.is_s, byte = false, ts = gsl.ss, tl = gsl.sl)
+  }
+  ix := field_base_index(e)
+  if ix.is_ix {
+    an := var_name_span(ix.arr)
+    if an.n != 0 {
+      match local_entry(slots, src, an.s, an.n) {
+        Some(i) => {
+          ae := deref(svec_at(SlotEntry, slots, usize(i)))
+          return AddrPlace(ok = ae.ek == 5 and ae.eek == 2, byte = false, ts = ae.sns, tl = ae.snl)
+        }
+        None => {}
+      }
+      ## No array by that name here: a payload the arm binds later, a view, a module function.
+      if not names_global_arr(slots, decls, src, an.s, an.n) { return no_addr_place() }
+      ali := array_lit_info(global_arr_value(slots, decls, src, an.s, an.n))
+      if not ali.is_a or ali.nel == 0 or not is_module_mut_global(decls, src, an.s, an.n) { return no_addr_place() }
+      ge := struct_lit_info(arg_expr_at(ali.ehead, 0, a))
+      return AddrPlace(ok = ge.is_s, byte = false, ts = ge.ss, tl = ge.sl)
+    }
+    ap := place_through_ptr_in(place_type_in(ix.arr, slots, decls, src, a), src)
+    if not ap.ok { return no_addr_place() }
+    vs := lower_layout::view_elem_span(src, ap.ts, ap.tl)
+    if vs.n != 0 { return AddrPlace(ok = true, byte = false, ts = vs.s, tl = vs.n) }
+    es := lower_layout::arr_field_elem_span(src, ap.ts, ap.tl)
+    return AddrPlace(ok = es.n != 0, byte = ap.byte, ts = es.s, tl = es.n)
+  }
+  fp := field_place_parts(e)
+  if fp.fl == 0 { return no_addr_place() }
+  b := place_through_ptr_in(place_type_in(fp.base, slots, decls, src, a), src)
+  if not b.ok or is_packed(decls, src, b.ts, b.tl) { return no_addr_place() }
+  ft := field_type_span(decls, src, b.ts, b.tl, fp.fs, fp.fl, a)
+  h := lower_layout::path_hop(decls, src, b.ts, b.tl, b.byte, fp.fs, fp.fl, a)
+  AddrPlace(ok = h.ok and ft.n != 0, byte = h.byte, ts = ft.s, tl = ft.n)
+}
+## The struct a path of fields and elements holds, from the slots alone (`x.xs[1]`, `v.s`); none for a bare name.
+struct_path_span := fn(v : ptr(Expr), slots : ptr(SVec), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> CSpan {
+  none := CSpan(s = 0, n = 0)
+  if var_name_span(v).n != 0 or deref_var_span(v).n != 0 { return none }
+  p := place_type_in(v, slots, decls, src, a)
+  if not p.ok or p.tl == 0 or is_view_type(src, p.ts, p.tl) or is_packed(decls, src, p.ts, p.tl) { return none }
+  ## a view named by an alias is held by its first word (#2519)
+  if names_view_alias(decls, src, p.ts, p.tl) { return none }
+  bn := base_type_name(src, p.ts, p.tl)
+  if str_at((src + bn.s), bn.n) == "Slice" { return none }
+  if struct_decl_of(decls, src, bn.s, bn.n) < 0 { return none }
+  CSpan(s = p.ts, n = p.tl)
+}
+## Does the first arm of the `match` value `v` bind the name its body `fb` starts from? Outside the arm that name is
+## unknown, or is another local or global of the same spelling, so its type cannot be asked there.
+first_arm_binds_root := fn(v : ptr(Expr), fb : ptr(Expr), src : ptr(u8), a : rt::Arena) -> bool {
+  mi := match_info(v)
+  if not mi.is_m { return false }
+  mut e := fb
+  loop {
+    ix := field_base_index(e)
+    fp := field_place_parts(e)
+    if ix.is_ix { e = ix.arr } else if fp.fl != 0 { e = fp.base } else { break }
+  }
+  dv := deref_var_span(e)
+  rn := if dv.n != 0 { dv } else { var_name_span(e) }
+  if rn.n == 0 { return false }
+  mut arm : Option(ptr(mut Arm)) = mi.head
+  loop {
+    match arm {
+      Some(armq) => {
+        am := deref(arm_p(armq))
+        mut b := am.binds_head
+        loop {
+          match b {
+            Some(bq) => {
+              if lower_ctx::streq(src, bnd_ns(bq), bnd_nl(bq), rn.s, rn.n) { return true }
+              b = bnd_next(bq)
+            }
+            None => { break }
+          }
+        }
+        if am.wild == 0 or am.wild == 4 { return false }
+        arm = am.next
+      }
+      None => { break }
+    }
+  }
+  false
+}
+## The struct an `if` / `match` value holds when its first branch is a place of one (`if c { t } else { mk() }`),
+## which `match_if_agg_kind` does not see; none for any other value.
+struct_branch_span := fn(v : ptr(Expr), slots : ptr(SVec), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> CSpan {
+  none := CSpan(s = 0, n = 0)
+  fb := match_if_first_body(v, a)
+  ## null-ok: match_if_first_body answers a null `Expr` for a value that is no `if` / `match`.
+  if unchecked bitcast(usize, fb) == 0 { return none }
+  if first_arm_binds_root(v, fb, src, a) { return none }
+  vn := var_name_span(fb)
+  if vn.n == 0 { return struct_path_span(fb, slots, decls, src, a) }
+  match local_entry(slots, src, vn.s, vn.n) {
+    Some(i) => { if deref(svec_at(SlotEntry, slots, usize(i))).ek != 2 { return none } }
+    None => {}
+  }
+  p := place_type_in(fb, slots, decls, src, a)
+  if not p.ok or p.tl == 0 or is_packed(decls, src, p.ts, p.tl) or names_a_view(decls, src, p.ts, p.tl) { return none }
+  bn := base_type_name(src, p.ts, p.tl)
+  if struct_decl_of(decls, src, bn.s, bn.n) < 0 { return none }
+  CSpan(s = p.ts, n = p.tl)
+}
+place_through_ptr_in := fn(p : AddrPlace, src : ptr(u8)) -> AddrPlace {
+  if not p.ok or p.tl == 0 { return no_addr_place() }
+  pn := lower_layout::ptr_target_pointee_n(src, p.ts, p.tl)
+  if pn == 0 { return p }
+  AddrPlace(ok = true, byte = false, ts = lower_layout::ptr_target_pointee_s(src, p.ts, p.tl), tl = pn)
+}
+
 ## The inner `Var` of a `Deref` (`deref(p)`) expression, or 0/0 if `e` is not `deref(<Var>)`.
 deref_var_span := fn(e : ptr(Expr)) -> CSpan {
   mut res := CSpan(s = 0, n = 0)
@@ -17084,10 +19035,12 @@ emit_deref_field_read_rax := fn(in out sb : strbuf::StrBuf, cx : ptr(LCtx), sty 
   agg := aes.n != 0 or (fty.n != 0 and (str_at((cx.src + fty.s), fty.n) == "str" or struct_decl_of(cx.decls, cx.src, fty.s, fty.n) >= 0 or enum_decl_of(cx.decls, cx.src, fty.s, fty.n) >= 0))
   if ppk and bo >= 0 and not agg {
     emit_packed_load_rax(sb, scalar_byte_size(cx.src, fty.s, fty.n), fty.n != 0 and str_at((cx.src + fty.s), 1) == "i", bo, packed_field_endian(cx.decls, cx.src, sty.s, sty.n, fs, fl) == 1)
+    emit_image_f32_widen(sb, cx.src, fty.s, fty.n)
     return
   }
   if pstd and bo >= 0 and not agg {
     emit_packed_load_rax(sb, scalar_byte_size(cx.src, fty.s, fty.n), fty.n != 0 and str_at((cx.src + fty.s), 1) == "i", bo, false)
+    emit_image_f32_widen(sb, cx.src, fty.s, fty.n)
     return
   }
   if pstd {
@@ -17334,14 +19287,19 @@ bind_ptrscalar_slot := fn(in out slots : SVec, src : ptr(u8), s : usize, n : usi
 ptr_expr_pointee_span := fn(pe : ptr(Expr), slots : ptr(SVec), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, sub : ptr(Subst)) -> CSpan {
   vn := var_name_span(pe)
   if vn.n == 0 {
+    vp := view_ptr_pointee_span(pe, slots, src)
+    if vp.n != 0 { return vp }
     return call_ret_pointee_span(pe, decls, src, a, sub.gps, sub.gpl, sub.its, sub.itl, sub.gps2, sub.gpl2, sub.its2, sub.itl2, sub.gps3, sub.gpl3, sub.its3, sub.itl3)
   }
   pt := slot_ptr_pointee_span(slots, src, vn.s, vn.n)
   if pt.n == 0 { return CSpan(s = 0, n = 0) }
-  if sub.gpl != 0 and lower_ctx::streq(src, pt.s, pt.n, sub.gps, sub.gpl) { return CSpan(s = sub.its, n = sub.itl) }
-  if sub.gpl2 != 0 and lower_ctx::streq(src, pt.s, pt.n, sub.gps2, sub.gpl2) { return CSpan(s = sub.its2, n = sub.itl2) }
-  if sub.gpl3 != 0 and lower_ctx::streq(src, pt.s, pt.n, sub.gps3, sub.gpl3) { return CSpan(s = sub.its3, n = sub.itl3) }
-  return pt
+  ct := ptr_pointee_cut(src, pt.s, pt.n)
+  mut r := ct
+  if sub.gpl != 0 and lower_ctx::streq(src, ct.s, ct.n, sub.gps, sub.gpl) { r = CSpan(s = sub.its, n = sub.itl) }
+  else if sub.gpl2 != 0 and lower_ctx::streq(src, ct.s, ct.n, sub.gps2, sub.gpl2) { r = CSpan(s = sub.its2, n = sub.itl2) }
+  else if sub.gpl3 != 0 and lower_ctx::streq(src, ct.s, ct.n, sub.gps3, sub.gpl3) { r = CSpan(s = sub.its3, n = sub.itl3) }
+  if ptr_cut_narrow(src, pt.n, ct.n, r) { return pt }
+  r
 }
 
 ## I11 loud boundary — `deref(f(…))` (or `deref(f(…)) = v`) where `f` is declared `-> ptr(<its own
@@ -17922,7 +19880,7 @@ convert_param_accepts := fn(src : ptr(u8), pq : ptr(mut Param), a0 : ptr(Expr)) 
   pm := deref(param_p(pq))
   ## Not an `in` parameter (an `out` / `in out` scalar or array, a slice-variadic): no conversion.
   if pm.pmode > 1 { return ConvAccept.CaNo }
-  pagg := param_is_array(pm) or lower_layout::param_tuple_open_at(src, pm.ns, pm.nl) >= 0
+  pagg := param_is_array(pm) or lower_layout::param_is_tuple(src, pm.ns, pm.nl)
   convert_type_accepts(src, pm.ts, pm.tl, pagg, a0)
 }
 ## Is the operand `a0` assignable to the type spelled `[pts, pts+ptl)` (an aggregate one when `pagg`)? The
@@ -18303,7 +20261,7 @@ twin_operand_aggregate := fn(e : ptr(Expr), params_head : Option(ptr(mut Param))
       Some(pq) => {
         pm := deref(param_p(pq))
         if lower_ctx::streq(src, pm.ns, pm.nl, vn.s, vn.n) {
-          if lower_layout::param_tuple_open_at(src, pm.ns, pm.nl) >= 0 { return true }
+          if lower_layout::param_is_tuple(src, pm.ns, pm.nl) { return true }
           return twin_type_is_aggregate(decls, src, pm.ts, pm.tl)
         }
         p = pm.next
@@ -19076,6 +21034,49 @@ call_needs_sret_dst := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a 
   sret_ret_call(e, decls, src, a) or gen_ret_sret_span(e, decls, src, a).n != 0
 }
 
+## The words of the tuple or enum of more than seven words that the call `e` answers through the caller's hidden
+## pointer, else 0: the shapes `call_needs_sret_dst` does not name (#1992).
+unread_run_words := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> usize {
+  cp := call_parts(e)
+  if not cp.is_call { return 0 }
+  ci := ret_call_target(decls, src, cp.cs, cp.cl, cp.na, cp.ah, a)
+  mut rs := CSpan(s = 0, n = 0)
+  if ci >= 0 {
+    d := deref(lower_ctx::decl_get(decls, usize(ci)))
+    rs = CSpan(s = d.ret_ts, n = d.ret_tl)
+  } else {
+    rs = ind_call_ret_span(e, decls, src, a)
+    if rs.n == 0 { rs = ind_call_ret_tuple(e, src, a) }
+  }
+  if rs.n == 0 { return 0 }
+  mut w : usize = 0
+  if type_span_is_tuple(src, rs.s, rs.n) {
+    w = tuple_words(src, rs.s, rs.n)
+  } else {
+    bn := base_type_name(src, rs.s, rs.n)
+    if enum_decl_of(decls, src, bn.s, bn.n) >= 0 { w = 1 + enum_type_payload_words(decls, src, rs.s, rs.n, a) }
+  }
+  if w >= 8 { w } else { 0 }
+}
+## Emit `e`, whose aggregate result nobody reads, and push its first word. A result the callee writes through the
+## hidden pointer goes to a block of the aggregate pool, given back after the call.
+emit_unread_value := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) {
+  ov := cx.sret_call
+  ov_next := cx.agg_next
+  rw := unread_run_words(e, cx.decls, cx.src, a)
+  if rw != 0 {
+    cx.sret_call = agg_alloc_words(cx, rw)
+  } else if call_needs_sret_dst(e, cx.decls, cx.src, a) {
+    cx.sret_call = agg_alloc(cx)
+  } else {
+    emit_gas(e, sb, cx, a, nl)
+    return
+  }
+  emit_gas(e, sb, cx, a, nl)
+  cx.sret_call = ov
+  cx.agg_next = ov_next
+}
+
 ## Is `e` a `Call` to a fn returning a WIDE enum (disc + payload > 7 words, SRET)? The caller allocates
 ## the destination enum LOCAL (via `enum_ret_call_d` in collect_slots — unchanged), passes its address
 ## as the hidden %rdi, and the callee writes the whole enum through it. The wide-enum dual of `sret_ret_call`.
@@ -19214,35 +21215,37 @@ call_ret_struct_span := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a
 ## authoritative → fixpoint-neutral). Fails LOUD on a non-plain-struct / unresolvable intermediate
 ## field (never a silent bad offset). Fixes `mk().b.c` (chained field off a by-value struct call)
 ## and `id(P, …).b` (field off a GENERIC struct-returning call), both of which fell to `pushq $0`.
-CallChainPlace := struct { found : bool, root : ptr(Expr), tys : usize, tyn : usize, woff : i64 }
+## #1992: `bo` is in bytes, each hop in the form its struct is written in (`lower_layout::path_hop`), and
+## `byte` says the place lies in a byte-layout image.
+CallChainPlace := struct { found : bool, root : ptr(Expr), tys : usize, tyn : usize, bo : i64, byte : bool }
 call_chain_place := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena) -> CallChainPlace {
   z := unchecked bitcast(ptr(Expr), 0)
   match deref(e) {
     Expr::Field(ib, fs, fl) => {
       inner := call_chain_place(ib, decls, src, a)
-      if inner.found == false { return CallChainPlace(found = false, root = z, tys = 0, tyn = 0, woff = 0) }
+      if inner.found == false { return CallChainPlace(found = false, root = z, tys = 0, tyn = 0, bo = 0, byte = false) }
       if struct_decl_of(decls, src, inner.tys, inner.tyn) < 0 {
         panic("selfhost: a field projection off a struct-returning call whose intermediate field is not a plain struct is not lowered (bind the call result to a local first)")
       }
       fty := field_type_span(decls, src, inner.tys, inner.tyn, fs, fl, a)
-      if fty.n == 0 { return CallChainPlace(found = false, root = z, tys = 0, tyn = 0, woff = 0) }
-      wf := field_word_offset(decls, src, inner.tys, inner.tyn, fs, fl, a)
-      if wf < 0 { panic("selfhost: a field projection off a struct-returning call names an intermediate field the struct does not declare") }
-      return CallChainPlace(found = true, root = inner.root, tys = fty.s, tyn = fty.n, woff = inner.woff + i64(wf))
+      if fty.n == 0 { return CallChainPlace(found = false, root = z, tys = 0, tyn = 0, bo = 0, byte = false) }
+      h := lower_layout::path_hop(decls, src, inner.tys, inner.tyn, inner.byte, fs, fl, a)
+      if not h.ok { panic("selfhost: a field projection off a struct-returning call names an intermediate field the struct does not declare") }
+      return CallChainPlace(found = true, root = inner.root, tys = fty.s, tyn = fty.n, bo = inner.bo + h.off, byte = h.byte)
     }
     Expr::Call(cs, cl, nargs, ah) => {
       if struct_ret_call(e, decls, src, a) {
         csp := call_ret_struct_span(e, decls, src, a)
-        return CallChainPlace(found = true, root = e, tys = csp.s, tyn = csp.n, woff = 0)
+        return CallChainPlace(found = true, root = e, tys = csp.s, tyn = csp.n, bo = 0, byte = false)
       }
       gsp := gen_ret_struct_span(e, decls, src, a)
-      if gsp.n != 0 { return CallChainPlace(found = true, root = e, tys = gsp.s, tyn = gsp.n, woff = 0) }
-      return CallChainPlace(found = false, root = z, tys = 0, tyn = 0, woff = 0)
+      if gsp.n != 0 { return CallChainPlace(found = true, root = e, tys = gsp.s, tyn = gsp.n, bo = 0, byte = false) }
+      return CallChainPlace(found = false, root = z, tys = 0, tyn = 0, bo = 0, byte = false)
     }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::StructLit
       | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index
       | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda
-      | Expr::FnRef | Expr::Bitcast | Expr::Loop => { return CallChainPlace(found = false, root = z, tys = 0, tyn = 0, woff = 0) }
+      | Expr::FnRef | Expr::Bitcast | Expr::Loop => { return CallChainPlace(found = false, root = z, tys = 0, tyn = 0, bo = 0, byte = false) }
   }
 }
 
@@ -19292,9 +21295,13 @@ call_agg_field_of := fn(e : ptr(Expr), fbase : ptr(Expr), fs : usize, fl : usize
     ccp := call_chain_place(e, decls, src, a)
     if ccp.found == false { return none }
     root = ccp.root
-    woff = ccp.woff
+    woff = ccp.bo / 8
     ts = ccp.tys
     tn = ccp.tyn
+    if ccp.bo % 8 != 0 {
+      if struct_decl_of(decls, src, ts, tn) < 0 { return none }
+      panic("selfhost: a struct that does not start on a word inside a call result's byte-layout field is not lowered (bind the call result to a local first)")
+    }
   }
   bn := base_type_name(src, ts, tn)
   mut w : usize = 0
@@ -22718,7 +24725,7 @@ emit_inline_body := fn(inl_ci : i64, in out sb : strbuf::StrBuf, cx : ptr(LCtx),
           if pf.nl != 0 { lj = 0 }
         }
         if le.ek != 2 and le.ek != 3 and (le.ek != 5 or le.is_ref) { lwc += 1 }
-        svec_push(deref(cx.slots), SlotEntry(ns = le.ns, nl = le.nl, off = usize(cx.inl_tmp) - totw - lcum, sns = le.sns, snl = le.snl, ek = le.ek, estride = le.estride, eek = le.eek, is_ref = false, tmod_s = le.tmod_s, tmod_l = le.tmod_l, pps = le.pps, ppl = le.ppl, is_param = le.is_param))
+        svec_push(deref(cx.slots), SlotEntry(ns = le.ns, nl = le.nl, off = usize(cx.inl_tmp) - totw - lcum, sns = le.sns, snl = le.snl, ek = le.ek, estride = le.estride, eek = le.eek, is_ref = false, tmod_s = le.tmod_s, tmod_l = le.tmod_l, pps = le.pps, ppl = le.ppl, is_param = le.is_param, elems_copy = le.elems_copy, param_copy = le.param_copy))
         lcum += lwc
       }
       li += 1
@@ -23082,7 +25089,7 @@ emit_variadic_body := fn(var_ci : i64, args_head : Option(ptr(mut Arg)), nfixed 
     while li < lcnt {
       le := deref(svec_at(SlotEntry, ptr(ls), li))
       if le.nl != 0 {
-        svec_push(deref(cx.slots), SlotEntry(ns = le.ns, nl = le.nl, off = usize(cx.inl_tmp) - totw - le.off, sns = le.sns, snl = le.snl, ek = le.ek, estride = le.estride, eek = le.eek, is_ref = false, tmod_s = le.tmod_s, tmod_l = le.tmod_l, pps = le.pps, ppl = le.ppl, is_param = le.is_param))
+        svec_push(deref(cx.slots), SlotEntry(ns = le.ns, nl = le.nl, off = usize(cx.inl_tmp) - totw - le.off, sns = le.sns, snl = le.snl, ek = le.ek, estride = le.estride, eek = le.eek, is_ref = false, tmod_s = le.tmod_s, tmod_l = le.tmod_l, pps = le.pps, ppl = le.ppl, is_param = le.is_param, elems_copy = le.elems_copy, param_copy = le.param_copy))
       }
       li += 1
     }
@@ -24732,11 +26739,12 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
         ## float params) read %xmm — right only by accident, when %xmm0 still held the value from the
         ## argument's own load. The mask is 0 for an all-integer / unresolvable fn value → unchanged.
         cx.ind_fn_fmask = fnval_param_fmask(cs, cl, cx)
+        fv_sh := if cx.sret_call >= 0 { 1 } else { 0 }
         emit_call_args(args_head, -1, -1, -1, nargs, sb, cx, nl)
         push_str(sb, "  movq -")
         push_int(sb, (fvslot + 1) * 8)
         push_str(sb, "(%rbp), %rax\n  call *%rax\n")
-        emit_call_cleanup(sb, nargs)
+        emit_call_cleanup_shift(sb, nargs, fv_sh)
         ## FLOAT RETURN CLASS (FN-6 / SysV) — the fn-value local/param dual of the two sites above: an
         ## `f64`/`f32`-returning fn value leaves its result in %xmm0. Without this the value stack
         ## captured %rax (a silent 0 for every consumer that was not itself a float operation).
@@ -24911,6 +26919,7 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
         mut nvals := if impl_pay { nargs } else { nargs - ntpc }
         mut eff_tpi := if impl_pay { 0 - 1 } else { i64(tpi) }
         cx.call_cidx = gi
+        gc_sh := if cx.sret_call >= 0 { 1 } else { 0 }
         emit_call_args(args_head, eff_tpi, tpi2, tpi3, nvals, sb, cx, nl)
         push_str(sb, "  call ")
         ## the instance label `<defining-module>__<fn>__<typetag>`: take the module + bare name
@@ -24925,7 +26934,7 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
         ## …plus the per-signature suffix when `gd` is one of a GENERIC OVERLOAD SET (#472).
         emit_generic_sig_suffix(sb, cx.decls, cx.src, gd, deref(cx.mar))
         push_str(sb, "\n")
-        emit_call_cleanup(sb, nvals)
+        emit_call_cleanup_shift(sb, nvals, gc_sh)
         if callee_returns_float(cx.decls, cx.src, gi) {
           push_str(sb, "  movq %xmm0, %rax\n  pushq %rax\n")
         } else {
@@ -25164,6 +27173,7 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
             psigned := fty.n != 0 and str_at((cx.src + fty.s), 1) == "i"
             peb := packed_field_endian(cx.decls, cx.src, pke.sns, pke.snl, fs, fl)   ## §8 @endian(big)=1
             emit_packed_load(sb, psz, psigned, i64((pke.off + 1) * 8) - bo, peb == 1)
+            emit_image_f32_widen(sb, cx.src, fty.s, fty.n)
             return
           }
         }
@@ -25182,6 +27192,7 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
           if sbo >= 0 {
             if smulti { panic("selfhost: a standard-layout aggregate field read needs a byte-aware aggregate value path; use indexing for byte arrays or bind a supported scalar field") }
             emit_packed_load(sb, scalar_byte_size(cx.src, sfty.s, sfty.n), sfty.n != 0 and str_at((cx.src + sfty.s), 1) == "i", i64((stde.off + 1) * 8) - sbo, false)
+            emit_image_f32_widen(sb, cx.src, sfty.s, sfty.n)
             return
           }
         }
@@ -25197,6 +27208,7 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
         if s3path.tl != 0 and (str_at((cx.src + s3path.ts), s3path.tl) == "str" or struct_decl_of(cx.decls, cx.src, s3path.ts, s3path.tl) >= 0 or enum_decl_of(cx.decls, cx.src, s3path.ts, s3path.tl) >= 0) { s3agg = true }
         if s3agg { panic("selfhost: a standard-layout nested aggregate field value needs its aggregate copy consumer; use a scalar projection or bind the inner value first") }
         emit_packed_load(sb, scalar_byte_size(cx.src, s3path.ts, s3path.tl), s3path.tl != 0 and str_at((cx.src + s3path.ts), 1) == "i", i64((s3path.root + 1) * 8) - s3path.bo, false)
+        emit_image_f32_widen(sb, cx.src, s3path.ts, s3path.tl)
         return
       }
       ## P0-NESTED-DEREF-BITCAST — the same standard byte-layout walk for a pointer root. The existing
@@ -25217,6 +27229,7 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
         emit_gas(bdp.p, sb, cx, a, nl)
         push_str(sb, "  popq %rax\n")
         emit_packed_load_rax(sb, scalar_byte_size(cx.src, bdp.ts, bdp.tl), bdp.tl != 0 and str_at((cx.src + bdp.ts), 1) == "i", bdp.bo, false)
+        emit_image_f32_widen(sb, cx.src, bdp.ts, bdp.tl)
         return
       }
       ## §8 `@packed` AGGREGATE-field READ — `r.agg.sub` (a scalar sub-field of a nested-STRUCT field) or
@@ -25270,6 +27283,7 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
                   psigned := str_at((cx.src + pfty.s), 1) == "i"
                   peb := packed_field_endian(cx.decls, cx.src, afty.s, afty.n, fs, fl)
                   emit_packed_load(sb, psz, psigned, i64((pae.off + 1) * 8) - ptotal, peb == 1)
+                  emit_image_f32_widen(sb, cx.src, pfty.s, pfty.n)
                   return
                 }
                 panic("selfhost: a scalar projection through a @packed nested child is not lowerable for this field shape; aggregate packed-child reads remain deferred")
@@ -25361,6 +27375,19 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
           }
         }
         gsli := struct_lit_info(mgv)
+        if emit_image_field_word(e, sb, cx, a) { return }
+        ## #1992: a global that holds its §6.1 image: the field's own bytes, at its byte offset.
+        if gsli.is_s and lower_layout::struct_is_byte_image(cx.decls, cx.src, gsli.ss, gsli.sl, a) {
+          gbp := lower_layout::field_byte_place(cx.decls, cx.src, gsli.ss, gsli.sl, fs, fl, a)
+          gbt := field_type_span(cx.decls, cx.src, gsli.ss, gsli.sl, fs, fl, a)
+          if gbp.addressable and not std_idx_leaf_is_agg(cx.decls, cx.src, gbt.s, gbt.n) {
+            push_str(sb, "  leaq ")
+            emit_global_label(sb, cx.decls, cx.src, gbv.s, gbv.n)
+            push_str(sb, "(%rip), %rax\n")
+            emit_place_load(sb, cx.src, gbt.s, gbt.n, true, gbp.off)
+            return
+          }
+        }
         if gsli.is_s {
           ## WORD offset (not declaration index): a multi-word field (str = 2, nested struct = its
           ## word count) shifts every later field's `.data` cell, so a scalar field after one must
@@ -25422,13 +27449,13 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
       ## whole chain; a scalar final field is a single-word read at `LABEL + off*8`. (1-level `STATE.f`
       ## returned above; an aggregate final field needs multi-word delivery — deferred — so it falls
       ## through unhandled rather than mis-reading one word.)
+      if emit_image_field_word(e, sb, cx, a) { return }
       ngp := global_place(e, cx, a)
       if ngp.found and global_place_scalar(ngp.ts, ngp.tl, cx) {
-        push_str(sb, "  movq ")
+        push_str(sb, "  leaq ")
         emit_global_label(sb, cx.decls, cx.src, ngp.gs, ngp.gn)
-        push_str(sb, "+")
-        push_int(sb, ngp.off * 8)
-        push_str(sb, "(%rip), %rax\n  pushq %rax\n")
+        push_str(sb, "(%rip), %rax\n")
+        emit_place_load(sb, cx.src, ngp.ts, ngp.tl, ngp.byte, ngp.bo)
         return
       }
       ## `GLOBAL.….name.ptr` / `.len` — `.ptr`/`.len` on a str FIELD of a (possibly nested) struct field
@@ -25443,7 +27470,7 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
           push_str(sb, "  movq ")
           emit_global_label(sb, cx.decls, cx.src, sgp.gs, sgp.gn)
           push_str(sb, "+")
-          push_int(sb, (sgp.off + i64(gsub)) * 8)
+          push_int(sb, sgp.bo + i64(gsub) * 8)
           push_str(sb, "(%rip), %rax\n  pushq %rax\n")
           return
         }
@@ -25460,8 +27487,9 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
           iesli := struct_lit_info(arg_expr_at(igmvehi.ehead, 0, a))
           if iesli.is_s {
             istride := struct_words(cx.decls, cx.src, iesli.ss, iesli.sl, a)
-            ifi := struct_field_index(cx.decls, cx.src, iesli.ss, iesli.sl, fs, fl, a)
-            if ifi >= 0 {
+            ifh := lower_layout::path_hop(cx.decls, cx.src, iesli.ss, iesli.sl, false, fs, fl, a)
+            ift := field_type_span(cx.decls, cx.src, iesli.ss, iesli.sl, fs, fl, a)
+            if ifh.ok {
               emit_gas(fbi.idx, sb, cx, a, nl)              ## element index → stack
               push_str(sb, "  leaq ")
               emit_global_label(sb, cx.decls, cx.src, ivn.s, ivn.n)
@@ -25473,9 +27501,8 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
               if cx.vchk { push_str(sb, "  cmpq $"); push_int(sb, i64(array_lit_info(igmv).nel)); push_str(sb, ", %rcx\n  jb 1f\n  ud2\n1:\n") }
               push_str(sb, "  imulq $")
               push_int(sb, i64(istride * 8))
-              push_str(sb, ", %rcx\n  addq %rcx, %rax\n  movq ")
-              push_int(sb, ifi * 8)
-              push_str(sb, "(%rax), %rax\n  pushq %rax\n")
+              push_str(sb, ", %rcx\n  addq %rcx, %rax\n")
+              emit_place_load(sb, cx.src, ift.s, ift.n, ifh.byte, ifh.off)
               return
             }
           }
@@ -25542,25 +27569,7 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
           fnm := str_at((cx.src + fs), fl)
           if fnm == "ptr" { sf = 1 } else if fnm == "len" { sf = 2 }
           sfoff = se.off
-          sfref = se.is_ref
-          ## a TYPED ARRAY-SLICE local (§4, snl == 1, `sns == 0`) stores its {data ptr, len} DIRECTLY in
-          ## its two words — read them directly. A slice PARAM (`sns == 1`) instead holds a POINTER to the
-          ## caller's {ptr,len} block, so it KEEPS `sfref` (the double-deref below) — without the `sns == 0`
-          ## guard, `s.len` (field) on a slice param read the raw slot word (a garbage local), the field
-          ## dual of the working `s.len()` method. (A struct/enum-element slice has `snl` = a type span.)
-          ## A POINTER-element slice VIEW (`eek == 7`, a `[ptr(mut b0), …]` slice) ALSO stores {data ptr,
-          ## len} directly in its two words (`emit_array_slice_assign` is eek-agnostic), but carries the
-          ## POINTEE struct span in `sns`/`snl` (not the `snl == 1` marker) so `deref(s[i]).field` resolves
-          ## — so its `.len`/`.ptr` must ALSO take the direct two-word read, else the by-ref double-deref
-          ## below read `8(data_ptr)` (a frame word past the data) = garbage (a constant 48).
-          if se.ek == 5 and se.is_ref and ((se.snl == 1 and se.sns == 0) or se.eek == 7) { sfref = false }
-          ## A STRUCT/ENUM-element slice LOCAL (`s := arr[lo..hi]` over `[Pt; N]`, eek 2/3) ALSO stores
-          ## {data ptr, len} DIRECTLY in its two words — but it carries the element TYPE span in
-          ## `sns`/`snl` (so `s[i].field` resolves), so it matches neither marker above and fell to the
-          ## by-ref double-deref: `s.len` read `8(data_ptr)` = the first element's SECOND word (a silent
-          ## WRONG length — 2 for a `[Pt; 3]` slice of 3). A slice/array PARAM keeps the double-deref, and
-          ## is told apart by `is_param` (#1182), whether or not the local is annotated.
-          if se.ek == 5 and se.is_ref and (se.eek == 2 or se.eek == 3) and se.is_param == false { sfref = false }
+          sfref = view_slot_by_ref(se)
         }
       }
       ## `g.name.ptr` / `g.name.len` — `.ptr`/`.len` on a str FIELD of a struct (base is `g.name`, a
@@ -25673,6 +27682,7 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
           }
           emit_index_addr(s3fbi.arr, s3fbi.idx, sb, cx, a, nl)
           emit_packed_load_rax(sb, scalar_byte_size(cx.src, s3dread.ts, s3dread.tl), s3dread.tl != 0 and str_at((cx.src + s3dread.ts), 1) == "i", s3dread.bo, false)
+          emit_image_f32_widen(sb, cx.src, s3dread.ts, s3dread.tl)
           return
         }
       }
@@ -25683,6 +27693,7 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
         }
         emit_index_addr(s3dr.arr, s3dr.idx, sb, cx, a, nl)
         emit_packed_load_rax(sb, scalar_byte_size(cx.src, s3dr.ts, s3dr.tl), s3dr.tl != 0 and str_at((cx.src + s3dr.ts), 1) == "i", s3dr.bo, false)
+        emit_image_f32_widen(sb, cx.src, s3dr.ts, s3dr.tl)
         return
       }
       mut dsb := deref_struct_span(base, cx.slots, cx.src)
@@ -25772,6 +27783,7 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
             emit_gas(dcall, sb, cx, a, nl)
             push_str(sb, "  popq %rax\n")
             emit_packed_load_rax(sb, scalar_byte_size(cx.src, dfty.s, dfty.n), dfty.n != 0 and str_at((cx.src + dfty.s), 1) == "i", dbo, false)
+            emit_image_f32_widen(sb, cx.src, dfty.s, dfty.n)
             return
           }
           panic("selfhost: a standard-layout aggregate field read through a pointer-returning call needs a byte-aware aggregate value path")
@@ -25810,16 +27822,20 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
         push_str(sb, "(%rax), %rax\n  pushq %rax\n")
       } else if dfbi.is_ix {
         ## `a[i].f` — array-of-struct element field read: compute the field address, load it.
-        ffoff := idx_field_index(dfbi.arr, dfbi.idx, fs, fl, cx) * 8
-        emit_idx_field_addr(dfbi.arr, dfbi.idx, ffoff, sb, cx, nl)
-        push_str(sb, "  movq (%rax), %rax\n  pushq %rax\n")
+        dfh := idx_field_hop(dfbi.arr, dfbi.idx, fs, fl, cx)
+        emit_idx_field_addr(dfbi.arr, dfbi.idx, dfh.off, sb, cx, nl)
+        emit_place_load(sb, cx.src, dfh.ts, dfh.tl, dfh.byte, 0)
       } else if ddif.found {
         ## `arr[i].agg.leaf` — array element → struct field → scalar leaf: element base + COMBINED field
         ## offset → %rax, load the leaf word. The deeper read dual of the one-level `a[i].f` above (Types
         ## §9.4). Was previously unhandled → the `pushq $0` default, a SILENT 0 (the read of a written leaf
         ## returned 0). A non-scalar/unresolvable deep path already failed loud in `resolve_deep_idx_field`.
-        emit_idx_field_addr(ddif.arr, ddif.idx, ddif.woff * 8, sb, cx, nl)
-        push_str(sb, "  movq (%rax), %rax\n  pushq %rax\n")
+        emit_idx_field_addr(ddif.arr, ddif.idx, ddif.bo, sb, cx, nl)
+        if ddif.byte {
+          emit_packed_load_rax(sb, scalar_byte_size(cx.src, ddif.ts, ddif.tl), lower_layout::scalar_name_is_signed(cx.src, ddif.ts, ddif.tl), 0, false)
+          emit_image_f32_widen(sb, cx.src, ddif.ts, ddif.tl)
+        }
+        else { push_str(sb, "  movq (%rax), %rax\n  pushq %rax\n") }
       } else if call_ptrstruct_field_span(base, cx.decls, cx.src, deref(cx.mar)).n != 0 {
         ## `<call>.field` — a field read DIRECTLY off a POINTER-returning call's result (the call
         ## returns `ptr(<opt mut> Struct)`, e.g. `get(S, ar, h).b` / a `node_ptr(T, …).f`), with no
@@ -25905,9 +27921,10 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
         clft := field_type_span(cx.decls, cx.src, ccp.tys, ccp.tyn, fs, fl, deref(cx.mar))
         if clft.n == 0 { panic("selfhost: field read off a struct-returning call names a field the returned struct does not declare") }
         if str_at((cx.src + clft.s), clft.n) == "str" or struct_decl_of(cx.decls, cx.src, clft.s, clft.n) >= 0 or enum_decl_of(cx.decls, cx.src, clft.s, clft.n) >= 0 { panic("selfhost: a MULTI-WORD (str/struct/enum) field read off a struct-returning call is not lowered (bind the call result to a local first, then read the field)") }
-        clwleaf := field_word_offset(cx.decls, cx.src, ccp.tys, ccp.tyn, fs, fl, deref(cx.mar))
-        if clwleaf < 0 { panic("selfhost: field read off a struct-returning call — leaf field not resolvable in the returned struct type") }
-        clwoff := ccp.woff + i64(clwleaf)
+        clh := lower_layout::path_hop(cx.decls, cx.src, ccp.tys, ccp.tyn, ccp.byte, fs, fl, deref(cx.mar))
+        if not clh.ok { panic("selfhost: field read off a struct-returning call — leaf field not resolvable in the returned struct type") }
+        clbo := ccp.bo + clh.off
+        clwoff := clbo / 8
         if clwoff > 6 { panic("selfhost: field read off a struct-returning call selects a word past the register-return window (>7-word struct); bind the call result to a local first") }
         emit_struct_value(ccp.root, sb, cx, a, nl)
         if clwoff > 0 {
@@ -25915,7 +27932,15 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
           emit_retreg(sb, usize(clwoff))
           push_str(sb, ", %rax\n")
         }
+        ## #1992: a scalar in a byte-layout image: its own bytes of the word
+        if clbo % 8 != 0 {
+          push_str(sb, "  shrq $")
+          push_int(sb, (clbo % 8) * 8)
+          push_str(sb, ", %rax\n")
+        }
+        if clh.byte and bitcast_target_is_narrow_scalar(cx.src, clft.s, clft.n) { emit_bitcast_narrow_reg(sb, str_at((cx.src + clft.s), clft.n)) }
         push_str(sb, "  pushq %rax\n")
+        if clh.byte { emit_image_f32_widen(sb, cx.src, clft.s, clft.n) }
       } else if struct_lit_info(base).is_s {
         ## `S(…).field` — a field read DIRECTLY off a struct LITERAL (no `t := S(…)` binding). A SCALAR
         ## field emits the literal's initializer value for that field; a MULTI-WORD field (str / enum /
@@ -25983,12 +28008,17 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
         ## of `field_slot` computed `ent.off - fi` off a slot holding a POINTER, not the inline struct).
         ## Load the pointer (`movq -(off+1)*8(%rbp)`), then the leaf at its ASCENDING word offset.
         npf := resolve_nested_ptr_field(base, fs, fl, cx)
-        nent := deref(svec_at(SlotEntry, cx.slots, npf.ent_idx))
-        push_str(sb, "  movq -")
-        push_int(sb, i64((nent.off + 1) * 8))
-        push_str(sb, "(%rbp), %rax\n  movq ")
-        push_int(sb, npf.woff * 8)
-        push_str(sb, "(%rax), %rax\n  pushq %rax\n")
+        if empty_struct_type(npf.tys, npf.tyn, cx) {
+          push_str(sb, "  pushq $0\n")
+        } else {
+          nent := deref(svec_at(SlotEntry, cx.slots, npf.ent_idx))
+          push_str(sb, "  movq -")
+          push_int(sb, i64((nent.off + 1) * 8))
+          push_str(sb, "(%rbp), %rax\n")
+          lsz := if npf.byte { scalar_byte_size(cx.src, npf.tys, npf.tyn) } else { usize(8) }
+          emit_packed_load_rax(sb, lsz, lower_layout::scalar_name_is_signed(cx.src, npf.tys, npf.tyn), npf.bo, false)
+          if npf.byte { emit_image_f32_widen(sb, cx.src, npf.tys, npf.tyn) }
+        }
       } else {
         bref := field_base_ref(base, fs, fl, cx)
         if bref.is_ref {
@@ -26027,8 +28057,10 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
           emit_agg_base_addr(bent2, sb)
           if bpk and bbo >= 0 and not b_agg {
             emit_packed_load_rax(sb, scalar_byte_size(cx.src, bfty.s, bfty.n), bfty.n != 0 and str_at((cx.src + bfty.s), 1) == "i", bbo, packed_field_endian(cx.decls, cx.src, bent2.sns, bent2.snl, fs, fl) == 1)
+            emit_image_f32_widen(sb, cx.src, bfty.s, bfty.n)
           } else if bstd and bbo >= 0 and not b_agg {
             emit_packed_load_rax(sb, scalar_byte_size(cx.src, bfty.s, bfty.n), bfty.n != 0 and str_at((cx.src + bfty.s), 1) == "i", bbo, false)
+            emit_image_f32_widen(sb, cx.src, bfty.s, bfty.n)
           } else if bstd {
             panic("selfhost: a standard-layout aggregate field read through a by-reference parameter needs a byte-aware aggregate value path; use indexing for byte arrays or bind a supported scalar field")
           } else {
@@ -26069,11 +28101,13 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
                 push_int(sb, i64((p7e.off + 1) * 8))
                 push_str(sb, "(%rbp), %rax\n")
                 emit_packed_load_rax(sb, scalar_byte_size(cx.src, p7fty.s, p7fty.n), p7fty.n != 0 and str_at((cx.src + p7fty.s), 1) == "i", p7bo, packed_field_endian(cx.decls, cx.src, p7e.sns, p7e.snl, fs, fl) == 1)
+                emit_image_f32_widen(sb, cx.src, p7fty.s, p7fty.n)
               } else if p7std and p7bo >= 0 and not p7_agg {
                 push_str(sb, "  movq -")
                 push_int(sb, i64((p7e.off + 1) * 8))
                 push_str(sb, "(%rbp), %rax\n")
                 emit_packed_load_rax(sb, scalar_byte_size(cx.src, p7fty.s, p7fty.n), p7fty.n != 0 and str_at((cx.src + p7fty.s), 1) == "i", p7bo, false)
+                emit_image_f32_widen(sb, cx.src, p7fty.s, p7fty.n)
               } else if p7std {
                 panic("selfhost: a standard-layout aggregate field read through a pointer needs a byte-aware aggregate value path; use indexing for byte arrays or bind a supported scalar field")
               } else {
@@ -26087,7 +28121,13 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
               p7 = true
             }
           }
-          if not p7 {
+          ## #1992: a scalar of a byte-layout struct nested in a word-tier local
+          fbs := frame_byte_scalar(e, cx)
+          if not p7 and fbs.ok {
+            emit_packed_load(sb, scalar_byte_size(cx.src, fbs.ts, fbs.tl), lower_layout::scalar_name_is_signed(cx.src, fbs.ts, fbs.tl), fbs.disp, false)
+            emit_image_f32_widen(sb, cx.src, fbs.ts, fbs.tl)
+          } else if not p7 {
+            refuse_word_local_field(base, fs, fl, cx)
             slot := field_slot(base, fs, fl, cx)
             if slot >= 0 {
               push_str(sb, "  movq -")
@@ -26525,7 +28565,7 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
           push_str(sb, "  leaq ")
           emit_global_label(sb, cx.decls, cx.src, gfo.gs, gfo.gn)
           push_str(sb, "+")
-          push_int(sb, gfo.off * 8)
+          push_int(sb, gfo.bo)
           push_str(sb, "(%rip), %rax\n  popq %rcx\n")
           ## CHECKED BOUNDS (Types 6.4 / I11 358) -- this arm was the one `g.xs[i]` shape with NO
           ## check: an out-of-range index addressed `LABEL + (off + i)*8` and read the NEXT field of
@@ -26533,7 +28573,9 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
           ## is compared exactly as the direct-global-array arm above does; `jb` also traps a
           ## negative (huge-unsigned) index. `flen == 0` (not a fixed array) keeps the old path.
           if cx.vchk and gfo.flen > 0 { push_str(sb, "  cmpq $"); push_int(sb, gfo.flen); push_str(sb, ", %rcx\n  jb 1f\n  ud2\n1:\n") }
-          push_str(sb, "  movq (%rax,%rcx,8), %rax\n  pushq %rax\n")
+          if gfo.eek == 0 { push_str(sb, "  movq (%rax,%rcx,8), %rax\n  pushq %rax\n") }
+          else if gfo.eek == 10 { push_str(sb, "  movsbq (%rax,%rcx), %rax\n  pushq %rax\n") }
+          else { push_str(sb, "  movzbq (%rax,%rcx), %rax\n  pushq %rax\n") }
           ga_done = true
         }
       }
@@ -27043,10 +29085,10 @@ tuple_comp_eek := fn(decls : ptr(rt::Vec), src : ptr(u8), ts : usize, tl : usize
 ## Record per-component layout for a MIXED-kind tuple PARAM (`t : (u64, Pt)`) — the by-ref dual of
 ## `tuple_layout_collect`. A tuple param is bound by-reference (ek 5) with only the FIRST component as
 ## its element span, so `t.N.field` for N with a wider/differently-typed component could not resolve
-## (a fail-loud reject in `idx_field_index`). Here the full tuple type is recovered by source-scan and
+## (a fail-loud reject in `idx_field_hop`). Here the full tuple type is recovered by source-scan and
 ## split with `typearg_at`; if the components are NOT uniform, one `tcomps` entry per component is
 ## pushed, keyed by the param slot's `off` (matching `tcomp_find`) exactly like the LOCAL case — the
-## emit side (`emit_index_addr`'s `is_ref` branch + `idx_field_index`) already consumes these. A UNIFORM
+## emit side (`emit_index_addr`'s `is_ref` branch + `idx_field_hop`) already consumes these. A UNIFORM
 ## tuple param keeps the uniform-stride path (no entry) → byte-identical, fixpoint-neutral.
 param_tuple_layout_collect := fn(params_head : Option(ptr(mut Param)), slots : ptr(SVec), in out tcomps : SVec, src : ptr(u8), decls : ptr(rt::Vec), a : rt::Arena, mar : ptr(mut rt::Arena)) {
   mut p := params_head
@@ -27054,8 +29096,8 @@ param_tuple_layout_collect := fn(params_head : Option(ptr(mut Param)), slots : p
     match p {
       Some(pq) => {
         pm := deref(param_p(pq))
-        open := lower_layout::param_tuple_open_at(src, pm.ns, pm.nl)
-        if open >= 0 {
+        at : Option(usize) = lower_layout::param_tuple_open_at(src, pm.ns, pm.nl)
+        match at { None => {}; Some(open) => {
           slot := slot_of(slots, src, pm.ns, pm.nl)
           if slot >= 0 {
             ## first pass — uniform? (every component the same width AND kind)
@@ -27065,7 +29107,7 @@ param_tuple_layout_collect := fn(params_head : Option(ptr(mut Param)), slots : p
             mut j := 0
             mut going := true
             while going {
-              cs := typearg_at(src, usize(open), 0, usize(j))
+              cs := typearg_at(src, open, 0, usize(j))
               if cs.n == 0 { going = false } else {
                 cw := i64(tuple_comp_width(decls, src, cs.s, cs.n, a))
                 ce := tuple_comp_eek(decls, src, cs.s, cs.n)
@@ -27079,7 +29121,7 @@ param_tuple_layout_collect := fn(params_head : Option(ptr(mut Param)), slots : p
               mut cum := i64(0)
               mut go2 := true
               while go2 {
-                cs := typearg_at(src, usize(open), 0, usize(k))
+                cs := typearg_at(src, open, 0, usize(k))
                 if cs.n == 0 { go2 = false } else {
                   cek := tuple_comp_eek(decls, src, cs.s, cs.n)
                   mut tsn := 0
@@ -27092,7 +29134,7 @@ param_tuple_layout_collect := fn(params_head : Option(ptr(mut Param)), slots : p
               }
             }
           }
-        }
+        } }
         p = pm.next
       }
       None => { break }
@@ -27115,9 +29157,14 @@ validate_standard_byte_tuple_boundaries := fn(decls : ptr(rt::Vec), src : ptr(u8
         match p {
           Some(pq) => {
             pm := deref(param_p(pq))
-            po := lower_layout::param_tuple_open_at(src, pm.ns, pm.nl)
-            if po >= 0 and tuple_span_has_byte_component(src, usize(po), 1) {
-              panic("selfhost: a standard-layout byte tuple parameter is not supported yet (parameter ABI is word-based)")
+            at : Option(usize) = lower_layout::param_tuple_open_at(src, pm.ns, pm.nl)
+            match at {
+              Some(po) => {
+                if tuple_span_has_byte_component(src, po, 1) {
+                  panic("selfhost: a standard-layout byte tuple parameter is not supported yet (parameter ABI is word-based)")
+                }
+              }
+              None => {}
             }
             p = pm.next
           }
@@ -27864,6 +29911,8 @@ field_index_base := fn(base : ptr(Expr), cx : ptr(LCtx)) -> FldIxBase {
       if bv.ok {
         ix := entry_of(cx.slots, cx.src, bv.s, bv.n)
         ent := deref(svec_at(SlotEntry, cx.slots, ix))
+        ## `entry_of` answers entry 0 for a name with no slot: a global root is not the first parameter.
+        if not lower_ctx::streq(cx.src, ent.ns, ent.nl, bv.s, bv.n) { return res }
         fts := field_type_span(cx.decls, cx.src, ent.sns, ent.snl, fs, fl, deref(cx.mar))
         ## POINTER-DERIVED ROOT — `deref(p).field[i]` is safe here only when the array element is
         ## one scalar word. The generic address path has no aggregate copy consumer; admitting a
@@ -27912,6 +29961,7 @@ packed_byte_field := fn(base : ptr(Expr), cx : ptr(LCtx)) -> PackedByteField {
   if not bv.ok { return res }
   ix := entry_of(cx.slots, cx.src, bv.s, bv.n)
   ent := deref(svec_at(SlotEntry, cx.slots, ix))
+  if not lower_ctx::streq(cx.src, ent.ns, ent.nl, bv.s, bv.n) { return res }
   if ent.ek != 2 or ent.snl == 0 { return res }
   if not is_packed(cx.decls, cx.src, ent.sns, ent.snl) { return res }
   fts := field_type_span(cx.decls, cx.src, ent.sns, ent.snl, fp.fs, fp.fl, deref(cx.mar))
@@ -27932,6 +29982,7 @@ packed_byte_field_eek := fn(base : ptr(Expr), cx : ptr(LCtx)) -> u8 {
   bv := field_base_var(fp.base)
   if not bv.ok { return 0 }
   ent := deref(svec_at(SlotEntry, cx.slots, entry_of(cx.slots, cx.src, bv.s, bv.n)))
+  if not lower_ctx::streq(cx.src, ent.ns, ent.nl, bv.s, bv.n) { return 0 }
   if ent.ek != 2 or ent.snl == 0 or not is_packed(cx.decls, cx.src, ent.sns, ent.snl) { return 0 }
   fts := field_type_span(cx.decls, cx.src, ent.sns, ent.snl, fp.fs, fp.fl, deref(cx.mar))
   aes := array_elem_span(cx.src, fts.s, fts.n)
@@ -27954,7 +30005,9 @@ standard_byte_field := fn(base : ptr(Expr), cx : ptr(LCtx)) -> StandardByteField
   ## A pointer-derived root stores the pointee address in an ek-7 scalar slot. Its `sns`/`snl`
   ## still name the containing struct, so the byte-layout oracle is valid; all other non-struct
   ## roots remain outside this helper's domain.
-  if ent.snl == 0 or (ent.ek != 2 and (ent.ek != 7 or not bv.via_ptr)) or is_packed(cx.decls, cx.src, ent.sns, ent.snl) { return res }
+  ## A module global has no entry of its own (`entry_of` answers slot 0): its field is not this one's.
+  if not lower_ctx::streq(cx.src, ent.ns, ent.nl, bv.s, bv.n) { return res }
+  if ent.snl == 0 or (ent.ek != 2 and ent.ek != 7) or is_packed(cx.decls, cx.src, ent.sns, ent.snl) { return res }
   if not std_struct_has_direct_byte_layout(cx.decls, cx.src, ent.sns, ent.snl, deref(cx.mar)) { return res }
   fts := field_type_span(cx.decls, cx.src, ent.sns, ent.snl, fp.fs, fp.fl, deref(cx.mar))
   aes := array_elem_span(cx.src, fts.s, fts.n)
@@ -27972,7 +30025,8 @@ standard_byte_field_eek := fn(base : ptr(Expr), cx : ptr(LCtx)) -> u8 {
   bv := field_base_vp(fp.base)
   if not bv.ok { return 0 }
   ent := deref(svec_at(SlotEntry, cx.slots, entry_of(cx.slots, cx.src, bv.s, bv.n)))
-  if ent.snl == 0 or (ent.ek != 2 and (ent.ek != 7 or not bv.via_ptr)) or is_packed(cx.decls, cx.src, ent.sns, ent.snl) { return 0 }
+  if not lower_ctx::streq(cx.src, ent.ns, ent.nl, bv.s, bv.n) { return 0 }
+  if ent.snl == 0 or (ent.ek != 2 and ent.ek != 7) or is_packed(cx.decls, cx.src, ent.sns, ent.snl) { return 0 }
   if not std_struct_has_direct_byte_layout(cx.decls, cx.src, ent.sns, ent.snl, deref(cx.mar)) { return 0 }
   fts := field_type_span(cx.decls, cx.src, ent.sns, ent.snl, fp.fs, fp.fl, deref(cx.mar))
   aes := array_elem_span(cx.src, fts.s, fts.n)
@@ -28015,6 +30069,81 @@ slice_elem_w_known := fn(src : ptr(u8), s : usize, n : usize) -> bool {
   if t == "u32" or t == "i32" or t == "bits32" or t == "char" or t == "f32" { return true }
   if t == "u64" or t == "i64" or t == "usize" or t == "isize" or t == "f64" or t == "bits64" { return true }
   false
+}
+
+## A field read off a local held as one plain word (`x := if c { s[1] } else { s[0] }` over a view of one-word
+## structs held as a struct, or the `y` of `A(n, y)` where the variant holds a struct or `str` beside another
+## value): no layout is known for it, and `field_slot` names the slot beside it (#2519).
+refuse_word_local_field := fn(base : ptr(Expr), fs : usize, fl : usize, cx : ptr(LCtx)) {
+  vn := var_name_span(base)
+  if vn.n == 0 {
+    fp := field_place_parts(base)
+    if fp.fl != 0 { refuse_word_local_field(fp.base, fp.fs, fp.fl, cx) }
+    return
+  }
+  ent := deref(svec_at(SlotEntry, cx.slots, entry_of(cx.slots, cx.src, vn.s, vn.n)))
+  if ent.ek != 0 or not lower_ctx::streq(cx.src, ent.ns, ent.nl, vn.s, vn.n) { return }
+  if field_word_offset(cx.decls, cx.src, ent.sns, ent.snl, fs, fl, deref(cx.mar)) >= 0 { return }
+  lower_show_src_line(cx.src, vn.s)
+  panic("selfhost: this field READ (the source line above) is off a local the x86_64 emitter holds as one plain word; write the struct type of the local, or give the value of a match arm a variant of its own")
+}
+
+## A store into an element of a view held under a type argument (`s : U` with `U = Slice(str)`, a local copied from
+## one) that no earlier path took: the emitters below step by the word and store one. An element of exactly one word is
+## stored right, except from a literal, which has no word value. A `str`, a wider struct or an enum would lose
+## its tail: it is refused with its source line (#2519).
+refuse_held_view_store := fn(base : ptr(Expr), v : ptr(Expr), cx : ptr(LCtx)) {
+  et := held_view_agg_elem(base, cx.slots, cx.decls, cx.src)
+  if et.n == 0 { return }
+  if agg_is_one_word(et, cx) and not gives_payload_literal(v, cx) { return }
+  lower_show_src_line(cx.src, var_name_span(base).s)
+  panic("selfhost: a store into an element of a view whose type is a type argument naming a `Slice` of structs, enums or `str` is not lowered; declare it `Slice(T)`")
+}
+## Whether `et` is a struct or an enum that is exactly one word of memory.
+agg_is_one_word := fn(et : CSpan, cx : ptr(LCtx)) -> bool {
+  if et.n == 0 { return false }
+  a := deref(cx.mar)
+  eb := base_type_name(cx.src, et.s, et.n)
+  if struct_decl_of(cx.decls, cx.src, eb.s, eb.n) >= 0 {
+    st := inst_struct_span_cx(et.s, et.n, cx)
+    sh := base_type_name(cx.src, st.s, st.n)
+    return struct_words(cx.decls, cx.src, st.s, st.n, a) == 1 and standard_struct_bytes(cx.decls, cx.src, sh.s, sh.n, a) == 8
+  }
+  if enum_decl_of(cx.decls, cx.src, eb.s, eb.n) < 0 { return false }
+  en := inst_enum_span_cx(et.s, et.n, cx)
+  is_niche_folded(cx.src, en.s, en.n) or enum_inst_words(cx.decls, cx.src, en.s, en.n, a) == 0
+}
+## Whether the value `e` is, or an `if` / `match` arm of it is, a struct literal or a variant literal with a payload.
+gives_payload_literal := fn(e : ptr(Expr), cx : ptr(LCtx)) -> bool {
+  match deref(e) {
+    Expr::StructLit => { true }
+    Expr::EnumLit(es, el, _vs, _vl, _np, phead) => {
+      match phead {
+        Some(_p) => { enum_decl_of(cx.decls, cx.src, es, el) >= 0 }
+        None => { false }
+      }
+    }
+    Expr::Unchecked(x) => { gives_payload_literal(x, cx) }
+    Expr::If(_c, t, x) => { gives_payload_literal(t, cx) or gives_payload_literal(x, cx) }
+    Expr::Match(_scr, arms) => {
+      mut cur : Option(ptr(mut Arm)) = arms
+      loop {
+        match cur {
+          Some(aq) => {
+            arm := deref(arm_p(aq))
+            ## null-ok: an arm with a statement body has no value expression
+            if unchecked bitcast(usize, arm.body) == 0 or gives_payload_literal(arm.body, cx) { return true }
+            cur = arm.next
+          }
+          None => { break }
+        }
+      }
+      false
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::Call | Expr::Field | Expr::AddrOf | Expr::Deref
+      | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField
+      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { false }
+  }
 }
 
 SlRef := struct { ok : bool, off : usize, is_ref : bool, is_byte : bool, ew : usize, sg : bool }
@@ -28118,7 +30247,8 @@ emit_slice_index_addr := fn(base : ptr(Expr), idx : ptr(Expr), in out sb : strbu
   if cx.vchk and slr.is_ref == false {
     push_str(sb, "  cmpq -")
     push_int(sb, i64(slr.off * 8))
-    push_str(sb, "(%rbp), %r8\n  jb 1f\n  ud2\n1:\n")
+    push_str(sb, "(%rbp), %r8\n")
+    emit_index_trap(idx, sb, cx)
   }
   push_str(sb, "  popq %rax\n")
   if slr.is_byte {
@@ -28219,7 +30349,7 @@ emit_pair_field_index_addr := fn(base : ptr(Expr), idx : ptr(Expr), in out sb : 
     push_str(sb, "(%rbp), %rcx\n")
   }
   push_str(sb, "  popq %rax\n")
-  if cx.vchk { push_str(sb, "  cmpq %rcx, %rax\n  jb 1f\n  ud2\n1:\n") }
+  if cx.vchk { push_str(sb, "  cmpq %rcx, %rax\n"); emit_index_trap(idx, sb, cx) }
   push_str(sb, "  imulq $")
   push_int(sb, pair_field_elem_stride(base, cx, a))
   push_str(sb, ", %rax\n  addq %rax, %rbx\n  movq %rbx, %rax\n")
@@ -28269,6 +30399,25 @@ emit_pair_field_store := fn(v : ptr(Expr), base : i64, in out sb : strbuf::StrBu
   push_str(sb, "(%rbp)\n  popq %rax\n  movq %rax, -")
   push_int(sb, (base + 1) * 8)
   push_str(sb, "(%rbp)\n")
+}
+
+## #1992 — store the view `v` into a struct field or a variant's payload. Where the package names an alias of a view,
+## a local view of pointers gives it its first two elements, not its pair: a field typed by the alias
+## (`V := Slice(ptr(P))`) and a parameter bound by it read the elements there (#2519). Every other view gives its pair.
+emit_view_member_store := fn(v : ptr(Expr), base : i64, in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) {
+  vn := var_name_span(v)
+  if vn.n != 0 {
+    ent := deref(svec_at(SlotEntry, cx.slots, entry_of(cx.slots, cx.src, vn.s, vn.n)))
+    if lower_ctx::streq(cx.src, ent.ns, ent.nl, vn.s, vn.n) and ent.ek == 5 and ent.is_ref and ent.eek == 7 and not ent.is_param
+        and package_names_view_alias(cx.decls, cx.src) {
+      push_str(sb, "  movq -")
+      push_int(sb, (ent.off + 1) * 8)
+      push_str(sb, "(%rbp), %rax\n")
+      emit_words_from_rax(sb, base, 2)
+      return
+    }
+  }
+  emit_pair_field_store(v, base, sb, cx, a, nl)
 }
 
 ## Types §9.4 — is `e` a `{ptr, len}` VIEW value `emit_str_pair` materializes as a 2-word pair? A str
@@ -28715,6 +30864,30 @@ emit_struct_call_words_at := fn(e : ptr(Expr), fb : i64, in out sb : strbuf::Str
   csw
 }
 
+## True iff the payload value `e`, not a folded `Option(ptr(T))`, is more than one word: what a variant of
+## several values has no place for.
+wide_component := fn(e : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> bool {
+  sli := struct_lit_info(e)
+  if sli.is_s {
+    ls := inst_struct_span_cx(sli.ss, sli.sl, cx)
+    return struct_words(cx.decls, cx.src, ls.s, ls.n, a) > 1
+  }
+  ## A variant without a value stores its discriminant alone (`P(A(30), 12, Option(u64).None)`).
+  elf := enum_lit_full(e)
+  if elf.is_e { return elf.np != 0 }
+  if str_lit_info(e).is_s or pair_value_expr(e, cx) { return true }
+  va := var_agg_info(e, cx.slots, cx.src)
+  if va.ek == 3 and is_niche_folded(cx.src, va.s, va.n) { return false }
+  if payload_agg_words(e, cx, a) > 1 or payload_enum_words(e, cx, a) > 1 { return true }
+  if payload_deref_struct_words(e, cx, a) > 1 or struct_call_words(e, cx, a) > 1 { return true }
+  if struct_place_type(e, cx, a).words > 1 { return true }
+  if enum_ret_call_d(e, cx.decls, cx.src, a) {
+    es := call_ret_enum_span_d(e, cx.decls, cx.src, a)
+    return es.n != 0 and enum_inst_words(cx.decls, cx.src, es.s, es.n, a) != 0
+  }
+  false
+}
+
 emit_enum_assign := fn(v : ptr(Expr), base : i64, in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) {
   match deref(v) {
     Expr::EnumLit(es, el, vs, vl, np, phead) => {
@@ -28728,12 +30901,13 @@ emit_enum_assign := fn(v : ptr(Expr), base : i64, in out sb : strbuf::StrBuf, cx
       ## walk the arena-linked `Arg` payload-value list; payload `i` is stored at word `i+1`,
       ## i.e. slot `base + 1 + i` (byte offset -(base + i + 2) * 8(%rbp)).
       mut g : Option(ptr(mut Arg)) = phead
-      mut i := 0
       mut pci : usize = 0
       loop {
         match g {
           Some(gq) => {
             ga := deref(arg_p(gq))
+            ## The word of payload `pci`, the one its match arm reads (`enum_payload_own_words`).
+            i := i64(pci * lower_layout::enum_payload_own_words(np, 1))
             reject_unsupported_enum_call_payload(es, el, vs, vl, ga.e, cx, a)
             ## A fixed-array payload is an inline aggregate, not one scalar payload word. Store its
             ## complete literal into the enum's payload block so a subsequent match binding aliases the
@@ -28743,10 +30917,10 @@ emit_enum_assign := fn(v : ptr(Expr), base : i64, in out sb : strbuf::StrBuf, cx
             if apw != 0 and i == 0 {
               if array_lit_info(ga.e).is_a {
                 emit_array_assign(ga.e, base - 1 - i, sb, cx, nl)
-                i += i64(apw)
               } else {
                 panic("selfhost: an enum array payload must be constructed from an array literal; bind the array to a local first")
               }
+              pci += 1
               g = ga.next
               continue
             }
@@ -28755,27 +30929,29 @@ emit_enum_assign := fn(v : ptr(Expr), base : i64, in out sb : strbuf::StrBuf, cx
             pwd := payload_deref_struct_words(ga.e, cx, a)
             ## #852 — a payload component declared `Option(ptr(T))` is one folded word, whatever its value
             ## form (a bare `Option.Some/None`, a folded local or field, a call).
-            pft := payload_folded_ty(cx.decls, cx.src, es, el, vs, vl, pci, deref(cx.mar))
+            pft := lit_payload_folded_ty(es, el, vs, vl, pci, cx)
             pci += 1
             if pft.n != 0 {
               emit_store_value(ga.e, CSpan(s = pft.s, n = pft.n), sb, cx, a, nl)
               push_str(sb, "  popq %rax\n  movq %rax, -")
               push_int(sb, (base - i) * 8)
               push_str(sb, "(%rbp)\n")
-              i += 1
+            } else if np > 1 and wide_component(ga.e, cx, a) {
+              ## Each of several values owns ONE word (`enum_payload_own_words`): a longer one would run over
+              ## the next value and past the block (#1344, #2334).
+              lower_show_src_line(cx.src, vs)
+              panic("selfhost: a value of more than one word beside another payload value of a variant (the source line above) has no place here; give the variant one payload, a struct of all its values")
             } else if psi.is_s {
               ## a STRUCT-literal payload (`V(P(a=…, …))`) — store ALL its words at the payload slots
               ## `base+1+i …` via `emit_struct_assign` (its base slot is `base+1+i`), then advance `i`
               ## by the struct's word count. Was `emit_gas` → a placeholder `$0` (a struct is not a
               ## scalar value), truncating the payload to one zero word (the aggregate-enum-payload bug).
               emit_struct_assign(ga.e, base - 1 - i, sb, cx, a, nl)
-              i += i64(struct_words(cx.decls, cx.src, psi.ss, psi.sl, deref(cx.mar)))
             } else if pstr.is_s {
               ## a str-literal payload (`V("…")`) — store its {ptr, len} as TWO words at `base+1+i` (ptr)
               ## and `base+2+i` (len), like a str local, then advance `i` by 2. Was `emit_gas` → one word
               ## (the ptr), dropping the len so a payload `match { V(s) => s.len }` read 0.
               emit_str_assign(ga.e, base - 1 - i, sb)
-              i += 2
             } else if pair_value_expr(ga.e, cx) {
               ## A Slice(T)/str VIEW expression (`d[lo..hi]`, `bytes(s)`, a view local, or a
               ## view-returning call) is a two-word payload even when it is not a literal. The scalar
@@ -28783,8 +30959,7 @@ emit_enum_assign := fn(v : ptr(Expr), base : i64, in out sb : strbuf::StrBuf, cx
               ## making a local `Option(Slice(T)).Some(view)` disagree with the return-register path.
               ## Reuse the struct-field pair store so pointer/length direction stays identical to the
               ## existing str-literal constructor path.
-              emit_pair_field_store(ga.e, base - 1 - i, sb, cx, a, nl)
-              i += 2
+              emit_view_member_store(ga.e, base - 1 - i, sb, cx, a, nl)
             } else if enum_lit_info(ga.e).is_e {
               ## a NESTED ENUM payload (`Outer.X(Inner.A(…))`) — store the inner enum's `[disc, payload…]`
               ## words at `base+1+i …` via `emit_enum_assign` (its base slot is `base+1+i`), then advance
@@ -28792,7 +30967,6 @@ emit_enum_assign := fn(v : ptr(Expr), base : i64, in out sb : strbuf::StrBuf, cx
               ## enum so `match X(i) { … match i { A(v) => … } }` read a garbage disc/payload.
               pei := enum_lit_info(ga.e)
               emit_enum_assign(ga.e, base - 1 - i, sb, cx, a, nl)
-              i += i64(enum_inst_words(cx.decls, cx.src, pei.es, pei.el, deref(cx.mar)))
             } else if enum_ret_call_d(ga.e, cx.decls, cx.src, a) {
               ## An enum-returning CALL payload (`Some(inner())` / `Err(make_e())`) already leaves the
               ## complete inner enum in the return registers. Store every word into the outer enum's
@@ -28810,7 +30984,6 @@ emit_enum_assign := fn(v : ptr(Expr), base : i64, in out sb : strbuf::StrBuf, cx
               ## width panics above) already established the shape, so the writer's call arm fires.
               cwok := emit_enum_place_words_at(ga.e, base - 1 - i, sb, cx, a, nl)
               if cwok == false { panic("selfhost: an enum CALL payload passed its own width guards but the shared enum-words writer declined it") }
-              i += i64(cew)
             } else if var_agg_info(ga.e, cx.slots, cx.src).ek == 2 and struct_words(cx.decls, cx.src, var_agg_info(ga.e, cx.slots, cx.src).s, var_agg_info(ga.e, cx.slots, cx.src).n, deref(cx.mar)) > 1 {
               ## a MULTI-WORD struct VAR payload (`Some(q)` with q a struct LOCAL / by-ref param) — store ALL
               ## its words at the payload slots `base-i, base-i-1, …`, then advance `i` by the struct's word
@@ -28842,7 +31015,6 @@ emit_enum_assign := fn(v : ptr(Expr), base : i64, in out sb : strbuf::StrBuf, cx
                   push_str(sb, "(%rbp)\n")
                 }
               }
-              i += i64(pwv)
             } else if pwd > 1 {
               ## #1212 — a `deref(p)` STRUCT payload (`o := Option(S).Some(deref(p))`): the store dual of
               ## `emit_enum_value`'s pderef arm. Evaluate the pointer into %r11 and copy pointee word j to
@@ -28856,7 +31028,6 @@ emit_enum_assign := fn(v : ptr(Expr), base : i64, in out sb : strbuf::StrBuf, cx
                 push_int(sb, (base - i - i64(j)) * 8)
                 push_str(sb, "(%rbp)\n")
               }
-              i += i64(pwd)
             } else if var_agg_info(ga.e, cx.slots, cx.src).ek == 3 and (1 + enum_inst_words(cx.decls, cx.src, var_agg_info(ga.e, cx.slots, cx.src).s, var_agg_info(ga.e, cx.slots, cx.src).n, deref(cx.mar))) > 1 {
               ## A MULTI-WORD ENUM VAR payload (`Some(r)` with r an enum LOCAL/PARAM) — copy the complete
               ## inner `[disc, payload…]` block into the outer payload. This is the storage dual of the
@@ -28867,17 +31038,18 @@ emit_enum_assign := fn(v : ptr(Expr), base : i64, in out sb : strbuf::StrBuf, cx
               pwv := 1 + enum_inst_words(cx.decls, cx.src, vai.s, vai.n, deref(cx.mar))
               pwok := emit_enum_place_words_at(ga.e, base - 1 - i, sb, cx, a, nl)
               if pwok == false { panic("selfhost: a multi-word enum VAR payload passed its own `ek == 3` guard but the shared enum-words writer declined it") }
-              i += i64(pwv)
             } else if struct_call_words(ga.e, cx, a) > 1 {
               ## A multi-word STRUCT-returning CALL payload (`E.A(mk())`): the scalar arm below kept only
               ## word 0 (%rax), a silent wrong value for every later field.
-              i += i64(emit_struct_call_words_at(ga.e, base - 1 - i, sb, cx, a, nl))
+              emit_struct_call_words_at(ga.e, base - 1 - i, sb, cx, a, nl)
+            } else if struct_place_type(ga.e, cx, a).words > 1 {
+              ## #1992: a multi-word struct at a place (`Some(x.s)`, `Some(g[1])`), which the scalar arm cut to word 0.
+              emit_struct_place_at(ga.e, base - 1 - i, sb, cx, a, nl)
             } else {
               emit_gas(ga.e, sb, cx, a, nl)
               push_str(sb, "  popq %rax\n  movq %rax, -")
               push_int(sb, (base - i) * 8)
               push_str(sb, "(%rbp)\n")
-              i += 1
             }
             g = ga.next
           }
@@ -29356,17 +31528,8 @@ emit_return_value := fn(rv : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCt
                   } else {
                     ## #852 — a folded `Option(ptr(T))` component binds as that one-word Option (ek 3). #858 — a
                     ## `ptr(S)` / `ptr(E)` component carries its pointee, as in `emit_enum_match`.
-                    bpf := payload_folded_ty(cx.decls, cx.src, ses, sel, am2.vs, am2.vl, usize(bi), deref(cx.mar))
-                    tbpt := variant_bind_pointee(cx.decls, cx.src, ses, sel, am2.vs, am2.vl, nbind, bi, deref(cx.mar))
-                    mut tbk : u8 = 0
-                    mut tbs := 0
-                    mut tbl := 0
-                    if bpf.n != 0 { tbk = 3; tbs = bpf.s; tbl = bpf.n }
-                    else {
-                      tbk = pointee_agg_kind(cx.decls, cx.src, tbpt.s, tbpt.n)
-                      if tbk != 0 { tbs = tbpt.s; tbl = tbpt.n }
-                    }
-                    svec_push(deref(cx.slots), SlotEntry(ns = bmns, nl = bmnl, off = sbase - 1 - bi, sns = tbs, snl = tbl, ek = tbk, estride = 1, eek = 0, is_ref = false))
+                    tbk := match_bind_kind(ses, sel, am2.vs, am2.vl, nbind, bi, cx, a)
+                    svec_push(deref(cx.slots), SlotEntry(ns = bmns, nl = bmnl, off = sbase - 1 - bi * lower_layout::enum_payload_own_words(nbind, 1), sns = tbk.s, snl = tbk.n, ek = tbk.ek, estride = 1, eek = 0, is_ref = false))
                   }
                   bi += 1
                   bnd = bnd_next(bndq)
@@ -29425,16 +31588,7 @@ emit_return_value := fn(rv : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCt
     ## The destination is a one-shot temporary (this branch is for a NON-aggregate return, so the
     ## struct is discarded after the call) — reclaim it after the call so a second unbound wide-SRET
     ## call in the same fn reuses the single reserved block instead of overflowing the `imax` pool.
-    ov_sd := cx.sret_call
-    if call_needs_sret_dst(rv, cx.decls, cx.src, a) {
-      ov_next := cx.agg_next
-      cx.sret_call = agg_alloc(cx)
-      emit_gas(rv, sb, cx, a, nl)
-      cx.sret_call = ov_sd
-      cx.agg_next = ov_next
-    } else {
-      emit_gas(rv, sb, cx, a, nl)
-    }
+    emit_unread_value(rv, sb, cx, a, nl)
     push_str(sb, "  popq %rax\n")
   }
   push_str(sb, "  jmp ")
@@ -29530,6 +31684,22 @@ match_if_agg_kind := fn(v : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a : 
   agg_kind_of(fb, decls, src, a)
 }
 
+## What the name bound to payload `bi` of `nbind` is in the frame: a folded `Option(ptr(T))` is an enum of one word
+## (#852), a `ptr(S)` / `ptr(E)` carries its pointee (#858), a struct whose payload words hold it whole is a struct
+## (#1992: its fields read 0), and anything else is one untyped word. Every arm that binds payloads asks here.
+MatchBind := struct { ek : u8, s : usize, n : usize }
+pub match_bind_kind := fn(es : usize, el : usize, vs : usize, vl : usize, nbind : usize, bi : usize, cx : ptr(LCtx), a : rt::Arena) -> MatchBind {
+  f := payload_folded_ty(cx.decls, cx.src, es, el, vs, vl, bi, deref(cx.mar))
+  if f.n != 0 { return MatchBind(ek = 3, s = f.s, n = f.n) }
+  p := variant_bind_pointee(cx.decls, cx.src, es, el, vs, vl, nbind, bi, deref(cx.mar))
+  pk := pointee_agg_kind(cx.decls, cx.src, p.s, p.n)
+  if pk != 0 { return MatchBind(ek = pk, s = p.s, n = p.n) }
+  t := lower_layout::variant_bind_type(cx.decls, cx.src, es, el, vs, vl, nbind, bi, deref(cx.mar))
+  b := base_type_name(cx.src, t.s, t.n)
+  if t.n != 0 and struct_decl_of(cx.decls, cx.src, b.s, b.n) >= 0 and (nbind == 1 or struct_words(cx.decls, cx.src, t.s, t.n, a) <= 1) { return MatchBind(ek = 2, s = t.s, n = t.n) }
+  MatchBind(ek = 0, s = 0, n = 0)
+}
+
 ## Store one match-arm / if-branch VALUE body into an aggregate/str LOCAL's slots at `base` — the
 ## per-branch primitive of `emit_val_match_to_local` / `emit_val_if_to_local`. Dispatches on the
 ## body's own kind: a struct/enum/array via the existing `emit_*_assign`; a str materializes its
@@ -29575,10 +31745,17 @@ emit_arm_val_store := fn(body : ptr(Expr), base : i64, in out sb : strbuf::StrBu
         ## { … } else { … }` family into a real store instead of a reject; a shape it declines still
         ## falls to the panic below. Nothing in the tree reached this panic (the gate is green), so
         ## this can only convert a reject into a correct store, never change a working emission.
-        if emit_enum_place_words_at(body, base, sb, cx, a, nl) == false {
+        ## A view (`w.0` over a `Slice(T)`) is no struct here: the binding holds a view whose element type this
+        ## copy would not give it.
+        spt := struct_place_type(body, cx, a)
+        spv := lower_layout::view_elem_span(cx.src, spt.ts, spt.tl).n != 0
+        if spt.ok and not spv { emit_struct_place_at(body, base, sb, cx, a, nl) }
+        else if emit_enum_place_words_at(body, base, sb, cx, a, nl) == false {
         ## An aggregate `if`/`match` branch VALUE of a shape this deliverer does not lower — a wide
         ## (>7-word SRET) struct-returning call, or a tuple-returning call. FAIL LOUD (never a
         ## silent word-0 store): bind such a branch to a local first, then read that local.
+        abo := index_base_blame_off(body)
+        if abo != 0 { lower_show_src_line(cx.src, abo) }
         panic("selfhost: an aggregate `if`/`match` branch value of an unsupported shape — only a struct/enum/array literal, a str value, a small-struct-returning call, or an enum place/call/field/element deliver into the binding's slots (a wide-struct / tuple-returning call branch is not yet lowered; bind it to a local first)")
         }
       }
@@ -29669,10 +31846,8 @@ emit_val_match_to_local := fn(scrut : ptr(Expr), head : Option(ptr(mut Arm)), ba
           loop {
             match ebnd {
               Some(ebndq) => {
-                epf := payload_folded_ty(cx.decls, cx.src, ses, sel, eam2.vs, eam2.vl, usize(ebi), deref(cx.mar))
-                mut epfk : u8 = 0
-                if epf.n != 0 { epfk = 3 }
-                svec_push(deref(cx.slots), SlotEntry(ns = bnd_ns(ebndq), nl = bnd_nl(ebndq), off = sbase - 1 - ebi, sns = epf.s, snl = epf.n, ek = epfk, estride = 1, eek = 0, is_ref = false))
+                ebk := match_bind_kind(ses, sel, eam2.vs, eam2.vl, bind_count(eam2.binds_head), ebi, cx, a)
+                svec_push(deref(cx.slots), SlotEntry(ns = bnd_ns(ebndq), nl = bnd_nl(ebndq), off = sbase - 1 - ebi * lower_layout::enum_payload_own_words(bind_count(eam2.binds_head), 1), sns = ebk.s, snl = ebk.n, ek = ebk.ek, estride = 1, eek = 0, is_ref = false))
                 ebi += 1
                 ebnd = bnd_next(ebndq)
               }
@@ -30170,17 +32345,8 @@ emit_match_stmt := fn(scrut : ptr(Expr), head_in : Option(ptr(mut Arm)), in out 
                 } else {
                   ## #852 — a folded `Option(ptr(T))` component binds as that one-word Option (ek 3). #858 — a
                   ## `ptr(S)` / `ptr(E)` component carries its pointee, as in `emit_enum_match`.
-                  spf := payload_folded_ty(cx.decls, cx.src, ses, sel, am2.vs, am2.vl, usize(bi), deref(cx.mar))
-                  sbpt := variant_bind_pointee(cx.decls, cx.src, ses, sel, am2.vs, am2.vl, nbind2, bi, deref(cx.mar))
-                  mut sbk : u8 = 0
-                  mut sbs := 0
-                  mut sbl := 0
-                  if spf.n != 0 { sbk = 3; sbs = spf.s; sbl = spf.n }
-                  else {
-                    sbk = pointee_agg_kind(cx.decls, cx.src, sbpt.s, sbpt.n)
-                    if sbk != 0 { sbs = sbpt.s; sbl = sbpt.n }
-                  }
-                  svec_push(deref(cx.slots), SlotEntry(ns = bmns, nl = bmnl, off = sbase - 1 - bi, sns = sbs, snl = sbl, ek = sbk, estride = 1, eek = 0, is_ref = false, tmod_s = enum_owner_s, tmod_l = enum_owner_l))
+                  sbk := match_bind_kind(ses, sel, am2.vs, am2.vl, nbind2, bi, cx, a)
+                  svec_push(deref(cx.slots), SlotEntry(ns = bmns, nl = bmnl, off = sbase - 1 - bi * lower_layout::enum_payload_own_words(nbind2, 1), sns = sbk.s, snl = sbk.n, ek = sbk.ek, estride = 1, eek = 0, is_ref = false, tmod_s = enum_owner_s, tmod_l = enum_owner_l))
                 }
                 bi += 1
                 bnd = bnd_next(bndq)
@@ -30965,16 +33131,7 @@ emit_st_expr_stmt := fn(e : ptr(Expr), nx : Option(ptr(mut Stmt)), head : Option
         ## the reclaim the bump pointer advanced past every call and the second unbound call overflowed
         ## the `imax`-sized pool (the "aggregate-value call-arg temp pool overflow" the concrete-only
         ## form of this fix used to hit the moment a fn held two bare wide-SRET calls).
-        if call_needs_sret_dst(e, cx.decls, cx.src, a) {
-          ov := cx.sret_call
-          ov_next := cx.agg_next
-          cx.sret_call = agg_alloc(cx)
-          emit_gas(e, sb, cx, a, nl)
-          cx.sret_call = ov
-          cx.agg_next = ov_next
-        } else {
-          emit_gas(e, sb, cx, a, nl)
-        }
+        emit_unread_value(e, sb, cx, a, nl)
         push_str(sb, "  popq %rax\n")
       }
     }
@@ -31013,7 +33170,7 @@ emit_st_comp_for_range := fn(cst : ptr(mut Stmt), rvs : usize, rvl : usize, rlo 
             aent := deref(svec_at(SlotEntry, cx.slots, aei))
             if lower_ctx::streq(cx.src, aent.ns, aent.nl, vsp.s, vsp.n) {
               asv := svec_len(cx.slots)
-              svec_push(deref(cx.slots), SlotEntry(ns = rvs, nl = rvl, off = aent.off, sns = aent.sns, snl = aent.snl, ek = aent.ek, estride = aent.estride, eek = aent.eek, is_ref = aent.is_ref, tmod_s = aent.tmod_s, tmod_l = aent.tmod_l, pps = aent.pps, ppl = aent.ppl, is_param = aent.is_param))
+              svec_push(deref(cx.slots), SlotEntry(ns = rvs, nl = rvl, off = aent.off, sns = aent.sns, snl = aent.snl, ek = aent.ek, estride = aent.estride, eek = aent.eek, is_ref = aent.is_ref, tmod_s = aent.tmod_s, tmod_l = aent.tmod_l, pps = aent.pps, ppl = aent.ppl, is_param = aent.is_param, elems_copy = aent.elems_copy, param_copy = aent.param_copy))
               ## the body (not the argument, a node of the caller's) is the iteration's
               lower_layout::ir_rec_enter_iter(cst, psite, pk)
               emit_stmts(rbody, sb, cx, nl)
@@ -31314,7 +33471,8 @@ emit_stmts := fn(head : Option(ptr(mut Stmt)), in out sb : strbuf::StrBuf, cx : 
           ## into the field's reserved frame slot. The field lives at slot `base_off + index`,
           ## i.e. byte offset -(slot + 1) * 8(%rbp) — the store dual of the `Field` READ.
           Stmt::FieldAssign(bns, bnl, fns, fnl, fv, nx) => {
-            emit_st_field_assign(bns, bnl, fns, fnl, fv, sb, cx, a, nl)
+            fap := field_store_place(bns, bnl, fns, fnl, cx)
+            if not emit_agg_place_store(fap, fv, sb, cx, a, nl) and not emit_scalar_place_store(fap, fv, sb, cx, a, nl) { emit_st_field_assign(bns, bnl, fns, fnl, fv, sb, cx, a, nl) }
             s = nx
           }
           ## `o.i.v = <expr>` — a NESTED field store. Resolve the place's frame slot via `field_slot`
@@ -31322,7 +33480,7 @@ emit_stmts := fn(head : Option(ptr(mut Stmt)), in out sb : strbuf::StrBuf, cx : 
           ## lower the value, store it. Scalar-word field; a LOCAL struct base (`field_slot` reads the
           ## base var's frame slot — a by-ref/ptr nested base is future work).
           Stmt::FieldPathAssign(pl, v, nx) => {
-            emit_st_field_path_assign(pl, v, sb, cx, a, nl)
+            if not emit_agg_place_store(pl, v, sb, cx, a, nl) and not emit_scalar_place_store(pl, v, sb, cx, a, nl) { emit_st_field_path_assign(pl, v, sb, cx, a, nl) }
             s = nx
           }
           Stmt::While(cnd, b, nx) => {
@@ -31683,7 +33841,8 @@ emit_stmts := fn(head : Option(ptr(mut Stmt)), in out sb : strbuf::StrBuf, cx : 
           ## lowering), pop the value into %rbx, and store `movq %rbx, (%rax)`. The store dual of
           ## the `Index` READ.
           Stmt::IndexAssign(ib, ii, iv, nx) => {
-            emit_st_index_assign(ib, ii, iv, sb, cx, a, nl)
+            iap := elem_store_place(ib, ii, cx)
+            if not emit_agg_place_store(iap, iv, sb, cx, a, nl) and not emit_scalar_place_store(iap, iv, sb, cx, a, nl) { emit_st_index_assign(ib, ii, iv, sb, cx, a, nl) }
             s = nx
           }
           ## An `a[i].f = v` element-field write: lower the value (left on the stack), compute the
@@ -31691,7 +33850,8 @@ emit_stmts := fn(head : Option(ptr(mut Stmt)), in out sb : strbuf::StrBuf, cx : 
           ## into %rbx, and store `movq %rbx, (%rax)`. The store dual of the `Field(Index(...), f)`
           ## READ.
           Stmt::IndexFieldAssign(fia, fii, ifs, ifl, fiv, nx) => {
-            emit_st_index_field_assign(fia, fii, ifs, ifl, fiv, sb, cx, a, nl)
+            ifp := elem_field_store_place(fia, fii, ifs, ifl, cx)
+            if not emit_agg_place_store(ifp, fiv, sb, cx, a, nl) and not emit_scalar_place_store(ifp, fiv, sb, cx, a, nl) { emit_st_index_field_assign(fia, fii, ifs, ifl, fiv, sb, cx, a, nl) }
             s = nx
           }
           ## A `for i in lo .. hi { body }`: desugar to a counted while. Store `lo` into `i`'s
@@ -31928,8 +34088,8 @@ emit_stmts := fn(head : Option(ptr(mut Stmt)), in out sb : strbuf::StrBuf, cx : 
               ## local or a view of one sits `layout_elem_stride_bytes` apart (§6.4), not `estride` words, and
               ## its value is that byte image: the loop stepped a word per element and read past the elements.
               ## The same stride and image copy `xs[i]` and `e := xs[i]` use (`slot_elem_stride_bytes`,
-              ## `emit_elem_copy_in`); a parameter's element keeps its word path.
-              if (is_agg_arr or is_agg_slice) and not bent.is_param and bent.eek == 2 and bent.snl != 0 and std_array_elem_byte_tier(cx.decls, cx.src, bent.sns, bent.snl, a) {
+              ## `emit_elem_copy_in`); a parameter's element of whole words keeps its word path (#1992).
+              if (is_agg_arr or is_agg_slice) and bent.eek == 2 and bent.snl != 0 and std_array_elem_byte_tier(cx.decls, cx.src, bent.sns, bent.snl, a) and (not bent.is_param or slot_elem_stride_bytes(bent, cx.decls, cx.src, a) != i64(agg_stride * 8)) {
                 ## kind-literal-ok: #1936 — `std_copy_kind` answers an integer kind until it becomes an enum
                 if std_copy_kind(cx.decls, cx.src, bent.sns, bent.snl, a) != 1 {
                   lower_show_src_line(cx.src, fns)
@@ -32490,6 +34650,14 @@ bind_param_shape := fn(in out slots : SVec, pm : Param, src : ptr(u8), decls : p
   if gpl != 0 and itl != 0 and lower_ctx::streq(src, pm.ts, pm.tl, gps, gpl) { pts = its; ptl = itl }
   else if gpl2 != 0 and itl2 != 0 and lower_ctx::streq(src, pm.ts, pm.tl, gps2, gpl2) { pts = its2; ptl = itl2 }
   else if gpl3 != 0 and itl3 != 0 and lower_ctx::streq(src, pm.ts, pm.tl, gps3, gpl3) { pts = its3; ptl = itl3 }
+  ## An element type that is refused in a written `Slice(T)` is refused in a view named by an alias or by a type
+  ## argument too: its fields would be read out of the pointers' own array.
+  av := lower_layout::targ_unalias(decls, src, pts, ptl)
+  ah := base_type_name(src, av.s, av.n)
+  if slice_ann_elem_span(src, pm.ns, pm.nl).n == 0 and lower_layout::is_view_struct(decls, src, ah.s, ah.n) {
+    ae := typearg_at(src, ah.s, ah.n, 0)
+    reject_wide_slice_elem(src, ae.s, ae.n, pm.ns)
+  }
   ## GENERIC POINTER-to-type-param param `p : ptr(V)` / `ptr(mut V)`: substitute the pointee `V`
   ## (`pm.pps`/`pm.ppl`) through the instance Subst so the ek 6/ek 7 (pointer-to-enum / -struct)
   ## checks below see the CONCRETE pointee, binding `p` as a pointer-to-struct/enum instead of a bare
@@ -32681,7 +34849,7 @@ bind_param_shape := fn(in out slots : SVec, pm : Param, src : ptr(u8), decls : p
       gess = parse_arr_len(src, pts, ptl)
     }
     off := svec_len(ptr(slots))
-    svec_push(slots, SlotEntry(ns = pm.ns, nl = pm.nl, off = off, sns = gess, snl = gesl, ek = 5, estride = gestride, eek = geek, is_ref = true))
+    svec_push(slots, SlotEntry(ns = pm.ns, nl = pm.nl, off = off, sns = gess, snl = gesl, ek = 5, estride = gestride, eek = geek, is_ref = true, pps = pts, ppl = ptl))
   } else {
     sdi := struct_decl_of(decls, src, bs, bl)
     edi := enum_decl_of(decls, src, bs, bl)
@@ -33155,10 +35323,8 @@ emit_fn_ir := fn(d : Decl, di : usize, in out sb : strbuf::StrBuf, p : ptr(PCtx)
       ir_inl_tmp = i64(ib) + i64(inl_reserve) - 1
     }
   }
-  mut cxv := LCtx(src = p.src, slots = ptr(slots), decls = p.decls, mar = p.mar, epi = 0, ret_enum = false, ret_struct = false, ret_tuple = false, ret_str = false, ret_float = false, ret_ss = 0, ret_sl = 0, tslot = ir_tslot, str_tmp = ir_str_tmp, agg_tmp = ir_agg_tmp, inl_tmp = ir_inl_tmp, mod_s = d.mod_start, mod_l = d.mod_len, brk = -1, cont = -1, gp_s = 0, gp_l = 0, it_s = 0, it_l = 0, gp2_s = 0, gp2_l = 0, it2_s = 0, it2_l = 0, gp3_s = 0, gp3_l = 0, it3_s = 0, it3_l = 0, cf_var_s = 0, cf_var_l = 0, cf_fld_s = 0, cf_fld_l = 0, cf_ty_s = 0, cf_ty_l = 0, cf_pay_s = 0, cf_pay_l = 0, cf_pay_ty_s = 0, cf_pay_ty_l = 0, cf_curvar_s = 0, cf_curvar_l = 0, cf_vloop_s = 0, cf_vloop_l = 0, pack_args = Option.None, agg_next = ir_agg_next, agg_peak = ir_agg_next, agg_w = ir_agg_w, tcomps = ptr(tup_layout), tail = false, call_cidx = -1, mdepth = 0, swidth = ir_swidth, ret_sret = false, sret_slot = 0, sret_call = -1, vchk = true, vinst = p.vinst, defer_active = false, defer_n = 0, defer_sp = 0, defer_inner = [0; 128], defer_blk = [0; 128], defer_blk_head = [Option.None; 128], defer_map = [0; 128], defer_map_len = [0; 128], defer_frame = [0; 64], loop_sp = 0, loop_tab = rt::WTab(0), loop_cap = rt::Words(0), ir_stop = Option.None, ind_fn_fmask = 0)
-  cxv.fn_id = di
-  cxv.ctslots = ptr(ir_cts)
-  cx := ptr(cxv)
+  mut cxv := LCtx(src = p.src, slots = ptr(slots), decls = p.decls, mar = p.mar, epi = 0, ret_enum = false, ret_struct = false, ret_tuple = false, ret_str = false, ret_float = false, ret_ss = 0, ret_sl = 0, tslot = ir_tslot, str_tmp = ir_str_tmp, agg_tmp = ir_agg_tmp, late_idx = 0, late_slot = 0, inl_tmp = ir_inl_tmp, mod_s = d.mod_start, mod_l = d.mod_len, brk = -1, cont = -1, gp_s = 0, gp_l = 0, it_s = 0, it_l = 0, gp2_s = 0, gp2_l = 0, it2_s = 0, it2_l = 0, gp3_s = 0, gp3_l = 0, it3_s = 0, it3_l = 0, cf_var_s = 0, cf_var_l = 0, cf_fld_s = 0, cf_fld_l = 0, cf_ty_s = 0, cf_ty_l = 0, cf_pay_s = 0, cf_pay_l = 0, cf_pay_ty_s = 0, cf_pay_ty_l = 0, cf_curvar_s = 0, cf_curvar_l = 0, cf_vloop_s = 0, cf_vloop_l = 0, pack_args = Option.None, agg_next = ir_agg_next, agg_peak = ir_agg_next, agg_w = ir_agg_w, tcomps = ptr(tup_layout), tail = false, call_cidx = -1, mdepth = 0, swidth = ir_swidth, ret_sret = false, sret_slot = 0, sret_call = -1, vchk = true, vinst = p.vinst, defer_active = false, defer_n = 0, defer_sp = 0, defer_inner = [0; 128], defer_blk = [0; 128], defer_blk_head = [Option.None; 128], defer_map = [0; 128], defer_map_len = [0; 128], defer_frame = [0; 64], loop_sp = 0, loop_tab = rt::WTab(0), loop_cap = rt::Words(0), ir_stop = Option.None, ind_fn_fmask = 0, fn_id = di, ctslots = ptr(ir_cts))
+  cx : ptr(mut LCtx) = ptr(cxv)
   IRV_N = 0
   IRV_NEXT = 0
   IRL_N = 0
@@ -34213,9 +36379,7 @@ emit_fn_pool := fn(d : Decl, di : usize, in out sb : strbuf::StrBuf, p : ptr(PCt
   ## push/drain ops are skipped and the emitted tree gas stays byte-identical (the TOOL-1 fixpoint is
   ## neutral). `defer_sp` starts at 0: the fn body has NO frame, only nested blocks push.
   d_has_defer := stmts_have_defer(d.body_stmts, p.src, deref(p.mar))
-  mut cx := LCtx(src = p.src, slots = ptr(slots), decls = p.decls, mar = p.mar, epi = lepi, ret_enum = renum, ret_struct = rstruct, ret_tuple = rtuple, ret_str = rstr, ret_float = rfloat, ret_ss = ers, ret_sl = erl, tslot = i64(lt), str_tmp = str_tmp_top, agg_tmp = agg_tmp_top, inl_tmp = inl_tmp_base, mod_s = d.mod_start, mod_l = d.mod_len, brk = -1, cont = -1, gp_s = gps, gp_l = gpl, it_s = its, it_l = itl, gp2_s = gps2, gp2_l = gpl2, it2_s = its2, it2_l = itl2, gp3_s = gps3, gp3_l = gpl3, it3_s = its3, it3_l = itl3, cf_var_s = 0, cf_var_l = 0, cf_fld_s = 0, cf_fld_l = 0, cf_ty_s = 0, cf_ty_l = 0, cf_pay_s = 0, cf_pay_l = 0, cf_pay_ty_s = 0, cf_pay_ty_l = 0, cf_curvar_s = 0, cf_curvar_l = 0, cf_vloop_s = 0, cf_vloop_l = 0, pack_args = Option.None, agg_next = agg_tmp_base, agg_peak = agg_tmp_base, agg_w = i64(aggw), tcomps = ptr(tup_layout), tail = tailmode, call_cidx = -1, mdepth = 0, swidth = scr_w, ret_sret = d_is_sret, sret_slot = sret_slot, sret_call = -1, vchk = true, vinst = p.vinst, defer_active = d_has_defer, defer_n = 0, defer_sp = 0, defer_inner = [0; 128], defer_blk = [0; 128], defer_blk_head = [Option.None; 128], defer_map = [0; 128], defer_map_len = [0; 128], defer_frame = [0; 64], loop_sp = 0, loop_tab = rt::WTab(0), loop_cap = rt::Words(0), ir_stop = Option.None, ind_fn_fmask = 0)
-  cx.fn_id = di
-  cx.ctslots = ptr(ct_slots)
+  mut cx := LCtx(src = p.src, slots = ptr(slots), decls = p.decls, mar = p.mar, epi = lepi, ret_enum = renum, ret_struct = rstruct, ret_tuple = rtuple, ret_str = rstr, ret_float = rfloat, ret_ss = ers, ret_sl = erl, tslot = i64(lt), str_tmp = str_tmp_top, agg_tmp = agg_tmp_top, late_idx = 0, late_slot = 0, inl_tmp = inl_tmp_base, mod_s = d.mod_start, mod_l = d.mod_len, brk = -1, cont = -1, gp_s = gps, gp_l = gpl, it_s = its, it_l = itl, gp2_s = gps2, gp2_l = gpl2, it2_s = its2, it2_l = itl2, gp3_s = gps3, gp3_l = gpl3, it3_s = its3, it3_l = itl3, cf_var_s = 0, cf_var_l = 0, cf_fld_s = 0, cf_fld_l = 0, cf_ty_s = 0, cf_ty_l = 0, cf_pay_s = 0, cf_pay_l = 0, cf_pay_ty_s = 0, cf_pay_ty_l = 0, cf_curvar_s = 0, cf_curvar_l = 0, cf_vloop_s = 0, cf_vloop_l = 0, pack_args = Option.None, agg_next = agg_tmp_base, agg_peak = agg_tmp_base, agg_w = i64(aggw), tcomps = ptr(tup_layout), tail = tailmode, call_cidx = -1, mdepth = 0, swidth = scr_w, ret_sret = d_is_sret, sret_slot = sret_slot, sret_call = -1, vchk = true, vinst = p.vinst, defer_active = d_has_defer, defer_n = 0, defer_sp = 0, defer_inner = [0; 128], defer_blk = [0; 128], defer_blk_head = [Option.None; 128], defer_map = [0; 128], defer_map_len = [0; 128], defer_frame = [0; 64], loop_sp = 0, loop_tab = rt::WTab(0), loop_cap = rt::Words(0), ir_stop = Option.None, ind_fn_fmask = 0, fn_id = di, ctslots = ptr(ct_slots))
   emit_stmts(d.body_stmts, sb, ptr(cx), nl)
   ## Trailing return: an enum- or 2-word-struct-returning fn materializes the value into
   ## %rax/%rdx (no stack push); a scalar fn lowers the value onto the stack and pops it into %rax.
@@ -34274,16 +36438,7 @@ emit_fn_pool := fn(d : Decl, di : usize, in out sb : strbuf::StrBuf, p : ptr(PCt
     ## reaches the discard arm. Publish a destination for a wide-SRET callee here too (#711).
     ## The destination is a one-shot temporary (non-aggregate return → the struct is discarded after
     ## the call) — reclaim it so the single reserved block is reusable, not exhausted per call.
-    ov_sd := cx.sret_call
-    if call_needs_sret_dst(d.value, p.decls, p.src, deref(p.mar)) {
-      ov_next := cx.agg_next
-      cx.sret_call = agg_alloc(ptr(cx))
-      emit_gas(d.value, sb, ptr(cx), deref(p.mar), nl)
-      cx.sret_call = ov_sd
-      cx.agg_next = ov_next
-    } else {
-      emit_gas(d.value, sb, ptr(cx), deref(p.mar), nl)
-    }
+    emit_unread_value(d.value, sb, ptr(cx), deref(p.mar), nl)
     push_str(sb, "  popq %rax\n")
     ## an f64/f32-returning fn delivers its value in %xmm0 (the SSE return register).
     if rfloat { push_str(sb, "  movq %rax, %xmm0\n") }
@@ -35640,11 +37795,78 @@ emit_syscall_fn := fn(d : Decl, src : ptr(u8), in out sb : strbuf::StrBuf) {
   push_str(sb, "  syscall\n  ret\n")
 }
 
+## The module of the function being lowered, and the module that declares the default written into it. `values`:
+## a value's name is as good as a literal where both read the same declaration.
+DefaultAt := struct { ms : usize, ml : usize, ds : usize, dl : usize, values : bool }
+## Is the function that a default calls as `[cs, cs+cl)` the same one from the caller's module as from the
+## default's own? A local or a module-level value of that name would be called instead (Declarations §6.1).
+default_call_same := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, at : DefaultAt) -> bool {
+  if cl == 0 or driver::d_colon_pos(src, cs, cl) >= 0 { return false }
+  if driver::d_ovl_bind_count(cs, cl, src) != 0 or walk_module_value(decls, src, CSpan(s = cs, n = cl)) { return false }
+  own := callee_decl_idx(decls, src, cs, cl, at.ds, at.dl)
+  own >= 0 and own == callee_decl_idx(decls, src, cs, cl, at.ms, at.ml)
+}
+## Does the value name `[vs, vs+vl)` of a default mean the same module-level value in the function being lowered?
+## It does in the default's own module, unless the function binds the name (Declarations §6.1). A name of no
+## module-level value is a parameter of the callee.
+default_value_same := fn(decls : ptr(rt::Vec), src : ptr(u8), vs : usize, vl : usize, at : DefaultAt) -> bool {
+  if not at.values or driver::d_colon_pos(src, vs, vl) >= 0 or driver::d_ovl_bind_count(vs, vl, src) != 0 { return false }
+  if not lower_ctx::streq(src, at.ms, at.ml, at.ds, at.dl) { return false }
+  nv : NamedValue = named_value(decls, src, vs, vl, at.ms, at.ml, 0)
+  match nv { NamedValue::NvAt(_i) => { true }; NamedValue::NvNone | NamedValue::NvMany => { false } }
+}
+## Does the default `e` mean in the function `d`, which has it as an argument, what it means where it is written?
+pub default_same_in := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool {
+  driver::d_ovl_enter(d, src)
+  same := default_closed(e, decls, src, DefaultAt(ms = d.mod_start, ml = d.mod_len, ds = 0, dl = 0, values = true))
+  driver::d_ovl_leave()
+  same
+}
+## `at` for the name at `s` of a default: a default can hold another function's, so with `values` the module is the
+## one whose text spells the name.
+default_home := fn(at : DefaultAt, src : ptr(u8), s : usize) -> DefaultAt {
+  if not at.values { return at }
+  match lower_layout::spelling_module_at(src, s) {
+    Some(m) => { DefaultAt(ms = at.ms, ml = at.ml, ds = m.s, dl = m.l, values = true) }
+    None => { DefaultAt(ms = at.ms, ml = at.ml, ds = at.ds, dl = at.dl, values = false) }
+  }
+}
+## Does the default `e` mean the same in every module: a literal, or operators, conversions to an integer
+## type and constructors over such values? A type name is resolved where it is spelled (#1829); a value or a
+## function name is resolved in the module of the function being lowered, so a call is as good only when its
+## name is the same function there (`default_call_same`).
+default_closed := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), at : DefaultAt) -> bool {
+  match deref(e) {
+    Expr::Num | Expr::BoolLit | Expr::StrLit | Expr::FloatLit => { true }
+    Expr::Bin(op, l, r) => { default_closed(l, decls, src, at) and default_closed(r, decls, src, at) }
+    Expr::Unchecked(inner) => { default_closed(inner, decls, src, at) }
+    Expr::Bitcast(inner, ts, tl) => { default_closed(inner, decls, src, at) }
+    Expr::Call(cs, cl, na, ah) => { (lower_layout::scalar_name_is_int_conv(str_at((src + cs), cl)) or default_call_same(decls, src, cs, cl, default_home(at, src, cs))) and default_args_closed(ah, decls, src, at) }
+    Expr::StructLit(cs, cl, nf, fh) => { default_args_closed(fh, decls, src, at) }
+    Expr::EnumLit(es, el, vs, vl, np, ph) => { default_args_closed(ph, decls, src, at) }
+    Expr::ArrayLit(ne, eh) => { default_args_closed(eh, decls, src, at) }
+    Expr::Var(vs, vl) => { default_value_same(decls, src, vs, vl, default_home(at, src, vs)) }
+    Expr::If | Expr::Match | Expr::Field | Expr::AddrOf | Expr::Deref | Expr::Index | Expr::Try
+      | Expr::Slice | Expr::CompField | Expr::Lambda | Expr::FnRef | Expr::Loop => { false }
+  }
+}
+default_args_closed := fn(head : Option(ptr(mut Arg)), decls : ptr(rt::Vec), src : ptr(u8), at : DefaultAt) -> bool {
+  mut g : Option(ptr(mut Arg)) = head
+  loop {
+    match g {
+      Some(gq) => {
+        ga := deref(arg_p(gq))
+        if not default_closed(ga.e, decls, src, at) { return false }
+        g = ga.next
+      }
+      None => { break }
+    }
+  }
+  true
+}
 ## What a name that a default reads means in the function being lowered: what it means in the module that
 ## declares the default, something else (or nothing), or an alias this does not follow.
 DefName := enum { Same, Hidden, Other, Unread }
-## The module of the function being lowered, and the module that declares the default written into it.
-DefaultAt := struct { ms : usize, ml : usize, ds : usize, dl : usize }
 default_name_means := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : usize, called : bool, at : DefaultAt) -> DefName {
   here := lower_ctx::streq(src, at.ms, at.ml, at.ds, at.dl)
   if driver::d_colon_pos(src, ns, nl) >= 0 { return if here { DefName.Same } else { DefName.Unread } }
@@ -35759,9 +37981,9 @@ default_part_lost := fn(e : ptr(Expr), pm : Param, decls : ptr(rt::Vec), src : p
       Expr::Field(x, fs, fl) => { b = x ; depth += 1 }
       Expr::Var(ns, nl) => {
         own : Option(usize) = lower_layout::name_bound_in(decls, src, at.ds, at.dl, ns, nl)
-        mut is_value := false
-        match own { Some(i) => { is_value = deref(lower_ctx::decl_get(decls, i)).kind == lower_layout::DECL_KIND_VALUE }; None => {} }
-        if depth == 0 or not is_value { return false }
+        mut of_module := false
+        match own { Some(i) => { of_module = deref(lower_ctx::decl_get(decls, i)).kind == lower_layout::DECL_KIND_VALUE }; None => {} }
+        if depth == 0 or not of_module { return false }
         break
       }
       Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::EnumLit
@@ -35841,7 +38063,7 @@ default_for := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), cs : usize
     Some(row) => {
       pm := deref(param_p(row.pm))
       if row.reads { reject_default_scope(src, cs, cl, pm) }
-      at := DefaultAt(ms = ms, ml = ml, ds = row.ds, dl = row.dl)
+      at := DefaultAt(ms = ms, ml = ml, ds = row.ds, dl = row.dl, values = false)
       if default_loses_value(e, DefaultSpot.Whole, decls, src, at) or default_part_lost(e, pm, decls, src, at) { reject_default_value(src, cs, cl, pm) }
       t := lower_layout::default_text(src, pm.ts + pm.tl)
       te := t.s + t.n
@@ -35983,7 +38205,7 @@ fill_call := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), ms : usize, 
                 pm := deref(param_p(ppq))
                 ## an omitted (index >= nargs) NON-pointer value param with a stored default (`pps != 0`).
                 if k >= nargs and str_at((src + pm.ts), pm.tl) != "ptr" and pm.pps != 0 {
-                  defp := unchecked bitcast(ptr(Expr), pm.pps)
+                  defp := driver::named_call::nc_take_default(deref(decls), unchecked bitcast(ptr(Expr), pm.pps), cs)
                   h := mk_arg(deref(mar), Arg(e = default_for(defp, decls, src, cs, cl, ms, ml), next = Option.None))
                   match tail {
                     Some(tl0) => {
@@ -36342,9 +38564,11 @@ fill_stmts := fn(head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), src : ptr(u
 pub fill_program := fn(decls : ptr(rt::Vec), src : ptr(u8), mar : ptr(mut rt::Arena)) {
   ## `fill_callee_idx` types a call's arguments through the declarations and the function being walked
   MONO_DECLS = Option(ptr(rt::Vec)).Some(decls)
+  lower_layout::layout_decls_publish(decls)
   cnt := rt::vec_len(deref(decls))
   for i in 0..cnt {
     d := deref(lower_ctx::decl_get(decls, i))
+    driver::named_call::nc_enter(i, d.mod_start, d.mod_len)
     if d.kind == 1 or d.kind == 5 {
       driver::d_ovl_enter(d, src)
       FILL_FN_BODY = d.body_stmts
@@ -36580,7 +38804,7 @@ pub x86_ir_select_on := fn() -> bool { X86_IR_SELECT }
 bare_lctx := fn(d : Decl, src : ptr(u8), decls : ptr(rt::Vec), mar : ptr(mut rt::Arena), slots : ptr(SVec), comps : ptr(SVec)) -> ptr(mut LCtx) {
   ## unchecked-ok: a fresh arena block of `size(LCtx)` bytes is exactly one `LCtx` record.
   cx : ptr(mut LCtx) = unchecked bitcast(ptr(mut LCtx), rt::bump(deref(mar), size(LCtx)))
-  v := LCtx(src = src, slots = slots, decls = decls, mar = mar, epi = 0, ret_enum = false, ret_struct = false, ret_tuple = false, ret_str = false, ret_float = false, ret_ss = 0, ret_sl = 0, tslot = -1, str_tmp = -1, agg_tmp = -1, inl_tmp = -1, mod_s = d.mod_start, mod_l = d.mod_len, brk = -1, cont = -1, gp_s = 0, gp_l = 0, it_s = 0, it_l = 0, gp2_s = 0, gp2_l = 0, it2_s = 0, it2_l = 0, gp3_s = 0, gp3_l = 0, it3_s = 0, it3_l = 0, cf_var_s = 0, cf_var_l = 0, cf_fld_s = 0, cf_fld_l = 0, cf_ty_s = 0, cf_ty_l = 0, cf_pay_s = 0, cf_pay_l = 0, cf_pay_ty_s = 0, cf_pay_ty_l = 0, cf_curvar_s = 0, cf_curvar_l = 0, cf_vloop_s = 0, cf_vloop_l = 0, pack_args = Option.None, agg_next = -1, agg_peak = -1, agg_w = 0, tcomps = comps, tail = false, call_cidx = -1, mdepth = 0, swidth = 0, ret_sret = false, sret_slot = 0, sret_call = -1, vchk = true, vinst = false, defer_active = false, defer_n = 0, defer_sp = 0, defer_inner = [0; 128], defer_blk = [0; 128], defer_blk_head = [Option.None; 128], defer_map = [0; 128], defer_map_len = [0; 128], defer_frame = [0; 64], loop_sp = 0, loop_tab = rt::WTab(0), loop_cap = rt::Words(0), ir_stop = Option.None, ind_fn_fmask = 0, fn_id = 0, ctslots = comps)
+  v := LCtx(src = src, slots = slots, decls = decls, mar = mar, epi = 0, ret_enum = false, ret_struct = false, ret_tuple = false, ret_str = false, ret_float = false, ret_ss = 0, ret_sl = 0, tslot = -1, str_tmp = -1, agg_tmp = -1, late_idx = 0, late_slot = 0, inl_tmp = -1, mod_s = d.mod_start, mod_l = d.mod_len, brk = -1, cont = -1, gp_s = 0, gp_l = 0, it_s = 0, it_l = 0, gp2_s = 0, gp2_l = 0, it2_s = 0, it2_l = 0, gp3_s = 0, gp3_l = 0, it3_s = 0, it3_l = 0, cf_var_s = 0, cf_var_l = 0, cf_fld_s = 0, cf_fld_l = 0, cf_ty_s = 0, cf_ty_l = 0, cf_pay_s = 0, cf_pay_l = 0, cf_pay_ty_s = 0, cf_pay_ty_l = 0, cf_curvar_s = 0, cf_curvar_l = 0, cf_vloop_s = 0, cf_vloop_l = 0, pack_args = Option.None, agg_next = -1, agg_peak = -1, agg_w = 0, tcomps = comps, tail = false, call_cidx = -1, mdepth = 0, swidth = 0, ret_sret = false, sret_slot = 0, sret_call = -1, vchk = true, vinst = false, defer_active = false, defer_n = 0, defer_sp = 0, defer_inner = [0; 128], defer_blk = [0; 128], defer_blk_head = [Option.None; 128], defer_map = [0; 128], defer_map_len = [0; 128], defer_frame = [0; 64], loop_sp = 0, loop_tab = rt::WTab(0), loop_cap = rt::Words(0), ir_stop = Option.None, ind_fn_fmask = 0, fn_id = 0, ctslots = comps)
   deref(cx) = v
   cx
 }
@@ -37508,14 +39732,13 @@ pub emit_program := fn(decls : ptr(rt::Vec), in out sb : strbuf::StrBuf, src : p
           push_int(sb, variant_index(decls, src, efi.es, efi.el, efi.vs, efi.vl, a))
           push_str(sb, "\n")
           mut eek : usize = 0
+          mut eekw : usize = 0
           while eek < efi.np {
-            push_str(sb, "  .quad ")
-            push_int(sb, global_init_value(arg_expr_at(efi.phead, eek, a), decls, src))
-            push_str(sb, "\n")
+            eekw = eekw + emit_global_payload(arg_expr_at(efi.phead, eek, a), efi.np, sb, decls, src, a)
             eek += 1
           }
           emxw := enum_inst_words(decls, src, efi.es, efi.el, a)
-          mut epk := efi.np
+          mut epk := eekw
           while epk < emxw {
             push_str(sb, "  .quad 0\n")
             epk += 1
@@ -37526,6 +39749,8 @@ pub emit_program := fn(decls : ptr(rt::Vec), in out sb : strbuf::StrBuf, src : p
           ## emitted RECURSIVELY so a NESTED struct/float field lays out correctly (a nested struct is
           ## one arg but several words — iterating by word count overran the arg list and crashed).
           emit_global_data_cells(d.value, sb, decls, src, a)
+          ## An empty struct holds no field, but a reader that loads a word there must find one.
+          if struct_words(decls, src, sli.ss, sli.sl, a) == 0 { push_str(sb, "  .quad 0\n") }
         } else if gsti.is_s and gbyte != 0 {
           ## `mut B : [u8; N] = embed("...")` — the parser represents the baked bytes as a StrLit,
           ## but the declared array type owns the runtime storage contract. Do not emit the usual

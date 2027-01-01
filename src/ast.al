@@ -105,6 +105,116 @@ pub synth_origin_mark := fn(syn : usize, orig : usize) {
   SYNTH_ORIGIN_N = SYNTH_ORIGIN_N + 1
 }
 
+## The type a synthesized binding is declared with, as the source spells it elsewhere: the driver's copy of a
+## captured variable has the variable's own (`driver::captures`). `local_type_span` cannot read one after a
+## name that is not in the source, and asks here. Three words per entry.
+mut SYNTH_TYPE_BASE : rt::WTab = rt::WTab(0)
+mut SYNTH_TYPE_CAP : rt::Words = rt::Words(0)
+mut SYNTH_TYPE_N : usize = 0
+
+pub synth_type_mark := fn(syn : usize, ts : usize, tl : usize) {
+  mut sb := SYNTH_TYPE_BASE
+  mut sc := SYNTH_TYPE_CAP
+  rt::wtab_reserve(sb, sc, rt::wtab_words(SYNTH_TYPE_N, 3), rt::wtab_words(SYNTH_TYPE_N + 1, 3))
+  SYNTH_TYPE_BASE = sb
+  SYNTH_TYPE_CAP = sc
+  rt::wtab_set(SYNTH_TYPE_BASE, rt::wtab_at(SYNTH_TYPE_N, 3, 0), syn)
+  rt::wtab_set(SYNTH_TYPE_BASE, rt::wtab_at(SYNTH_TYPE_N, 3, 1), ts)
+  rt::wtab_set(SYNTH_TYPE_BASE, rt::wtab_at(SYNTH_TYPE_N, 3, 2), tl)
+  SYNTH_TYPE_N = SYNTH_TYPE_N + 1
+}
+synth_type := fn(off : usize) -> LocalTypeSpan {
+  mut i : usize = 0
+  while i < SYNTH_TYPE_N {
+    if rt::wtab_get(SYNTH_TYPE_BASE, rt::wtab_at(i, 3, 0)) == off {
+      return LocalTypeSpan(s = rt::wtab_get(SYNTH_TYPE_BASE, rt::wtab_at(i, 3, 1)), n = rt::wtab_get(SYNTH_TYPE_BASE, rt::wtab_at(i, 3, 2)))
+    }
+    i = i + 1
+  }
+  LocalTypeSpan(s = 0, n = 0)
+}
+
+## The name in the source that a synthesized one replaces where it stands: a captured variable that another
+## binding of its name would clash with is renamed at its declaration and at each use (`driver::captures`). What this
+## file reads around a name (`local_type_span`, `assign_is_reassign` and the rest) is then still found around the one
+## it replaced. Three words per entry.
+mut SYNTH_FOR_BASE : rt::WTab = rt::WTab(0)
+mut SYNTH_FOR_CAP : rt::Words = rt::Words(0)
+mut SYNTH_FOR_N : usize = 0
+
+pub synth_for_mark := fn(syn : usize, s : usize, n : usize) {
+  mut sb := SYNTH_FOR_BASE
+  mut sc := SYNTH_FOR_CAP
+  rt::wtab_reserve(sb, sc, rt::wtab_words(SYNTH_FOR_N, 3), rt::wtab_words(SYNTH_FOR_N + 1, 3))
+  SYNTH_FOR_BASE = sb
+  SYNTH_FOR_CAP = sc
+  rt::wtab_set(SYNTH_FOR_BASE, rt::wtab_at(SYNTH_FOR_N, 3, 0), syn)
+  rt::wtab_set(SYNTH_FOR_BASE, rt::wtab_at(SYNTH_FOR_N, 3, 1), s)
+  rt::wtab_set(SYNTH_FOR_BASE, rt::wtab_at(SYNTH_FOR_N, 3, 2), n)
+  SYNTH_FOR_N = SYNTH_FOR_N + 1
+}
+## The name in the source that `[s, s+n)` stands for; itself, unless it was put in the place of one.
+pub synth_stands_for := fn(s : usize, n : usize) -> LocalTypeSpan {
+  if SYNTH_FOR_N != 0 and span_is_synthetic(s) {
+    mut i : usize = 0
+    while i < SYNTH_FOR_N {
+      if rt::wtab_get(SYNTH_FOR_BASE, rt::wtab_at(i, 3, 0)) == s {
+        return LocalTypeSpan(s = rt::wtab_get(SYNTH_FOR_BASE, rt::wtab_at(i, 3, 1)), n = rt::wtab_get(SYNTH_FOR_BASE, rt::wtab_at(i, 3, 2)))
+      }
+      i = i + 1
+    }
+  }
+  LocalTypeSpan(s = s, n = n)
+}
+
+## Where the source names what the synthesized name at `off` stands for; `off` itself for any other. Every question
+## that is asked of the text around a name, and every location a diagnostic gives, is asked here first.
+pub source_name_at := fn(off : usize) -> usize { synth_stands_for(off, 0).s }
+## Is the name at `off` one the author wrote, under whatever name it goes now?
+pub is_source_name := fn(off : usize) -> bool { not span_is_synthetic(source_name_at(off)) }
+## How far a scan of the text behind the name at `off` may go: to the end of the source, and behind a synthesized one
+## to where its own text ends, in a zero byte, which no scan takes for a part of a type.
+pub scan_end := fn(off : usize) -> usize { if span_is_synthetic(off) { unchecked (usize(0) - 1) } else { AST_SRC_N } }
+
+## The captures whose integers show their type by their value alone (`c := 3`, `c := (1, 2)`), by the offset of the
+## name of the parameter they are passed in, and of each use sema meets. No type is written for such an integer, so it
+## takes the one of what it meets, as the literal does (Types §2.3). Two words per entry; the second is 1 where no
+## integer of the capture is known to be 0 or more.
+mut SYNTH_FREE_BASE : rt::WTab = rt::WTab(0)
+mut SYNTH_FREE_CAP : rt::Words = rt::Words(0)
+mut SYNTH_FREE_N : usize = 0
+
+## What is known of the integers of a capture.
+pub Free := enum { No, NotNegative, AnySign }
+
+pub synth_free_mark := fn(off : usize, below_zero : bool) {
+  mut sb := SYNTH_FREE_BASE
+  mut sc := SYNTH_FREE_CAP
+  rt::wtab_reserve(sb, sc, rt::wtab_words(SYNTH_FREE_N, 2), rt::wtab_words(SYNTH_FREE_N + 1, 2))
+  SYNTH_FREE_BASE = sb
+  SYNTH_FREE_CAP = sc
+  mut w : usize = 0
+  if below_zero { w = 1 }
+  rt::wtab_set(SYNTH_FREE_BASE, rt::wtab_at(SYNTH_FREE_N, 2, 0), off)
+  rt::wtab_set(SYNTH_FREE_BASE, rt::wtab_at(SYNTH_FREE_N, 2, 1), w)
+  SYNTH_FREE_N = SYNTH_FREE_N + 1
+}
+pub synth_free := fn(off : usize) -> Free {
+  mut i : usize = 0
+  while i < SYNTH_FREE_N {
+    if rt::wtab_get(SYNTH_FREE_BASE, rt::wtab_at(i, 2, 0)) == off {
+      if rt::wtab_get(SYNTH_FREE_BASE, rt::wtab_at(i, 2, 1)) == 0 { return Free.NotNegative }
+      return Free.AnySign
+    }
+    i = i + 1
+  }
+  Free.No
+}
+## Is any capture marked?
+pub has_free := fn() -> bool { SYNTH_FREE_N != 0 }
+pub free_none := fn() -> Free { Free.No }
+pub is_free := fn(f : Free) -> bool { match f { Free::No => { false }; Free::NotNegative | Free::AnySign => { true } } }
+
 pub span_origin := fn(off : usize) -> usize {
   mut i : usize = 0
   while i < SYNTH_ORIGIN_N {
@@ -314,7 +424,12 @@ pub proj_head_of := fn(src : ptr(u8), s : usize, n : usize, ns : usize, nl : usi
 ## locals.
 pub local_type_span := fn(src : ptr(u8), s : usize, n : usize) -> LocalTypeSpan {
   end := AST_SRC_N
-  mut p := ast_skip_trivia(src, end, s + n)
+  if SYNTH_TYPE_N != 0 and span_is_synthetic(s) {
+    t := synth_type(s)
+    if t.n != 0 { return t }
+  }
+  w := synth_stands_for(s, n)
+  mut p := ast_skip_trivia(src, end, w.s + w.n)
   if ast_scan_has(src, end, p, ":") == false { return LocalTypeSpan(s = 0, n = 0) }
   p += 1
   if ast_scan_has(src, end, p, "=") { return LocalTypeSpan(s = 0, n = 0) }
@@ -349,7 +464,8 @@ pub local_type_span := fn(src : ptr(u8), s : usize, n : usize) -> LocalTypeSpan 
 ## This is source metadata rather than an AST field so the existing bootstrap-sensitive Stmt.Assign
 ## layout remains unchanged. Returns false for `:=`, plain `=`, malformed, or multiline declarations.
 pub local_is_uninit := fn(src : ptr(u8), s : usize, n : usize) -> bool {
-  mut p := s + n
+  w := synth_stands_for(s, n)
+  mut p := w.s + w.n
   end := AST_SRC_N
   ## Deliberately NOT `ast_scan_ws`: a newline before the `:` means the declaration is not the exact
   ## single-line no-initializer form this predicate answers for, so it must terminate the scan.
@@ -407,7 +523,8 @@ pub local_is_uninit := fn(src : ptr(u8), s : usize, n : usize) -> bool {
 ## `lower` and `fmt` disagree about the very statement form this helper exists to keep them agreed on.
 pub compound_assign_op_at := fn(src : ptr(u8), ns : usize, nl : usize) -> str {
   end := AST_SRC_N
-  p := ast_skip_trivia(src, end, ns + nl)
+  w := synth_stands_for(ns, nl)
+  p := ast_skip_trivia(src, end, w.s + w.n)
   ## Proves `p + 1 < end`, hence `p < end`, so the operator byte below is inside the source too.
   if ast_scan_has(src, end, p + 1, "=") == false { return "" }
   c := (src + p).str_at(1)
@@ -427,20 +544,23 @@ pub compound_assign_op_at := fn(src : ptr(u8), ns : usize, nl : usize) -> str {
 ## consumer that must act only on a source-level local declaration needs the positive test.
 pub assign_is_decl := fn(src : ptr(u8), ns : usize, nl : usize) -> bool {
   end := AST_SRC_N
-  p := ast_skip_trivia(src, end, ns + nl)
+  w := synth_stands_for(ns, nl)
+  p := ast_skip_trivia(src, end, w.s + w.n)
   ast_scan_has(src, end, p, ":")
 }
 
 ## Whether a declaration's name `[ns, ns+nl)` carries a type annotation (`x : T = v`, not `x := v`).
 pub decl_is_annotated := fn(src : ptr(u8), ns : usize, nl : usize) -> bool {
   end := AST_SRC_N
-  p := ast_skip_trivia(src, end, ns + nl)
+  w := synth_stands_for(ns, nl)
+  p := ast_skip_trivia(src, end, w.s + w.n)
   ast_scan_has(src, end, p, ":") and not ast_scan_has(src, end, ast_skip_trivia(src, end, p + 1), "=")
 }
 
 pub assign_is_reassign := fn(src : ptr(u8), ns : usize, nl : usize) -> bool {
   end := AST_SRC_N
-  p := ast_skip_trivia(src, end, ns + nl)
+  w := synth_stands_for(ns, nl)
+  p := ast_skip_trivia(src, end, w.s + w.n)
   if ast_scan_has(src, end, p, ":") { return false }
   op := compound_assign_op_at(src, ns, nl)
   if op.len != 0 { return true }
@@ -453,7 +573,7 @@ pub assign_is_reassign := fn(src : ptr(u8), ns : usize, nl : usize) -> bool {
 ## recoverable without changing the bootstrap-sensitive statement layout.
 pub local_is_mut := fn(src : ptr(u8), name_s : usize) -> bool {
   if name_s < 3 { return false }
-  mut p := name_s
+  mut p := source_name_at(name_s)
   mut scanning := true
   while p > 0 and scanning {
     c := (src + p - 1).str_at(1)
@@ -469,7 +589,7 @@ pub local_is_mut := fn(src : ptr(u8), name_s : usize) -> bool {
 ## Walk only the adjacent declaration-prefix words; this accepts `pub comptime name` and
 ## `comptime pub name` without mistaking an earlier, unrelated `comptime` for the binding's modifier.
 pub binding_is_comptime := fn(src : ptr(u8), name_s : usize) -> bool {
-  mut p := name_s
+  mut p := source_name_at(name_s)
   mut scanning := true
   while scanning {
     while p > 0 {

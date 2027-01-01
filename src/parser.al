@@ -1034,8 +1034,12 @@ pub renum_str_stmts := fn(a : ptr(mut rt::Arena), head : Option(ptr(mut Stmt)), 
 ## total byte length is written to `lenout`. `fnpos` (the closure's `fn` src offset = its lifted-fn
 ## label id) makes distinct closures get distinct clone names.
 pub synth_hof_name := fn(a : ptr(mut rt::Arena), src_int : usize, fnpos : usize, lenout : ptr(mut usize)) -> usize {
+  synth_fn_name(a, src_int, "__hoflam", fnpos, lenout)
+}
+## The same for a function the driver makes under another prefix: `<pre><fnpos>`.
+pub synth_fn_name := fn(a : ptr(mut rt::Arena), src_int : usize, pre : str, fnpos : usize, lenout : ptr(mut usize)) -> usize {
   mut sb := rt::strbuf(deref(a), 64)
-  rt::push_str(sb, "__hoflam")
+  rt::push_str(sb, pre)
   total := rt::push_int(sb, i64(fnpos))
   base_abs := unchecked bitcast(usize, rt::strbuf_base(sb))
   deref(lenout) = total
@@ -2357,6 +2361,58 @@ pub set_manifest_value := fn(known : bool, at : usize) {
 ## be dropped from a program.
 mut P_IN_PACKAGE : bool = false
 
+## What each `Name(field = value, …)` wrote, in its own order: three words per literal, the head's start, the
+## `FInit` list and 1 when the values were moved into a struct's field order. A named call has the same syntax
+## and is told apart later, in the driver, which needs the names and the order (Functions §5.2, §5.4).
+mut P_WRITTEN_BASE : rt::WTab = rt::WTab(0)
+mut P_WRITTEN_CAP : rt::Words = rt::Words(0)
+mut P_WRITTEN_N : usize = 0
+note_written := fn(hs : usize, head : Option(ptr(mut FInit)), moved : bool) {
+  mut h : usize = 0
+  ## unchecked-ok: an arena node's address, kept in a word table
+  match head { Some(q) => { h = unchecked bitcast(usize, q) }; None => { return } }
+  mut b := P_WRITTEN_BASE
+  mut c := P_WRITTEN_CAP
+  rt::wtab_reserve(b, c, rt::wtab_words(P_WRITTEN_N, 3), rt::wtab_words(P_WRITTEN_N + 1, 3))
+  P_WRITTEN_BASE = b
+  P_WRITTEN_CAP = c
+  rt::wtab_set(P_WRITTEN_BASE, rt::wtab_at(P_WRITTEN_N, 3, 0), hs)
+  rt::wtab_set(P_WRITTEN_BASE, rt::wtab_at(P_WRITTEN_N, 3, 1), h)
+  mut mv : usize = 0
+  if moved { mv = 1 }
+  rt::wtab_set(P_WRITTEN_BASE, rt::wtab_at(P_WRITTEN_N, 3, 2), mv)
+  P_WRITTEN_N = P_WRITTEN_N + 1
+}
+## Forget them: the driver has rewritten the program's named calls, or has reset the arena they are in.
+pub drop_written := fn() { P_WRITTEN_N = 0 }
+## The written list of the literal whose head starts at `hs` and which holds the value node at `first`. `own` is
+## false when the node is a copy: the list is then the original's, and only its names and its order hold.
+pub WrittenFields := struct { head : Option(ptr(mut FInit)), own : bool }
+pub written_fields := fn(hs : usize, first : usize) -> WrittenFields {
+  mut like : Option(ptr(mut FInit)) = Option.None
+  mut i := P_WRITTEN_N
+  while i > 0 {
+    i = i - 1
+    if rt::wtab_get(P_WRITTEN_BASE, rt::wtab_at(i, 3, 0)) == hs {
+      ## unchecked-ok: the address `note_written` stored
+      h := unchecked bitcast(ptr(mut FInit), rt::wtab_get(P_WRITTEN_BASE, rt::wtab_at(i, 3, 1)))
+      mut g : Option(ptr(mut FInit)) = Option.Some(h)
+      loop {
+        match g {
+          Some(gq) => {
+            ## unchecked-ok: the node's address, compared with the one asked for
+            if unchecked bitcast(usize, finit_expr(gq)) == first { return WrittenFields(head = Option.Some(h), own = true) }
+            g = finit_next(gq)
+          }
+          None => { break }
+        }
+      }
+      if rt::wtab_get(P_WRITTEN_BASE, rt::wtab_at(i, 3, 2)) == 0 { like = Option.Some(h) }
+    }
+  }
+  WrittenFields(head = like, own = false)
+}
+
 ## A struct literal's `field = expr` list, the cursor just past its `(`, built into the `StructLit` with
 ## the head span `[hs, hs+hn)`: the values are REORDERED into the declaration order of the struct
 ## record `rec` (by-name construction, TYP-8, Types §9.3), so `P(y = 6, x = 5)` and `P(x = 5, y = 6)`
@@ -2382,6 +2438,7 @@ p_struct_lit := fn(in out pc : PC, hs : usize, hn : usize, rec : i64) -> ptr(mut
   }
   P_IN_PACKAGE = outer_package
   pc.idx = pc.idx + 1             ## ')'
+  note_written(hs, fihead, rec >= 0)
   ## Build the value `Arg` list in DECLARATION order. `fhead`/`ftail` are the emitted list; the
   ## inline link store mirrors the historical struct-ctor idiom exactly.
   mut fnf := 0
@@ -5842,6 +5899,8 @@ dummyc := newnode(pc.arena, Expr.Num(0, 0, 0))
   ## pointer factor `deref(p)` parses to a `Deref` expr; its inner pointer expression is
   ## then stored to, followed by `=` and the value. Recognized via the `deref` intrinsic
   ## shape (the same `is_mem_intrinsic` lookahead the expression form uses).
+  ## `deref(p).hs[i].v[j] = v`, `deref(p)[i] = v`: the branch below reads a `deref(…)` with `=` right after it.
+  if is_mem_intrinsic(pc) and deep_place_assign_starts(pc) { return p_deep_place_assign(pc) }
   if is_mem_intrinsic(pc) {
     pc.idx = pc.idx + 1                 ## 'deref' (a store target is always deref, not ptr)
     pc.idx = pc.idx + 1                 ## '('
@@ -5964,6 +6023,9 @@ dummyc := newnode(pc.arena, Expr.Num(0, 0, 0))
     fpval := p_place_val(pc, place)
     return snode(pc.arena, Stmt.FieldPathAssign(place, fpval, Option.None))
   }
+  ## `h.hs[i].v[j] = v`, `h.hs[i].v[j].x = v`, `xs[i][j] = v` — every deeper place of Grammar §3.3 that no
+  ## recognizer above names.
+  if deep_place_assign_starts(pc) { return p_deep_place_assign(pc) }
   ## `5 = 3` / `f() = 65` / `[1,2,3][0] = 65` / `bytes(s)[0] = 65` — the store target is a
   ## VALUE-expression. Memory §1.6 is normative ("a store's left operand MUST be a place-expression;
   ## assigning to a value-expression is ill-formed"), and Grammar §3.3 roots every `place` at an ident,
@@ -6117,6 +6179,9 @@ stmt_starts := fn(pc : PC) -> bool {
   if index_assign_starts(pc) { return true }
   ## `geo::G = …` / `geo::TAB[i] = …` — a QUALIFIED PLACE assignment (Modules §2).
   if qual_place_assign_head(pc) != 0 { return true }
+  ## `h.hs[i].v[j] = …` and every other deeper place: without this the line was read as a value, the store
+  ## dropped and its right-hand side taken for the block's.
+  if deep_place_assign_starts(pc) { return true }
   ## `5 = 3` / `f() = 65` / `[1,2,3][0] = 65` / `bytes(s)[0] = 65` — an assignment whose target is a
   ## VALUE-expression. Not a place (Memory §1.6; Grammar §3.3), so it is recognized as a statement head
   ## ONLY so that `p_stmt` can refuse it where the user wrote it. Kept LAST, after every place form
@@ -6267,6 +6332,50 @@ place_scan_end := fn(pc : PC, i0 : usize) -> usize {
     } else { go = false }
   }
   i
+}
+
+## The store `deep_place_assign_starts` recognized: `p_field` parses the whole place, and its outermost step
+## says which store it is.
+p_deep_place_assign := fn(in out pc : PC) -> ptr(mut Stmt) {
+  gplace := p_field(pc)
+  gval := p_place_val(pc, gplace)
+  match deref(gplace) {
+    Expr::Index(gb, gi) => { return snode(pc.arena, Stmt.IndexAssign(gb, gi, gval, Option.None)) }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call
+      | Expr::StructLit | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit
+      | Expr::ArrayLit | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField
+      | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
+  }
+  return snode(pc.arena, Stmt.FieldPathAssign(gplace, gval, Option.None))
+}
+
+## Is the cursor a store into a DEEPER place: a Grammar §3.3 `place` of two steps or more (`.f`, `.N`, `[i]`)
+## rooted at a name, or of one or more rooted at `deref(…)`, then an assignment token? Asked after the
+## recognizers that own one shape each, so it answers for the shapes none of them names (`h.hs[i].v[j]`,
+## `xs[i][j]`).
+deep_place_assign_starts := fn(pc : PC) -> bool {
+  j := place_scan_end(pc, pc.idx)
+  if j == 0 or not is_assign_tok(tok_at(pc, j).kind) { return false }
+  mut i := pc.idx + 1
+  mut least := 2
+  ## kind-literal-ok: token kinds are lexer integers; no named token-kind form exists yet (#1910): `::`
+  if tok_at(pc, i).kind == 7 { return false }          ## a qualified path is `qual_place_assign_head`'s
+  ## kind-literal-ok: as above, `(`
+  if tok_at(pc, i).kind == 10 {
+    i = skip_group_end(pc, i, 10, 11)
+    if i == 0 { return false }
+    least = 1
+  }
+  mut steps := 0
+  while i < j {
+    ## kind-literal-ok: as above, `[`
+    if tok_at(pc, i).kind == 14 {
+      i = skip_group_end(pc, i, 14, 15)
+      if i == 0 { return false }
+    } else { i = i + 2 }
+    steps += 1
+  }
+  steps >= least
 }
 
 ## The end of the POSTFIX CHAIN rooted at token `i0` — a primary (identifier or `::` path, integer,
