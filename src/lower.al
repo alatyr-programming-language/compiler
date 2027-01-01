@@ -191,7 +191,9 @@ ecallee_is := ast::ecallee_is
 ## annotated view local as a parameter. Every other binder leaves it at its declared default.
 ## `elems_copy` marks a pair local that copies a view under an annotation (`z : Slice(T) = t`), or copies such a local.
 ## A by-value parameter that takes the address of the elements is given the pair's first word for it (#2519).
-pub SlotEntry := struct { ns : usize, nl : usize, off : usize, sns : usize, snl : usize, ek : u8, estride : usize, eek : u8, is_ref : bool, tmod_s : usize = 0, tmod_l : usize = 0, pps : usize = 0, ppl : usize = 0, is_param : bool = false, elems_copy : bool = false }
+## `param_copy` marks an annotated copy of a parameter, and every copy of that one: there it is given the pair's address,
+## as for the parameter itself.
+pub SlotEntry := struct { ns : usize, nl : usize, off : usize, sns : usize, snl : usize, ek : u8, estride : usize, eek : u8, is_ref : bool, tmod_s : usize = 0, tmod_l : usize = 0, pps : usize = 0, ppl : usize = 0, is_param : bool = false, elems_copy : bool = false, param_copy : bool = false }
 
 ## `SVec` — a `SlotEntry` vector backed by a plain bump arena (the lean replacement for
 ## `alloc::SVec` fixpoint). The self-host lower cannot compile the
@@ -24625,7 +24627,7 @@ emit_inline_body := fn(inl_ci : i64, in out sb : strbuf::StrBuf, cx : ptr(LCtx),
           if pf.nl != 0 { lj = 0 }
         }
         if le.ek != 2 and le.ek != 3 and (le.ek != 5 or le.is_ref) { lwc += 1 }
-        svec_push(deref(cx.slots), SlotEntry(ns = le.ns, nl = le.nl, off = usize(cx.inl_tmp) - totw - lcum, sns = le.sns, snl = le.snl, ek = le.ek, estride = le.estride, eek = le.eek, is_ref = false, tmod_s = le.tmod_s, tmod_l = le.tmod_l, pps = le.pps, ppl = le.ppl, is_param = le.is_param, elems_copy = le.elems_copy))
+        svec_push(deref(cx.slots), SlotEntry(ns = le.ns, nl = le.nl, off = usize(cx.inl_tmp) - totw - lcum, sns = le.sns, snl = le.snl, ek = le.ek, estride = le.estride, eek = le.eek, is_ref = false, tmod_s = le.tmod_s, tmod_l = le.tmod_l, pps = le.pps, ppl = le.ppl, is_param = le.is_param, elems_copy = le.elems_copy, param_copy = le.param_copy))
         lcum += lwc
       }
       li += 1
@@ -24989,7 +24991,7 @@ emit_variadic_body := fn(var_ci : i64, args_head : Option(ptr(mut Arg)), nfixed 
     while li < lcnt {
       le := deref(svec_at(SlotEntry, ptr(ls), li))
       if le.nl != 0 {
-        svec_push(deref(cx.slots), SlotEntry(ns = le.ns, nl = le.nl, off = usize(cx.inl_tmp) - totw - le.off, sns = le.sns, snl = le.snl, ek = le.ek, estride = le.estride, eek = le.eek, is_ref = false, tmod_s = le.tmod_s, tmod_l = le.tmod_l, pps = le.pps, ppl = le.ppl, is_param = le.is_param, elems_copy = le.elems_copy))
+        svec_push(deref(cx.slots), SlotEntry(ns = le.ns, nl = le.nl, off = usize(cx.inl_tmp) - totw - le.off, sns = le.sns, snl = le.snl, ek = le.ek, estride = le.estride, eek = le.eek, is_ref = false, tmod_s = le.tmod_s, tmod_l = le.tmod_l, pps = le.pps, ppl = le.ppl, is_param = le.is_param, elems_copy = le.elems_copy, param_copy = le.param_copy))
       }
       li += 1
     }
@@ -33062,7 +33064,7 @@ emit_st_comp_for_range := fn(cst : ptr(mut Stmt), rvs : usize, rvl : usize, rlo 
             aent := deref(svec_at(SlotEntry, cx.slots, aei))
             if lower_ctx::streq(cx.src, aent.ns, aent.nl, vsp.s, vsp.n) {
               asv := svec_len(cx.slots)
-              svec_push(deref(cx.slots), SlotEntry(ns = rvs, nl = rvl, off = aent.off, sns = aent.sns, snl = aent.snl, ek = aent.ek, estride = aent.estride, eek = aent.eek, is_ref = aent.is_ref, tmod_s = aent.tmod_s, tmod_l = aent.tmod_l, pps = aent.pps, ppl = aent.ppl, is_param = aent.is_param, elems_copy = aent.elems_copy))
+              svec_push(deref(cx.slots), SlotEntry(ns = rvs, nl = rvl, off = aent.off, sns = aent.sns, snl = aent.snl, ek = aent.ek, estride = aent.estride, eek = aent.eek, is_ref = aent.is_ref, tmod_s = aent.tmod_s, tmod_l = aent.tmod_l, pps = aent.pps, ppl = aent.ppl, is_param = aent.is_param, elems_copy = aent.elems_copy, param_copy = aent.param_copy))
               ## the body (not the argument, a node of the caller's) is the iteration's
               lower_layout::ir_rec_enter_iter(cst, psite, pk)
               emit_stmts(rbody, sb, cx, nl)

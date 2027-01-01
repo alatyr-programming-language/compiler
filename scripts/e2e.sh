@@ -12298,6 +12298,26 @@ main := fn() -> u64 { k : u64 = 1; mut a : [P; 4] = [P(a = 1, b = 9), P(a = 40, 
 mk := fn(s : Slice(u64)) -> Slice(u64) { s }
 g := fn(T : type, s : T) -> u64 { u64(s.len) + 39 }
 main := fn() -> u64 { k : u64 = 1; mut a : [u64; 4] = [7, 42, 7, 7]; mut c : [u64; 4] = [7, 7, 7, 7]; mut t := a[0..3]; mut w := c[0..3]; o := Option(Slice(u64)).Some(t); match o { Some(y) => { z : Slice(u64) = y; g([u64], z) }; None => { 0 } } }'
+  ## A copy of a parameter written as a view keeps its length for a callee that takes the elements.
+  _vps view_param_annotated_copy_for both 'V := Slice(u64)
+sum := fn(s : V) -> u64 { mut r : u64 = 0; for x in s { r = r + x }; r }
+f := fn(s : Slice(u64)) -> u64 { z : Slice(u64) = s; sum(z) }
+main := fn() -> u64 { mut a : [u64; 4] = [7, 20, 8, 7]; mut t := a[0..4]; f(t) }'
+  _vps view_param_annotated_copy_again_for both 'V := Slice(u64)
+sum := fn(s : V) -> u64 { mut r : u64 = 0; for x in s { r = r + x }; r }
+f := fn(s : Slice(u64)) -> u64 { y : Slice(u64) = s; z := y; sum(z) }
+main := fn() -> u64 { mut a : [u64; 4] = [7, 20, 8, 7]; mut t := a[0..4]; f(t) }'
+  _vps view_param_annotated_copy_twice both 'V := Slice(u64)
+sum := fn(s : V) -> u64 { mut r : u64 = 0; for x in s { r = r + x }; r }
+f := fn(s : Slice(u64)) -> u64 { y : Slice(u64) = s; z : Slice(u64) = y; sum(z) }
+main := fn() -> u64 { mut a : [u64; 4] = [7, 20, 8, 7]; mut t := a[0..4]; f(t) }'
+  _vps view_param_annotated_copy_plain_between both 'V := Slice(u64)
+sum := fn(s : V) -> u64 { mut r : u64 = 0; for x in s { r = r + x }; r }
+f := fn(s : Slice(u64)) -> u64 { y : Slice(u64) = s; x := y; z : Slice(u64) = x; sum(z) }
+main := fn() -> u64 { mut a : [u64; 4] = [7, 20, 8, 7]; mut t := a[0..4]; f(t) }'
+  _vps view_param_annotated_copy_len both 'rl := fn(T : type, s : T) -> u64 { s.len + 38 }
+f := fn(in out s : Slice(u64)) -> u64 { z : Slice(u64) = s; rl([u64], z) }
+main := fn() -> u64 { mut a : [u64; 4] = [7, 20, 8, 7]; mut t := a[0..4]; f(t) }'
   ## The kind of an annotated copy is what its declaration binds, not how the source is laid out.
   _vps view_annotated_param_copy both 'rg := fn(T : type, s : T) -> u64 { s[1] }
 f := fn(U : type, in out s : U) -> u64 { z : Slice(u64) = s; rg([u64], z) }

@@ -59,11 +59,12 @@ annotated_by_alias := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : u
   names_view_alias(decls, src, lt.s, lt.n)
 }
 
-## Mark the slot entry bound last as an annotated copy of a view (`SlotEntry.elems_copy`).
-mark_elems_copy := fn(slots : ptr(SVec)) {
+## Mark the slot entry bound last as a copy of the view `from`, `annotated` or not (`SlotEntry.elems_copy`, `param_copy`).
+mark_view_copy := fn(slots : ptr(SVec), from : SlotEntry, annotated : bool) {
   k := svec_len(slots) - 1
   mut e : SlotEntry = deref(svec_at(SlotEntry, slots, k))
-  e.elems_copy = true
+  e.param_copy = from.param_copy or (annotated and from.is_param)
+  e.elems_copy = from.elems_copy or (annotated and not e.param_copy)
   slot_put(slots, k, e)
 }
 
@@ -1303,7 +1304,7 @@ pub collect_slots := fn(in out slots : SVec, head : Option(ptr(mut Stmt)), src :
               vsent := deref(svec_at(SlotEntry, ptr(slots), entry_of(ptr(slots), src, vsvn.s, vsvn.n)))
               fresh := slot_of(ptr(slots), src, ns, nl) < 0
               bind_slice_slot(slots, src, ns, nl, vsent.estride, vsent.eek, vsent.sns, vsent.snl)
-              if fresh and (vsent.elems_copy or local_type_span(src, ns, nl).n != 0) { mark_elems_copy(ptr(slots)) }
+              if fresh { mark_view_copy(ptr(slots), vsent, local_type_span(src, ns, nl).n != 0) }
             } else if field_read_agg(v, ptr(slots), decls, src, a).kind == 2 {
               ## `x := s.f` where `f` is a STRUCT field — reserve `x` as that struct; the emit copies the
               ## field's words from the base struct (an aggregate-field extract, not a scalar).
