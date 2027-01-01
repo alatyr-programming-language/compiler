@@ -38125,6 +38125,11 @@ default_pick := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), cs : usiz
   }
   DefaultPick.Itself
 }
+## Is the name one of a value that the default's module binds, not of a function?
+default_value_named := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : usize, at : DefaultAt) -> bool {
+  own : Option(usize) = lower_layout::name_bound_in(decls, src, at.ds, at.dl, ns, nl)
+  match own { Some(i) => { not deref(lower_ctx::decl_get(decls, i)).is_fn }; None => { false } }
+}
 ## What the emitters that build a function from its tree do with the function made of a default: call it, or read the
 ## default as it stands, or neither is right. `written`: the driver writes the default into a named call or one that
 ## omits its allocator, after the types were recorded.
@@ -38149,9 +38154,13 @@ twin_pick := fn(row : ast::DefaultRow, ce : ptr(Expr), decls : ptr(rt::Vec), src
     match m {
       DefName::Same => {}
       DefName::Hidden => {
-        ## a local with this name may be written over the module's value in such a function (#432)
-        if written and driver::d_ovl_local_count(w.s, w.n, src) != 0 { return TwinPick.Neither }
         owner := p + 1 < te and str_at((src + p), 1) == "." and str_at((src + p), 2) != ".."
+        ## a local with this name may be written over the module's value in such a function (#432); in the default's
+        ## own module that is later than the call where the local is declared behind it
+        if written and default_value_named(decls, src, w.s, w.n, at) and driver::d_ovl_local_count(w.s, w.n, src) != 0 {
+          if driver::d_ovl_local_before(w.s, w.n, cs, src) or not lower_ctx::streq(src, at.ms, at.ml, at.ds, at.dl) { return TwinPick.Neither }
+          if not owner and driver::d_ovl_struct_before(decls, w.s, w.n, 4611686018427387904, src) { return TwinPick.Neither }
+        }
         if not called and not (owner and not driver::d_ovl_struct_before(decls, w.s, w.n, cs, src)) { stands = false }
       }
       DefName::Other | DefName::Unread => { stands = false }

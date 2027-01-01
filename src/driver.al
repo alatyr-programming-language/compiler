@@ -6539,8 +6539,15 @@ d_ovl_bound_type := fn(vs : CSpan, na : ptr(mut rt::Arena), src : ptr(u8)) -> CS
 pub d_ovl_bind_count := fn(vs : usize, vl : usize, src : ptr(u8)) -> usize {
   h := lower_layout::_name_hash(src, vs, vl)
   if D_BC_AT[h] == D_BC_NOW and streq(src, D_BC_S[h], D_BC_N[h], vs, vl) { return D_BC_CNT[h] }
+  ## a name that shares its hash with none the body binds is not searched for
+  if D_BC_SEEN_AT != D_BC_NOW {
+    D_BC_SEEN_AT = D_BC_NOW
+    D_BC_MARKS = true
+    none := d_bind_count_body(vs, vl, src)
+    D_BC_MARKS = false
+  }
   mut n : usize = d_bind_count_params(D_QUAL_PH, vs, vl, src)
-  n += d_bind_count_body(vs, vl, src)
+  if D_BC_SEEN[h] == D_BC_NOW { n += d_bind_count_body(vs, vl, src) }
   D_BC_S[h] = vs
   D_BC_N[h] = vl
   D_BC_CNT[h] = n
@@ -6554,10 +6561,16 @@ pub d_ovl_local_count := fn(vs : usize, vl : usize, src : ptr(u8)) -> usize {
 ## Does a local of that name, bound before `before`, show that it holds a struct: by its written type, by a struct
 ## literal, or as what a match takes out of a value? aarch64 then reads the field `K.p` of a module's `K` from it.
 pub d_ovl_struct_before := fn(decls : ptr(rt::Vec), vs : usize, vl : usize, before : usize, src : ptr(u8)) -> bool {
-  D_BC_BEFORE = before
   D_BC_STRUCTS = Option(ptr(rt::Vec)).Some(decls)
-  n := d_bind_count_body(vs, vl, src)
+  held := d_ovl_local_before(vs, vl, before, src)
   D_BC_STRUCTS = Option(ptr(rt::Vec)).None
+  held
+}
+## Does the function being walked bind a local `[vs, vs+vl)` before `before`?
+pub d_ovl_local_before := fn(vs : usize, vl : usize, before : usize, src : ptr(u8)) -> bool {
+  D_BC_BEFORE = before
+  n := d_bind_count_body(vs, vl, src)
+  D_BC_BEFORE = 0
   n != 0
 }
 mut D_BC_STRUCTS : Option(ptr(rt::Vec)) = Option(ptr(rt::Vec)).None
@@ -6582,6 +6595,9 @@ mut D_BC_S : [usize; 512] = [0; 512]
 mut D_BC_N : [usize; 512] = [0; 512]
 mut D_BC_CNT : [usize; 512] = [0; 512]
 mut D_BC_AT : [usize; 512] = [0; 512]      ## the `D_BC_NOW` the entry was written under
+mut D_BC_SEEN : [usize; 512] = [0; 512]    ## the same, of a name the body binds
+mut D_BC_SEEN_AT : usize = 0
+mut D_BC_MARKS : bool = false
 mut D_BC_NOW : usize = 0                   ## the number of the `d_ovl_enter` in force, from 1
 d_bind_count_body := fn(vs : usize, vl : usize, src : ptr(u8)) -> usize {
   mut n : usize = d_bind_count_stmts(D_QUAL_BODY, vs, vl, src)
@@ -6597,7 +6613,14 @@ mut D_QUAL_SHARED : bool = false
 ## Is the binding `[ns, ns+nl)` one `d_bind_count_*` counts: of the name `[vs, vs+vl)`, or, asked with an
 ## empty name (`d_ovl_enter`), of any name a module-level value has and no parameter?
 d_bind_counts := fn(ns : usize, nl : usize, vs : usize, vl : usize, src : ptr(u8)) -> bool {
-  match D_BC_STRUCTS { Some(dp) => { return ns < D_BC_BEFORE and streq(src, ns, nl, vs, vl) and d_bind_struct(dp, ns, nl, src) }; None => {} }
+  if D_BC_MARKS {
+    if nl != 0 { D_BC_SEEN[lower_layout::_name_hash(src, ns, nl)] = D_BC_NOW }
+    return false
+  }
+  if D_BC_BEFORE != 0 {
+    if ns >= D_BC_BEFORE or not streq(src, ns, nl, vs, vl) { return false }
+    return match D_BC_STRUCTS { Some(dp) => { d_bind_struct(dp, ns, nl, src) }; None => { true } }
+  }
   if vl != 0 { return streq(src, ns, nl, vs, vl) }
   nl != 0 and lower::module_value_named(src, ns, nl) and d_bind_count_params(D_QUAL_PH, ns, nl, src) == 0
 }
@@ -7898,6 +7921,7 @@ d_qual_sweep := fn(decls : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8), keep
         ## the enclosing signature + body an argument's type is recovered from (`d_ovl_arg_type`)
         D_QUAL_PH = d.params_head
         D_QUAL_BODY = d.body_stmts
+        D_BC_NOW += 1
         D_QUAL_NA = unchecked bitcast(usize, na)
         d_qual_stmts(d.body_stmts, d.mod_start, d.mod_len, decls, na, src)
         if unchecked bitcast(usize, d.value) != 0 { d_qual_expr(d.value, d.mod_start, d.mod_len, decls, na, src) }
