@@ -1372,8 +1372,8 @@ xb_follow() { # top gate-log PR...
           printf 'Checked before publishing (scripts/land.sh xb_follow_commit_check): the commit changes\n\n'
           git diff --name-only "$top" "$tree" | sed 's/^/  /'
           printf '\nand nothing else, its one parent is the gated object %s, and each file is the\n' "$(git rev-parse --short "$top")"
-          printf 'parent'"'"'s moved by exactly the gate'"'"'s figures above, no floor lower. A PR never moves these\n'
-          printf 'numbers: the xbackend baseline is refused in land.sh PHASE 2 (#1019), the floors are the\n'
+          printf 'parent'"'"'s moved by exactly the gate'"'"'s figures above, no floor lower. A PR never raises these\n'
+          printf 'numbers: land.sh PHASE 2 takes a lone lowering of the xbackend baseline (#1019, #2628), the floors are the\n'
           printf 'landing'"'"'s to move (alatyr-integrate, #1786).\n'
         } | git commit-tree "$tree" -p "$top")" ||
     { echo "  REFUSE: git commit-tree failed"; return 1; }
@@ -1856,7 +1856,7 @@ oracle_follow_gate_ok() { # merge gate-log -> 0 ok, 1 REFUSE
 # THE GATE OF THE GATE. Counted, recorded in files, and run in a SUBSHELL: an unbound variable or
 # an arithmetic error inside a driven function unwinds to top level and ENDS THE SCRIPT, so the
 # diagnostic written for that case can never print. The marker check below is what notices.
-LAND_SELFTEST_EXPECTED=349  # the exact count run, compared with -ne; +2 #1106, +4 #1091, +4 #1090, +3 #1089, +5 #1093, +2 #1130, +9 #1264, +9 #1264 pre-walk, +4 #1126 S2, +10 #1312, +5 #1319, +17 #1383, +5 #1386, +7 #1526, +2 #1566, +17 #1648, +2 #1877, +23 #1957, +16 #2044, +10 #2074, +7 #2064, +5 #2079, +9 #2074 carry, +5 #2143, +9 #2164, +14 #2149, +2 #2177, +8 #1333, +11 #1750, +5 #2017, +6 #2290, +11 #1438, +13 #2628
+LAND_SELFTEST_EXPECTED=352  # the exact count run, compared with -ne; +2 #1106, +4 #1091, +4 #1090, +3 #1089, +5 #1093, +2 #1130, +9 #1264, +9 #1264 pre-walk, +4 #1126 S2, +10 #1312, +5 #1319, +17 #1383, +5 #1386, +7 #1526, +2 #1566, +17 #1648, +2 #1877, +23 #1957, +16 #2044, +10 #2074, +7 #2064, +5 #2079, +9 #2074 carry, +5 #2143, +9 #2164, +14 #2149, +2 #2177, +8 #1333, +11 #1750, +5 #2017, +6 #2290, +11 #1438, +16 #2628
 ## Can this checkout push? An SSH remote authenticates without a credential helper; an HTTPS one needs
 ## either a helper or a token in the environment. Empty answers on all three means the push at PHASE 7
 ## would stall waiting for a prompt that has no terminal to appear on (#1085, ~30 minutes of nothing).
@@ -1956,7 +1956,7 @@ land_shape_self_test() { # work-dir
   _ck $? append-only-refused-a-pure-append
   pr_seed_version_append_only_check src/lower.al 4 >/dev/null 2>&1
   _ck $? append-only-fired-on-a-PR-that-does-not-touch-seed/VERSION
-  ## The xbackend baseline: a PR never moves the line the ratchet holds (#1019).
+  ## The xbackend baseline: a PR never raises the line the ratchet holds (#1019).
   out="$(pr_xbackend_baseline_edit_check "src/lower.al
 test/issue502_deref_inferred_str_operand.al" 2>&1)"; rc=$?
   [ "$rc" = 0 ]; _ck $? "baseline-edit-allowed-a-PR-that-touches-no-baseline"
@@ -1978,7 +1978,9 @@ docs/xbackend_diff.baseline-notes.md" >/dev/null 2>&1
              'paths=10\nrows=20\nhw-defined=8\nunexplained=3' 'paths=9\nrows=18\nhw-defined=9\nunexplained=3' \
              'paths=9\nrows=18\nhw-defined=8\nunexplained=2' 'paths=9\nrows=18\nhw-defined=8' \
              'paths=\nrows=18\nhw-defined=8\nunexplained=3' 'rows=18\nhw-defined=8\nunexplained=3' \
-             'paths=9\npaths=99\nrows=18\nhw-defined=8\nunexplained=3' ''; do
+             'paths=9\npaths=99\nrows=18\nhw-defined=8\nunexplained=3' \
+             'paths=09\nrows=18\nhw-defined=8\nunexplained=3' 'paths=-9\nrows=18\nhw-defined=8\nunexplained=3' \
+             'paths= 9\nrows=18\nhw-defined=8\nunexplained=3' ''; do
     pr_xbackend_baseline_edit_check scripts/xbackend_diff.baseline "$_xo" "$(printf "$_xn")" >/dev/null 2>&1
     [ $? = 1 ]; _ck $? "baseline-edit-took-what-is-not-a-lowering($_xn)"
   done
@@ -3608,7 +3610,7 @@ fi
 ## The gate held the line on existing paths and reported what it newly covered. Once this lands those
 ## paths ARE existing, so a baseline that did not move would refuse the NEXT landing on rows this one
 ## legitimately added: every gate on main red on the ratchet alone, which is what #1309's landing did.
-## The landing owns the move, oracle or not; the PR cannot (PHASE 2 refuses it, #1019). The numbers
+## The landing owns the rise, oracle or not; the PR cannot (PHASE 2 takes only a lone lowering, #1019, #2628). The numbers
 ## are the gate's own line (full.sh's target/full_xbackend.log of THIS gate), and the commit sits on
 ## the object the gate's verdict covers: the merge, or its one-file oracle commit.
 ## The IR coverage floors the same gate grew move in the same commit (#1957); their lines are in the
