@@ -7786,14 +7786,8 @@ d_write_trap := fn(e : ptr(Expr), na : ptr(mut rt::Arena), src : ptr(u8)) {
 d_labels_apart := fn(a : Decl, b : Decl, decls : rt::Vec, src : ptr(u8)) -> bool {
   if a.is_fn or b.is_fn or streq(src, a.mod_start, a.mod_len, b.mod_start, b.mod_len) { return false }
   if not d_is_cell(a, decls, src) or not d_is_cell(b, decls, src) { return false }
-  t := d_word_type(d_value_type(a, decls, src))
-  t.len != 0 and t == d_word_type(d_value_type(b, decls, src))
-}
-## `usize` is `u64` by another name to the twins, and `isize` is `i64`.
-d_word_type := fn(t : str) -> str {
-  if t == "usize" { return "u64" }
-  if t == "isize" { return "i64" }
-  t
+  t := lower::norm_type_name(d_value_type(a, decls, src))
+  t.len != 0 and t == lower::norm_type_name(d_value_type(b, decls, src))
 }
 d_is_cell := fn(d : Decl, decls : rt::Vec, src : ptr(u8)) -> bool {
   if lower_layout::ex_value_is_scalar(d.value) or lower_ctx::expr_is_float_lit(d.value) { return true }

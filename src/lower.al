@@ -607,7 +607,7 @@ is_builtin_num_name := fn(t : str) -> bool {
 }
 ## The pointer-width normalization of a type-name text: `usize`→`u64`, `isize`→`i64`, else the
 ## text unchanged — so a `usize` operand matches `num.al`'s `u64` operator (they lower identically).
-norm_type_name := fn(t : str) -> str {
+pub norm_type_name := fn(t : str) -> str {
   if t == "usize" { return "u64" }
   if t == "isize" { return "i64" }
   t
