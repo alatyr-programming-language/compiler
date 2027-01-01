@@ -1,3 +1,3 @@
-- On x86_64 a call through a function-typed parameter of a generic links when its result is a struct of
-  word-sized scalar fields (`f : fn(T) -> T` at such a `T`): it called a function named like the parameter
-  (#2531, Functions §1.5). It still does not link when a generic the legacy emitter builds may reach the call.
+- On x86_64 a generic that calls its function-typed parameter for an `Option` or a `Result` and answers the struct
+  or the pointer in it (`match f(v) { Some(q) => { q }; None => { v } }`) no longer crashes or answers a wrong value
+  (#2531, Functions §1.5). A call through such a parameter that answers a struct itself still does not link.

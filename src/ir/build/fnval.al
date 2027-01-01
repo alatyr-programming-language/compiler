@@ -399,6 +399,27 @@ fv_no := fn(bp : ptr(mut IbB), e : ptr(Expr), c : Construct) -> CallOut {
   ib_refuse_call(bp, e, NyWhy.NwOutside, c)
   CallOut.CoRefused
 }
+## #2531: whether the instance `own`, which calls a function value, answers what a caller the legacy x86_64
+## emitter builds may not take from it. That caller takes an enum of the program's own wrongly as a payload, and
+## is refused for most uses of a value wider than 7 words, or uses it wrongly where it is not. Left to legacy, such an
+## instance keeps its programs as they were. `Option` and `Result`, instances of a generic enum, are taken rightly.
+fv_result_held := fn(bp : ptr(mut IbB), in out a : rt::Arena, own : Decl) -> bool {
+  if own.ret_tl == 0 { return false }
+  ro : Option(IbSpan) = ib_sp(bp, a, own.ret_ts, own.ret_tl)
+  match ro {
+    None => { true }
+    Some(r) => {
+      so : Option(IbSt) = ib_agg_named(bp, a, r.s, r.n)
+      match so {
+        None => { false }
+        Some(st) => {
+          d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), st.di))
+          st.size > 56 or (ib_st_is_enum(bp, st) and not d.is_generic)
+        }
+      }
+    }
+  }
+}
 ## A call through the function value `cv`: the callee first, then the arguments in source order (OP-10), each
 ## passed as a direct call's (`ib_arg`), then `call_ind`.
 pub ib_fn_call := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cv : IbFnV, na : usize, ah : Option(ptr(mut Arg))) -> CallOut {
@@ -406,6 +427,7 @@ pub ib_fn_call := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cv 
   decls := ib_b_decls(bp)
   bv : IbB = deref(bp)
   own : Decl = deref(ib_decl_ptr(decls, bv.di))
+  if own.is_generic and fv_result_held(bp, a, own) { return fv_no(bp, e, Construct.ECallFnValue) }
   no : Option(usize) = fv_count(src, cv.pos)
   mut np : usize = 0
   match no { Some(n) => { np = n }; None => { return fv_no(bp, e, Construct.ECallFnValue) } }

@@ -17153,8 +17153,8 @@ _lib_overload_took() { # fixture hashmap_<name>, the selected hashmap instances
   done
   echo "ok   hashmap_$1(ir-took): insert, get and rehash selected from the shared IR on x86_64"
 }
-## #2531: a function-typed parameter of a generic, whose signature spells the generic's type parameters. The
-## legacy x86_64 emitter calls a function named like the parameter when the result is a struct (no link).
+## #2531: a function-typed parameter of a generic, whose signature spells the generic's type parameters: selected
+## from the shared IR unless the call through it answers a struct (`inst_fn_struct_test`).
 inst_fn_param_test() {
   local d="$T/inst_fn_param"
   rm -rf "$d"
@@ -17167,7 +17167,6 @@ half := fn(x : u8) -> u8 { x / 2 }
 neg := fn(x : i32) -> i32 { 0 - x }
 odd := fn(x : u64) -> bool { x % 2 == 1 }
 len_of := fn(s : str) -> u64 { u64(s.len) }
-swap := fn(p : P) -> P { P(x = p.y, y = p.x) }
 sum := fn(p : P) -> i64 { p.x + p.y }
 pos := fn(x : i64) -> Option(i64) { if x > 0 { Option(i64).Some(x) } else { Option(i64).None } }
 lt := fn(a : u64, b : u64) -> bool { a < b }
@@ -17188,9 +17187,7 @@ main := fn() -> u64 {
   if call(i32, neg, 7) != 0 - 7 { return 3 }
   if not conv(u64, bool, odd, 7) or conv(u64, bool, odd, 8) { return 4 }
   if conv(str, u64, len_of, "four") != 4 { return 5 }
-  p : P = call(P, swap, P(x = 3, y = 9))
-  if p.x != 9 or p.y != 3 { return 6 }
-  if conv(P, i64, sum, p) != 12 { return 7 }
+  if conv(P, i64, sum, P(x = 3, y = 9)) != 12 { return 7 }
   if opt(i64, i64, pos, 5, 1) != 5 or opt(i64, i64, pos, 0 - 5, 1) != 1 { return 8 }
   if both(u64, lt, 4, 4) != 0 or both(u64, lt, 3, 4) != 1 or both(u64, lt, 5, 4) != 2 { return 9 }
   if pass(u64, lt, 3, 4) != 11 { return 10 }
@@ -17203,32 +17200,106 @@ main := fn() -> u64 {
 EOF
   local E2E_TEST="$d"
   run_x86 ir_inst_fn 42
-  check_ir_took ir_inst_fn call__u64 call__u8 call__i32 call__ir_inst_fn__P conv__u64__bool conv__str__u64 conv__ir_inst_fn__P__i64 opt__i64__i64 both__u64 pass__u64 twice__u64 own__u8 each__u64
-  ir_cross ir_inst_fn 42 inc half neg odd len_of swap sum pos lt
+  check_ir_took ir_inst_fn call__u64 call__u8 call__i32 conv__u64__bool conv__str__u64 conv__ir_inst_fn__P__i64 opt__i64__i64 both__u64 pass__u64 twice__u64 own__u8 each__u64
+  ir_cross ir_inst_fn 42 inc half neg odd len_of sum pos lt
   ir_cross ir_inst_fn 42 conv opt both twice own each
-  ## A legacy generic passes the struct result of one generic call on to another as an address it is not. `call` built
-  ## here alone would make this program link and answer 9: under such a caller it stays with the legacy emitter, whose
-  ## program does not link. Once the caller is built here too, it answers 42.
-  cat > "$d/ir_inst_fn_nest.al" <<'EOF'
+}
+## #2531: one program of `inst_fn_struct_test`, read from stdin after the declarations they share. A generic calls its
+## function parameter, which answers a struct. The program does not link, or it answers `want`: an answer that is
+## wrong, and a crash, are what this row holds.
+inst_fn_struct_row() { # name, want
+  local d="$T/inst_fn_struct" got
+  { cat <<'EOF'
+P := struct { x : u64, y : u64 }
+inc := fn(p : P) -> P { P(x = p.x + 1, y = p.y + 1) }
 S := struct { p : ptr(u64), n : u64 }
-nxt := fn(x : S) -> S { S(p = x.p, n = x.n + 1) }
+incs := fn(s : S) -> S { S(p = s.p, n = s.n + 1) }
+K := enum { A, B }
 call := fn(T : type, f : fn(x : T) -> T, v : T) -> T { f(v) }
-mid := fn(T : type, v : T) -> T { call(T, nxt, v) }
-outer := fn(T : type, v : T) -> T { mid(T, call(T, nxt, v)) }
+mut N : u64 = 0
+EOF
+    cat; } > "$d/$1.al"
+  if "$CC" -o "$d/$1" "$d/$1.al" > "$d/$1.log" 2>&1; then
+    _e2e_exec "$d/$1" >/dev/null 2>&1; got=$?
+    if _e2e_runtime_failure "inst_fn_struct($1)" "$got"; then return; fi
+    if [ "$got" = "$2" ]; then echo "ok   inst_fn_struct($1): $got"; else echo "FAIL inst_fn_struct($1): got $got want $2, or no program"; fail=1; fi
+  elif grep -qE "undefined reference|is not yet delivered through a wide" "$d/$1.log"; then echo "ok   inst_fn_struct($1): no program"
+  else echo "FAIL inst_fn_struct($1): refused for another reason"; sed 's/^/     /' "$d/$1.log"; fail=1; fi
+}
+## The legacy x86_64 emitter calls a function named like the parameter there, and the program does not link. That
+## emitter also uses the struct result of a generic call wrongly in some places, in plain functions and in generics.
+## With the callee alone built from the shared IR these programs linked, and crashed or answered what the comment says.
+inst_fn_struct_test() {
+  rm -rf "$T/inst_fn_struct"
+  mkdir -p "$T/inst_fn_struct" || { echo "FAIL inst_fn_struct: scratch"; fail=1; return; }
+  inst_fn_struct_row box_field 23 <<'EOF' # 0
+Box := fn(T : type) -> type { return struct { k : u64, a : T } }
+main := fn() -> u64 {
+  b := Box(P)(k = 1, a = call(P, inc, P(x = 1, y = 2)))
+  b.a.x * 10 + b.a.y
+}
+EOF
+  inst_fn_struct_row match_arg 34 <<'EOF' # crash
+main := fn() -> u64 {
+  k := K.A
+  r := call(P, inc, match k { A => { call(P, inc, P(x = 1, y = 2)) }; B => { P(x = 1, y = 2) } })
+  r.x * 10 + r.y
+}
+EOF
+  inst_fn_struct_row match_arg_ptr 42 <<'EOF' # 9
 main := fn() -> u64 {
   c : [u64; 4] = [3, 8, 5, 6]
-  r := outer(S, S(p = ptr(c[0]), n = 40))
+  k := K.A
+  r := call(S, incs, match k { A => { call(S, incs, S(p = ptr(c[0]), n = 40)) }; B => { S(p = ptr(c[1]), n = 1) } })
   r.n
 }
-## expect: run 42
 EOF
-  run_x86 ir_inst_fn_nest 42
-  awk '{ print } /^outer := / { exit }' "$d/ir_inst_fn_nest.al" | sed '$d' > "$d/held.al"
-  cat >> "$d/held.al" <<'EOF'
+  inst_fn_struct_row unwrap 23 <<'EOF' # 20
+mk := fn(v : P) -> P { Option(P).Some(call(P, inc, v)).unwrap() }
+main := fn() -> u64 {
+  r := mk(P(x = 1, y = 2))
+  r.x * 10 + r.y
+}
+EOF
+  inst_fn_struct_row match_named 23 <<'EOF' # crash
+mk := fn(v : P) -> P {
+  k := K.A
+  match k { A => { call(P, v = v, f = inc) }; B => { v } }
+}
+main := fn() -> u64 {
+  r := mk(P(x = 1, y = 2))
+  r.x * 10 + r.y
+}
+EOF
+  inst_fn_struct_row atom_field 23 <<'EOF' # 0
+B := struct { k : u64, a : P }
+main := fn() -> u64 {
+  n := atomic::fetch_add(ptr(mut N), 1, Ordering.seq_cst)
+  b := B(k = n, a = call(P, inc, P(x = 1, y = 2)))
+  b.a.x * 10 + b.a.y
+}
+EOF
+  inst_fn_struct_row atom_array 23 <<'EOF' # 20
+main := fn() -> u64 {
+  n := atomic::fetch_add(ptr(mut N), 1, Ordering.seq_cst)
+  xs := [P(x = 7, y = 8), call(P, inc, P(x = 1, y = 2))]
+  r := xs[1]
+  r.x * 10 + r.y
+}
+EOF
+  inst_fn_struct_row atom_if_arg 34 <<'EOF' # crash
+main := fn() -> u64 {
+  n := atomic::fetch_add(ptr(mut N), 1, Ordering.seq_cst)
+  r := call(P, inc, if n == 0 { call(P, inc, P(x = 1, y = 2)) } else { P(x = 1, y = 2) })
+  r.x * 10 + r.y
+}
+EOF
+  ## A generic caller, and one more generic between (9 with `call` and `mid` alone built from the shared IR).
+  inst_fn_struct_row generic_nest 42 <<'EOF'
+mid := fn(T : type, v : T) -> T { call(T, incs, v) }
 outer := fn(T : type, v : T) -> T {
-  mut zz_cell : u64 = 0
-  zz_legacy := atomic::fetch_add(ptr(mut zz_cell), 1, Ordering.seq_cst)
-  mid(T, call(T, nxt, v))
+  n := atomic::fetch_add(ptr(mut N), 1, Ordering.seq_cst)
+  mid(T, call(T, incs, v))
 }
 main := fn() -> u64 {
   c : [u64; 4] = [3, 8, 5, 6]
@@ -17236,13 +17307,31 @@ main := fn() -> u64 {
   r.n
 }
 EOF
-  local got
-  if "$CC" -o "$d/held" "$d/held.al" > "$d/held.log" 2>&1; then
-    _e2e_exec "$d/held" >/dev/null 2>&1; got=$?
-    if _e2e_runtime_failure "ir_inst_fn_nest(held)" "$got"; then return; fi
-    if [ "$got" = 42 ]; then echo "ok   ir_inst_fn_nest(held): 42"; else echo "FAIL ir_inst_fn_nest(held): got $got want 42, or no program"; fail=1; fi
-  elif grep -q "undefined reference" "$d/held.log"; then echo "ok   ir_inst_fn_nest(held): no program under a legacy caller"
-  else echo "FAIL ir_inst_fn_nest(held): refused for another reason"; sed 's/^/     /' "$d/held.log"; fail=1; fi
+  ## The instance itself answers an enum of the program, or more than 7 words: it stays as it was (`fv_result_held`).
+  inst_fn_struct_row enum_payload 42 <<'EOF' # 1
+E := enum { V(u64), Q(u64, u64), Z }
+some := fn(x : E) -> Option(E) { Option(E).Some(x) }
+sel := fn(T : type, f : fn(T) -> Option(T), v : T) -> T { match f(v) { Some(q) => { q }; None => { v } } }
+mk := fn(v : E) -> Option(E) {
+  n := atomic::fetch_add(ptr(mut N), 1, Ordering.seq_cst)
+  Option(E).Some(sel(E, some, v))
+}
+main := fn() -> u64 {
+  q := match mk(E.Q(3, 4)) { Some(e) => { match e { V(a) => { a }; Q(a, b) => { a * 10 + b }; Z => { 9 } } }; None => { 1 } }
+  if q == 34 { 42 } else { 1 }
+}
+EOF
+  inst_fn_struct_row wide_field 42 <<'EOF' # 0
+W := struct { a : u64, b : u64, c : u64, d : u64, e : u64, f : u64, g : u64, h : u64 }
+Box := fn(T : type) -> type { return struct { k : u64, a : T } }
+is := fn(w : W) -> bool { w.h == 42 }
+pick := fn(T : type, p : fn(T) -> bool, v : T, w : T) -> T { if p(v) { v } else { w } }
+main := fn() -> u64 {
+  w := W(a = 1, b = 2, c = 3, d = 4, e = 5, f = 6, g = 7, h = 42)
+  b := Box(W)(k = 1, a = pick(W, is, w, w))
+  b.a.h
+}
+EOF
 }
 ## A pointer as a type argument, and the one-word `Option` of one (Types §6.2), in instances the shared IR
 ## builds. Both ways across the emitters: `shared` on the legacy one reads what the instances answer, and the
@@ -25225,6 +25314,7 @@ for_value_scans_held_test
 lib_overload_omitted_held_test
 ptr_type_argument_held_test
 inst_fn_param_test
+inst_fn_struct_test
 run ir_verify_checked 42
 check_ir_took ir_verify_checked guarded open_coded early main
 ## #2315: a struct or `str` result that is the value of a tail `match` or `if`.

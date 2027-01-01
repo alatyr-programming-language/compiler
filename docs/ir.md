@@ -1357,10 +1357,12 @@ through it (§3.7). The signature is written with the generic's type parameters
 (`less : fn(a : K, b : K) -> bool`), so each type in it is read with the instance's arguments put in (`fv_ty`).
 A function's own signature, the text after the `=` of `h := inc`, keeps the types it is written with. What a
 plain function refuses in such a call (a float, a capture, a narrow view) an instance refuses too (#2531).
-On x86_64 an instance whose call through the value answers a struct or an enum is built only when every generic
-instance that may reach it is (`lower::isel`'s `sx_ind_held`, over `ir::text_reaching`). The legacy emitter does not
-link such a call, and a legacy generic passes the struct result of one generic call on to another wrongly, so the
-callee built alone would turn a program that does not link into one that answers a wrong value.
+An instance that calls a function value answering a struct is not built at all, on any target. The legacy x86_64
+emitter does not link such a call. Built here alone, the callee would hand its struct to callers that emitter built,
+and in some places those use the struct result of a generic call wrongly, in plain functions as in generics: a
+program that does not link would answer a wrong value or crash. A call answering an enum is built, unless the
+instance itself answers an enum of the program or a value wider than 7 words (`fv_result_held`): a caller that
+emitter built may take such a result wrongly.
 
 **Functions that never return, and the process entry.** The builder's divergence rule was made for `panic`: a
 sub-build that answers no value with `term` set, and nothing refused, has diverged. A call of a function of type
