@@ -2165,7 +2165,7 @@ variadic_hole_place_span := fn(e : ptr(Expr), body : Option(ptr(mut Stmt)), tail
     Expr::Index(base, idx) => {
       ## A fixed-array parameter is stored as its element type (`ast::param_is_array`), a local as `[T; N]`.
       bn := var_name_span(base)
-      if bn.n != 0 and not ast::span_is_synthetic(bn.s) and fixed_array_param_len(bn.s, bn.n, params, src) != 0 {
+      if bn.n != 0 and ast::is_source_name(bn.s) and fixed_array_param_len(bn.s, bn.n, params, src) != 0 {
         fbb : Option(UfcsBind) = ufcs_scope_body(body, tail, bn.s, bn.n, src)
         if ufcs_is_outer(fbb) { return param_type_of(bn.s, bn.n, params, src, a) }
       }
@@ -2187,7 +2187,7 @@ variadic_hole_place_span := fn(e : ptr(Expr), body : Option(ptr(mut Stmt)), tail
       | Expr::Bitcast | Expr::Loop => {}
   }
   vn := var_name_span(e)
-  if vn.n == 0 or ast::span_is_synthetic(vn.s) { return none }
+  if vn.n == 0 or not ast::is_source_name(vn.s) { return none }
   fb : Option(UfcsBind) = ufcs_scope_body(body, tail, vn.s, vn.n, src)
   match fb {
     Some(b) => {
@@ -2535,7 +2535,7 @@ mod_anc_rank := fn(src : ptr(u8), ms : usize, ml : usize) -> i64 {
 ## lowered. Every declaration kind other than a module global is checked from a site that knows its
 ## naming module outright (the declaration whose signature or body spells the reference), so the
 ## ranking rule lives here once and `mod_anc_rank` is the published-module wrapper over it.
-mod_anc_rank_from := fn(src : ptr(u8), ms : usize, ml : usize, cs : usize, cl : usize) -> i64 {
+pub mod_anc_rank_from := fn(src : ptr(u8), ms : usize, ml : usize, cs : usize, cl : usize) -> i64 {
   if ml == cl and mod_seg_eq(src, ms, ml, cs, cl) { return i64(ml) }
   if is_root_mod(ms, ml) { return 0 }
   if ml == 0 { return -1 }
@@ -9004,7 +9004,7 @@ slot_is_slice_param := fn(ent : SlotEntry, src : ptr(u8)) -> bool {
 
 slice_ann_elem_span := fn(src : ptr(u8), s : usize, n : usize) -> CSpan {
   mut p := s + n
-  end := LOWER_SRC_N
+  end := ast::scan_end(s)
   while p < end and lower_ctx::slice_scan_ws(src, end, p) { p = p + 1 }
   if lower_ctx::slice_scan_has(src, end, p, ":") == false { return CSpan(s = 0, n = 0) }
   p = p + 1
@@ -16013,7 +16013,7 @@ ufcs_type_targ := fn(ts : usize, tn : usize, tpos : usize, hs : usize, hn : usiz
 ufcs_recv_targ_at := fn(e : ptr(Expr), tpos : usize, body : Option(ptr(mut Stmt)), tail : Option(ptr(Expr)), params : Option(ptr(mut Param)), hs : usize, hn : usize, decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, depth : usize) -> UfcsTarg {
   vn := var_name_span(e)
   if vn.n == 0 or depth > 8 { return UfcsTarg.Unread }
-  if not ast::span_is_synthetic(vn.s) {
+  if ast::is_source_name(vn.s) {
     fb : Option(UfcsBind) = ufcs_scope_body(body, tail, vn.s, vn.n, src)
     match fb {
       Some(b) => {
@@ -18025,7 +18025,7 @@ convert_param_accepts := fn(src : ptr(u8), pq : ptr(mut Param), a0 : ptr(Expr)) 
   pm := deref(param_p(pq))
   ## Not an `in` parameter (an `out` / `in out` scalar or array, a slice-variadic): no conversion.
   if pm.pmode > 1 { return ConvAccept.CaNo }
-  pagg := param_is_array(pm) or lower_layout::param_tuple_open_at(src, pm.ns, pm.nl) >= 0
+  pagg := param_is_array(pm) or lower_layout::param_is_tuple(src, pm.ns, pm.nl)
   convert_type_accepts(src, pm.ts, pm.tl, pagg, a0)
 }
 ## Is the operand `a0` assignable to the type spelled `[pts, pts+ptl)` (an aggregate one when `pagg`)? The
@@ -18406,7 +18406,7 @@ twin_operand_aggregate := fn(e : ptr(Expr), params_head : Option(ptr(mut Param))
       Some(pq) => {
         pm := deref(param_p(pq))
         if lower_ctx::streq(src, pm.ns, pm.nl, vn.s, vn.n) {
-          if lower_layout::param_tuple_open_at(src, pm.ns, pm.nl) >= 0 { return true }
+          if lower_layout::param_is_tuple(src, pm.ns, pm.nl) { return true }
           return twin_type_is_aggregate(decls, src, pm.ts, pm.tl)
         }
         p = pm.next
@@ -27095,8 +27095,8 @@ param_tuple_layout_collect := fn(params_head : Option(ptr(mut Param)), slots : p
     match p {
       Some(pq) => {
         pm := deref(param_p(pq))
-        open := lower_layout::param_tuple_open_at(src, pm.ns, pm.nl)
-        if open >= 0 {
+        at : Option(usize) = lower_layout::param_tuple_open_at(src, pm.ns, pm.nl)
+        match at { None => {}; Some(open) => {
           slot := slot_of(slots, src, pm.ns, pm.nl)
           if slot >= 0 {
             ## first pass — uniform? (every component the same width AND kind)
@@ -27106,7 +27106,7 @@ param_tuple_layout_collect := fn(params_head : Option(ptr(mut Param)), slots : p
             mut j := 0
             mut going := true
             while going {
-              cs := typearg_at(src, usize(open), 0, usize(j))
+              cs := typearg_at(src, open, 0, usize(j))
               if cs.n == 0 { going = false } else {
                 cw := i64(tuple_comp_width(decls, src, cs.s, cs.n, a))
                 ce := tuple_comp_eek(decls, src, cs.s, cs.n)
@@ -27120,7 +27120,7 @@ param_tuple_layout_collect := fn(params_head : Option(ptr(mut Param)), slots : p
               mut cum := i64(0)
               mut go2 := true
               while go2 {
-                cs := typearg_at(src, usize(open), 0, usize(k))
+                cs := typearg_at(src, open, 0, usize(k))
                 if cs.n == 0 { go2 = false } else {
                   cek := tuple_comp_eek(decls, src, cs.s, cs.n)
                   mut tsn := 0
@@ -27133,7 +27133,7 @@ param_tuple_layout_collect := fn(params_head : Option(ptr(mut Param)), slots : p
               }
             }
           }
-        }
+        } }
         p = pm.next
       }
       None => { break }
@@ -27156,9 +27156,14 @@ validate_standard_byte_tuple_boundaries := fn(decls : ptr(rt::Vec), src : ptr(u8
         match p {
           Some(pq) => {
             pm := deref(param_p(pq))
-            po := lower_layout::param_tuple_open_at(src, pm.ns, pm.nl)
-            if po >= 0 and tuple_span_has_byte_component(src, usize(po), 1) {
-              panic("selfhost: a standard-layout byte tuple parameter is not supported yet (parameter ABI is word-based)")
+            at : Option(usize) = lower_layout::param_tuple_open_at(src, pm.ns, pm.nl)
+            match at {
+              Some(po) => {
+                if tuple_span_has_byte_component(src, po, 1) {
+                  panic("selfhost: a standard-layout byte tuple parameter is not supported yet (parameter ABI is word-based)")
+                }
+              }
+              None => {}
             }
             p = pm.next
           }

@@ -2643,7 +2643,7 @@ held_program() { # label, want, target...  (sources on stdin)
   for t in "$@"; do
     case "$t" in
       x86_64)
-        ( cd "$d" && "$CC" -o prog "$in" ) >/dev/null 2>&1 || { echo "FAIL $label($t): compile/link"; fail=1; continue; }
+        ( cd "$d" && timeout 120 "$CC" -o prog "$in" ) >/dev/null 2>&1 || { echo "FAIL $label($t): compile/link"; fail=1; continue; }
         _e2e_exec "$d/prog" >/dev/null 2>&1; got=$? ;;
       aarch64|riscv64)
         tri="$t-unknown-linux-gnu"
@@ -2660,6 +2660,2114 @@ held_program() { # label, want, target...  (sources on stdin)
     if _e2e_runtime_failure "$label($t)" "$got"; then continue; fi
     if [ "$got" = "$want" ]; then echo "ok   $label($t): $got"; else echo "FAIL $label($t): got $got want $want"; fail=1; fi
   done
+}
+## The same for a program (on stdin) whose build must stop with the diagnostic `needle` at `line`.
+held_refusal() { # label, line (- where the refusal names none), needle
+  local label="$1" d="$T/held_refusal_$1" msg got
+  rm -rf "$d"; mkdir -p "$d" && cat > "$d/prog.al" || { echo "FAIL $label: scratch"; fail=1; return; }
+  msg="$( cd "$d" && "$CC" -o prog prog.al 2>&1 >/dev/null )"; got=$?
+  if [ "$got" = 1 ] && [ ! -e "$d/prog" ] && case "$2:$msg" in -:*"$3"*|[0-9]*:*"$3"*"at line $2"[,\ ]*) true ;; *) false ;; esac; then
+    echo "ok   $label: refused at line $2"
+  else echo "FAIL $label: rc=$got want a refusal [$3] at line $2, got: $msg"; fail=1; fi
+}
+## #2598 / Memory §6.1: these programs still contain legacy functions, so they are held here rather than in
+## test/, where the shared-IR corpus ceiling would rise. The basic shape runs on every backend; copy, agg and
+## positions retain x86_64 coverage and explicitly assert their known twin traps under #1195. The rows on scopes
+## name the backends that build their program.
+issue2598_capture_held_test() {
+  local d="$T/issue2598_capture_sources"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL issue2598_capture: scratch"; fail=1; return; }
+  cat > "$d/basic.al" <<'EOF'
+## #2598 / Memory §6.1 — a capture is a copy made where the closure is built, and every call passes it.
+O := enum { A(u64), B }
+main := fn() -> u64 {
+  mut c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  c = 5
+  if f(10) != 11 { return 1 }
+  d : u64 = 1
+  g := fn(n : u64) -> u64 { return n + d }
+  if c == 5 {
+    d : u64 = 7
+    if g(10) + d != 18 { return 2 }
+  }
+  o : O = O.A(3)
+  mut r : u64 = 0
+  match o { O::A(v) => { r = g(v) }; O::B => { r = 9 } }
+  if r != 4 { return 3 }
+  arr := [g(3), g(4)]
+  if arr[0] + arr[1] != 9 { return 4 }
+  return 42
+}
+EOF
+  held_program issue2598_capture_basic 42 x86_64 aarch64 riscv64 wasm < "$d/basic.al"
+  cat > "$d/copy.al" <<'EOF'
+## #2598 / Memory §6.1 — a capture is a copy placed in the environment where the closure is built. Each closure
+## below is used after its variable changed, where an inner scope binds the name again, or in a function that has
+## a local of that name; the value it reads is the one it was built with.
+twice := fn(g : fn(u64) -> u64, x : u64) -> u64 { return g(x) + g(x) }
+twice_own := fn(g : fn(u64) -> u64, x : u64) -> u64 {
+  c : u64 = 100
+  return g(x) + g(x) + c
+}
+step := fn(x : u64, in out acc : u64) -> u64 {
+  f := fn(n : u64) -> u64 { return n + acc }
+  acc = acc + 10
+  f(x)
+}
+main := fn() -> u64 {
+  mut c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  c = 5
+  if f(10) != 11 { return 1 }
+
+  d : u64 = 1
+  g := fn(n : u64) -> u64 { return n + d }
+  if c == 5 {
+    d : u64 = 7
+    if g(10) + d != 18 { return 2 }
+  }
+
+  mut h : u64 = 1
+  k := fn(n : u64) -> u64 { return n + h }
+  h = 5
+  if twice(k, 10) != 22 { return 3 }
+
+  mut acc : u64 = 1
+  mut s : u64 = 0
+  for i in 0..3 { s += step(1, acc) }
+  if s != 36 or acc != 31 { return 4 }
+
+  mut t : u64 = 1
+  w := fn(n : u64) -> u64 { return n + t }
+  s = 0
+  while t < 5 { t += 1 ; s += w(0) }
+  if s != 4 { return 5 }
+
+  mut a8 : u8 = 200
+  fa := fn(n : u64) -> u64 { return n + u64(a8) }
+  a8 = 1
+  if fa(1) != 201 { return 6 }
+  mut b : i64 = -5
+  fb := fn(n : i64) -> i64 { return n + b }
+  b = 100
+  if fb(7) != 2 { return 7 }
+  mut on : bool = true
+  fc := fn(n : u64) -> u64 { if on { return n }; return 0 }
+  on = false
+  if fc(3) != 3 { return 8 }
+  mut x : f64 = 2.5
+  fd := fn(n : u64) -> u64 { return n + u64(x * 2.0) }
+  x = 9.0
+  if fd(1) != 6 { return 9 }
+  mut i : i32 = -7
+  fi := fn(n : i32) -> i32 { return n + i }
+  i = 1
+  if fi(9) != 2 { return 10 }
+  if hidden_type() != 0 { return 12 }
+  return named()
+}
+## the name has another type in an earlier inner scope
+hidden_type := fn() -> u64 {
+  mut r : u64 = 0
+  if r == 0 {
+    c : u8 = 1
+    r = u64(c)
+  }
+  mut c : u64 = 300
+  f := fn(n : u64) -> u64 { return n + c }
+  c = 0
+  return f(r) - 301
+}
+## the function the closure is handed to has a `c` of its own
+named := fn() -> u64 {
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  if twice_own(f, 10) != 122 { return 11 }
+  return 42
+}
+EOF
+  held_program issue2598_capture_copy 42 x86_64 < "$d/copy.al"
+  held_program issue2598_capture_copy_twins 133 aarch64 riscv64 < "$d/copy.al"
+  held_program issue2598_capture_copy_wasm 134 wasm < "$d/copy.al"
+  cat > "$d/agg.al" <<'EOF'
+## #2598 / Memory §6.1 — a captured struct, enum and array is copied where the closure is built, as a scalar is.
+P := struct { a : u64, b : u64 }
+E := enum { X(u64), Y }
+main := fn() -> u64 {
+  mut p := P(a = 1, b = 2)
+  f := fn(n : u64) -> u64 { return n + p.a + p.b }
+  p.a = 50
+  if f(1) != 4 { return 1 }
+  mut q : P = P(a = 3, b = 4)
+  g := fn(n : u64) -> u64 { return n + q.a * q.b }
+  q = P(a = 9, b = 9)
+  if g(1) != 13 { return 2 }
+  mut arr : [u64; 3] = [1, 2, 3]
+  h := fn(n : u64) -> u64 { return n + arr[1] }
+  arr[1] = 90
+  if h(1) != 3 { return 3 }
+  mut e : E = E.X(5)
+  k := fn(n : u64) -> u64 { match e { E::X(v) => { return n + v }; E::Y => { return 0 } } }
+  e = E.Y
+  if k(1) != 6 { return 4 }
+  return 42
+}
+EOF
+  held_program issue2598_capture_copy_agg 42 x86_64 < "$d/agg.al"
+  held_program issue2598_capture_copy_agg_twins 133 aarch64 riscv64 < "$d/agg.al"
+  held_program issue2598_capture_copy_agg_wasm 134 wasm < "$d/agg.al"
+  cat > "$d/positions.al" <<'EOF'
+## #2598 — a call of a capturing closure passes the captures wherever it stands: in a struct literal, an enum
+## payload, an array literal, a `match` arm, a value `loop`, a `bitcast`, the index of an assigned element.
+P := struct { a : u64, b : u64 }
+O := enum { A(u64), B }
+apply := fn(g : fn(u64) -> u64, x : u64) -> u64 { return g(x) }
+main := fn() -> u64 {
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  p := P(a = f(1), b = 0)
+  if p.a != 2 { return 1 }
+  o := O.A(f(2))
+  match o { O::A(v) => { if v != 3 { return 2 } }; O::B => { return 2 } }
+  arr := [f(3), f(4)]
+  if arr[0] != 4 or arr[1] != 5 { return 3 }
+  m : u64 = match o { O::A(v) => f(v); O::B => 0 }
+  if m != 4 { return 4 }
+  l := loop { break f(9) }
+  if l != 10 { return 5 }
+  b := unchecked bitcast(i64, f(5))
+  if b != 6 { return 6 }
+  mut z : [u64; 9] = [0, 0, 0, 0, 0, 0, 7, 0, 0]
+  z[f(5)] = 8
+  if z[6] != 8 { return 7 }
+  return handed(o)
+}
+## a closure handed to a function inside a `match` arm
+handed := fn(o : O) -> u64 {
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  mut r : u64 = 0
+  match o { O::A(v) => { r = apply(f, v) }; O::B => { r = 9 } }
+  if r != 4 { return 8 }
+  return 42
+}
+EOF
+  held_program issue2598_capture_call_positions 42 x86_64 < "$d/positions.al"
+  held_program issue2598_capture_call_positions_twins 133 aarch64 riscv64 < "$d/positions.al"
+  held_program issue2598_capture_call_positions_wasm 134 wasm < "$d/positions.al"
+  ## A name means what its scope says (Declarations §5, §6.1). Another variable called `f` is no use of the
+  ## closure: the payload of a `match` arm, a local of an earlier block, a `for` variable.
+  held_program issue2598_other_f_match_binder 11 x86_64 aarch64 riscv64 wasm <<'EOF'
+O := enum { A(u64), B }
+add := fn(o : O) -> u64 {
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  if c == 9 { return f(1) }
+  match o { O::A(f) => f + 1; O::B => f(2) }
+}
+main := fn() -> u64 { return add(O.A(10)) }
+EOF
+  held_program issue2598_other_f_earlier_block 10 x86_64 <<'EOF'
+W := struct { x : u64, y : u64 }
+main := fn() -> u64 {
+  c : u64 = 1
+  mut t : u64 = 0
+  if c == 1 {
+    f : u64 = 5
+    s := W(x = f, y = f)
+    t = s.x + s.y
+  }
+  f := fn(n : u64) -> u64 { return n + c }
+  return t + f(0) - 1
+}
+EOF
+  held_program issue2598_other_f_for_variable 14 x86_64 <<'EOF'
+main := fn() -> u64 {
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  lo : u64 = 0
+  mut r : u64 = 0
+  for f in lo..3 { r = r + f }
+  return r + f(10)
+}
+EOF
+  held_program issue2598_other_f_block_then_call 19 x86_64 <<'EOF'
+main := fn() -> u64 {
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  mut r : u64 = 0
+  if c == 1 {
+    f : u64 = 4
+    r = f + f
+  }
+  return r + f(10)
+}
+EOF
+  ## The closure keeps its `c` where an inner scope binds the name: in a value `match`, `loop` and `if`.
+  held_program issue2598_shadow_value_match 11 x86_64 wasm <<'EOF'
+O := enum { A(u64), B }
+main := fn() -> u64 {
+  c : u64 = 1
+  o := O.B
+  f := fn(n : u64) -> u64 { return n + c }
+  r : u64 = match o { O::A(v) => { v }; O::B => {
+    c : u64 = 7
+    f(10) + c - 7
+  } }
+  return r
+}
+EOF
+  held_program issue2598_shadow_match_binder 11 x86_64 aarch64 riscv64 wasm <<'EOF'
+O := enum { A(u64), B }
+main := fn() -> u64 {
+  c : u64 = 1
+  o := O.A(7)
+  f := fn(n : u64) -> u64 { return n + c }
+  r : u64 = match o { O::A(c) => f(10) + c - 7; O::B => 0 }
+  return r
+}
+EOF
+  held_program issue2598_shadow_value_loop 11 x86_64 wasm <<'EOF'
+main := fn() -> u64 {
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  r : u64 = loop {
+    c : u64 = 7
+    break f(10) + c - 7
+  }
+  return r
+}
+EOF
+  held_program issue2598_shadow_value_if 11 x86_64 wasm <<'EOF'
+main := fn() -> u64 {
+  one : u64 = 1
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  r : u64 = if one == 1 {
+    c : u64 = 7
+    f(10) + c - 7
+  } else { 0 }
+  return r
+}
+EOF
+  ## The same inside the function the closure is handed to, where its parameter `g` may be hidden as well.
+  held_program issue2598_shadow_callee_value_loop 11 x86_64 <<'EOF'
+ap := fn(g : fn(u64) -> u64, x : u64) -> u64 {
+  r : u64 = loop {
+    c : u64 = 7
+    break g(x) + c - 7
+  }
+  return r
+}
+main := fn() -> u64 {
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  return ap(f, 10)
+}
+EOF
+  held_program issue2598_shadow_callee_value_if 11 x86_64 <<'EOF'
+ap := fn(g : fn(u64) -> u64, x : u64) -> u64 {
+  r : u64 = if x == 10 {
+    c : u64 = 7
+    g(x) + c - 7
+  } else { 0 }
+  return r
+}
+main := fn() -> u64 {
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  return ap(f, 10)
+}
+EOF
+  held_program issue2598_shadow_callee_parameter 19 x86_64 <<'EOF'
+ap := fn(g : fn(u64) -> u64, x : u64) -> u64 {
+  mut r : u64 = 0
+  if x == 10 {
+    g : u64 = 4
+    r = g + g
+  }
+  return r + g(x)
+}
+main := fn() -> u64 {
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  return ap(f, 10)
+}
+EOF
+  ## Scopes in scopes: a value `if` in a value `loop`, each with its own `d`, and then the closure again.
+  held_program issue2598_shadow_nested_values 33 x86_64 <<'EOF'
+main := fn() -> u64 {
+  c : u64 = 1
+  mut d : u64 = 2
+  h := fn(n : u64) -> u64 { return n + d + c }
+  d = 50
+  r : u64 = loop {
+    d : u64 = 3
+    q : u64 = if d == 3 {
+      d : u64 = 4
+      c : u64 = 100
+      h(10) + d + c - 100
+    } else { 0 }
+    break q + d
+  }
+  return r + h(10)
+}
+EOF
+  ## The hiding variable has another type than the captured one.
+  held_program issue2598_shadow_other_type 36 x86_64 aarch64 riscv64 wasm <<'EOF'
+main := fn() -> u64 {
+  one : u64 = 1
+  c : i8 = -3
+  h := fn(n : u64) -> u64 { if c < 0 { return n + 21 }; return n }
+  mut r : u64 = 0
+  if one == 1 {
+    c : u64 = 5
+    r = h(10) + c
+  }
+  return r
+}
+EOF
+  ## A variable that hides the closure may be hidden in turn by a payload, which has a slot of its own ...
+  held_program issue2598_other_f_payload_in_payload 22 x86_64 aarch64 riscv64 wasm <<'EOF'
+O := enum { A(u64), B }
+main := fn() -> u64 {
+  c : u64 = 1
+  o : O = O.A(4)
+  p : O = O.A(7)
+  f := fn(n : u64) -> u64 { return n + c }
+  mut r : u64 = 0
+  match o { O::A(f) => {
+    match p { O::A(f) => { r = f }; O::B => {} }
+    r = r + f
+  }; O::B => {} }
+  return r + f(10)
+}
+EOF
+  ## ... but a declaration takes the outer one's slot (#432), so the outer one could not be read behind it.
+  held_refusal issue2598_other_f_hidden_twice 8 "a variable with the name of a capturing closure is hidden by another one" <<'EOF'
+main := fn() -> u64 {
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  mut r : u64 = 0
+  if c == 1 {
+    f : u64 = 3
+    if f == 3 {
+      f : u64 = 5
+      r = f
+    }
+    r = r + f
+  }
+  return r + f(10)
+}
+EOF
+  ## The same for the parameter the closure arrives in, refused where the closure is handed over.
+  held_refusal issue2598_shadow_callee_parameter_twice 16 "a capturing lambda used as a VALUE" <<'EOF'
+ap := fn(g : fn(u64) -> u64, x : u64) -> u64 {
+  mut r : u64 = 0
+  if x == 10 {
+    g : u64 = 3
+    if g == 3 {
+      g : u64 = 5
+      r = g
+    }
+    r = r + g
+  }
+  return r + g(x)
+}
+main := fn() -> u64 {
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  return ap(f, 10)
+}
+EOF
+  ## Inside the closure too: what it captures in such a `loop`, `match` and `if`, and behind a scope that hides it.
+  held_program issue2598_body_value_forms 42 x86_64 <<'EOF'
+O := enum { A(u64), B }
+main := fn() -> u64 {
+  c : u64 = 1
+  o := O.A(3)
+  l := fn(n : u64) -> u64 { r : u64 = loop { break n + c }; return r }
+  if l(10) != 11 { return 1 }
+  m := fn(n : u64) -> u64 { r : u64 = match o { O::A(v) => v + c; O::B => 0 }; return n + r }
+  if m(10) != 14 { return 2 }
+  i := fn(n : u64) -> u64 {
+    r : u64 = if n == 10 {
+      z : u64 = c
+      z + n
+    } else { 0 }
+    return r
+  }
+  if i(10) != 11 { return 3 }
+  a := fn(n : u64) -> u64 { xs := [c, n + c]; return xs[0] + xs[1] }
+  if a(10) != 12 { return 4 }
+  s := fn(n : u64) -> u64 {
+    mut r : u64 = 0
+    if n == 10 {
+      c : u64 = 7
+      r = c
+    }
+    return r + n + c
+  }
+  if s(10) != 18 { return 5 }
+  return 42
+}
+EOF
+  ## It is refused only where the outer one is read behind the inner declaration: not one read before it ...
+  held_program issue2598_other_f_read_before 15 x86_64 <<'EOF'
+O := enum { A(u64), B }
+main := fn() -> u64 {
+  c : u64 = 4
+  f := fn(n : u64) -> u64 { return n + c }
+  o : O = O.A(2)
+  mut r : u64 = 0
+  match o { O::A(f) => {
+    r = f
+    if r == 2 {
+      f : u64 = 9
+      r = f
+    }
+  }; O::B => {} }
+  return r + f(2)
+}
+EOF
+  ## ... nor in a loop the `break` leaves before the next turn reads it, but one that the next turn reads.
+  held_program issue2598_other_f_read_once 21 x86_64 <<'EOF'
+O := enum { A(u64), B }
+main := fn() -> u64 {
+  c : u64 = 6
+  f := fn(n : u64) -> u64 { return n + c }
+  o : O = O.A(4)
+  mut r : u64 = 0
+  match o { O::A(f) => {
+    loop {
+      f : u64 = f + 9
+      r = f
+      break
+    }
+  }; O::B => {} }
+  return r + f(2)
+}
+EOF
+  held_refusal issue2598_other_f_read_next_turn 9 "a variable with the name of a capturing closure is hidden by another one" <<'EOF'
+O := enum { A(u64), B }
+main := fn() -> u64 {
+  c : u64 = 6
+  f := fn(n : u64) -> u64 { return n + c }
+  o : O = O.A(4)
+  mut r : u64 = 0
+  match o { O::A(f) => {
+    while r < 20 {
+      f : u64 = f + 9
+      r = r + f
+    }
+  }; O::B => {} }
+  return r + f(2)
+}
+EOF
+  ## In a `loop` used as a value a nested block has slots of its own, so the outer one is there behind it.
+  held_program issue2598_other_f_block_in_value_loop 21 x86_64 <<'EOF'
+main := fn() -> u64 {
+  c : u64 = 6
+  f := fn(n : u64) -> u64 { return n + c }
+  mut r : u64 = 0
+  t : u64 = loop {
+    f : u64 = 4
+    if c == 6 {
+      f : u64 = 9
+      r = f
+    }
+    break r + f
+  }
+  return t + f(2)
+}
+EOF
+  ## A variable of a `loop` used as a value that has the closure's name is not another variable of the function.
+  held_program issue2598_other_f_in_value_loop 6 x86_64 wasm <<'EOF'
+main := fn() -> u64 {
+  c : u64 = 6
+  f := fn(n : u64) -> u64 { return n + c }
+  a : u64 = f(1)
+  d : u64 = loop {
+    f : u64 = 9
+    break 3
+  }
+  return c
+}
+EOF
+  held_program issue2598_other_f_in_value_match 15 x86_64 wasm <<'EOF'
+O := enum { A(u64), B }
+main := fn() -> u64 {
+  c : u64 = 6
+  f := fn(n : u64) -> u64 { return n + c }
+  a : u64 = f(1)
+  o : O = O.A(2)
+  d : u64 = match o { O::A(v) => {
+    f : u64 = 9
+    v + 1
+  }; O::B => { 0 } }
+  return f(d) + c
+}
+EOF
+  ## The closure's own scope still binds its name once (Declarations §6.2).
+  held_refusal issue2598_closure_name_twice 5 "a name already bound in this scope cannot be re-declared" <<'EOF'
+main := fn() -> u64 {
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  a : u64 = f(1)
+  f := fn(n : u64) -> u64 { return n * 10 }
+  return f(a)
+}
+EOF
+  ## A name in a type is no capture, however deep in a type argument it stands.
+  held_program issue2598_body_nested_type_argument 42 x86_64 <<'EOF'
+two := fn(T : type, a : T, b : T) -> u64 { return 2 }
+main := fn() -> u64 {
+  c : u64 = 2
+  f := fn(n : usize) -> usize {
+    r := loop { break n + size(Slice(u8)) }
+    return r
+  }
+  if f(2) != 18 { return 1 }
+  g := fn(n : u64) -> u64 {
+    r : u64 = loop {
+      a : [u64; 3] = [n, 5, c]
+      break two([u64; 3], a, a) + n + c
+    }
+    return r
+  }
+  if g(3) != 7 { return 2 }
+  return 42
+}
+EOF
+  ## A variable of the closure's body may take the name of a captured one, but is not read behind a third one.
+  held_refusal issue2598_body_hidden_twice 5 "a variable of a lambda with the name of a variable it captures is hidden by another one" <<'EOF'
+main := fn() -> u64 {
+  c : u64 = 1
+  f := fn(n : u64) -> u64 {
+    c : u64 = c + 5
+    if n == 1 { c : u64 = 50 }
+    return n + c
+  }
+  return f(1)
+}
+EOF
+  ## A captured variable that another one of the function hides has a place of its own, whatever the two are.
+  held_program issue2598_capture_hidden_struct 5 x86_64 wasm <<'EOF'
+S := struct { x : u64, y : u64 }
+main := fn() -> u64 {
+  s := S(x = 1, y = 2)
+  f := fn(n : u64) -> u64 { return n + s.y }
+  one : u64 = 1
+  if one == 1 {
+    s : u64 = 3
+    return f(s)
+  }
+  return 0
+}
+EOF
+  held_program issue2598_capture_hidden_str 5 x86_64 <<'EOF'
+main := fn() -> u64 {
+  s : str = "ab"
+  f := fn(n : u64) -> u64 { return n + s.len }
+  one : u64 = 1
+  if one == 1 {
+    s : u64 = 3
+    return f(s)
+  }
+  return 0
+}
+EOF
+  held_program issue2598_capture_hidden_slice 8 x86_64 <<'EOF'
+main := fn() -> u64 {
+  a : [u64; 3] = [1, 5, 7]
+  s : Slice(u64) = a[0..3]
+  f := fn(n : u64) -> u64 { return n + s[1] }
+  one : u64 = 1
+  if one == 1 {
+    s : u64 = 3
+    return f(s)
+  }
+  return 0
+}
+EOF
+  held_program issue2598_capture_hidden_array 8 x86_64 <<'EOF'
+main := fn() -> u64 {
+  s : [u64; 3] = [1, 5, 7]
+  f := fn(n : u64) -> u64 { return n + s[1] }
+  one : u64 = 1
+  if one == 1 {
+    s : u64 = 3
+    return f(s)
+  }
+  return 0
+}
+EOF
+  held_program issue2598_capture_hidden_enum 8 x86_64 wasm <<'EOF'
+E := enum { A(u64), B }
+main := fn() -> u64 {
+  s : E = E.A(5)
+  f := fn(n : u64) -> u64 {
+    mut r : u64 = 0
+    match s { E::A(v) => { r = v }; E::B => { r = 0 } }
+    return n + r
+  }
+  one : u64 = 1
+  if one == 1 {
+    s : u64 = 3
+    return f(s)
+  }
+  return 0
+}
+EOF
+  held_program issue2598_capture_hidden_by_struct 14 x86_64 <<'EOF'
+S := struct { x : u64, y : u64, z : u64 }
+main := fn() -> u64 {
+  s : u8 = 3
+  f := fn(n : u64) -> u64 { return n + u64(s) }
+  one : u64 = 1
+  if one == 1 {
+    s : S = S(x = 1, y = 3, z = 5)
+    return f(10) + s.x
+  }
+  return 0
+}
+EOF
+  ## The inner one of the same type keeps the name, so a third one of another layout is refused, as is one that
+  ## `dyn_over` finds by its name.
+  held_refusal issue2598_capture_hidden_by_two 11 "a captured name is declared again and may have another layout" <<'EOF'
+P := struct { x : u64, y : u64 }
+Q := struct { a : u64, b : u64, d : u64 }
+main := fn() -> u64 {
+  c := P(x = 5, y = 9)
+  f := fn(n : u64) -> u64 { return n + c.x }
+  r := f(10)
+  if r == 11 {
+    c := P(x = 70, y = 71)
+    return c.y
+  } else {
+    c := Q(a = 1, b = 2, d = 8)
+    return c.d
+  }
+}
+EOF
+  held_program issue2598_capture_hidden_same_struct 15 x86_64 wasm <<'EOF'
+P := struct { x : u64, y : u64 }
+main := fn() -> u64 {
+  c := P(x = 5, y = 9)
+  f := fn(n : u64) -> u64 { return n + c.x }
+  mut r := f(10)
+  if r == 15 {
+    c := P(x = 70, y = 71)
+    r += c.y - 71
+  }
+  return r
+}
+EOF
+  ## An enum behind a parameter, which the text backend does not copy, and a slice hidden by an inferred one.
+  held_program issue2598_capture_hidden_enum_parameter 18 wasm <<'EOF'
+E := enum { A(u64), B }
+ev := fn(x : E) -> u64 { match x { E::A(v) => { return v }; E::B => { return 0 } } }
+w := fn(c : E, one : u64) -> u64 {
+  f := fn(n : u64) -> u64 { match c { E::A(v) => { return n + v }; E::B => { return n } } }
+  mut r : u64 = 0
+  if one == 1 {
+    c : E = E.A(6)
+    r = ev(c)
+  }
+  return r + f(10)
+}
+main := fn() -> u64 {
+  q : E = E.A(2)
+  return w(q, 1)
+}
+EOF
+  held_program issue2598_capture_hidden_slice_inferred 15 x86_64 wasm <<'EOF'
+main := fn() -> u64 {
+  a : [u64; 3] = [1, 5, 7]
+  c : Slice(u64) = a[0..3]
+  f := fn(n : u64) -> u64 { return n + c.len }
+  mut r := f(10)
+  if r == 13 {
+    c := a[0..2]
+    r = r + c.len
+  }
+  return r
+}
+EOF
+  ## A captured scalar and one hidden by a variable that is never read: an array, a tuple, an `Option`.
+  held_program issue2598_capture_scalar_hidden_unread 60 x86_64 aarch64 riscv64 wasm <<'EOF'
+by_array := fn(one : u64) -> u64 {
+  c : u64 = 5
+  f := fn(n : u64) -> u64 { return n + c }
+  if one == 1 { c : [u64; 3] = [70, 71, 72] }
+  return f(10)
+}
+by_tuple := fn(one : u64) -> u64 {
+  c : u8 = 5
+  f := fn(n : u64) -> u64 { return n + u64(c) }
+  if one == 1 { c : (u64, u64, u64) = (70, 71, 72) }
+  return f(10)
+}
+by_option := fn(one : u64, c : u32) -> u64 {
+  f := fn(n : u64) -> u64 { return n + u64(c) }
+  if one == 1 { c : Option(u64) = Option.Some(70) }
+  return f(10)
+}
+changed := fn(one : u64) -> u64 {
+  mut c : u64 = 5
+  f := fn(n : u64) -> u64 { return n + c }
+  if one == 1 { c : [u64; 3] = [70, 71, 72] }
+  c = 9
+  return f(10)
+}
+main := fn() -> u64 { return by_array(1) + by_tuple(1) + by_option(1, 5) + changed(1) }
+EOF
+  ## A captured integer of no written type is an integer of the type written where its name is declared again, or of
+  ## its own type where the value may not fit that one.
+  held_program issue2598_capture_inferred_hidden 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+wide := fn(x : u64) -> u64 { return x * 300 }
+below := fn(x : i64) -> i64 { return x - 300 }
+main := fn() -> u64 {
+  one : u64 = 1
+  a := 5
+  f := fn(n : u64) -> u64 { return n + a }
+  if f(10) != 15 { return 1 }
+  if one == 1 { a : u64 = 7 }
+  b := wide(1)
+  g := fn(n : u64) -> u64 { return n + b }
+  if g(10) != 310 { return 2 }
+  if one == 1 { b : u8 = 7 }
+  c := below(1)
+  h := fn(n : u64) -> u64 { if c < 0 { return n }; return 9 }
+  if h(8) != 8 { return 3 }
+  if one == 1 { c : [u64; 2] = [70, 71] }
+  d := 5
+  k := fn(n : u64) -> u64 { return n + d }
+  if k(10) != 15 { return 4 }
+  if one == 1 { d : [u64; 2] = [70, 71] }
+  return 42
+}
+EOF
+  held_program issue2598_capture_pointer_hidden 30 x86_64 aarch64 riscv64 <<'EOF'
+of_param := fn(c : ptr(u64), one : u64) -> u64 {
+  f := fn(n : u64) -> u64 { return n + deref(c) }
+  r := f(10)
+  if one == 1 { c : u32 = 7 }
+  return r
+}
+main := fn() -> u64 {
+  one : u64 = 1
+  v : u64 = 5
+  c := ptr(v)
+  f := fn(n : u64) -> u64 { return n + deref(c) }
+  r := f(10)
+  if one == 1 { c : u64 = 7 }
+  return r + of_param(ptr(v), 1)
+}
+EOF
+  ## A variable of a block or `loop` used as a value.
+  held_program issue2598_capture_hidden_in_value_block 37 x86_64 <<'EOF'
+P := struct { x : u64, y : u64 }
+main := fn() -> u64 {
+  one : u64 = 1
+  c := P(x = 5, y = 9)
+  f := fn(n : u64) -> u64 { return n + c.x }
+  z := if one == 1 {
+    c : u64 = 7
+    c
+  } else { 0 }
+  s : str = "hello"
+  g := fn(n : u64) -> u64 { return n + s.len }
+  w := if one == 1 {
+    s : u64 = 0
+    s
+  } else { 1 }
+  return f(10) + z + g(10) + w
+}
+EOF
+  held_program issue2598_capture_hidden_in_value_block_struct 22 x86_64 wasm <<'EOF'
+P := struct { x : u64, y : u64 }
+main := fn() -> u64 {
+  one : u64 = 1
+  c := P(x = 5, y = 9)
+  f := fn(n : u64) -> u64 { return n + c.x }
+  z := if one == 1 {
+    c : u64 = 7
+    c
+  } else { 0 }
+  return f(10) + z
+}
+EOF
+  ## A payload with the name of a captured struct is that name in its arm only.
+  held_program issue2598_capture_struct_payload_name 16 x86_64 wasm <<'EOF'
+S := struct { x : u64, y : u64 }
+O := enum { A(u64), B }
+main := fn() -> u64 {
+  s : S = S(x = 5, y = 6)
+  o : O = O.A(1)
+  f := fn(n : u64) -> u64 { return n + s.x }
+  mut r : u64 = 0
+  match o { O::A(s) => { r = s }; O::B => {} }
+  return r + f(10)
+}
+EOF
+  held_program issue2598_capture_struct_payload_struct 11 x86_64 <<'EOF'
+S := struct { x : u64, y : u64 }
+O := enum { A(S), B }
+main := fn() -> u64 {
+  s : S = S(x = 5, y = 6)
+  o : O = O.A(S(x = 1, y = 2))
+  f := fn(n : u64) -> u64 { return n * 10 + s.x - 4 }
+  match o { O::A(s) => { return f(s.x) }; O::B => { return 0 } }
+  return 0
+}
+EOF
+  ## A generic function's own type parameter, passed by name in a closure, is no capture; an alias hides nothing.
+  held_program issue2598_body_own_type_parameter 25 x86_64 aarch64 riscv64 wasm <<'EOF'
+W := u64
+pick := fn(T : type, a : u64, n : u64) -> u64 { return a + n }
+own := fn(T : type, c : T) -> u64 {
+  f := fn(n : u64) -> u64 { return pick(T = T, a = 3, n = n) }
+  return f(10)
+}
+alias := fn(c : W) -> u64 {
+  f := fn(n : u64) -> u64 { return n + c }
+  r := f(10)
+  if r == 12 { c : W = 1 }
+  return r
+}
+main := fn() -> u64 { return own(u64, 1) + alias(2) }
+EOF
+  ## A float is captured as one however its declaration shows it.
+  held_program issue2598_capture_shown_float 120 x86_64 <<'EOF'
+two := fn(a : u64, b : u64) -> u64 { return a + b }
+id := fn(T : type, x : T) -> T { return x }
+of_try := fn(o : Option(f64)) -> Option(u64) {
+  c := o?
+  f := fn(n : u64) -> u64 { return n + u64(c) }
+  return Option.Some(f(10))
+}
+main := fn() -> u64 {
+  xs : [f64; 2] = [1.0, 5.0]
+  i : usize = xs.len - 1
+  v : f64 = 5.0
+  p := ptr(v)
+  a := if i == 1 { 5.0 } else { 1.0 }
+  b := xs[i]
+  c := loop { break 5.0 }
+  d := id(f64, 5.0)
+  e := deref(p)
+  fa := fn(n : u64) -> u64 { return two(b = u64(a), a = n) }
+  fb := fn(n : u64) -> u64 { return two(b = u64(b), a = n) }
+  fc := fn(n : u64) -> u64 { return two(b = u64(c), a = n) }
+  fd := fn(n : u64) -> u64 { return two(b = u64(d), a = n) }
+  fe := fn(n : u64) -> u64 { return two(b = u64(e), a = n) }
+  ga := fn(n : u64) -> u64 { return n + u64(a) }
+  gb := fn(n : u64) -> u64 { return n + u64(b) }
+  mut r := fa(10) + fb(10) + fc(10) + fd(10) + fe(10) + ga(10) + gb(10)
+  match of_try(Option.Some(5.0)) { Option::Some(x) => { r += x }; Option::None => {} }
+  return r
+}
+EOF
+  held_program issue2598_capture_shown_float_wasm 45 x86_64 wasm <<'EOF'
+two := fn(a : u64, b : u64) -> u64 { return a + b }
+main := fn() -> u64 {
+  one : u64 = 1
+  c := if one == 1 { 5.0 } else { 1.0 }
+  f := fn(n : u64) -> u64 { return two(b = u64(c), a = n) }
+  g := fn(n : u64) -> u64 { return n + u64(c) }
+  xs := [1.0, 5.0]
+  d := xs[one]
+  h := fn(n : u64) -> u64 { return two(b = u64(d), a = n) }
+  return f(10) + g(10) + h(10)
+}
+EOF
+  ## A capture a named call alone reads was once refused as an unbound name. Where nothing shows its type it still is
+  ## refused, where a type parameter is that type too.
+  held_refusal issue2598_capture_unshown 5 "a variable whose type its declaration does not show is captured where that type is needed" <<'EOF'
+two := fn(a : u64, b : u64) -> u64 { return a + b }
+main := fn() -> u64 {
+  o : Option(f64) = Option.Some(5.0)
+  c := match o { Option::Some(v) => v; Option::None => 0.0 }
+  f := fn(n : u64) -> u64 { return two(b = u64(c), a = n) }
+  return f(10)
+}
+EOF
+  held_refusal issue2598_capture_unshown_generic 4 "a variable whose type its declaration does not show is captured where that type is needed" <<'EOF'
+two := fn(a : u64, b : u64) -> u64 { return a + b }
+g := fn(T : type, x : T) -> u64 {
+  c := x
+  f := fn(n : u64) -> u64 { return two(b = u64(c), a = n) }
+  return f(10)
+}
+main := fn() -> u64 { return g(f64, 5.0) }
+EOF
+  held_refusal issue2598_capture_named_struct_parameter 4 "capturing a non-scalar local whose type is not a directly-bound struct/enum literal is unsupported" <<'EOF'
+P := struct { x : u64, y : u64 }
+two := fn(a : u64, b : u64) -> u64 { return a + b }
+g := fn(c : P) -> u64 {
+  f := fn(n : u64) -> u64 { return two(b = c.y, a = n) }
+  return f(10)
+}
+main := fn() -> u64 { return g(P(x = 3, y = 4)) }
+EOF
+  held_refusal issue2598_capture_mixed_overload_set 5 "a variable captured for a named call of an overload set with a generic member is unsupported" <<'EOF'
+pick := fn(T : type, a : T, n : u64) -> u64 { return a + n }
+pick := fn(a : u64, m : u64) -> u64 { return a * m }
+main := fn() -> u64 {
+  c : u64 = 3
+  f := fn(n : u64) -> u64 { return pick(m = n, a = c) }
+  return f(10)
+}
+EOF
+  held_program issue2598_capture_payload_name 6 x86_64 <<'EOF'
+O := enum { A(u64), B }
+main := fn() -> u64 {
+  s : str = "ab"
+  f := fn(n : u64) -> u64 { return n + s.len }
+  o : O = O.A(4)
+  mut r : u64 = 0
+  match o { O::A(s) => { r = f(s) }; O::B => { r = 9 } }
+  return r
+}
+EOF
+  held_program issue2598_capture_param_u8 13 x86_64 aarch64 riscv64 wasm <<'EOF'
+g := fn(c : u8) -> u64 {
+  f := fn(n : u64) -> u64 { return n + u64(c) }
+  return f(10)
+}
+main := fn() -> u64 { return g(3) }
+EOF
+  held_program issue2598_capture_hidden_unread 13 x86_64 wasm <<'EOF'
+S := struct { x : u64, y : u64 }
+main := fn() -> u64 {
+  s := S(x = 1, y = 3)
+  f := fn(n : u64) -> u64 { return n + s.y }
+  one : u64 = 1
+  if one == 1 {
+    s : u64 = 5
+    return f(10)
+  }
+  return 0
+}
+EOF
+  ## A function another module has the name of too. Its own `c` hides the capture, so the closure needs a copy.
+  held_program issue2598_callee_name_in_two_modules 57 x86_64 <<'EOF'
+@@ main.al
+two := fn(a : u64, b : u64) -> u64 { return a * 10 + b }
+twice := fn(g : fn(u64) -> u64, x : u64) -> u64 {
+  c : u64 = 7
+  return g(x) + c
+}
+main := fn() -> u64 {
+  c : u64 = 2
+  if other::run() != 12 { return 1 }
+  f := fn(n : u64) -> u64 { return n * 10 + c }
+  g := fn(n : u64) -> u64 { return two(a = n, b = c) }
+  h := fn(n : u64) -> u64 { return n * 10 + c }
+  return twice(f, 1) + twice(g, 1) + twice(x = 1, g = h)
+}
+@@ other.al
+twice := fn(g : u64, x : u64) -> u64 { return g + x }
+pub run := fn() -> u64 { return twice(2, 10) }
+EOF
+  held_program issue2598_capture_result_of_two_modules 35 x86_64 <<'EOF'
+@@ main.al
+P := struct { a : u64, b : u64 }
+mk := fn() -> P { return P(a = 3, b = 4) }
+main := fn() -> u64 {
+  p := mk()
+  f := fn(n : u64) -> u64 { return n + p.b }
+  return f(10) + other::run()
+}
+@@ other.al
+Q := struct { b : u64, z : u64, a : u64 }
+mk := fn() -> Q { return Q(b = 9, z = 1, a = 21) }
+pub run := fn() -> u64 {
+  q := mk()
+  return q.a
+}
+EOF
+  ## A captured name declared again with the layout it has is no reason to refuse, nor is one that is never read.
+  held_program issue2598_capture_hidden_same_layout 74 x86_64 aarch64 riscv64 wasm <<'EOF'
+next := fn(n : u64) -> u64 { return n + 1 }
+of_value := fn(c : u64) -> u64 {
+  f := fn(n : u64) -> u64 { return n + c }
+  r := f(10)
+  if r == 11 {
+    c := r + 1
+    return c
+  }
+  return 0
+}
+of_call := fn(c : u64) -> u64 {
+  f := fn(n : u64) -> u64 { return n + c }
+  r := f(10)
+  if r == 11 {
+    c := next(r)
+    return c + 18
+  }
+  return 0
+}
+of_payload := fn(o : Option(u64)) -> u64 {
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  r := f(10)
+  mut z : u64 = 0
+  match o { Option::Some(c) => { z = r + c }; Option::None => {} }
+  return z
+}
+of_item := fn() -> u64 {
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  a : [u64; 3] = [1, 2, 3]
+  s : Slice(u64) = a[0..3]
+  mut z := f(10)
+  for c in s { z += c }
+  return z
+}
+main := fn() -> u64 {
+  o : Option(u64) = Option.Some(4)
+  return of_value(1) + of_call(1) + of_payload(o) + of_item()
+}
+EOF
+  held_program issue2598_capture_hidden_unread_scalar 46 x86_64 aarch64 riscv64 wasm <<'EOF'
+W := u64
+main := fn() -> u64 {
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  mut r := f(10)
+  if r == 11 { c : f64 = 1.5 }
+  r += f(10)
+  if r == 22 { c : char = 'a' }
+  if r == 22 { c : W = 3 }
+  return r + f(23)
+}
+EOF
+  held_program issue2598_capture_hidden_unread_brand 22 x86_64 <<'EOF'
+M := brand(u64)
+main := fn() -> u64 {
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  r := f(10)
+  if r == 11 { c : M = M(3) }
+  return r + f(10)
+}
+EOF
+  held_program issue2598_capture_hidden_pointer 4 x86_64 aarch64 riscv64 <<'EOF'
+main := fn() -> u64 {
+  c : u64 = 1
+  mut w : u64 = 4
+  f := fn(n : u64) -> u64 { return n + c }
+  r := f(10)
+  if r == 11 {
+    c := ptr(w)
+    return deref(c)
+  }
+  return r
+}
+EOF
+  ## A captured float keeps its type: a written one, an inferred one, a parameter's or an alias's.
+  held_program issue2598_capture_float 42 x86_64 wasm <<'EOF'
+W := f64
+half := fn(x : f64, n : u64) -> u64 { return u64(x * 0.5) + n }
+of_param := fn(c : f64) -> u64 {
+  f := fn(n : u64) -> u64 { return n + u64(c) }
+  return f(2)
+}
+of_alias := fn(c : W) -> u64 {
+  f := fn(n : u64) -> u64 { return n + u64(c) }
+  return f(2)
+}
+main := fn() -> u64 {
+  c := 8.0
+  d := c + 2.0
+  f := fn(n : u64) -> u64 { return n + u64(c) }
+  g := fn(n : u64) -> u64 { return half(n = n, x = d) }
+  return f(1) + g(10) + of_param(8.0) + of_alias(6.0)
+}
+EOF
+  ## In a named call of a generic function the value of a type parameter is a type, not a variable to capture.
+  held_program issue2598_body_named_type_argument 36 x86_64 aarch64 riscv64 wasm <<'EOF'
+pick := fn(T : type, a : T, n : u64) -> u64 { return u64(a) + n }
+main := fn() -> u64 {
+  c : u64 = 11
+  f := fn(n : u64) -> u64 { return pick(T = u64, a = 2, n = n) }
+  g := fn(n : u64) -> u64 { return pick(n = n, a = 2, T = u8) }
+  h := fn(n : u64) -> u64 { return pick(n = n, T = u8, a = u8(c)) }
+  return f(7) + g(7) + h(7)
+}
+EOF
+  held_program issue2598_body_named_type_argument_array 15 x86_64 <<'EOF'
+sz := fn(T : type, n : u64) -> u64 { return n + size(T) }
+main := fn() -> u64 {
+  g := fn(n : u64) -> u64 { return sz(n = n, T = [u8; 8]) }
+  return g(7)
+}
+EOF
+  ## The type of a captured variable that another one hides is the one of its own declaration, not the lambda's result
+  ## and not the one of the other variable.
+  held_program issue2598_capture_own_sign 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+minus := fn(one : u64) -> u64 {
+  c := -3
+  f := fn(n : u64) -> u64 { if c < 0 { return n + 3 }; return 0 }
+  if one == 1 { c : bool = true }
+  return f(10)
+}
+beside_array := fn(one : u64) -> u64 {
+  c := -3
+  f := fn(n : u64) -> u64 { if c < 0 { return n + 3 }; return 0 }
+  if one == 1 { c : [u64; 2] = [9, 9] }
+  return f(10)
+}
+half := fn(one : u64) -> u64 {
+  c := 0 - 6
+  f := fn(n : u64) -> u64 { if c / 2 == -3 { return n + 3 }; return 0 }
+  if one == 1 { c : bool = true }
+  return f(10)
+}
+main := fn() -> u64 {
+  if minus(1) != 13 { return 1 }
+  if beside_array(1) != 13 { return 2 }
+  if half(1) != 13 { return 3 }
+  return 42
+}
+EOF
+  held_program issue2598_capture_literal_compared 42 x86_64 <<'EOF'
+is_more := fn(one : u64) -> u64 {
+  if one == 1 { c : [u64; 2] = [9, 9] }
+  c := 3
+  f := fn(n : u64) -> bool { return c > 2 }
+  if f(1) { return 13 }
+  return 0
+}
+beside_text := fn(one : u64) -> u64 {
+  if one == 1 { c : str = "zz" }
+  c := 3
+  f := fn(n : u64) -> u64 { if c > 2 { return n + 3 }; return 0 }
+  return f(10)
+}
+sum := fn(one : u64) -> u64 {
+  if one == 1 { c : str = "zz" }
+  c := 2 + 2
+  f := fn(n : u64) -> bool { return n > c and n + c == 14 }
+  if f(10) { return 13 }
+  return 0
+}
+main := fn() -> u64 {
+  if is_more(1) != 13 { return 1 }
+  if beside_text(1) != 13 { return 2 }
+  if sum(1) != 13 { return 3 }
+  return 42
+}
+EOF
+  held_program issue2598_capture_parts_inferred 42 x86_64 <<'EOF'
+S := struct { x : u64, y : u64 }
+text := fn(one : u64) -> u64 {
+  c := "abc"
+  f := fn(n : u64) -> u64 { return n + c.len }
+  r := f(10)
+  if one == 1 { c : str = "zz" }
+  return r
+}
+slice := fn(one : u64) -> u64 {
+  xs : [u64; 4] = [1, 2, 3, 4]
+  c := xs[0..3]
+  f := fn(n : u64) -> u64 { return n + c[2] + c.len }
+  r := f(10)
+  if one == 1 { c : str = "zz" }
+  return r
+}
+array := fn(one : u64) -> u64 {
+  c := [1, 2, 3]
+  f := fn(n : u64) -> u64 { return n + c[2] }
+  r := f(10)
+  if one == 1 { c : S = S(x = 1, y = 2) }
+  return r
+}
+tuple := fn(one : u64) -> u64 {
+  if one == 1 { c : (u64, u64) = (8, 9) }
+  c := (1, 3)
+  f := fn(n : u64) -> bool { return n + c[1] == 13 }
+  if f(10) { return 13 }
+  return 0
+}
+main := fn() -> u64 {
+  if text(1) != 13 { return 1 }
+  if slice(1) != 16 { return 2 }
+  if array(1) != 13 { return 3 }
+  if tuple(1) != 13 { return 4 }
+  return 42
+}
+EOF
+  ## What a `mut` one holds is in the copy made where the closure is built, a tuple by its elements. That copy passed one
+  ## word for a tuple. The values assigned decide whether a captured number may be below zero.
+  held_program issue2598_capture_mut_hidden 42 x86_64 <<'EOF'
+S := struct { x : u64, y : u64 }
+number := fn(one : u64) -> u64 {
+  if one == 1 { c : S = S(x = 8, y = 9) }
+  mut c := 3
+  c += 1
+  f := fn(n : u64) -> u64 { if n > c { return n + 3 }; return 0 }
+  c = 50
+  return f(10)
+}
+array := fn(one : u64) -> u64 {
+  if one == 1 { c : S = S(x = 8, y = 9) }
+  mut c := [1, 3]
+  f := fn(n : u64) -> u64 { if n > c[1] { return n + c[1] }; return 0 }
+  c[1] = 40
+  return f(10)
+}
+tuple := fn(one : u64) -> u64 {
+  if one == 1 { c : S = S(x = 8, y = 9) }
+  mut c := (1, 3)
+  f := fn(n : u64) -> u64 { if n > c[1] { return n + c[1] }; return 0 }
+  c[1] = 40
+  return f(10)
+}
+written_tuple := fn(one : u64) -> u64 {
+  mut c : (bool, u64, u64) = (true, one, 3)
+  f := fn(n : u64) -> u64 { if c[0] { return n + c[2] }; return 0 }
+  c[2] = 40
+  return f(10)
+}
+main := fn() -> u64 {
+  if number(1) != 13 { return 1 }
+  if array(1) != 13 { return 2 }
+  if tuple(1) != 13 { return 3 }
+  if written_tuple(1) != 13 { return 4 }
+  return 42
+}
+EOF
+  ## A slice whose elements are no words keeps its name and is passed as it always was, so the later `c` still gives it
+  ## its type here. The length was 0.
+  held_refusal issue2598_capture_narrow_slice_inferred 5 "type mismatch" <<'EOF'
+main := fn() -> u64 {
+  one : u64 = 1
+  xs : [u8; 4] = [1, 2, 3, 4]
+  c := xs[0..3]
+  f := fn(n : u64) -> u64 { return n + c.len }
+  if one == 1 { c : bool = true }
+  return f(10)
+}
+EOF
+  ## A captured variable is as immutable as before it got a name of its own, and what is refused of it has its line.
+  held_refusal issue2598_capture_immutable_address 6 "immutable binding" <<'EOF'
+main := fn() -> u64 {
+  one : u64 = 1
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  if one == 1 { c : u64 = 9 }
+  p := ptr(mut c)
+  deref(p) = 7
+  return f(10) + c
+}
+EOF
+  held_refusal issue2598_capture_immutable_assigned 6 "immutable binding" <<'EOF'
+main := fn() -> u64 {
+  one : u64 = 1
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  if one == 1 { c : u64 = 9 }
+  c = 5
+  return f(10)
+}
+EOF
+  held_refusal issue2598_capture_immutable_element 6 "immutable binding" <<'EOF'
+main := fn() -> u64 {
+  one : u64 = 1
+  c : [u64; 3] = [1, 2, 3]
+  f := fn(n : u64) -> u64 { return n + c[2] }
+  if one == 1 { c : bool = true }
+  c[0] = 4
+  return f(10)
+}
+EOF
+  held_refusal issue2598_capture_immutable_argument 7 "immutable binding" <<'EOF'
+inc := fn(in out a : u64) { a = a + 1 }
+main := fn() -> u64 {
+  one : u64 = 1
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  if one == 1 { c : u64 = 9 }
+  inc(c)
+  return f(10)
+}
+EOF
+  held_refusal issue2598_capture_below_zero_mixed 4 "implicit signed/unsigned conversion" <<'EOF'
+main := fn() -> u64 {
+  one : u64 = 1
+  c := -3
+  f := fn(n : u64) -> bool { return c < n }
+  if one == 1 { c : bool = true }
+  if f(10) { return 13 }
+  return 1
+}
+EOF
+  held_refusal issue2598_capture_below_zero_assigned 5 "implicit signed/unsigned conversion" <<'EOF'
+main := fn() -> u64 {
+  one : u64 = 1
+  mut c := 3
+  c -= 5
+  f := fn(n : u64) -> bool { return c < n }
+  if one == 1 { c : bool = true }
+  if f(10) { return 13 }
+  return 1
+}
+EOF
+  ## A capture whose elements are no words, or whose type only another variable shows, keeps its name and is passed
+  ## as before: its own element type cannot be stated as a parameter. These read 0 for the element, or trapped.
+  held_program issue2598_capture_kept 42 x86_64 <<'EOF'
+P := struct { x : u64, y : u64 }
+array := fn(one : u64) -> u64 {
+  if one == 1 { c := P(x = 9, y = 9) }
+  x : u8 = 3
+  c := [x, 3]
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+tuple := fn(one : u64) -> u64 {
+  if one == 1 { c := P(x = 9, y = 9) }
+  x : u8 = 3
+  c := (x, 3)
+  f := fn(n : u64) -> u64 { return n + c.1 }
+  return f(10)
+}
+slice := fn(one : u64) -> u64 {
+  if one == 1 { c : str = "zz" }
+  xs : [u8; 3] = [1, 2, 3]
+  c := xs[0..3]
+  f := fn(n : u64) -> u64 { return n + c.len }
+  return f(10)
+}
+main := fn() -> u64 {
+  if array(1) != 13 { return 1 }
+  if tuple(1) != 13 { return 2 }
+  if slice(1) != 13 { return 3 }
+  return 42
+}
+EOF
+  ## A changed tuple with an element wider than a word is no word per element, and neither is an array that came from
+  ## another variable a literal of its own. Both are refused as before; they read another element, or crashed.
+  held_refusal issue2598_capture_wide_tuple_struct - "indexing a SCALAR local/param" <<'EOF'
+P := struct { x : u64, y : u64 }
+main := fn() -> u64 {
+  mut c : (P, u64) = (P(x = 1, y = 3), 3)
+  f := fn(n : u64) -> u64 { return n + c.1 }
+  return f(10)
+}
+EOF
+  held_refusal issue2598_capture_wide_tuple_last_struct - "mixed-kind tuple PARAM field access" <<'EOF'
+P := struct { x : u64, y : u64 }
+main := fn() -> u64 {
+  mut c : (u64, P) = (3, P(x = 1, y = 3))
+  f := fn(n : u64) -> u64 { return n + c.1.y }
+  return f(10)
+}
+EOF
+  held_refusal issue2598_capture_wide_tuple_option - "indexing a SCALAR local/param" <<'EOF'
+P := struct { x : u64, y : u64 }
+main := fn() -> u64 {
+  mut c : (Option(u64), u64) = (Option(u64).Some(4), 3)
+  f := fn(n : u64) -> u64 { return n + c.1 }
+  return f(10)
+}
+EOF
+  held_refusal issue2598_capture_wide_tuple_slice - "indexing a SCALAR local/param" <<'EOF'
+P := struct { x : u64, y : u64 }
+main := fn() -> u64 {
+  xs : [u64; 3] = [1, 2, 3]
+  mut c : (Slice(u64), u64) = (xs[0..2], 3)
+  f := fn(n : u64) -> u64 { return n + c.1 }
+  return f(10)
+}
+EOF
+  held_refusal issue2598_capture_copied_array - "indexing a SCALAR local/param" <<'EOF'
+main := fn() -> u64 {
+  one : u64 = 1
+  a : [u64; 2] = [1, 3]
+  c := a
+  f := fn(n : u64) -> u64 { return n + c[1] }
+  if one == 1 { c : u64 = 9 }
+  return f(10)
+}
+EOF
+  ## The value came through a variable that is below zero by then. It compared as unsigned.
+  held_refusal issue2598_capture_below_zero_copied 6 "implicit signed/unsigned conversion" <<'EOF'
+main := fn() -> u64 {
+  one : u64 = 1
+  mut a := 3
+  a = 0 - 5
+  c := a
+  f := fn(n : u64) -> bool { return c < n }
+  if one == 1 { c : u64 = 9 }
+  if f(10) { return 13 }
+  return 1
+}
+EOF
+  ## A write made before the closure is in the value the closure is made with: through a pointer only dereferenced
+  ## there, through a pointer handed to a function that only dereferences it, and as an `in out` argument, also
+  ## inside an `if` or a loop; a call whose value is used counts the same. Right on main.
+  held_program issue2598_capture_written_before 89 x86_64 <<'EOF'
+put := fn(p : ptr(mut u8)) { deref(p) = 3 }
+read := fn(p : ptr(mut u8)) -> u8 { return deref(p) }
+second := fn(a : [u8; 2]) -> u8 { return a[1] }
+set := fn(in out a : [u8; 2]) { a[1] = 3 }
+pointer := fn() -> u64 {
+  mut c : [u8; 2] = [1, 2]
+  p := ptr(mut c[1])
+  deref(p) = 3
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+handed := fn() -> u64 {
+  mut c : [u8; 2] = [1, 2]
+  put(ptr(mut c[1]))
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+passed := fn() -> u64 {
+  mut c : [u8; 2] = [1, 2]
+  set(c)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+in_branch := fn(one : u64) -> u64 {
+  mut c : [u8; 2] = [1, 2]
+  if one == 1 { put(ptr(mut c[1])) }
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+in_loop := fn() -> u64 {
+  mut c : [u8; 2] = [1, 2]
+  mut i : u64 = 0
+  while i < 2 {
+    set(c)
+    i = i + 1
+  }
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+looked := fn() -> u64 {
+  mut c : [u8; 2] = [1, 2]
+  r := read(ptr(mut c[1]))
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+copied := fn() -> u64 {
+  mut c : [u8; 2] = [1, 2]
+  r := second(c)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+main := fn() -> u64 {
+  return pointer() + handed() + passed() + in_branch(1) + in_loop() + looked() + copied()
+}
+EOF
+  ## Reading a variable, or assigning to it or to a part of it, before the closure keeps no address of it, wherever
+  ## in an expression the read stands; behind the closure a read changes nothing. Right on main.
+  held_program issue2598_capture_only_read 117 x86_64 <<'EOF'
+P := struct { x : u64, y : u64 }
+second := fn(a : [u8; 2]) -> u64 { return u64(a[1]) }
+converted := fn() -> u64 {
+  c : [u8; 2] = [1, 3]
+  z := u64(c[0])
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+in_call := fn() -> u64 {
+  c : [u8; 2] = [1, 3]
+  z := 1 + second(c) * 2
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+in_condition := fn() -> u64 {
+  c : [u8; 2] = [1, 3]
+  mut z : u64 = 0
+  if second(c) == 3 and c[0] == 1 { z = 1 }
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(9 + z)
+}
+added := fn() -> u64 {
+  mut c : [u8; 2] = [1, 1]
+  c[1] += 2
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+constructed := fn() -> u64 {
+  c : [u8; 2] = [1, 3]
+  p := P(x = u64(c[0]), y = 2)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(9 + p.x)
+}
+field := fn() -> u64 {
+  mut c : [P; 2] = [P(x = 1, y = 2), P(x = 1, y = 2)]
+  c[1].y = 3
+  f := fn(n : u64) -> u64 { return n + c[1].y }
+  return f(10)
+}
+behind := fn() -> u64 {
+  c : [u8; 2] = [1, 3]
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  z := u64(c[0]) + second(c)
+  return f(6 + z)
+}
+behind_condition := fn() -> u64 {
+  c : [u8; 2] = [1, 3]
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  if c[0] == 1 and second(c) == 3 { return f(10) }
+  return 1
+}
+behind_constructed := fn() -> u64 {
+  c : [u8; 2] = [1, 3]
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  p := P(x = u64(c[0]), y = second(c))
+  return f(6 + p.x + p.y)
+}
+main := fn() -> u64 {
+  return converted() + in_call() + in_condition() + added() + constructed() + field() + behind() + behind_condition() + behind_constructed()
+}
+EOF
+  ## A by-value argument is a read whatever function the call runs, found as the call itself finds it: a function
+  ## value by its type, an overload by its argument types, also with a pointer or `in out` parameter in another
+  ## member of the set. Right on main.
+  held_program issue2598_capture_read_callee 91 x86_64 <<'EOF'
+total := fn(q : [u8; 2]) -> u64 { return u64(q[0]) + u64(q[1]) }
+one := fn(q : u8) -> u64 { return u64(q) }
+pick := fn(q : u8) -> u64 { return u64(q) }
+pick := fn(p : ptr(u64)) -> u64 { return deref(p) }
+typed := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  g : fn([u8; 2]) -> u64 = total
+  z := g(c)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+typed_behind := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  g : fn([u8; 2]) -> u64 = total
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  z := g(c)
+  return f(10)
+}
+changeable := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  mut g : fn([u8; 2]) -> u64 = total
+  z := g(c)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+item := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  g : fn(u8) -> u64 = one
+  z := g(c[0])
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+chosen := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  g := if c[0] == 1 { total } else { total }
+  z := g(c)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+overload := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  z := pick(c[0])
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+overload_behind := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  z := pick(c[0])
+  return f(10)
+}
+main := fn() -> u64 {
+  return typed() + typed_behind() + changeable() + item() + chosen() + overload() + overload_behind()
+}
+EOF
+  ## The same where another module has a function of the name that takes a place.
+  held_program issue2598_capture_read_other_module 52 x86_64 <<'EOF'
+@@ main.al
+total := fn(q : [u8; 2]) -> u64 { return u64(q[0]) + u64(q[1]) }
+first := fn(in out p : u64) -> u64 { p = 1 ; return 1 }
+own := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  z := total(c)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+own_behind := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  z := total(c)
+  return f(10)
+}
+theirs := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  z := oth::first(c)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+theirs_behind := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  z := oth::first(c)
+  return f(10)
+}
+main := fn() -> u64 { return own() + own_behind() + theirs() + theirs_behind() }
+@@ oth.al
+P := struct { x : u64, y : u64 }
+total := fn(in out p : P) -> u64 { p.x = 1 ; return p.x }
+pub first := fn(q : [u8; 2]) -> u64 { return u64(q[0]) }
+EOF
+  ## And where the library has one: a program with a `Vec` in it has functions `len`, `get` and `set` of its own.
+  held_program issue2598_capture_read_library_name 39 x86_64 <<'EOF'
+vec := alloc::vec
+len := fn(q : [u8; 2]) -> u64 { return 2 }
+get := fn(q : [u8; 2]) -> u64 { return u64(q[1]) }
+set := fn(q : u8) -> u64 { return u64(q) }
+used := fn() -> usize { mut v : vec::Vec(u64) = vec::new(u64); return vec::len(u64, v) }
+length := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  z := len(c)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+got := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  z := get(c)
+  return f(10)
+}
+put_in := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  z := set(c[0])
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+main := fn() -> u64 { return length() + got() + put_in() }
+EOF
+  ## A write that is over before the closure is in the value it is made with, whatever way its function is called: by
+  ## another name of it, with a default left out, a generic one, one of a set, one that calls itself. Right on main.
+  held_program issue2598_capture_written_callee 76 x86_64 <<'EOF'
+put := fn(p : ptr(mut u8)) { deref(p) = 9 }
+set := fn(in out q : [u8; 2]) { q[1] = 9 }
+also := set
+left := fn(in out q : [u8; 2], v : u8 = 9) { q[1] = v }
+left_at := fn(p : ptr(mut u8), v : u8 = 9) { deref(p) = v }
+any := fn(T : type, p : ptr(mut T), v : T) { deref(p) = v }
+P := struct { x : u64, y : u64 }
+one_of := fn(p : ptr(mut u8)) { deref(p) = 9 }
+one_of := fn(p : P) -> u64 { return p.x }
+again := fn(in out q : [u8; 2], n : u64) { if n > 0 { again(q, n - 1) } else { q[1] = 9 } }
+again_at := fn(p : ptr(mut u8), n : u64) { if n > 0 { again_at(p, n - 1) } else { deref(p) = 9 } }
+named := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  also(c)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+named_here := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  st := set
+  st(c)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+defaulted := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  left(c)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+defaulted_at := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  left_at(ptr(mut c[1]))
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+generic := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  any(u8, ptr(mut c[1]), 9)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+of_a_set := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  one_of(ptr(mut c[1]))
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+recursive := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  again(c, 2)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+recursive_at := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  again_at(ptr(mut c[1]), 2)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+main := fn() -> u64 {
+  if named() + named_here() + defaulted() + defaulted_at() != 76 { return 1 }
+  return generic() + of_a_set() + recursive() + recursive_at()
+}
+EOF
+  ## The same for a function of another module, and for one whose name another module has too.
+  held_program issue2598_capture_written_other_module 95 x86_64 <<'EOF'
+@@ main.al
+put := fn(p : ptr(mut u8)) { deref(p) = 9 }
+theirs := oth::set
+own := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  put(ptr(mut c[1]))
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+there := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  oth::set(c)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+there_at := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  oth::write(ptr(mut c[1]))
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+by_name := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  theirs(c)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+through := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  oth::on(ptr(mut c[1]))
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+main := fn() -> u64 { return own() + there() + there_at() + by_name() + through() }
+@@ oth.al
+P := struct { mut x : u64, y : u64 }
+put := fn(in out p : P) { p.x = 1 }
+pub set := fn(in out q : [u8; 2]) { q[1] = 9 }
+pub write := fn(p : ptr(mut u8)) { deref(p) = 9 }
+pub on := fn(p : ptr(mut u8)) { write(p) }
+EOF
+  ## A function with a pointer to an array of narrow elements for a parameter: which function a call runs is read from
+  ## the whole pointee. Right on main.
+  held_program issue2598_capture_array_pointer 65 x86_64 <<'EOF'
+P := struct { x : u64, y : u64 }
+whole := fn(p : ptr([u8; 2])) -> u64 {
+  q := deref(p)
+  return u64(q[0])
+}
+wide := fn(p : ptr(mut [u32; 2])) -> u64 { return 1 }
+recs := fn(p : ptr([P; 2])) -> u64 { return 1 }
+beside := fn(p : ptr([u8; 4]), q : u8) -> u64 { return u64(q) }
+by_pointer := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  z := whole(ptr(c))
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(9 + z)
+}
+by_place := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  z := whole(c)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(9 + z)
+}
+of_words := fn() -> u64 {
+  mut c : [u32; 2] = [1, 3]
+  z := wide(ptr(mut c))
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(9 + z)
+}
+of_structs := fn() -> u64 {
+  mut c : [P; 2] = [P(x = 1, y = 3), P(x = 1, y = 3)]
+  z := recs(ptr(c))
+  f := fn(n : u64) -> u64 { return n + c[1].y }
+  return f(9 + z)
+}
+of_another := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  d : [u8; 4] = [1, 1, 1, 1]
+  z := beside(ptr(d), c[0])
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(9 + z)
+}
+main := fn() -> u64 {
+  return by_pointer() + by_place() + of_words() + of_structs() + of_another()
+}
+EOF
+  ## Each function an address goes to is asked once, however many calls lead there: 40 functions that each call the next
+  ## one twice, and 8 that all call each other.
+  { for i in $(seq 0 38); do echo "l$i := fn(p : ptr(mut u8), n : u64) { if n == 0 { l$((i + 1))(p, 1) } else { l$((i + 1))(p, 0) } }"; done
+    echo 'l39 := fn(p : ptr(mut u8), n : u64) { deref(p) = 9 }'
+    for i in $(seq 0 7); do
+      echo "m$i := fn(p : ptr(mut u8), n : u64) {"
+      echo '  if n == 0 { deref(p) = 9 ; return }'
+      for j in $(seq 0 7); do echo "  if n == $((j + 1)) { m$j(p, n - 1) }"; done
+      echo '}'
+    done
+    cat <<'EOF'
+chain := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  l0(ptr(mut c[1]), 0)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+round := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  m0(ptr(mut c[1]), 8)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+main := fn() -> u64 { return chain() + round() }
+EOF
+  } > "$d/deep.al"
+  held_program issue2598_capture_written_deep 38 x86_64 < "$d/deep.al"
+  ## A callee that gives the address back keeps it alive: the write behind the closure would be lost.
+  held_refusal issue2598_capture_address_handed_on 5 "capturing a non-scalar local whose type is not a directly-bound" <<'EOF'
+same := fn(p : ptr(mut u8)) -> ptr(mut u8) { return p }
+main := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  p := same(ptr(mut c[1]))
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  deref(p) = 9
+  return f(10)
+}
+EOF
+  ## So does one called by another name, one that calls itself, and one known only by a function type.
+  held_refusal issue2598_capture_kept_by_alias 6 "capturing a non-scalar local whose type is not a directly-bound" <<'EOF'
+same := fn(p : ptr(mut u8)) -> ptr(mut u8) { return p }
+also := same
+main := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  p := also(ptr(mut c[1]))
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  deref(p) = 9
+  return f(10)
+}
+EOF
+  held_refusal issue2598_capture_kept_recursive 5 "capturing a non-scalar local whose type is not a directly-bound" <<'EOF'
+same := fn(p : ptr(mut u8), n : u64) -> ptr(mut u8) { if n > 0 { return same(p, n - 1) }; return p }
+main := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  p := same(ptr(mut c[1]), 2)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  deref(p) = 9
+  return f(10)
+}
+EOF
+  held_refusal issue2598_capture_kept_by_type 6 "capturing a non-scalar local whose type is not a directly-bound" <<'EOF'
+at := fn(in out q : [u8; 2]) -> ptr(mut u8) { return ptr(mut q[1]) }
+main := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  g : fn(in out [u8; 2]) -> ptr(mut u8) = at
+  p := g(c)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  deref(p) = 9
+  return f(10)
+}
+EOF
+  ## One of several functions that call each other keeps it, and not the one that is called.
+  held_refusal issue2598_capture_kept_in_a_round 9 "capturing a non-scalar local whose type is not a directly-bound" <<'EOF'
+S := struct { mut p : ptr(mut u8), n : u64 }
+one := fn(in out s : S, p : ptr(mut u8), n : u64) { if n > 0 { two(s, p, n - 1) } else { deref(p) = 4 } }
+two := fn(in out s : S, p : ptr(mut u8), n : u64) { if n > 0 { one(s, p, n - 1) ; last(s, p, n - 1) } }
+last := fn(in out s : S, p : ptr(mut u8), n : u64) { if n > 0 { one(s, p, n - 1) } ; s.p = p }
+main := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  mut s := S(p = ptr(mut c[0]), n = 1)
+  one(s, ptr(mut c[1]), 3)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  deref(s.p) = 9
+  return f(10)
+}
+EOF
+  ## The same pointer written behind the closure: the value would be the older one.
+  held_refusal issue2598_capture_written_through_pointer_behind 4 "capturing a non-scalar local whose type is not a directly-bound" <<'EOF'
+main := fn() -> u64 {
+  mut c : [u8; 2] = [1, 2]
+  p := ptr(mut c[1])
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  deref(p) = 3
+  return f(10)
+}
+EOF
+  ## A hidden literal below zero is the `i64` it was declared as, so comparing it with a `u64` stays the mixed
+  ## comparison it is when nothing hides it, whatever the inner variable is.
+  held_refusal issue2598_capture_hidden_below_zero_word 4 "implicit signed/unsigned conversion" <<'EOF'
+main := fn() -> u64 {
+  one : u64 = 1
+  c := -3
+  f := fn(n : u64) -> bool { return c < n }
+  if one == 1 { c := 9 }
+  if f(10) { return 13 }
+  return 7
+}
+EOF
+  held_refusal issue2598_capture_hidden_below_zero_bool 4 "implicit signed/unsigned conversion" <<'EOF'
+main := fn() -> u64 {
+  one : u64 = 1
+  c := -3
+  f := fn(n : u64) -> bool { return c < n }
+  if one == 1 { c := true }
+  if f(10) { return 13 }
+  return 7
+}
+EOF
+  held_refusal issue2598_capture_hidden_below_zero_computed 5 "implicit signed/unsigned conversion" <<'EOF'
+hi := fn(k : i64) -> i64 { return k }
+main := fn() -> u64 {
+  one : u64 = 1
+  c := hi(0 - 3)
+  f := fn(n : u64) -> bool { return c < n }
+  if one == 1 { c := 9 }
+  if f(10) { return 13 }
+  return 7
+}
+EOF
+  ## A hidden variable of a narrower signed type has its own type too, however its declaration shows it.
+  held_refusal issue2598_capture_hidden_below_zero_i32 4 "implicit signed/unsigned conversion" <<'EOF'
+main := fn() -> u64 {
+  one : u64 = 1
+  c := i32(0 - 3)
+  f := fn(n : u64) -> bool { return c < n }
+  if one == 1 { c := 9 }
+  if f(10) { return 13 }
+  return 7
+}
+EOF
+  held_refusal issue2598_capture_hidden_below_zero_i8_call 5 "implicit signed/unsigned conversion" <<'EOF'
+low := fn(k : i8) -> i8 { return k }
+main := fn() -> u64 {
+  one : u64 = 1
+  c := low(0 - 3)
+  f := fn(n : u64) -> bool { return n > c }
+  if one == 1 { c := 9 }
+  if f(10) { return 13 }
+  return 7
+}
+EOF
+  held_refusal issue2598_capture_hidden_below_zero_i16_field 6 "implicit signed/unsigned conversion" <<'EOF'
+S := struct { x : i16 }
+main := fn() -> u64 {
+  one : u64 = 1
+  s := S(x = 0 - 3)
+  c := s.x
+  f := fn(n : u64) -> bool { return c < n }
+  if one == 1 { c := true }
+  if f(10) { return 13 }
+  return 7
+}
+EOF
+  held_refusal issue2598_capture_hidden_below_zero_i32_copied 5 "implicit signed/unsigned conversion" <<'EOF'
+main := fn() -> u64 {
+  one : u64 = 1
+  a : i32 = 0 - 3
+  c := a
+  f := fn(n : u64) -> bool { return c < n }
+  if one == 1 { c := 9 }
+  if f(10) { return 13 }
+  return 7
+}
+EOF
+  ## A `u64` value with a literal below zero added is a mixed operand like the literal alone.
+  held_refusal issue2598_capture_hidden_below_zero_added 5 "implicit signed/unsigned conversion" <<'EOF'
+hu := fn(k : u64) -> u64 { return k }
+main := fn() -> u64 {
+  one : u64 = 1
+  c := -3
+  f := fn(n : u64) -> bool { return n > hu(3) + c }
+  if one == 1 { c := 9 }
+  if f(10) { return 13 }
+  return 7
+}
+EOF
+  held_program issue2598_capture_hidden_narrow_signed 39 x86_64 aarch64 riscv64 wasm <<'EOF'
+low := fn(k : i32) -> i32 { return k }
+sum := fn(one : u64) -> u64 {
+  c := low(0 - 3)
+  f := fn(n : i32) -> bool { return (c + 5) == n }
+  if one == 1 { c : u64 = 9 }
+  if f(2) { return 13 }
+  return 7
+}
+less := fn(one : u64) -> u64 {
+  c := i8(0 - 3)
+  f := fn(n : i8) -> bool { return c < n }
+  if one == 1 { c := 9 }
+  if f(2) { return 13 }
+  return 7
+}
+literal := fn(one : u64) -> u64 {
+  a : i16 = 0 - 3
+  c := a
+  f := fn(n : u64) -> bool { return n == 1 and c < 2 }
+  if one == 1 { c := true }
+  if f(1) { return 13 }
+  return 7
+}
+main := fn() -> u64 { return sum(1) + less(1) + literal(1) }
+EOF
+  ## A hidden literal stays a literal inside `+` and `-` and nested operators, so it takes the `u64` beside it.
+  held_program issue2598_capture_hidden_literal_in_arithmetic 26 x86_64 aarch64 riscv64 wasm <<'EOF'
+minus := fn(one : u64) -> u64 {
+  c := 3
+  f := fn(n : u64) -> bool { return n > c - 1 }
+  if one == 1 { c : u64 = 9 }
+  if f(11) { return 13 }
+  return 7
+}
+nested := fn(one : u64) -> u64 {
+  c := 3
+  f := fn(n : u64) -> bool { return n > 10 + c - 3 }
+  if one == 1 { c : u64 = 9 }
+  if f(11) { return 13 }
+  return 7
+}
+main := fn() -> u64 {
+  return minus(1) + nested(1)
+}
+EOF
+  ## A hidden literal below zero passed beside an inner `bool`, `char` or `f64` is still the `i64` it is.
+  held_program issue2598_capture_hidden_below_zero_other_kind 60 x86_64 aarch64 riscv64 wasm <<'EOF'
+beside_bool := fn(one : u64) -> u64 {
+  c := -2
+  f := fn() -> bool { return (c + 5) == 5 }
+  if one == 1 { c := true }
+  if f() { return 21 }
+  return 20
+}
+beside_char := fn(one : u64) -> u64 {
+  c := -2
+  f := fn() -> bool { return (c + 5) == 5 }
+  if one == 1 { c := 'x' }
+  if f() { return 21 }
+  return 20
+}
+beside_float := fn(one : u64) -> u64 {
+  c := -2
+  f := fn() -> bool { return (c + 5) == 5 }
+  if one == 1 { c := 2.5 }
+  if f() { return 21 }
+  return 20
+}
+main := fn() -> u64 {
+  return beside_bool(1) + beside_char(1) + beside_float(1)
+}
+EOF
 }
 ## #2070: which library functions a program reaches is read from its text. A string runs over newlines to its
 ## closing quote, so a `#` inside one starts no comment, and a quote written as a character opens no string.
@@ -20661,6 +22769,10 @@ run lambda_capture_call_result 42
 check_accept lambda_capture_call_result
 run lambda_capture_enum 42
 check_accept lambda_capture_enum
+## #2598 / Memory §6.1: the legacy capture programs are held above; unassigned capture is refused where the
+## closure is built, where Memory §6.1 reads it, rather than at a later call.
+issue2598_capture_held_test
+check_build_located issue2598_capture_unassigned 5 "unbound name"
 run struct_array_param 42
 check_accept struct_array_param
 run lambda_capture_via_apply 42
