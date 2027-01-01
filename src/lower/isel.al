@@ -1457,7 +1457,11 @@ sx_inst := fn(in out sb : rt::StrBuf, x : SxX, in out a : rt::Arena, i : usize, 
         match ir::i_ak(ip) {
           OkVReg => {
             rv := sx_slot(usize(ir::i_av(ip)))
-            if fn_returns_float(d, x.src) { sx_fout(sb, x, rv, SxF.FxArg(0)) } else { sx_iout(sb, x, rv, SxR.XrAx) }
+            if fn_returns_float(d, x.src) { sx_fout(sb, x, rv, SxF.FxArg(0)) } else {
+              ## Under `@abi(c)` C reads a brand or an alias of `f64` in %xmm0, this program's callers in %rax.
+              if sxc_is_c(x.src, d) and ir::kty_eq(ir::vreg_ty(x.f, usize(rv)), ir::Kty.KF64) { sx_fout(sb, x, rv, SxF.FxArg(0)) }
+              sx_iout(sb, x, rv, SxR.XrAx)
+            }
           }
           OkNone => {}
           OkImm | OkFrame | OkSym | OkFn | OkLabel | OkLit => { return false }
@@ -1586,7 +1590,7 @@ sx_fn_body := fn(in out sb : rt::StrBuf, x : SxX, d : Decl, in out a : rt::Arena
   }
   mut pi : usize = 0
   match cio {
-    Some(ci) => { if not sxc_params(sb, x, ci, np, a, ch, 0 - full) { return false }; pi = np }
+    Some(ci) => { sxc_params(sb, x, ci, np, a, ch, 0 - full); pi = np }
     None => {}
   }
   while pi < np {

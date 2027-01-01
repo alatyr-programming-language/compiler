@@ -28,10 +28,11 @@ pub sxc_idx := fn(x : SxX, d : Decl) -> Option(i64) {
 ## Whether this selector places a struct at the type span `s`/`n` in an `@abi(c)` signature. The two-`u8`
 ## struct, whose bytes share one eightbyte, is asked apart (`sxc_pair`). A narrow field beside others keeps a
 ## word of its own here (`struct_words`), so a struct whose words have no class is left to `emit_fn`, which
-## refuses it with its source line. The words of a struct over sixteen bytes lie in memory whatever they hold.
-sxc_struct := fn(x : SxX, s : usize, n : usize, a : rt::Arena) -> bool {
+## refuses it with its source line when C is on the other side (`abi_c_struct_crosses`). The words of a struct
+## over sixteen bytes lie in memory whatever they hold.
+sxc_struct := fn(x : SxX, d : Decl, s : usize, n : usize, a : rt::Arena) -> bool {
   if struct_decl_of(x.decls, x.src, s, n) < 0 or sxc_pair(x, s, n) { return false }
-  abi_c_struct_classed(x.decls, x.src, a, s, n)
+  abi_c_struct_crosses(x.decls, x.src, a, d, s, n)
 }
 sxc_pair := fn(x : SxX, s : usize, n : usize) -> bool { lower_layout::std_struct_is_u8_pair(x.decls, x.src, s, n) }
 ## Whether this selector places every parameter and the result of `d`, an `@abi(c)` function with a body:
@@ -40,14 +41,21 @@ sxc_pair := fn(x : SxX, s : usize, n : usize) -> bool { lower_layout::std_struct
 pub sxc_takes := fn(x : SxX, d : Decl, ci : i64, np : usize, agg : bool, a : rt::Arena) -> bool {
   if d.arity != np or lower_attrs::decl_is_variadic(d, x.src, a) or ir::sig_has_fixed_array(d) { return false }
   if abi_c_has_alien_place(x.decls, x.src, d, a) or sxc_sig_f32(x, d, ci, np) { return false }
+  if not sxc_spread_ok(x, d, a) { return false }
   mut j : usize = 0
   while j < np {
     ts := abi_c_param_tyspan(x.decls, x.src, ci, j)
-    if abi_c_param_is_agg(x.decls, x.src, ci, j) and not sxc_struct(x, ts.s, ts.n, a) { return false }
+    if abi_c_param_is_agg(x.decls, x.src, ci, j) and not sxc_struct(x, d, ts.s, ts.n, a) { return false }
     j = j + 1
   }
-  if agg { return sxc_struct(x, d.ret_ts, d.ret_tl, a) }
+  if agg { return sxc_struct(x, d, d.ret_ts, d.ret_tl, a) }
   true
+}
+## Whether the other parts of `d` beside a struct with a nested, array or generic field are placed as C does.
+## Without such a struct a signature keeps the placement it always had: a brand of a float in an integer
+## register, which the function's own callers share and C does not.
+sxc_spread_ok := fn(x : SxX, d : Decl, a : rt::Arena) -> bool {
+  not abi_c_has_spread(x.decls, x.src, d, a) or abi_c_parts_placed(x.decls, x.src, d, a)
 }
 ## Whether an `f32` crosses in one of the first `np` parameters of `d` or in its result, by value or in memory.
 sxc_sig_f32 := fn(x : SxX, d : Decl, ci : i64, np : usize) -> bool {
@@ -62,11 +70,11 @@ sxc_sig_f32 := fn(x : SxX, d : Decl, ci : i64, np : usize) -> bool {
   false
 }
 ## Whether the scalar vregs `v` of declared parameters `0..np` are floats exactly where the declaration spells
-## one. A brand over a float is placed by its spelling in the legacy emitter, as an integer, which is not C's.
+## one. A brand over a float is placed by its spelling, as an integer (`sxc_sse`), which is not C's.
 sxc_floats_spelled := fn(x : SxX, ci : i64, np : usize, a : rt::Arena, v : SxcArgs) -> bool {
   mut j : usize = 0
   while j < np {
-    if not abi_c_param_is_agg(x.decls, x.src, ci, j) and sxc_is_f(x, v, j) != callee_param_is_float(x.decls, x.src, a, ci, j) { return false }
+    if not abi_c_param_is_agg(x.decls, x.src, ci, j) and sxc_is_f(x, v, j) != abi_c_param_is_float(x.decls, x.src, a, ci, j) { return false }
     j = j + 1
   }
   true
@@ -81,6 +89,12 @@ sxc_bool := fn(in out sb : rt::StrBuf, x : SxX, s : SxSlot) {
 SxcArgs := enum { SvCall(ptr(mut ir::IrInst)), SvParams }
 sxc_v := fn(x : SxX, v : SxcArgs, j : usize) -> SxSlot {
   match v { SvCall(ip) => { sx_slot(ir::pool_get(x.f, ir::i_pool(ip) + j)) }; SvParams => { sx_slot(j) } }
+}
+## Whether argument `j`, a scalar, goes in an SSE register: a declared one by its spelling, as the legacy emitter
+## reads it at the other end of a call, one of a variadic's rest by its value.
+sxc_sse := fn(x : SxX, v : SxcArgs, ci : i64, nf : usize, a : rt::Arena, j : usize) -> bool {
+  if j < nf { return abi_c_param_is_float(x.decls, x.src, a, ci, j) }
+  sxc_is_f(x, v, j)
 }
 sxc_is_f := fn(x : SxX, v : SxcArgs, j : usize) -> bool { ir::kty_is_float(ir::vreg_ty(x.f, usize(sxc_v(x, v, j)))) }
 
@@ -100,9 +114,8 @@ pub sxc_pool := fn(x : SxX, ci : i64, np : usize, a : rt::Arena, h : usize) -> u
 ## with undefined high bits). The body reads a struct parameter through its address, so one from registers is
 ## stored below the frame first, and one from the stack is read where it lies: that copy belongs to the
 ## callee. `h` is 1 under a hidden result pointer, `lo` the offset of the first free word below the frame's
-## own. Answers false for a float the declaration does not spell as one.
-pub sxc_params := fn(in out sb : rt::StrBuf, x : SxX, ci : i64, np : usize, a : rt::Arena, h : usize, lo : i64) -> bool {
-  if not sxc_floats_spelled(x, ci, np, a, SxcArgs.SvParams) { return false }
+## own.
+pub sxc_params := fn(in out sb : rt::StrBuf, x : SxX, ci : i64, np : usize, a : rt::Arena, h : usize, lo : i64) {
   mut at := lo
   mut j : usize = 0
   while j < np {
@@ -131,13 +144,12 @@ pub sxc_params := fn(in out sb : rt::StrBuf, x : SxX, ci : i64, np : usize, a : 
       sx_stv(sb, SxR.XrAx, sx_slot(j))
     } else {
       sx_put(sb, "  movq ")
-      if sxc_is_f(x, SxcArgs.SvParams, j) { emit_xmmreg(sb, p.sbase) } else { emit_argreg(sb, p.ibase) }
+      if sxc_sse(x, SxcArgs.SvParams, ci, np, a, j) { emit_xmmreg(sb, p.sbase) } else { emit_argreg(sb, p.ibase) }
       sx_put(sb, ", "); sx_int(sb, sx_off(sx_slot(j))); sx_put(sb, "(%rbp)\n")
     }
     sxc_bool(sb, x, sx_slot(j))
     j = j + 1
   }
-  true
 }
 
 ## Where one argument of a call goes: integer registers from `ib` and SSE ones from `sb` on, or, `stack`, the
@@ -174,7 +186,7 @@ sxc_after := fn(x : SxX, v : SxcArgs, ci : i64, nf : usize, a : rt::Arena, j : u
       if abi_c_eightbyte_is_sse(x.decls, x.src, a, ts.s, ts.n, e) { f = f + 1 }
       e = e + 1
     }
-  } else if sxc_is_f(x, v, j) { f = 1 }
+  } else if sxc_sse(x, v, ci, nf, a, j) { f = 1 }
   SxcUsed(ints = p.ib + w - f, sses = p.sb + f, words = u.words)
 }
 ## A word from %r10 or its float register to where `p` puts it: eightbyte `e` of the argument, `ni` of those before it
@@ -187,16 +199,15 @@ sxc_put_word := fn(in out sb : rt::StrBuf, p : SxcAt, e : usize, ni : usize, f :
   sx_put(sb, "\n")
 }
 ## Argument `j` of the call `v` to its place `p`. A struct, enum or `str` argument's slot holds its address, and
-## its words are copied, so the callee's copy is its own. An `f32` of a variadic's rest is promoted to a
-## `double` by C's own rule (`sx_iout`).
+## its words are copied, so the callee's copy is its own. An `f32` is widened (`sx_iout`): in a variadic's rest by
+## C's own rule, as a declared parameter, a brand of `f32` between two functions of this program, by the
+## internal convention.
 sxc_arg := fn(in out sb : rt::StrBuf, x : SxX, v : SxcArgs, ci : i64, nf : usize, a : rt::Arena, j : usize, p : SxcAt) {
   s : SxSlot = sxc_v(x, v, j)
   if j >= nf or not abi_c_param_is_agg(x.decls, x.src, ci, j) {
-    if ir::kty_eq(ir::vreg_ty(x.f, usize(s)), ir::Kty.KF32) {
-      sx_iout(sb, x, s, SxR.XrAx)
-      sx_put(sb, "  movq %rax, %r10\n")
-    } else { sx_put(sb, "  movq "); sx_int(sb, sx_off(s)); sx_put(sb, "(%rbp), %r10\n") }
-    sxc_put_word(sb, p, 0, 0, sxc_is_f(x, v, j))
+    sx_iout(sb, x, s, SxR.XrAx)
+    sx_put(sb, "  movq %rax, %r10\n")
+    sxc_put_word(sb, p, 0, 0, sxc_sse(x, v, ci, nf, a, j))
     return
   }
   ts := abi_c_param_tyspan(x.decls, x.src, ci, j)
@@ -268,33 +279,32 @@ sxc_extern_takes := fn(x : SxX, ip : ptr(mut ir::IrInst), ci : i64, d : Decl, nf
   if n < nf or sxc_sig_f32(x, d, ci, nf) or ir::sig_has_fixed_array(d) { return false }
   if abi_c_has_alien_place(x.decls, x.src, d, a) or abi_c_has_narrow_place(x.decls, x.src, d) { return false }
   if not sxc_floats_spelled(x, ci, nf, a, v) { return false }
+  if not sxc_spread_ok(x, d, a) { return false }
   c := sxc_is_c(x.src, d)
   mut fs := false
   mut j : usize = 0
   while j < nf {
     ts := abi_c_param_tyspan(x.decls, x.src, ci, j)
-    if ts.n != 0 and (lower_layout::is_view_type(x.src, ts.s, ts.n) or lower_layout::view_elem_span(x.src, ts.s, ts.n).n != 0) {
-      if str_at((x.src + ts.s), ts.n) != "str" { return false }
-    }
-    if abi_c_param_is_agg(x.decls, x.src, ci, j) { if not c or not sxc_extern_agg(x, ts.s, ts.n, a) { return false } }
+    if ts.n != 0 and str_at((x.src + ts.s), ts.n) != "str" and abi_c_is_slice(x.src, ts.s, ts.n) { return false }
+    if abi_c_param_is_agg(x.decls, x.src, ci, j) { if not c or not sxc_extern_agg(x, d, ts.s, ts.n, a) { return false } }
     else if sxc_is_f(x, v, j) { fs = true }
     j = j + 1
   }
   if not c and (n != nf or (fs and n > SX_MAX_ARGS)) { return false }
   match ir::i_dk(ip) {
     OkNone => { d.ret_tl == 0 or ir::build_never::decl_never(x.decls, x.src, d) }
-    OkVReg => { ir::kty_is_float(ir::vreg_ty(x.f, usize(ir::i_dv(ip)))) == fn_returns_float(d, x.src) }
-    OkFrame => { c and struct_decl_of(x.decls, x.src, d.ret_ts, d.ret_tl) >= 0 and not sxc_pair(x, d.ret_ts, d.ret_tl) and sxc_extern_agg(x, d.ret_ts, d.ret_tl, a) }
+    OkVReg => { ir::kty_is_float(ir::vreg_ty(x.f, usize(ir::i_dv(ip)))) == abi_c_ret_is_float(x.decls, x.src, a, d) }
+    OkFrame => { c and struct_decl_of(x.decls, x.src, d.ret_ts, d.ret_tl) >= 0 and not sxc_pair(x, d.ret_ts, d.ret_tl) and sxc_extern_agg(x, d, d.ret_ts, d.ret_tl, a) }
     OkImm | OkSym | OkFn | OkLabel | OkLit => { false }
   }
 }
-sxc_extern_agg := fn(x : SxX, s : usize, n : usize, a : rt::Arena) -> bool {
+sxc_extern_agg := fn(x : SxX, d : Decl, s : usize, n : usize, a : rt::Arena) -> bool {
   if str_at((x.src + s), n) == "str" { return true }
   if struct_decl_of(x.decls, x.src, s, n) < 0 { return abi_c_enum_is_int(x.decls, x.src, s, n) }
   if sxc_pair(x, s, n) { return true }
   if lower_layout::is_packed(x.decls, x.src, s, n) or not abi_c_struct_is_c(x.decls, x.src, s, n, a) { return false }
   ## The classes and the copy are by the word, which a struct in the byte tier does not have.
-  lower_layout::std_struct_is_word_granular(x.decls, x.src, s, n, a) and sxc_struct(x, s, n, a)
+  lower_layout::std_struct_is_word_granular(x.decls, x.src, s, n, a) and sxc_struct(x, d, s, n, a)
 }
 ## 1 when `d` returns through the hidden pointer, which takes the first integer register.
 sxc_h := fn(x : SxX, d : Decl, a : rt::Arena) -> usize {
@@ -321,7 +331,6 @@ sxc_area := fn(x : SxX, ip : ptr(mut ir::IrInst), ci : i64, d : Decl, nf : usize
 ## pointer. A struct result nobody receives has no address to pass.
 sxc_lay := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), ci : i64, d : Decl, nf : usize, a : rt::Arena) -> bool {
   v := SxcArgs.SvCall(ip)
-  if not sxc_floats_spelled(x, ci, nf, a, v) { return false }
   if ir::opndk_is_frame(ir::i_dk(ip)) {
     if ir::frame_bytes(x.f, usize(ir::i_dv(ip))) != 8 * struct_words(x.decls, x.src, d.ret_ts, d.ret_tl, a) { return false }
   } else if d.ret_tl != 0 and struct_decl_of(x.decls, x.src, d.ret_ts, d.ret_tl) >= 0 { return false }
@@ -340,7 +349,8 @@ sxc_lay := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), ci : i6
 }
 ## After the `call`: the stack area released and the result received. A struct of one or two eightbytes comes in
 ## %rax, %rdx and %xmm0, %xmm1 by their classes, a wider one is written already; the high bits of a narrow
-## scalar are undefined.
+## scalar are undefined. A brand or an alias of `f64` comes in %rax, where a definition leaves it for this
+## program beside C's %xmm0 (`OpRet`).
 sxc_result := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), ci : i64, d : Decl, nf : usize, a : rt::Arena) -> bool {
   area := sxc_area(x, ip, ci, d, nf, a)
   if area != 0 { sx_put(sb, "  addq $"); sx_u(sb, area); sx_put(sb, ", %rsp\n") }
@@ -352,12 +362,10 @@ sxc_result := fn(in out sb : rt::StrBuf, x : SxX, ip : ptr(mut ir::IrInst), ci :
   dv : Option(SxSlot) = sx_dst(ip)
   match dv {
     Some(s) => {
-      f := ir::kty_is_float(ir::vreg_ty(x.f, usize(s)))
-      if f != fn_returns_float(d, x.src) { return false }
-      if f { sx_put(sb, "  movq %xmm0, %rax\n") }
+      if abi_c_ret_is_float(x.decls, x.src, a, d) { sx_put(sb, "  movq %xmm0, %rax\n") }
       sx_stv(sb, SxR.XrAx, s)
       sxc_bool(sb, x, s)
-      sx_canon_slot(sb, x, s)
+      sx_arrived(sb, x, s)
     }
     None => { true }
   }

@@ -98,7 +98,7 @@ ecallee_is := ast::ecallee_is
 ## BARE NAME. It is the C-ABI half of the audit's `abi` band; the rest stays here because `lower::fnval`
 ## already names `emit_call_args`/`nstack_args`/`align_pad`/the float classifiers, and a child-to-child
 ## call is a SIBLING reach Modules §3 gives no legal spelling.
-(callee_is_abi_c, callee_decl_is_abi_c, abi_c_param_words, abi_c_param_tyspan, abi_c_eightbyte_is_sse, abi_c_param_is_agg, abi_c_has_narrow_place, abi_c_has_alien_place, abi_c_struct_is_c, abi_c_struct_classed, abi_c_enum_is_int, abi_c_refuse_alien_place, abi_c_ret_mem_call, abi_c_arg_disp, emit_abi_c_call_args, emit_abi_c_ret_agg, emit_abi_c_ret_agg_def) := abi_c
+(callee_is_abi_c, callee_decl_is_abi_c, abi_c_param_words, abi_c_param_tyspan, abi_c_eightbyte_is_sse, abi_c_param_is_agg, abi_c_has_narrow_place, abi_c_has_alien_place, abi_c_struct_is_c, abi_c_struct_crosses, abi_c_has_spread, abi_c_parts_placed, abi_c_is_slice, abi_c_param_is_float, abi_c_ret_is_float, abi_c_enum_is_int, abi_c_refuse_alien_place, abi_c_ret_mem_call, abi_c_arg_disp, emit_abi_c_call_args, emit_abi_c_ret_agg, emit_abi_c_ret_agg_def, emit_abi_c_canon) := abi_c
 ## AGGREGATE PLACE RESOLUTION + ADDRESSING (`src/lower/place.al`) — a CHILD module under MOD-12,
 ## imported by BARE NAME so the ~120 call sites are unchanged and the boundary stays
 ## `@inline`-transparent. The seam was picked by CO-CHANGE: these are the functions the four
@@ -26897,9 +26897,11 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
           push_int(sb, i64(c_area * 8))
           push_str(sb, ", %rsp\n")
         }
-        if callee_returns_float(cx.decls, cx.src, cidx2) {
+        cd : Decl = deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(cx.decls), usize(cidx2))))
+        if abi_c_ret_is_float(cx.decls, cx.src, a, cd) {
           push_str(sb, "  movq %xmm0, %rax\n  pushq %rax\n")
         } else {
+          emit_abi_c_canon(cx.decls, cx.src, cd.ret_ts, cd.ret_tl, sb)
           push_str(sb, "  pushq %rax\n")
         }
         return
@@ -36125,20 +36127,15 @@ emit_fn_pool := fn(d : Decl, di : usize, in out sb : strbuf::StrBuf, p : ptr(PCt
         }
       } else {
         ## integer/pointer scalar: read %rdi.. (the ibase-th integer register) — or an overflow stack
-        ## word (16 + swoff*8(%rbp)) — into the frame slot.
-        if dj.on_stack {
-          push_str(sb, "  movq ")
-          push_int(sb, i64(16 + dj.swoff * 8))
-          push_str(sb, "(%rbp), %rax\n  movq %rax, -")
-          push_int(sb, i64((j + 1) * 8))
-          push_str(sb, "(%rbp)\n")
-        } else {
-          push_str(sb, "  movq ")
-          emit_argreg(sb, dj.ibase)
-          push_str(sb, ", -")
-          push_int(sb, i64((j + 1) * 8))
-          push_str(sb, "(%rbp)\n")
-        }
+        ## word (16 + swoff*8(%rbp)) — into the frame slot, a narrow one extended (`emit_abi_c_canon`).
+        push_str(sb, "  movq ")
+        if dj.on_stack { push_int(sb, i64(16 + dj.swoff * 8)); push_str(sb, "(%rbp)") } else { emit_argreg(sb, dj.ibase) }
+        push_str(sb, ", %rax\n")
+        jt := abi_c_param_tyspan(p.decls, p.src, i64(di), j)
+        emit_abi_c_canon(p.decls, p.src, jt.s, jt.n, sb)
+        push_str(sb, "  movq %rax, -")
+        push_int(sb, i64((j + 1) * 8))
+        push_str(sb, "(%rbp)\n")
       }
     }
   } else {

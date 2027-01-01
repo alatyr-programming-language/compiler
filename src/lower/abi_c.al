@@ -1,7 +1,7 @@
 ## selfhost::lower::abi_c — the `@abi(c)` FOREIGN-CALL ABI (x86_64 System V AMD64, FN-9): eightbyte
 ## classification (INTEGER / SSE / MEMORY), the register and stack displacement of each argument, the
 ## variadic-C (`vac_*`) variant with its %al xmm count, the argument emitter, and aggregate RETURN
-## reception. 30 functions, one type (`ACDisp`).
+## reception. Two types: `ACDisp`, a place, and `AcWord`, a class.
 ##
 ## MOD-12: `src/lower.al` supplies module `lower`'s own items and `src/lower/` supplies its children;
 ## the two halves are ONE module scope (Modules §1), so `driver`'s `lower::` call sites are untouched
@@ -9,8 +9,8 @@
 ## `decl_get`, `callee_decl_idx`, `emit_expr`, `emit_arg`, `slot_of` — binds `lower.al`'s OWN
 ## declaration through the ancestor chain (Modules §3), not an unrelated module's private duplicate.
 ##
-## This band names NO module global; `ACDisp` is unique in the tree and used only here, so it travels
-## with the band. Eleven entry points are re-imported into `lower.al` by BARE NAME, which leaves every
+## This band names NO module global; its types are unique in the tree and used only here, so they travel
+## with the band. Its entry points are re-imported into `lower.al` by BARE NAME, which leaves every
 ## call site unchanged and keeps the boundary `@inline`-transparent.
 ##
 ## It is the C-ABI HALF of the audit's 2 743-line `abi` band. The other half stays in `src/lower.al`:
@@ -29,7 +29,7 @@ param_p := ast::param_p
 (CSpan, LCtx, arg_expr_at, decl_at) := lower_ctx
 (decl_is_variadic, type_is_variadic_rest) := lower_attrs
 (lower_show_src_line) := lower::ctfold
-(arr_field_elem_span, base_type_name, eff_field_wsize, enum_decl_of, enum_inst_words, field_words, is_niche_folded, is_packed, is_view_type, layout_kind, layout_kind_is_byte, param_place_scalar, param_pos, std_struct_is_byte_writable, std_struct_is_u8_pair, std_struct_is_word_granular, struct_decl_of, struct_words, subst_field_ty, typearg_at) := lower_layout
+(arr_field_elem_span, base_type_name, eff_field_wsize, enum_decl_of, enum_inst_words, field_words, is_niche_folded, is_packed, is_view_type, layout_kind, layout_kind_is_byte, param_place_scalar, param_pos, std_struct_is_byte_writable, std_struct_is_u8_pair, std_struct_is_word_granular, struct_decl_of, struct_nfields, struct_words, subst_field_ty, typearg_at) := lower_layout
 
 ## ============================================================================================
 ## C-ABI FOREIGN CALLS (x86_64 System V AMD64 — spec 150 §FN-9). FIRST FFI increment: the
@@ -187,12 +187,16 @@ ac_value_word := fn(decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, s : usiz
 ## The class of word `ei` of the struct `[s, s + n)`: the class of the field that lies there, through nested
 ## structs and arrays. `nested` marks a struct that is itself a field: narrow integers that share one word
 ## there are one INTEGER eightbyte, while by themselves they are not placed here (only the two-`u8` struct is).
+##
+## A struct of the byte tier (`layout_kind`) lies as C lays it out, its byte arrays packed. Such an array is
+## INTEGER, and with one field to an eightbyte word `ei` holds field `ei`, or the rest of a byte array before it.
 ac_struct_word := fn(decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, s : usize, n : usize, ei : usize, nested : bool) -> AcWord {
   if abi_c_is_u8_pair(decls, src, s, n) { return AcWord.AwInt }
   b := base_type_name(src, s, n)
   di := struct_decl_of(decls, src, b.s, b.n)
   if di < 0 { return AcWord.AwOther }
   total := struct_words(decls, src, s, n, a)
+  image := layout_kind_is_byte(layout_kind(decls, src, s, n, a))
   d : Decl = deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), usize(di))))
   mut f := d.fields_head
   mut k : usize = 0
@@ -204,10 +208,12 @@ ac_struct_word := fn(decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, s : usi
         fd := deref(fld_p(fq))
         eff := ac_field_ty(decls, src, s, n, fd.ts, fd.tl, a)
         ew := eff_field_wsize(decls, src, s, n, fd.ts, fd.tl, fd.wsize, a)
-        fw := field_words(decls, src, eff.s, eff.n, ew, a)
+        es := arr_field_elem_span(src, eff.s, eff.n)
+        packed : bool = image and es.n != 0 and scalar_width::subword_bytes(src, es.s, es.n) == 1
+        fw := if packed { 1 } else { field_words(decls, src, eff.s, eff.n, ew, a) }
         mut q : usize = 0
         while q < fw {
-          c : AcWord = ac_field_word(decls, src, a, s, n, eff, ew, fw, q)
+          c : AcWord = if packed { AcWord.AwInt } else { ac_field_word(decls, src, a, s, n, eff, ew, fw, q) }
           if not ac_is_int(c) { sses = true }
           if k + q == ei { res = c }
           q = q + 1
@@ -251,41 +257,213 @@ pub abi_c_struct_classed := fn(decls : ptr(rt::Vec), src : ptr(u8), a : rt::Aren
   true
 }
 
+## Whether the struct `[s, s + n)` keeps one word for each of its fields.
+ac_word_per_field := fn(decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, s : usize, n : usize) -> bool {
+  struct_words(decls, src, s, n, a) == struct_nfields(decls, src, s, n, a)
+}
+## Whether C is on the other side of `d`: an `@extern` declaration or an `@export`. Between two functions of
+## this program any placement both ends share is right.
+ac_crosses := fn(src : ptr(u8), d : Decl) -> bool {
+  extern_symbol(src, d.name_start, d.name_len).n != 0 or export_name(src, d.name_start, d.name_len).n != 0
+}
+## Whether the struct `[s, s + n)` crosses by value in the `@abi(c)` function `d`: one whose words have classes,
+## or, when C is not on the other side, one that keeps a word for each field (`ac_field_sse`).
+pub abi_c_struct_crosses := fn(decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, d : Decl, s : usize, n : usize) -> bool {
+  abi_c_struct_classed(decls, src, a, s, n) or (not ac_crosses(src, d) and ac_word_per_field(decls, src, a, s, n))
+}
+## The register of word `ei` of a struct with a word for each field and no class of its own: an SSE one for a
+## field spelled `f64` or `f32`, as both ends read it.
+ac_field_sse := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, ei : usize) -> bool {
+  d : Decl = deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), usize(struct_decl_of(decls, src, s, n)))))
+  mut f := d.fields_head
+  mut k : usize = 0
+  loop {
+    match f {
+      Some(fq) => {
+        fd := deref(fld_p(fq))
+        if k == ei { return str_at((src + fd.ts), fd.tl) == "f64" or str_at((src + fd.ts), fd.tl) == "f32" }
+        k += 1
+        f = fd.next
+      }
+      None => { break }
+    }
+  }
+  false
+}
+
 ## Whether eightbyte `ei` of the `@abi(c)` struct `[s, s + n)` is of the SSE class. Asked for an argument (which
 ## register the word rides in) and for a result (which one it arrives in), after `abi_c_refuse_unclassed` or
-## `abi_c_struct_classed` admitted the struct.
+## `abi_c_struct_crosses` admitted the struct.
 pub abi_c_eightbyte_is_sse := fn(decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, s : usize, n : usize, ei : usize) -> bool {
   if struct_decl_of(decls, src, s, n) < 0 { return false }
   c : AcWord = ac_struct_word(decls, src, a, s, n, ei, false)
-  if ac_is_other(c) { panic("selfhost: @abi(c) aggregate with a non-eightbyte-aligned field: its class was asked before `abi_c_refuse_unclassed`") }
-  ac_is_sse(c)
+  if not ac_is_other(c) { return ac_is_sse(c) }
+  if not ac_word_per_field(decls, src, a, s, n) { panic("selfhost: @abi(c) aggregate with a non-eightbyte-aligned field: its class was asked before `abi_c_refuse_unclassed`") }
+  ac_field_sse(decls, src, s, n, ei)
 }
-## The located refusal of a by-value struct, a parameter or the result of the `@abi(c)` function `d`, whose words
-## have no class (`ac_struct_word`).
-abi_c_refuse_unclassed := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl, a : rt::Arena, at : usize) {
-  mut bad := false
-  if d.ret_tl != 0 and struct_decl_of(decls, src, d.ret_ts, d.ret_tl) >= 0 { bad = not abi_c_struct_classed(decls, src, a, d.ret_ts, d.ret_tl) }
+
+## Whether `d` passes or returns by value a struct of one or two eightbytes with a field that holds more or less
+## than one: a nested struct, an array, a generic instance. Such a signature is placed whole or refused
+## (`ac_spread_placed`, `abi_c_parts_placed`): a wrong place beside it would be a silent wrong value.
+pub abi_c_has_spread := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl, a : rt::Arena) -> bool {
+  if d.ret_tl != 0 and ac_is_spread(decls, src, a, d.ret_ts, d.ret_tl) { return true }
   mut pp := d.params_head
+  mut res := false
   loop {
     match pp {
       Some(ppq) => {
         pm := deref(param_p(ppq))
-        if not abi_c_by_place(pm) and struct_decl_of(decls, src, pm.ts, pm.tl) >= 0 and not abi_c_struct_classed(decls, src, a, pm.ts, pm.tl) { bad = true }
+        if not abi_c_by_place(pm) and ac_is_spread(decls, src, a, pm.ts, pm.tl) { res = true }
         pp = pm.next
       }
       None => { break }
     }
   }
-  if not bad { return }
+  res
+}
+ac_is_spread := fn(decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, s : usize, n : usize) -> bool {
+  if struct_decl_of(decls, src, s, n) < 0 or abi_c_is_u8_pair(decls, src, s, n) { return false }
+  struct_words(decls, src, s, n, a) <= 2 and not ac_word_per_field(decls, src, a, s, n)
+}
+## Whether the type `[s, s + n)` is an `f64`, a brand or an alias of one.
+ac_is_f64 := fn(decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, s : usize, n : usize) -> bool {
+  if n == 0 or is_niche_folded(src, s, n) or struct_decl_of(decls, src, s, n) >= 0 or enum_decl_of(decls, src, s, n) >= 0 { return false }
+  ac_is_sse(ac_value_word(decls, src, a, s, n, 1, 0))
+}
+## Whether C itself answers the `@abi(c)` declaration `d`: an `@extern` whose symbol no `@export` of this program
+## defines. A definition takes a brand or an alias of a float in an integer register, for its callers here and
+## through a function value place it so; C takes it where it takes the float.
+ac_c_answers := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool {
+  if not callee_is_abi_c(src, d.name_start, d.name_len) { return false }
+  ex := extern_symbol(src, d.name_start, d.name_len)
+  if ex.n == 0 { return false }
+  cnt := rt::vec_len(deref(decls))
+  mut i : usize = 0
+  while i < cnt {
+    o : Decl = deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), i)))
+    if o.is_fn and o.name_len != 0 {
+      en := export_name(src, o.name_start, o.name_len)
+      if en.n == ex.n and str_at((src + en.s), en.n) == str_at((src + ex.s), ex.n) { return false }
+    }
+    i = i + 1
+  }
+  true
+}
+## Whether parameter `pidx` of the `@abi(c)` function at `cidx` rides in an SSE register: one spelled as a float,
+## or a brand or an alias of `f64` that C reads (`ac_c_answers`).
+pub abi_c_param_is_float := fn(decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, cidx : i64, pidx : usize) -> bool {
+  if cidx < 0 { return false }
+  if callee_param_is_float(decls, src, a, cidx, pidx) { return true }
+  ts := abi_c_param_tyspan(decls, src, cidx, pidx)
+  ac_is_f64(decls, src, a, ts.s, ts.n) and ac_c_answers(decls, src, deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(decls), usize(cidx)))))
+}
+## Whether a call of the `@abi(c)` function `d` finds its scalar result in %xmm0, by the same rule.
+pub abi_c_ret_is_float := fn(decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, d : Decl) -> bool {
+  fn_returns_float(d, src) or (ac_is_f64(decls, src, a, d.ret_ts, d.ret_tl) and ac_c_answers(decls, src, d))
+}
+## A `Slice(T)`, whose type a signature may record by its head alone.
+pub abi_c_is_slice := fn(src : ptr(u8), s : usize, n : usize) -> bool {
+  b := base_type_name(src, s, n)
+  is_view_type(src, s, n) or str_at((src + b.s), b.n) == "Slice"
+}
+## Whether the type `[s, s + n)` is a scalar whose register both emitters choose as C does in the function `d`: an
+## integer, a `bool`, a pointer, or an `f64`. Not an `f32`, which they pass as an `f64`, nor a brand or an alias of
+## a float unless C answers, nor a slice, a tuple or an array.
+ac_scalar_placed := fn(decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, d : Decl, s : usize, n : usize) -> bool {
+  if is_niche_folded(src, s, n) or abi_c_is_slice(src, s, n) or struct_decl_of(decls, src, s, n) >= 0 or enum_decl_of(decls, src, s, n) >= 0 { return false }
+  c : AcWord = ac_value_word(decls, src, a, s, n, 1, 0)
+  match c {
+    AwInt => { true }
+    AwSse => { str_at((src + s), n) == "f64" or ac_c_answers(decls, src, d) }
+    AwOther => { false }
+  }
+}
+## Whether `[s, s + n)`, when it is a struct, is not packed and lies as C lays it out if it crosses in memory. The
+## words of one that crosses in registers have classes (`abi_c_struct_crosses`).
+ac_wide_placed := fn(decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, s : usize, n : usize) -> bool {
+  if struct_decl_of(decls, src, s, n) < 0 { return true }
+  not is_packed(decls, src, s, n) and (struct_words(decls, src, s, n, a) <= 2 or abi_c_struct_is_c(decls, src, s, n, a))
+}
+## Whether every by-value part of `d` beside a struct `abi_c_has_spread` names is placed as C does, by either
+## emitter: a scalar (`ac_scalar_placed`), a struct in memory that lies as C's (`ac_wide_placed`), and no slice,
+## which is two words in C and one address between functions here. The result is such a part too.
+pub abi_c_parts_placed := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl, a : rt::Arena) -> bool {
+  if d.ret_tl != 0 and (abi_c_is_slice(src, d.ret_ts, d.ret_tl) or not ac_wide_placed(decls, src, a, d.ret_ts, d.ret_tl)) { return false }
+  if d.ret_tl != 0 and not ir::build_never::decl_never(decls, src, d) and struct_decl_of(decls, src, d.ret_ts, d.ret_tl) < 0 and not ac_scalar_placed(decls, src, a, d, d.ret_ts, d.ret_tl) { return false }
+  mut pp := d.params_head
+  mut res := true
+  loop {
+    match pp {
+      Some(ppq) => {
+        pm := deref(param_p(ppq))
+        agg := struct_decl_of(decls, src, pm.ts, pm.tl) >= 0 or enum_decl_of(decls, src, pm.ts, pm.tl) >= 0 or str_at((src + pm.ts), pm.tl) == "str"
+        rest := type_is_variadic_rest(src, pm.ts, pm.tl)
+        if str_at((src + pm.ts), pm.tl) != "str" and abi_c_is_slice(src, pm.ts, pm.tl) { res = false }
+        if not abi_c_by_place(pm) and not ac_wide_placed(decls, src, a, pm.ts, pm.tl) { res = false }
+        if not abi_c_by_place(pm) and not agg and not rest and not ac_scalar_placed(decls, src, a, d, pm.ts, pm.tl) { res = false }
+        pp = pm.next
+      }
+      None => { break }
+    }
+  }
+  res
+}
+## Whether the legacy emitter places every other part of a signature `abi_c_has_spread` names: what
+## `abi_c_parts_placed` admits, `str`, and structs of at most two words. It passes an `out` scalar by value, a folded
+## `Option(ptr(T))` as two words and a narrow slice at another stride, so those are refused, and so is a `...`
+## rest, whose types are not declared.
+ac_spread_placed := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl, a : rt::Arena) -> bool {
+  if decl_is_variadic(d, src, a) or not abi_c_parts_placed(decls, src, d, a) { return false }
+  if d.ret_tl != 0 and struct_decl_of(decls, src, d.ret_ts, d.ret_tl) >= 0 and not ac_struct_placed(decls, src, a, d.ret_ts, d.ret_tl) { return false }
+  mut pp := d.params_head
+  mut res := true
+  loop {
+    match pp {
+      Some(ppq) => {
+        pm := deref(param_p(ppq))
+        if abi_c_by_place(pm) { res = false }
+        if enum_decl_of(decls, src, pm.ts, pm.tl) >= 0 and not abi_c_enum_is_int(decls, src, pm.ts, pm.tl) { res = false }
+        if struct_decl_of(decls, src, pm.ts, pm.tl) >= 0 and not ac_struct_placed(decls, src, a, pm.ts, pm.tl) { res = false }
+        pp = pm.next
+      }
+      None => { break }
+    }
+  }
+  res
+}
+ac_struct_placed := fn(decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, s : usize, n : usize) -> bool {
+  not abi_c_is_slice(src, s, n) and not abi_c_is_u8_pair(decls, src, s, n) and ac_wide_placed(decls, src, a, s, n)
+}
+## The located refusal of a by-value struct, a parameter or the result of the `@abi(c)` function `d`, whose words
+## have no class (`ac_struct_word`), and of a signature the legacy emitter does not place whole (`ac_spread_placed`).
+abi_c_refuse_unclassed := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl, a : rt::Arena, at : usize) {
+  mut bad := false
+  if d.ret_tl != 0 and struct_decl_of(decls, src, d.ret_ts, d.ret_tl) >= 0 { bad = not abi_c_struct_crosses(decls, src, a, d, d.ret_ts, d.ret_tl) }
+  mut pp := d.params_head
+  loop {
+    match pp {
+      Some(ppq) => {
+        pm := deref(param_p(ppq))
+        if not abi_c_by_place(pm) and struct_decl_of(decls, src, pm.ts, pm.tl) >= 0 and not abi_c_struct_crosses(decls, src, a, d, pm.ts, pm.tl) { bad = true }
+        pp = pm.next
+      }
+      None => { break }
+    }
+  }
+  if bad {
+    lower_show_src_line(src, at)
+    panic("selfhost: @abi(c) aggregate with a non-eightbyte-aligned field, passed or returned by value, is not supported on x86_64 yet: narrow fields that share an eightbyte, an `f32`, a view, an enum with a payload, or an array of 2- or 4-byte elements (#1992)")
+  }
+  if not abi_c_has_spread(decls, src, d, a) or ac_spread_placed(decls, src, d, a) { return }
   lower_show_src_line(src, at)
-  panic("selfhost: @abi(c) aggregate with a non-eightbyte-aligned field, passed or returned by value, is not supported on x86_64 yet: narrow fields that share an eightbyte, an `f32`, a view, an enum with a payload, or an array of narrow elements (#1992)")
+  panic("selfhost: @abi(c) aggregate with a nested, array or generic field beside a parameter or a result x86_64 does not place as C does yet: an `f32`, a brand or an alias of a float, an `Option`, a tuple, a slice, a `...` rest, an `out` place, or a struct C lays out otherwise (#1992): refused rather than passed wrongly")
 }
 
 ## The number of INTEGER-register eightbytes the `pidx`-th arg consumes: a float scalar → 0; an integer
 ## /pointer scalar → 1; a struct → its INTEGER (non-SSE) eightbytes. The int-register counter is
 ## INDEPENDENT of the SSE counter (SysV counts the two classes separately).
 abi_c_arg_int_words := fn(decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, cidx : i64, pidx : usize) -> usize {
-  if callee_param_is_float(decls, src, a, cidx, pidx) { return 0 }
+  if abi_c_param_is_float(decls, src, a, cidx, pidx) { return 0 }
   ts := abi_c_param_tyspan(decls, src, cidx, pidx)
   if struct_decl_of(decls, src, ts.s, ts.n) >= 0 {
     if struct_words(decls, src, ts.s, ts.n, a) > 2 { return 0 }   ## MEMORY (> 16 bytes) → stack, no int regs
@@ -312,7 +490,7 @@ abi_c_arg_int_words := fn(decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, ci
 ## The number of SSE-register eightbytes the `pidx`-th arg consumes: a float scalar → 1; a struct → its
 ## SSE (all-float) eightbytes; an integer scalar → 0. The SSE dual of `abi_c_arg_int_words`.
 abi_c_arg_sse_words := fn(decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, cidx : i64, pidx : usize) -> usize {
-  if callee_param_is_float(decls, src, a, cidx, pidx) { return 1 }
+  if abi_c_param_is_float(decls, src, a, cidx, pidx) { return 1 }
   ts := abi_c_param_tyspan(decls, src, cidx, pidx)
   if struct_decl_of(decls, src, ts.s, ts.n) >= 0 {
     if struct_words(decls, src, ts.s, ts.n, a) > 2 { return 0 }   ## MEMORY (> 16 bytes) → stack, no SSE regs
@@ -647,7 +825,7 @@ vac_is_agg := fn(cx : ptr(LCtx), args_head : Option(ptr(mut Arg)), a : rt::Arena
 ## expression, a fixed arg on its declared param type.
 vac_is_float := fn(cx : ptr(LCtx), args_head : Option(ptr(mut Arg)), a : rt::Arena, cidx : i64, nfixed : usize, k : usize) -> bool {
   if k >= nfixed { return vac_arg_is_float(cx, args_head, a, k) }
-  callee_param_is_float(cx.decls, cx.src, a, cidx, k)
+  abi_c_param_is_float(cx.decls, cx.src, a, cidx, k)
 }
 
 ## The SysV placement of one `@abi(c)` argument (increment 3c — register-overflow scalar stack spill):
@@ -1057,5 +1235,24 @@ pub emit_abi_c_ret_agg_def := fn(decls : ptr(rt::Vec), src : ptr(u8), a : rt::Ar
       ic += 1
     }
     ej += 1
+  }
+}
+
+## %rax, a scalar of the type `[s, s + n)` from the other side of an `@abi(c)` boundary, in this compiler's form:
+## C leaves the bits above a narrow integer or a `bool` undefined (ABI appendix §4.1), and the code after it
+## reads the whole word.
+pub emit_abi_c_canon := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, in out sb : strbuf::StrBuf) {
+  if n == 0 { return }
+  t : ir::VTy = sema::sema_vty_name(src, s, n, decls)
+  signed := ir::sgn_eq(t.sg, ir::Sgn.SgS)
+  c : ir::VCls = t.cls
+  match c {
+    VcBool => { emit_int_narrow_reg(sb, "u8") }
+    VcInt => {
+      if t.bytes == 1 { emit_int_narrow_reg(sb, if signed { "i8" } else { "u8" }) }
+      else if t.bytes == 2 { emit_int_narrow_reg(sb, if signed { "i16" } else { "u16" }) }
+      else if t.bytes == 4 { emit_int_narrow_reg(sb, if signed { "i32" } else { "u32" }) }
+    }
+    VcAbsent | VcUnknown | VcLit | VcPtr | VcFloat | VcAgg => {}
   }
 }

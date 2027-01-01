@@ -673,12 +673,13 @@ check_abi_c_narrow_place() { # type, C type, want...
 }
 ## A place of another shape across `@abi(c)`: `want` is the exit code, or a text the refusal must hold, which
 ## then must also show the source line of the function or the call. No answer of the program itself is taken for it.
-check_abi_c_place() { # name, Alatyr source, C source, want
-  local name="abi_c_place_$1" d="$T/e2e_abi_c_place_$1" got
+## With a fifth argument, `x86-legacy`, the older emitter builds the program.
+check_abi_c_place() { # name, Alatyr source, C source, want, [emitter]
+  local name="abi_c_place_$1${5:+($5)}" d="$T/e2e_abi_c_place_$1${5:+_$5}" got
   command -v cc >/dev/null 2>&1 || { echo "skip $name: cc absent"; return; }
   mkdir -p "$d"; printf '%s\n' "$2" > "$d/p.al"; printf '%s\n' "$3" > "$d/c.c"
-  if ! "$CC" "$d/p.al" > "$d/p.s" 2>"$d/p.err"; then
-    if grep -qF "$4" "$d/p.err" && grep -qE '^(@export.* )?f := |  f\(s\)' "$d/p.err"; then echo "ok   $name: refused, located"
+  if ! "$CC" ${5:+"$5"} "$d/p.al" > "$d/p.s" 2>"$d/p.err"; then
+    if grep -qF "$4" "$d/p.err" && grep -qE '^(@export.* )?f := |  (if )?f\(' "$d/p.err"; then echo "ok   $name: refused, located"
     else echo "FAIL $name: refused, want $4: $(head -c 300 "$d/p.err")"; fail=1; fi
     return
   fi
@@ -25456,6 +25457,76 @@ $abi_c_drive" 'struct S { unsigned a[2]; }; extern long al_f(struct S); long dri
 check_abi_c_place result_f32 "S := struct { a : f32, b : i64 }
 @export(\"al_f\") f := @abi(c) fn(x : i64) -> S { S(a = 1.0, b = x) }
 $abi_c_drive" 'struct S { float a; long b; }; extern struct S al_f(long); long drive(void) { return al_f(42).b; }' 'aggregate with a non-eightbyte-aligned field, passed or returned by value'
+## The scalars and the byte arrays beside them (the review of #2605). A byte array in a struct is packed as in C. A
+## brand or an alias of `f64` is the `f64` C reads, in a result, and in an argument C takes; between two functions
+## of this program it keeps the register both ends share, beside a slice and in a comparison too. A narrow result
+## of C is extended. With no C on the other side a struct with an `f32` field crosses, and so does a brand of one.
+for m in '' x86-legacy; do
+  check_abi_c_place byte_array 'S := struct { s : [u8; 8] }
+T := struct { k : i64, s : [i8; 3] }
+f := @extern @abi(c) fn(p : S, t : T) -> T
+main := fn() -> u64 {
+  r := f(S(s = [10, 2, 3, 4, 5, 6, 7, 32]), T(k = 5, s = [0 - 1, 2, 3]))
+  if r.k == 47 and r.s[0] == 2 and r.s[2] == 0 - 1 { 42 } else { 1 }
+}' 'typedef struct { unsigned char s[8]; } S; typedef struct { long k; signed char s[3]; } T; T f(S p, T t) { T r = {p.s[0] + p.s[7] + t.k, {t.s[1], t.s[2], t.s[0]}}; return r; }' 42 $m
+  for b in 'f64' 'brand(f64)'; do
+    w='1.5'; [ "$b" = f64 ] || w='Real(1.5)'
+    check_abi_c_place "float_result_${b%%(*}" "Real := $b
+@export(\"al_f\") f := @abi(c) fn(x : f64, k : i64) -> Real { $w }
+$abi_c_drive" 'extern double al_f(double, long); long drive(void) { return (long)(al_f(3.0, 2) * 28); }' 42 $m
+    check_abi_c_place "float_args_${b%%(*}" "Real := $b
+f := @extern @abi(c) fn(k : i64, a : Real, b : Real) -> Real
+g := @extern @abi(c) fn(r : Real) -> i64
+main := fn() -> u64 {
+  a : Real = ${w/1.5/4.5}
+  b : Real = $w
+  r : Real = f(2, a, b)
+  if g(r) == 42 { 42 } else { 1 }
+}" 'double f(long k, double a, double b) { return a * 10.0 - b * k; } long g(double r) { return (long)r; }' 42 $m
+  done
+  check_abi_c_place narrow_result 'Box := fn(T : type) -> type { struct { v : T, k : i64 } }
+A := struct { a : [i64; 2] }
+f := @extern @abi(c) fn(b : Box(i64), a : A) -> i32
+main := fn() -> u64 {
+  b := Box(i64)(v = 3, k = 4)
+  if f(b, A(a = [1, 2])) < 0 { 42 } else { 1 }
+}' 'typedef struct { long v, k; } B; typedef struct { long a[2]; } A; int f(B b, A a) { return b.k == 4 && a.a[1] == 2 ? -1 : 0; }' 42 $m
+  check_abi_c_place internal_f32 'S := struct { a : f32, k : i64 }
+f := @abi(c) fn(s : S, z : i64) -> S { if z == 5 { s } else { S(a = 0.0, k = 0) } }
+main := fn() -> u64 {
+  s : S = S(a = 1.5, k = 7)
+  r : S = f(s, 5)
+  if r.k == 7 and r.a == s.a { 42 } else { 1 }
+}' '' 42 $m
+  ## Beside a struct with an array in it, what has no place of C's here is refused, not passed wrongly.
+  check_abi_c_place beside_option 'A := struct { a : [i64; 2] }
+mut G : i64 = 7
+f := @extern @abi(c) fn(p : Option(ptr(i64)), a : A) -> i64
+main := fn() -> u64 {
+  a : A = A(a = [40, 2])
+  p : Option(ptr(i64)) = Option(ptr(i64)).Some(ptr(G))
+  if f(p, a) == 42 { 42 } else { 1 }
+}' 'typedef struct { long a[2]; } A; long f(long *p, A a) { return a.a[0] + a.a[1]; }' 'aggregate with a nested, array or generic field beside a parameter or a result' $m
+  check_abi_c_place beside_f32 'A := struct { a : [i64; 2] }
+f := @extern @abi(c) fn(a : A, x : f32) -> i64
+main := fn() -> u64 {
+  a : A = A(a = [40, 2])
+  if f(a, 1.5) == 42 { 42 } else { 1 }
+}' 'typedef struct { long a[2]; } A; long f(A a, float x) { return x == 1.5f ? a.a[0] + a.a[1] : 0; }' 'aggregate with a nested, array or generic field beside a parameter or a result' $m
+done
+check_abi_c_place beside_slice_f64 'Real := brand(f64)
+f := @abi(c) fn(r : Real, s : Slice(i32)) -> i64 { i64(s[0]) * 100 + i64(s[1]) * 10 + i64(s[2]) }
+main := fn() -> u64 {
+  m : [i32; 3] = [1, 2, 3]
+  if f(Real(1.0), m[0..3]) == 123 { 42 } else { 1 }
+}' '' 42
+check_abi_c_place compared_f64 'Real := brand(f64)
+f := @abi(c) fn(x : Real) -> Real { x }
+main := fn() -> u64 {
+  w := Real(2.5)
+  r := f(w)
+  if r == w { 42 } else { 1 }
+}' '' 42
 ## #1992: a module constant with a computed initializer has no `.data` cell; the function that reads it
 ## evaluates it into a read-only one.
 run_x86 ir_const_word 42
