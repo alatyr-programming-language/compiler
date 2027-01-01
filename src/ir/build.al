@@ -3650,7 +3650,7 @@ ib_gen_agg_ret := fn(bp : ptr(mut IbB), in out a : rt::Arena, d : Decl, g : IbGe
   match rao {
     Some(ra) => {
       if ib_targ_str(decls, src, ra.s, ra.n) { return Option(IbSt).Some(ib_view_st()) }
-      vro : Option(IbVEl) = ib_view_ty_el(bp, a, ra.s, ra.n)
+      vro : Option(IbVEl) = ib_inst_ret_view_el(bp, a, ra.s, ra.n)
       match vro { Some(vr) => { ib_mark_view(bp, vr); return Option(IbSt).Some(ib_view_st()) }; None => {} }
       mut rfc := false
       aro : IbAggRet = ib_agg_ret(decls, src, ra.s, ra.n, a, rfc)
@@ -10221,7 +10221,7 @@ ib_gen_view_el := fn(bp : ptr(mut IbB), in out a : rt::Arena, di : usize, na : u
   if d.ret_tl == 0 or na != d.arity { return Option(IbVEl).None }
   g : IbGenSub = ib_call_inst(bp, a, di, ah)
   rao : Option(IbSpan) = ib_inst_ret_arg(ib_b_decls(bp), ib_b_src(bp), g, d, a)
-  match rao { Some(ra) => { if ib_targ_str(ib_b_decls(bp), ib_b_src(bp), ra.s, ra.n) { return Option(IbVEl).Some(ib_str_el()) }; return ib_view_ty_el(bp, a, ra.s, ra.n) }; None => {} }
+  match rao { Some(ra) => { if ib_targ_str(ib_b_decls(bp), ib_b_src(bp), ra.s, ra.n) { return Option(IbVEl).Some(ib_str_el()) }; return ib_inst_ret_view_el(bp, a, ra.s, ra.n) }; None => {} }
   Option(IbVEl).None
 }
 ## Is `deref(pe)`, the expression `e`, a `str`? Asking emits nothing.
@@ -15339,7 +15339,7 @@ ib_build_inst := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), gi : usize,
         } else { match rao {
           Some(ra) => {
             rr : IbAggRet = ib_agg_ret(decls, src, ra.s, ra.n, a, sig_fc)
-            ## Slice 26: a view whose elements are structs, enums or views is its pair too (`ib_build_one`).
+            ## Slice 26: a view whose elements are structs or views is its pair too (`ib_build_one`).
             match rr { ArWords(w) => { rwords = w }; ArNo(c) => { view_ret = ib_spells_view(src, ra.s, ra.n); if not view_ret { return BuildOut.Refused }; rwords = 2 } }
             rsp = ra
             has_ret = true
@@ -15359,7 +15359,7 @@ ib_build_inst := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), gi : usize,
   bb.gen = Option(ptr(IbGenSub)).Some(ptr(g))
   bp := ptr(mut bb)
   if view_ret {
-    vto : Option(IbVEl) = ib_view_ty_el(bp, a, rsp.s, rsp.n)
+    vto : Option(IbVEl) = ib_inst_ret_view_el(bp, a, rsp.s, rsp.n)
     match vto { Some(vt) => { ib_mark_view(bp, vt) }; None => { return BuildOut.Refused } }
   }
   ib_scan_stmts(bp, a, d.body_stmts)

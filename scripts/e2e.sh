@@ -17273,6 +17273,23 @@ main := fn() -> u64 {
 EOF
   run_x86 ir_inst_view_field 42
   check_ir_took ir_inst_view_field fst__u64 fst__ir_inst_view_field__Pt same__str same__f64 at_str at_f64 at_pt cut main
+  ## An instance that returns a view of enums stays legacy: a legacy caller that reads the pointee of that call as an
+  ## argument crashed when the IR built the instance.
+  cat > "$d/ir_inst_view_enum.al" <<'EOF'
+## Memory §4.3: `deref(f(..).ptr)` is the element the returned view starts at, here an enum, in a caller the legacy emitter keeps.
+mut HELD : u64 = 0
+Ec := enum { X, Y, Z }
+ev := fn(w : Ec) -> u64 { match w { Ec::X => { 1 }; Ec::Y => { 42 }; Ec::Z => { 3 } } }
+same := fn(T : type, s : Slice(T)) -> Slice(T) { s }
+main := fn() -> u64 {
+  n := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst)
+  mut a : [Ec; 3] = [Ec.X, Ec.Y, Ec.Z]
+  v : Slice(Ec) = a[1..3]
+  ev(deref(same(Ec, v).ptr)) + n
+}
+## expect: run 42
+EOF
+  run_x86 ir_inst_view_enum 42
 }
 ## #2531: one program of `inst_fn_struct_test`, read from stdin after the declarations they share. A generic calls its
 ## function parameter, which answers a struct. The program does not link, or it answers `want`: an answer that is

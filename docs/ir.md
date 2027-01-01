@@ -1377,7 +1377,9 @@ stack and no return address (ABI §3.3), so after `pushq %rbp` every call would 
 **Slice 26 (a view of `T`).** A `Slice(T)` parameter or result of an instance is the view a plain function's is
 (§3.7), at any element the builder takes a view of, and a caller reads such a result as one
 (`s := as_slice(u64, ptr(v))`, then `s[0]`). An element narrower than a word stays refused on both sides:
-the legacy path steps such an instance's view by the word (#2532).
+the legacy path steps such an instance's view by the word (#2532). An instance that returns a view of enums
+stays legacy too: a legacy caller reads such an element, through a local, a capture or `deref(f(..).ptr)`, as one
+word and not as the enum's address.
 
 The remaining instances follow by measured share: a body that names a type parameter in any other place, and overload sets. The twins select instance bodies only where that does not lower their counts (epic
 #1992, criterion 4). A slice owes a seed promotion (§7.4) only when it moves one of the self-build's own
