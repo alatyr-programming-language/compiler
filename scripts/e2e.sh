@@ -5750,6 +5750,20 @@ inc := fn(x : u64) -> u64 { x + 1 }
 main := fn() -> u64 { f := inc
   f(41) }
 EOF
+  held_program issue2422_local_function_as_a_method 42 x86_64 <<'EOF'
+@@ main.al
+f := fn(a : u64, b : u64 = 2) -> u64 { a + b }
+hh := fn(x : u64) -> u64 { x + 1 }
+r := fn(v : u64) -> u64 {
+  mut w : u64 = 0
+  if v == 41 {
+    f := hh
+    w = v.f()
+  }
+  w
+}
+main := fn() -> u64 { r(41) }
+EOF
   held_program issue2422_index_of_the_function_name 42 x86_64 aarch64 riscv64 wasm <<'EOF'
 @@ m.al
 K : bool = true

@@ -38244,7 +38244,7 @@ fill_call := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), ms : usize, 
         fill_stop := if vf { cd.arity - 1 } else { cd.arity }
         mut omits := cd.is_fn and fill_stop > nargs
         ## a local that hides the function omits nothing unless it takes more arguments itself; a method goes by its
-        ## receiver, so what a local of its name means to it is not known
+        ## receiver, so what a local of its name means to it is not known where their numbers differ
         mut guess := false
         mut unread := false
         if omits {
@@ -38252,7 +38252,7 @@ fill_call := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), ms : usize, 
           match lc {
             recv::CalleeBind::No | recv::CalleeBind::Value => {}
             recv::CalleeBind::Takes(n) => {
-              if cs != 0 and str_at((src + cs - 1), 1) == "." { guess = true } else { omits = n > nargs }
+              if n != nargs and cs != 0 and str_at((src + cs - 1), 1) == "." { guess = true } else { omits = n > nargs }
             }
             recv::CalleeBind::Unread => { guess = true ; unread = true }
           }
