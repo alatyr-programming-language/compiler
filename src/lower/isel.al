@@ -12,8 +12,9 @@
 ## Frame slots first (§6): vreg `k` lives in the 8-byte slot `-8(k+1)(%rbp)`. Each instruction loads
 ## its operands into %rax and %rcx, computes into %rax (%rdx a temporary) and stores the full
 ## 64-bit result: canonical form is the builder's job (V3), and `ext`/`fit` are the only width
-## instructions this file emits for an operation. Only caller-saved registers are touched, so a legacy
-## caller's %rbx/%r12..%r15 survive. A trap is `ud2` — the legacy emitter's trap, so the exit status
+## instructions this file emits for an operation. It picks only caller-saved registers, and a function with
+## instructions of the source, which may name any, saves the others (`sxr_keep`), so a caller's
+## %rbx/%r12..%r15 survive. A trap is `ud2` — the legacy emitter's trap, so the exit status
 ## agrees — with `# trap <kind> <file>:<line>:<col>`.
 ##
 ## The convention is the legacy x86 one for the scalar class (`docs/ir-slice-1.md` §3): arguments in
@@ -33,6 +34,8 @@
 ## namespace), so every name here carries the `sx_`/`Sx`/`x86_` prefix, as theirs carry their own.
 (Decl) := ast
 (sxc_call, sxc_extern, sxc_idx, sxc_is_c, sxc_params, sxc_pool, sxc_takes) := ccall
+## Raw machine instructions and naked functions (`src/lower/isel/rawsel.al`).
+(SXR_KEEP, sxr_any, sxr_keep, sxr_naked, sxr_raw) := rawsel
 
 ## What one function is selected against: the IR, the program its symbols index, the source, the
 ## declaration list, a per-program function number for local labels, the function's own name span
@@ -180,7 +183,7 @@ sx_op_is_const := fn(o : ir::Op) -> bool {
     OpFConst | OpAddrSym | OpAddrFrame | OpFnAddr | OpMov | OpAdd | OpSub | OpMul | OpDiv | OpRem | OpAnd | OpOr
       | OpXor | OpNot | OpNeg | OpShl | OpShr | OpRotl | OpRotr | OpExt | OpFit | OpTrunc | OpCmp | OpFCmp | OpFAdd
       | OpFSub | OpFMul | OpFDiv | OpFNeg | OpIToF | OpFToI | OpFExt | OpFDemote | OpBits | OpLoad | OpStore | OpBSwap
-      | OpCopy | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall | OpBlock | OpLoop | OpIf | OpElse
+      | OpCopy | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall | OpRaw | OpBlock | OpLoop | OpIf | OpElse
       | OpUnch | OpEnd | OpBr | OpBrIf | OpSwitch | OpRet | OpTrap | OpTrapIf => { false }
   }
 }
@@ -1299,7 +1302,7 @@ sx_region := fn(x : SxX, k : SxAt) -> Option(SxRegion) {
     OpConst | OpFConst | OpAddrSym | OpAddrFrame | OpFnAddr | OpMov | OpAdd | OpSub | OpMul | OpDiv | OpRem
       | OpAnd | OpOr | OpXor | OpNot | OpNeg | OpShl | OpShr | OpRotl | OpRotr | OpExt | OpFit | OpTrunc | OpCmp
       | OpFCmp | OpFAdd | OpFSub | OpFMul | OpFDiv | OpFNeg | OpIToF | OpFToI | OpFExt | OpFDemote | OpBits
-      | OpLoad | OpStore | OpBSwap | OpCopy | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall
+      | OpLoad | OpStore | OpBSwap | OpCopy | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall | OpRaw
       | OpEnd | OpBr | OpBrIf | OpSwitch | OpRet | OpTrap | OpTrapIf => { Option(SxRegion).None }
   }
 }
@@ -1482,6 +1485,7 @@ sx_inst := fn(in out sb : rt::StrBuf, x : SxX, in out a : rt::Arena, i : usize, 
     }
     OpCallC => { sxc_extern(sb, x, ip, a) }
     OpSyscall => { sx_syscall(sb, x, ip) }
+    OpRaw => { sxr_raw(sb, x, ip, a) }
     OpFnAddr => { sx_fn_addr(sb, x, ip) }
     OpCallInd => { sx_call_ind(sb, x, ip) }
     OpNot | OpNeg | OpTrunc | OpSwitch => { false }
@@ -1555,6 +1559,7 @@ sx_fn_plain_label := fn(in out sb : rt::StrBuf, x : SxX, d : Decl, a : rt::Arena
 ## `frame` is `x.ftop` plus the sixteen bytes of the hidden result pointer's slot when it has one
 ## (`sx_fn`); `np` is the parameter count, read there too.
 sx_fn_body := fn(in out sb : rt::StrBuf, x : SxX, d : Decl, in out a : rt::Arena, np : usize, frame : i64) -> bool {
+  if fn_is_naked(x.src, d.name_start, d.name_len) { return sxr_naked(sb, x, a) }
   sx_put(sb, ":\n  pushq %rbp\n  movq %rsp, %rbp\n")
   ## The kernel starts the process with an aligned stack and no return address on it (ABI §3.3), so the push
   ## above leaves the entry eight bytes off the alignment every call needs (ABI §3.2).
@@ -1577,8 +1582,11 @@ sx_fn_body := fn(in out sb : rt::StrBuf, x : SxX, d : Decl, in out a : rt::Arena
       None => { return false }
     }
   }
-  full := frame + 8 * i64(cw)
+  regs := frame + 8 * i64(cw)
+  raws := sxr_any(x)
+  full : i64 = if raws { regs + SXR_KEEP } else { regs }
   if full != 0 { sx_put(sb, "  subq $"); sx_int(sb, full); sx_put(sb, ", %rsp\n") }
+  if raws { sxr_keep(sb, full, true) }
   ## #1813: the hidden result pointer arrives in %rdi and the parameters from %rsi on (`sx_sret`).
   mut srt := false
   match sro {
@@ -1590,7 +1598,7 @@ sx_fn_body := fn(in out sb : rt::StrBuf, x : SxX, d : Decl, in out a : rt::Arena
   }
   mut pi : usize = 0
   match cio {
-    Some(ci) => { sxc_params(sb, x, ci, np, a, ch, 0 - full); pi = np }
+    Some(ci) => { sxc_params(sb, x, ci, np, a, ch, 0 - regs); pi = np }
     None => {}
   }
   while pi < np {
@@ -1610,7 +1618,9 @@ sx_fn_body := fn(in out sb : rt::StrBuf, x : SxX, d : Decl, in out a : rt::Arena
   }
   if ir::wb_len(x.stk) != 0 { return false }
   sx_ret_lbl(sb, x)
-  sx_put(sb, ":\n  movq %rbp, %rsp\n  popq %rbp\n  ret\n")
+  sx_put(sb, ":\n")
+  if raws { sxr_keep(sb, full, false) }
+  sx_put(sb, "  movq %rbp, %rsp\n  popq %rbp\n  ret\n")
   sx_lits(sb, x)
   true
 }
