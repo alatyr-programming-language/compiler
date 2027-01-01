@@ -633,7 +633,10 @@ Then run `scripts/land.sh <pr>`. Every step is a check that stops on failure:
 
 The published object is merge + oracle commit, after ONE full gate. Without `--push`, land.sh
 prints the push command for that exact object. If the ratchet shows the baseline can go down, lower
-`scripts/xbackend_diff.baseline` in a follow-up commit; the feature PR never lowers it.
+`scripts/xbackend_diff.baseline` in a PR of its own; the feature PR never lowers it. PHASE 2 takes an
+edit of that file only from a PR that changes nothing else and only lowers `paths=` or `rows=`. Set
+them to the known, the new and the `x86fix` counts of the last full gate on `main` added together, and
+only once that landing's baselines follow is on `main`: a pending follow adds its counts a second time.
 
 **PHASE 6c, on every landing path** (#1383). When the full gate's `xbackend diff:` line reports
 `new-paths=N new-rows=M` above zero, the landing has added fixtures whose cross-backend difference was
