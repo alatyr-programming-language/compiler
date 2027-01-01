@@ -438,7 +438,6 @@ aarch64	test/lambda_capture_enum.al	run/133	#1195
 aarch64	test/lambda_capture_multi.al	run/133	#1195
 aarch64	test/lambda_capture_multistmt.al	run/133	#1195
 aarch64	test/lambda_capture_struct.al	run/133	#1195
-aarch64	test/lambda_capture_type_name.al	run/133	#1195
 aarch64	test/lambda_capture_via_apply.al	run/133	#1195
 aarch64	test/lambda_type_argument.al	run/133	#1195
 aarch64	test/map_container.al	run/133	#1188
@@ -1120,7 +1119,6 @@ riscv64	test/lambda_capture_enum.al	run/133	#1195
 riscv64	test/lambda_capture_multi.al	run/133	#1195
 riscv64	test/lambda_capture_multistmt.al	run/133	#1195
 riscv64	test/lambda_capture_struct.al	run/133	#1195
-riscv64	test/lambda_capture_type_name.al	run/133	#1195
 riscv64	test/lambda_capture_via_apply.al	run/133	#1195
 riscv64	test/lambda_type_argument.al	run/133	#1195
 riscv64	test/map_container.al	run/133	#1188

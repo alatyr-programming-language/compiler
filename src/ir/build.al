@@ -12359,7 +12359,7 @@ ib_addr_elem := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pl : 
 ## a narrower element, so `ptr(mut bs[i])` of one is refused; that is not measured again since.
 ib_addr_writes := fn(bp : ptr(mut IbB), pl : ptr(Expr)) -> bool {
   root := sema::sema_place_root_var(pl)
-  if root.n == 0 or ast::span_is_synthetic(root.s) { return true }
+  if root.n == 0 or not ast::is_source_name(root.s) { return true }
   ast::local_is_mut(ib_b_src(bp), root.s)
 }
 ## Whether `b` is a name that denotes a module value here: its span is one's own, or no binding of this

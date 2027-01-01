@@ -5,8 +5,8 @@
 ## `map_capture.al` exercises for a program that compiles). So the rewritten call's callee span is not
 ## a source offset either.
 ##
-## This file is `map_capture.al` with the captured `k` left definitely-unassigned until AFTER the `map`
-## call, so the Types §9.4 refusal lands on the rewritten call. Measured on the parent (71ea8df):
+## This file is `map_capture.al` with the mapped slice `s` left definitely-unassigned, so the Types §9.4
+## refusal lands on the rewritten call (until #2598 it was the captured `k`). Measured on the parent (71ea8df):
 ## rc=132, SIGILL, empty stderr — the same trap, reached without `defer` and without `@alloc`, which is
 ## what makes this a distinct producer rather than a second spelling of the same one.
 ##
@@ -14,7 +14,7 @@
 ## location falls back to the first of them and names the line of the call the programmer wrote.
 sys_mmap := @abi(syscall) fn(num : usize, addr : usize, len : usize, prot : usize, flags : usize, fd : usize, off : usize) -> isize
 main := fn() -> u64 {
-  mut k : u64
+  k : u64 = 2
   f := fn(x : u64) -> u64 { return x * k }
   neg1 : isize = 0 - 1
   r := unchecked sys_mmap(std::sysno::MMAP, 0, 65536, 3, 34, bitcast(usize, neg1), 0)
@@ -26,9 +26,9 @@ main := fn() -> u64 {
     alloc::vec::push(u64, v, i).expect("push")
     i = i + 1
   }
-  s := alloc::vec::as_slice(u64, ptr(v))
+  mut s : Slice(u64)
   mut m := alloc::vec::map(u64, u64, ptr(ar), s, f)
-  k = 2
+  s = alloc::vec::as_slice(u64, ptr(v))
   ms := alloc::vec::as_slice(u64, ptr(m))
   mut sum : u64 = 0
   mut j : usize = 0

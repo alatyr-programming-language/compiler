@@ -88,7 +88,10 @@ pub CheckErr := usize
 ## #2156 — an erased alias call names the function by the alias declaration's own text, so a refusal of that call
 ## is located at the call the user wrote (`sema_erase_fn_alias` records the pairs, `sema_erased_enter` picks
 ## the one of the call being checked).
-diag_span := fn(s : usize) -> usize {
+##
+## A renamed variable's name (`ast::synth_for_mark`) is no source position, but the one it replaced is.
+diag_span := fn(s0 : usize) -> usize {
+  s := ast::source_name_at(s0)
   if ast::span_is_synthetic(s) { return 0 }
   if s != 0 and s == SEMA_ERASED_NAME { return SEMA_ERASED_CALL }
   s
@@ -4390,7 +4393,7 @@ sema_expr_left_off := fn(e : ptr(Expr), src : ptr(u8)) -> usize {
   mut r : usize = 0
   match deref(e) {
     Expr::Num(v, s, n) => { if n != 0 { r = s } }
-    Expr::Var(s, n) => { if n != 0 and not ast::span_is_synthetic(s) { r = s } }
+    Expr::Var(s, n) => { if n != 0 { r = sema_var_at(s) } }
     Expr::FloatLit(s, n) => { if n != 0 { r = s } }
     Expr::Call(cs, cl, na, ah) => { if cl != 0 and not ast::span_is_synthetic(cs) { r = cs } }
     Expr::StructLit(ss, sl, nf, fh) => { if sl != 0 and not ast::span_is_synthetic(ss) { r = ss } }
@@ -4407,7 +4410,7 @@ sema_expr_left_off := fn(e : ptr(Expr), src : ptr(u8)) -> usize {
 ## #726 — was this `ArrayLit` provably written as an ARRAY `[e0, …]`? The parser builds a TUPLE
 ## `(a, b)` as the same node and keeps no delimiter, so it is recovered from the source byte before
 ## the first element. A tuple, or a literal whose delimiter cannot be recovered, answers false.
-sema_arraylit_is_array := fn(head : Option(ptr(mut Arg)), src : ptr(u8)) -> bool {
+pub sema_arraylit_is_array := fn(head : Option(ptr(mut Arg)), src : ptr(u8)) -> bool {
   if not arg_any(head) { return false }
   h0 := deref(arg_at(head, "argument list ended early"))
   mut p := sema_expr_left_off(h0.e, src)
@@ -7431,7 +7434,7 @@ sema_value_type_text := fn(v : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), l
     ## Nor is it with a module-level value of that name: after the block the name means that value again.
     if seen != 1 or sema_named_count(decls, src, vs.s, vs.n) != 0 { return none }
     b := lvec_at(locals, at)
-    if ast::span_is_synthetic(b.ns) { return none }
+    if not ast::is_source_name(b.ns) { return none }
     ann := local_type_span(src, b.ns, b.nl)
     if ann.n != 0 { return VSpan(s = ann.s, n = ann.n) }
     lk := local_lookup(locals, nloc, src, vs.s, vs.n)
@@ -11378,6 +11381,7 @@ pub check_expr := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : pt
         sema_vty_record(e, t, decls, src)
         sema_vty_var(e, locals, nloc, src, decls)
         sema_spell_record(e, t, locals, nloc, decls, src, a)
+        sema_free_element(e)
         sema_pack_note(e, decls, src)
         ## Types §4.2/§4.3/§4.5 — one operator's integer operands share a signedness: signed<->unsigned
         ## is a NUMERIC conversion, always explicit, and no operator takes an `iN` and a `uM`.
@@ -11847,11 +11851,80 @@ sema_vty_var := fn(e : ptr(Expr), locals : ptr(LVec), nloc : usize, src : ptr(u8
   vs := expr_var_span(e)
   if vs.n == 0 { return }
   cur : ir::VTy = sema_sty_get(e)
-  if ir::vty_known(cur) { return }
+  if ir::vty_known(cur) {
+    if ast::has_free() { sema_free_use(vs.s, sema_vty_local_ns(locals, nloc, src, vs.s, vs.n)) }
+    return
+  }
   lo : Option(u64) = sema_vty_local_ns(locals, nloc, src, vs.s, vs.n)
   mut bt : ir::VTy = ir::vty_unknown()
   match lo { Some(dns) => { bt = sema_sty_bind_get(usize(dns)); sema_lambda_capture(locals, src, vs.s, vs.n, usize(dns)) }; None => { bt = sema_vty_global(decls, src, vs.s, vs.n) } }
-  if ir::vty_known(bt) { sema_sty_put(e, bt) }
+  if ir::vty_known(bt) or ir::vty_is_lit(bt) { sema_sty_put(e, bt) }
+  if ast::has_free() { sema_free_use(vs.s, lo) }
+}
+## The variable at `s` is the one declared at `lo`: a use of a capture whose integers have no type written tells that
+## by itself from here on (`sema_free_in`).
+sema_free_use := fn(s : usize, lo : Option(u64)) {
+  mut f : ast::Free = ast::free_none()
+  match lo { Some(dns) => { f = ast::synth_free(usize(dns)) }; None => {} }
+  match f {
+    ast::Free::No => { return }
+    ast::Free::NotNegative => { if not ast::is_free(ast::synth_free(s)) { ast::synth_free_mark(s, false) } }
+    ast::Free::AnySign => { if not ast::is_free(ast::synth_free(s)) { ast::synth_free_mark(s, true) } }
+  }
+}
+## The integer read out of a captured array, slice or tuple whose elements have no type written (`ast::synth_free`):
+## a number as the literal it is.
+sema_free_element := fn(e : ptr(Expr)) {
+  if not ast::is_free(sema_free_root(e)) { return }
+  t : ir::VTy = sema_sty_get(e)
+  if ir::vty_is_int(t) and t.bytes == 8 and not ir::vty_same_sign(t, ir::vty_u(8)) { sema_sty_put(e, ir::vty_lit()) }
+}
+## What `ast::synth_free` says of the variable that `e` is an element of, or an element of an element.
+sema_free_root := fn(e : ptr(Expr)) -> ast::Free {
+  match deref(e) {
+    Expr::Index(b, _ix) => { root := sema_place_root_var(b); if root.n == 0 { ast::free_none() } else { ast::synth_free(root.s) } }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Try | Expr::FloatLit
+      | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { ast::free_none() }
+  }
+}
+## Is a captured variable in `e`, an expression of numbers that have no type of their own?
+sema_free_in := fn(e : ptr(Expr)) -> bool {
+  match deref(e) {
+    Expr::Var(s, _n) => { ast::is_free(ast::synth_free(s)) }
+    Expr::Index => { ast::is_free(sema_free_root(e)) }
+    Expr::Unchecked(i) => { sema_free_in(i) }
+    Expr::Bin(_op, l, r) => { sema_free_in(l) or sema_free_in(r) }
+    Expr::If(_c, t, x) => { sema_free_in(t) or sema_free_in(x) }
+    Expr::Num | Expr::BoolLit | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field | Expr::EnumLit | Expr::AddrOf
+      | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField
+      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { false }
+  }
+}
+## Can the value of such an expression be below zero, as far as is known?
+sema_free_below := fn(e : ptr(Expr)) -> bool {
+  match deref(e) {
+    Expr::Num(v, _s, _n) => { v < 0 }
+    Expr::Var(s, _n) => { not sema_free_from_zero(ast::synth_free(s)) }
+    Expr::Index => { not sema_free_from_zero(sema_free_root(e)) }
+    Expr::Unchecked(i) => { sema_free_below(i) }
+    ## only an operand that is below zero makes the sign matter: `c - 1` of a literal `c` stays a literal,
+    ## as it is without a variable that hides `c`
+    Expr::Bin(_op, l, r) => { sema_free_below(l) or sema_free_below(r) }
+    Expr::If(_c, t, x) => { sema_free_below(t) or sema_free_below(x) }
+    Expr::BoolLit | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref
+      | Expr::StrLit | Expr::ArrayLit | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Lambda
+      | Expr::FnRef | Expr::Bitcast | Expr::Loop => { true }
+  }
+}
+sema_free_from_zero := fn(f : ast::Free) -> bool {
+  match f { ast::Free::NotNegative => { true }; ast::Free::No | ast::Free::AnySign => { false } }
+}
+## An operand of an operator that asks for the sign: a captured number that may be below zero is the `i64` it was
+## where it was declared (Types §9.1), and no unsigned operand gives it another sign.
+sema_free_settle := fn(e : ptr(Expr)) {
+  if not ir::vty_is_lit(sema_vty_child(e)) { return }
+  if sema_free_in(e) and sema_free_below(e) { sema_vty_push(e, ir::vty_s(8)) }
 }
 ## docs/ir.md §3.8 — the records of code `check_expr` does not walk: a value `loop`'s body, and a
 ## lambda's. The checker does not walk a lambda body where it is written
@@ -12641,9 +12714,16 @@ sema_vty_child := fn(c : ptr(Expr)) -> ir::VTy {
 sema_vty_op_is_bool := fn(op : u8) -> bool {
   op == 20 or op == 24 or op == 25 or op == 26 or op == 27 or op == 28 or op == 40 or op == 41 or op == 42
 }
+## Has the operand `e` no type of its own, or an unsigned one?
+sema_free_gives := fn(e : ptr(Expr)) -> bool {
+  t : ir::VTy = sema_vty_child(e)
+  ir::vty_is_lit(t) or ir::vty_is_int(t) and ir::vty_same_sign(t, ir::vty_u(8))
+}
 ## A binary operator: a literal operand takes the other operand's integer type (Types §2.3); an
 ## arithmetic result has the operands' type, a comparison's is `bool`.
 sema_vty_bin := fn(op : u8, l : ptr(Expr), r : ptr(Expr)) -> ir::VTy {
+  ## a captured number below zero gives the result its sign too, and no unsigned operand gives it another
+  if ir::sign_op_followed(op) or ast::has_free() and (sema_free_gives(l) and sema_free_gives(r)) { sema_free_settle(l); sema_free_settle(r) }
   lt : ir::VTy = sema_vty_child(l)
   rt0 : ir::VTy = sema_vty_child(r)
   mut res : ir::VTy = ir::vty_unknown()
@@ -17708,9 +17788,14 @@ s_of_arg := fn(ah : Option(ptr(mut Arg)), a : ptr(mut rt::Arena)) -> usize {
   }
   r
 }
+## Where the source names the variable `[s, …)`, 0 for one it does not name.
+sema_var_at := fn(s : usize) -> usize {
+  at := ast::source_name_at(s)
+  if ast::span_is_synthetic(at) { 0 } else { at }
+}
 s_of := fn(e : ptr(Expr), a : ptr(mut rt::Arena)) -> usize {
   match deref(e) {
-    Expr::Var(vs0, vn0) => { if ast::span_is_synthetic(vs0) { 0 } else { vs0 } }
+    Expr::Var(vs0, vn0) => { sema_var_at(vs0) }
     Expr::Call(qs, ql, qn, qh) => { if ast::span_is_synthetic(qs) { s_of_arg(qh, a) } else { qs } }
     Expr::StructLit(ss, sl, sn, sh) => { if ast::span_is_synthetic(ss) { s_of_arg(sh, a) } else { ss } }
     Expr::EnumLit(es0, el0, evs, evl, enp, eph) => { if ast::span_is_synthetic(es0) { s_of_arg(eph, a) } else { es0 } }
@@ -17746,7 +17831,7 @@ expr_unbound_span := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src :
       ## returns its own. The explicit-`T` `@alloc` desugar writes a synthesized `isize` type argument
       ## (`parser.al:3318`), and answering with that handle would beat the caller's good fallback span
       ## and leave the diagnostic unlocated. Answer 0 and let the walk continue.
-      if not found and not ast::span_is_synthetic(vs0) { vs0 } else { 0 }
+      if not found { sema_var_at(vs0) } else { 0 }
     }
     Expr::Bin(op0, left0, right0) => {
       mut r0 := expr_unbound_span(left0, decls, upto, src, a, locals, nloc)
@@ -21714,7 +21799,7 @@ sema_place_type := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), locals
           at = l.ns
         }
       }
-      if seen != 1 or ast::span_is_synthetic(at) { return none }
+      if seen != 1 or not ast::is_source_name(at) { return none }
       ann := local_type_span(src, at, vn)
       if ann.n != 0 { return VSpan(s = ann.s, n = ann.n) }
       sp : ir::TySpell = sema_sty_bind_spell_get(at)
@@ -21775,7 +21860,7 @@ sema_place_prim := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), locals
   for i in 0..nloc {
     l := lvec_at(locals, i)
     if streq(src, l.ns, l.nl, vs.s, vs.n) {
-      if ast::span_is_synthetic(l.ns) { return none }
+      if not ast::is_source_name(l.ns) { return none }
       ann := local_type_span(src, l.ns, l.nl)
       h := sema_prim_head(decls, src, ann.s, ann.n)
       if h.n == 0 or (r.n != 0 and sema_prims_differ(src, r.s, r.n, h.s, h.n)) { return none }
@@ -21879,7 +21964,7 @@ sema_call_place_arg_err := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize,
 ## the operand the caller already holds out of its own `Expr::AddrOf(p)` arm.
 sema_addr_of_mut_immutable_span := fn(inner : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), locals : ptr(LVec), nloc : usize) -> Option(usize) {
   root := sema_place_root_var(inner)
-  if root.n == 0 or ast::span_is_synthetic(root.s) { return Option.None }
+  if root.n == 0 or not ast::is_source_name(root.s) { return Option.None }
   if not local_is_mut(src, root.s) { return Option.None }
   if sema_write_mutability(decls, src, locals, nloc, root) != 0 { return Option.Some(root.s) }
   Option.None
@@ -22106,9 +22191,15 @@ check_fn := fn(d : Decl, decls : ptr(rt::Vec), upto : usize, src : ptr(u8), a : 
         ## Issue #1464 — a parameter DECLARED with a function type holds a function value (Functions
         ## §1.5: "passed"), so `h.a` on `h : fn() -> u64` is refused like `g.a` on `g := f`.
         if pprov == 0 and sema_ty_span_is_fn(src, pm.ts, pm.tl) { pprov = prov_fn_value() }
+        ## a captured integer with no type written is a number its uses give one (`ast::synth_free`)
+        fr : ast::Free = ast::synth_free(pm.ns)
+        num := ast::is_free(fr) and str_at((src + pm.ts), pm.tl) == "i64" and pm.pmode == 0
+        if num { pt = Ty(kind = pt.kind, ns = 0, nl = 0) }
         lvec_push(locals, Local(ns = pm.ns, nl = pm.nl, tag = pbyte, prov = pprov, tns = pt.ns, tnl = pt.nl, closed = false))
         ## docs/ir.md §3.8 item 8 — a parameter's declared type, read by each use of it.
-        if ir::sty_on() { sema_spell_bind(pm.ns, sema_spell_param(pm, src), decls, src) }
+        if ir::sty_on() {
+          if num { sema_sty_bind_put(pm.ns, ir::vty_lit()) } else { sema_spell_bind(pm.ns, sema_spell_param(pm, src), decls, src) }
+        }
         pp = pm.next
       }
       None => { break }
@@ -22826,12 +22917,16 @@ sema_two_word_tuple_param := fn(d : Decl, src : ptr(u8)) -> bool {
   match d.params_head {
     Some(p0q) => {
       p0 := deref(param_p(p0q))
-      open := param_tuple_open_at(src, p0.ns, p0.nl)
-      if open < 0 { return false }
-      t0 := typearg_at(src, usize(open), 0, 0)
-      t1 := typearg_at(src, usize(open), 0, 1)
-      t2 := typearg_at(src, usize(open), 0, 2)
-      t0.n != 0 and t1.n != 0 and t2.n == 0
+      at : Option(usize) = param_tuple_open_at(src, p0.ns, p0.nl)
+      match at {
+        None => { false }
+        Some(open) => {
+          t0 := typearg_at(src, open, 0, 0)
+          t1 := typearg_at(src, open, 0, 1)
+          t2 := typearg_at(src, open, 0, 2)
+          t0.n != 0 and t1.n != 0 and t2.n == 0
+        }
+      }
     }
     None => { false }
   }
