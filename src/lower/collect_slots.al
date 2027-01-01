@@ -53,6 +53,30 @@ folded_bind_span := fn(v : ptr(Expr), slots : ptr(SVec), decls : ptr(rt::Vec), s
   CSpan(s = 0, n = 0)
 }
 
+## Is the local `[ns, ns+nl)` declared with a type that is an alias of a view (`h : V = t`)?
+annotated_by_alias := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : usize) -> bool {
+  lt := ast::local_type_span(src, ns, nl)
+  names_view_alias(decls, src, lt.s, lt.n)
+}
+
+## Mark the slot entry bound last as a copy of the view `from`, `annotated` or not (`SlotEntry.elems_copy`, `param_copy`).
+mark_view_copy := fn(slots : ptr(SVec), from : SlotEntry, annotated : bool) {
+  k := svec_len(slots) - 1
+  mut e : SlotEntry = deref(svec_at(SlotEntry, slots, k))
+  e.param_copy = from.param_copy or (annotated and from.is_param)
+  e.elems_copy = from.elems_copy or (annotated and not e.param_copy)
+  slot_put(slots, k, e)
+}
+
+## Reserve the local `[ns, ns+nl)` as a typed view when `v` is one over a module-global array (`global_view_of`).
+bind_global_view := fn(v : ptr(Expr), in out slots : SVec, decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : usize, a : rt::Arena) -> bool {
+  go : Option(GView) = global_view_of(v, ptr(slots), decls, src, a)
+  match go {
+    None => { false }
+    Some(g) => { bind_slice_slot(slots, src, ns, nl, g.words, u8(g.eek), g.es, g.en); true }
+  }
+}
+
 ## #861 — what `scan_init_from` does at each `x := <b>` / `x := deref(<b>)` it finds for a payload
 ## binding `b`: report a `deref` copy (the arm must type `b` before its locals are sized), or retype a
 ## plain copy `x := b` as the typed pointer `b` is.
@@ -838,6 +862,8 @@ pub collect_slots := fn(in out slots : SVec, head : Option(ptr(mut Stmt)), src :
               ## (ek 5 is_ref + a runtime len word), NOT a str byte-view, so `s[i]` reads elements (§4).
               sesp := slice_arr_espan(v, ptr(slots), src)
               bind_slice_slot(slots, src, ns, nl, slice_arr_stride(v, ptr(slots), src), slice_arr_eek(v, ptr(slots), src), sesp.s, sesp.n)
+            } else if bind_global_view(v, slots, decls, src, ns, nl, a) {
+              ## a `s := G[lo..hi]` binding over a module-global array of structs or enums: the same typed view.
             } else if is_sub_call(v, decls, src, a) or is_strat_call(v, decls, src) or is_bytes_call(v, decls, src) or is_slice_expr(v) {
               ## a `name := sub(s, start, len)` / `str_at(base, len)` / `bytes(x)` / `base[lo..hi]`
               ## binding (a str VIEW) is a str value too — a str slot (ptr + len = 2 reserved words),
@@ -997,6 +1023,14 @@ pub collect_slots := fn(in out slots : SVec, head : Option(ptr(mut Stmt)), src :
               ## the pointee struct's type, so a later `s := deref(p)` copies the right words.
               asp := addr_struct_span(v, ptr(slots), src)
               bind_ptrstruct_slot(slots, src, ns, nl, asp.s, asp.n)
+            } else if addr_place_struct_span(v, ptr(slots), decls, src, a).n != 0 {
+              ## #1992: `p := ptr(g)`, `ptr(x.s)`, `ptr(xs[i])` — the same for a global, a field and an element.
+              plp := addr_place_struct_span(v, ptr(slots), decls, src, a)
+              bind_ptrstruct_slot(slots, src, ns, nl, plp.s, plp.n)
+            } else if struct_path_span(v, ptr(slots), decls, src, a).n != 0 {
+              ## #1992: `c := x.xs[1]`, `c := v.s` over a struct: `c` holds the whole struct, not its first word.
+              psp := struct_path_span(v, ptr(slots), decls, src, a)
+              bind_struct_slot(slots, decls, src, ns, nl, psp.s, psp.n, struct_words(decls, src, psp.s, psp.n, a))
             } else if addr_ptrptr_struct_span(v, ptr(slots), src).n != 0 {
               ## a `pp := ptr(mut p)` binding where `p` is a pointer-to-struct (ek 7) — a POINTER-TO-POINTER-
               ## to-struct. Bind `pp` as a 1-word scalar carrying the ULTIMATE pointee struct span (eek-1
@@ -1018,8 +1052,9 @@ pub collect_slots := fn(in out slots : SVec, head : Option(ptr(mut Stmt)), src :
               ## copies every element out of the pointee (`deref_arr_copy` is the one shape both read).
               ## #1828 — and `t := deref(p)` over `p : ptr([T; N])`, whose type is `p`'s pointee.
               match deref_arr_copy(v, src, ns, deref_arr_decl_type(v, src, ns, nl, CSpan(s = 0, n = 0), x86_deref_arr_pointee(v, ptr(slots), src))) {
-                Some(dac) => { bind_array_slot(slots, src, ns, nl, dac.nel, AElem(eek = dac.eek, ess = 0, esl = 0, stride = 1)) }
-                None => {}
+                DacBytes(dn, dk) => { bind_array_slot(slots, src, ns, nl, dn, AElem(eek = dk, ess = 0, esl = 0, stride = 1)) }
+                DacWords(dn) => { bind_array_slot(slots, src, ns, nl, dn, AElem(eek = 0, ess = 0, esl = 0, stride = 1)) }
+                DacNone => {}
               }
             } else if deref_ptrptr_pointee_span(v, ptr(slots), src).n != 0 {
               ## a `p2 := deref(pp)` binding where `pp` is a pointer-to-pointer-to-struct (eek-1 marker) —
@@ -1258,8 +1293,8 @@ pub collect_slots := fn(in out slots : SVec, head : Option(ptr(mut Stmt)), src :
               ## `t.len` then read the neighbouring slot (0) and, for a str PARAM source, the stored word
               ## was the caller's pair ADDRESS rather than the data pointer. Both SILENT.
               bind_str_slot(slots, src, ns, nl)
-            } else if view_var_kind(v, ptr(slots), src) == 5 and slot_name_is_annotated(src, ns, nl) == false {
-              ## §7.2 — `t := <Slice(T) var>`: reserve `t` as a slice VIEW local (2 words {ptr, len}),
+            } else if view_var_kind(v, ptr(slots), src) == 5 and not annotated_by_alias(decls, src, ns, nl) {
+              ## §7.2 — `t := <Slice(T) var>`, annotated or not (an alias of a view aside, #2519): reserve `t` as a slice VIEW local (2 words {ptr, len}),
               ## carrying the SOURCE slot's element stride / kind / type span so `t.len`, `t[i]` and
               ## `for x in t` read it exactly like the source view. Same silent word-1 drop as above.
               ## (`Slice(u8)`/`Slice(u32)` PARAMS never had the bug: an element type outside the
@@ -1267,7 +1302,9 @@ pub collect_slots := fn(in out slots : SVec, head : Option(ptr(mut Stmt)), src :
               ## decl — `ek 2` — whose ordinary 2-word struct-var copy path was already correct.)
               vsvn := var_name_span(v)
               vsent := deref(svec_at(SlotEntry, ptr(slots), entry_of(ptr(slots), src, vsvn.s, vsvn.n)))
+              fresh := slot_of(ptr(slots), src, ns, nl) < 0
               bind_slice_slot(slots, src, ns, nl, vsent.estride, vsent.eek, vsent.sns, vsent.snl)
+              if fresh { mark_view_copy(ptr(slots), vsent, local_type_span(src, ns, nl).n != 0) }
             } else if field_read_agg(v, ptr(slots), decls, src, a).kind == 2 {
               ## `x := s.f` where `f` is a STRUCT field — reserve `x` as that struct; the emit copies the
               ## field's words from the base struct (an aggregate-field extract, not a scalar).
@@ -1338,6 +1375,10 @@ pub collect_slots := fn(in out slots : SVec, head : Option(ptr(mut Stmt)), src :
                     }
                   }
                 }
+              } else if struct_branch_span(v, ptr(slots), decls, src, a).n != 0 {
+                ## #1992: `name := if c { t } else { mk() }`, the first branch a place of a struct.
+                bsp := struct_branch_span(v, ptr(slots), decls, src, a)
+                bind_struct_slot(slots, decls, src, ns, nl, bsp.s, bsp.n, struct_words(decls, src, bsp.s, bsp.n, a))
               } else if value_is_float(v, ptr(slots), src, decls, a) or float_ret_call(v, decls, src) {
                 ## a `name : f64 = …` / `name := f64(…)` / float-arithmetic / `name := floatfn(…)`
                 ## binding — one word, ek 9. (A float-RETURNING call delivers in %xmm0; the scalar store
@@ -1474,7 +1515,7 @@ pub collect_slots := fn(in out slots : SVec, head : Option(ptr(mut Stmt)), src :
             mut mes := 0
             mut mel := 0
             if msc.n != 0 {
-              ment := deref(svec_at(SlotEntry, slots, entry_of(slots, src, msc.s, msc.n)))
+              ment := deref(svec_at(SlotEntry, ptr(slots), entry_of(ptr(slots), src, msc.s, msc.n)))
               if lower_ctx::streq(src, ment.ns, ment.nl, msc.s, msc.n) and ment.ek == 3 { mes = ment.sns; mel = ment.snl }
             }
             mut arm : Option(ptr(mut Arm)) = ah
@@ -1595,7 +1636,7 @@ pub collect_slots := fn(in out slots : SVec, head : Option(ptr(mut Stmt)), src :
                 if gesli.is_s { lv_agg = 2; lv_es = gesli.ss; lv_el = gesli.sl }
               } else {
                 if fbv.n != 0 {
-                  fse := deref(svec_at(SlotEntry, slots, entry_of(slots, src, fbv.s, fbv.n)))
+                  fse := deref(svec_at(SlotEntry, ptr(slots), entry_of(ptr(slots), src, fbv.s, fbv.n)))
                   if fse.ek == 5 and fse.eek == 9 { lv_float = true }
                   if fse.ek == 5 and fse.eek == 2 { lv_agg = 2; lv_es = fse.sns; lv_el = fse.snl }
                   if fse.ek == 5 and fse.eek == 3 { lv_agg = 3; lv_es = fse.sns; lv_el = fse.snl }
@@ -1603,7 +1644,7 @@ pub collect_slots := fn(in out slots : SVec, head : Option(ptr(mut Stmt)), src :
                 ## a `str`-element iterable (a `Slice(str)` local or param, a `[str; N]` local, a range slice
                 ## of one, or a `Slice(str)`-returning call): the loop var is a 2-word str. The emitter asks
                 ## the same `for_iter_str_elem`, so the binding and the element copy agree (#1177).
-                lv_str = for_iter_str_elem(flo, slots, decls, src, a, sub.gps, sub.gpl, sub.its, sub.itl, sub.gps2, sub.gpl2, sub.its2, sub.itl2)
+                lv_str = for_iter_str_elem(flo, ptr(slots), decls, src, a, sub.gps, sub.gpl, sub.its, sub.itl, sub.gps2, sub.gpl2, sub.its2, sub.itl2)
                 ## a struct/enum-element `Slice(T)`-returning call iterated directly: the loop var is that
                 ## aggregate. The emitter asks the same `for_call_agg_elem` (#1211).
                 fca := for_call_agg_elem(flo, decls, src, a, sub.gps, sub.gpl, sub.its, sub.itl, sub.gps2, sub.gpl2, sub.its2, sub.itl2)

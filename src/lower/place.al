@@ -390,6 +390,23 @@ pub resolve_idx_field_place := fn(e : ptr(Expr), cx : ptr(LCtx)) -> IFPlace {
       | Expr::FnRef | Expr::Bitcast | Expr::Loop => { return IFPlace(found = false, tys = 0, tyn = 0, woff = 0) }
   }
 }
+## #1992: push the address of the field or element at the path `p`, resolved where its reads and stores resolve it;
+## only a struct one when `agg`. False, with nothing emitted, for a path that has no such address.
+emit_addr_of_path := fn(p : ptr(Expr), agg : bool, in out sb : strbuf::StrBuf, cx : ptr(LCtx), a : rt::Arena, in out nl : usize) -> bool {
+  t := field_path_type(p, cx, a)
+  if not t.ok or t.tl == 0 { return false }
+  if agg {
+    bn := base_type_name(cx.src, t.ts, t.tl)
+    if struct_decl_of(cx.decls, cx.src, bn.s, bn.n) < 0 { return false }
+  }
+  q := emit_place_addr(p, sb, cx, a, nl)
+  if not q.ok {
+    lower_show_src_line(cx.src, index_base_blame_off(p))
+    panic("selfhost: `ptr(<place>)` (the source line above) names a place this backend cannot address — bind the inner value to a local and take its address")
+  }
+  push_str(sb, "  pushq %rax\n")
+  true
+}
 ## Emit `ptr(<place>)` — push the ADDRESS of the place onto the stack. Two place forms:
 ##   * a local `Var` — `leaq -(slot+1)*8(%rbp), %rax` (its frame slot).
 ##   * an array ELEMENT `a[i]` (`Expr::Index`) — reuse `emit_index_addr`, which computes the
@@ -454,6 +471,7 @@ pub emit_addr_of := fn(p : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx)
       ## address value, so no call/parameter ABI changes are involved. A non-global base uses the
       ## frame-array `emit_index_addr` path.
       ibv := var_name_span(base)
+      if ibv.n == 0 and emit_addr_of_path(p, true, sb, cx, a, nl) { return }
       mut imgv := if ibv.n != 0 { mut_global_value(cx.decls, cx.src, ibv.s, ibv.n) } else { unchecked bitcast(ptr(Expr), 0) }
       if unchecked bitcast(usize, imgv) == 0 and ibv.n != 0 { imgv = const_array_value(cx.decls, cx.src, ibv.s, ibv.n) }
       mut ia_done := false
@@ -493,7 +511,7 @@ pub emit_addr_of := fn(p : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx)
         }
       }
       if ia_done == false {
-        emit_index_addr(base, idx, sb, cx, a, nl)
+        if not emit_held_view_elem_addr(base, idx, sb, cx, a, nl) { emit_index_addr(base, idx, sb, cx, a, nl) }
         push_str(sb, "  pushq %rax\n")
       }
     }
@@ -501,6 +519,7 @@ pub emit_addr_of := fn(p : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx)
       ## `ptr(GLOBAL.field)` — the address of a mutable struct global's field is `LABEL + k*8`
       ## (`leaq`), enabling e.g. an atomic op on one field of a global struct. (Address-of a LOCAL
       ## struct field is separate future work; a non-global-field base falls to the `$0` placeholder.)
+      if emit_addr_of_path(p, false, sb, cx, a, nl) { return }
       gfv := var_name_span(base)
       gfmgv := if gfv.n != 0 { mut_global_value(cx.decls, cx.src, gfv.s, gfv.n) } else { unchecked bitcast(ptr(Expr), 0) }
       mut gf_done := false
@@ -509,10 +528,16 @@ pub emit_addr_of := fn(p : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx)
         if gfsli.is_s {
           gfi := struct_field_index(cx.decls, cx.src, gfsli.ss, gfsli.sl, fs, fl, a)
           if gfi >= 0 {
+            ## #1992: a global that holds its §6.1 image has the field at its byte offset.
+            mut gfo := gfi * 8
+            if lower_layout::struct_is_byte_image(cx.decls, cx.src, gfsli.ss, gfsli.sl, a) {
+              gfp := lower_layout::field_byte_place(cx.decls, cx.src, gfsli.ss, gfsli.sl, fs, fl, a)
+              if gfp.addressable { gfo = gfp.off }
+            }
             push_str(sb, "  leaq ")
             emit_global_label(sb, cx.decls, cx.src, gfv.s, gfv.n)
             push_str(sb, "+")
-            push_int(sb, gfi * 8)
+            push_int(sb, gfo)
             push_str(sb, "(%rip), %rax\n  pushq %rax\n")
             gf_done = true
           }
@@ -697,9 +722,9 @@ pub field_read_agg := fn(v : ptr(Expr), slots : ptr(SVec), decls : ptr(rt::Vec),
     if unchecked bitcast(usize, nfp.base) != 0 {
       if unchecked bitcast(usize, field_place_parts(nfp.base).base) != 0 {
         nwp := word_field_path(v, slots, decls, src, a)
-        ## ONLY the ENUM leaf — issue #447's exact shape. A nested STRUCT or `str` leaf keeps its own
-        ## existing routes and located rejects; widening this claim is a separate measurement.
-        if nwp.kind == 3 { r = nwp }
+        ## The ENUM leaf is #447's shape; a STRUCT leaf (#1992, `l := v.w.s`) kept its first word alone, in a
+        ## scalar slot. A `str` leaf keeps its own routes.
+        if nwp.kind == 3 or (nwp.kind == 2 and not names_a_view(decls, src, nwp.s, nwp.n)) { r = nwp }   ## kind-literal-ok: `FieldAgg.kind` is a slot's `ek`, 2 a struct and 3 an enum; it has no named form yet
       }
     }
   }
@@ -758,7 +783,7 @@ pub emit_elem_copy_in := fn(arr : ptr(Expr), idx : ptr(Expr), dst : i64, in out 
       ## Globals have no frame-owned aggregate place in this bounded increment; do not accidentally
       ## use the scalar/global address path as if it were a local or parameter root.
       gavn := var_name_span(afe.arr)
-      if gavn.n != 0 and unchecked bitcast(usize, global_arr_value(cx.slots, cx.decls, cx.src, gavn.s, gavn.n)) != 0 {
+      if names_global_arr(cx.slots, cx.decls, cx.src, gavn.s, gavn.n) {
         panic("selfhost: whole-element copy from a global aggregate array-field element is not yet supported")
       }
       stride := struct_words(cx.decls, cx.src, ae.s, ae.n, a)
@@ -841,9 +866,24 @@ pub emit_elem_copy_in := fn(arr : ptr(Expr), idx : ptr(Expr), dst : i64, in out 
         }
         push_str(sb, "  pushq %rax\n")
         emit_gas(idx, sb, cx, a, nl)                 ## index → stack (top)
+        ## An element with narrow fields lies at its §6.4 stride, and its image is copied byte for byte.
+        ses := slice_val_struct_espan(cx.src, sent.sns, sent.snl, cx.decls, a)
+        ## kind-literal-ok: #1936 — `std_copy_kind` answers an integer kind until it becomes an enum
+        sbyte := ses.n != 0 and std_array_elem_byte_tier(cx.decls, cx.src, ses.s, ses.n, a) and std_copy_kind(cx.decls, cx.src, ses.s, ses.n, a) == 1
+        sstep := if sbyte { layout_elem_stride_bytes(cx.decls, cx.src, ses.s, ses.n, a) } else { sgw * 8 }
         push_str(sb, "  popq %rcx\n  imulq $")
-        push_int(sb, i64(sgw * 8))
+        push_int(sb, i64(sstep))
         push_str(sb, ", %rcx\n  popq %rax\n  addq %rcx, %rax\n  movq %rax, %r13\n")
+        if sbyte {
+          for k in 0..std_copy_image_bytes(cx.decls, cx.src, ses.s, ses.n, a) {
+            push_str(sb, "  movzbq ")
+            push_int(sb, i64(k))
+            push_str(sb, "(%r13), %rax\n  movb %al, -")
+            push_int(sb, (dst + 1) * 8 - i64(k))
+            push_str(sb, "(%rbp)\n")
+          }
+          return
+        }
         for k in 0..sgw {
           push_str(sb, "  movq ")
           push_int(sb, i64(k) * 8)
@@ -932,7 +972,8 @@ pub emit_index_addr := fn(base : ptr(Expr), idx : ptr(Expr), in out sb : strbuf:
         if cx.vchk {
           push_str(sb, "  cmpq $")
           push_int(sb, tbc.len)
-          push_str(sb, ", %rax\n  jb 1f\n  ud2\n1:\n")
+          push_str(sb, ", %rax\n")
+          emit_index_trap(idx, sb, cx)
         }
         push_str(sb, "  addq %rax, %rbx\n  movq %rbx, %rax\n")
         return
@@ -997,7 +1038,8 @@ pub emit_index_addr := fn(base : ptr(Expr), idx : ptr(Expr), in out sb : strbuf:
     if cx.vchk {
       push_str(sb, "  cmpq $")
       push_int(sb, pbf.len)
-      push_str(sb, ", %rax\n  jb 1f\n  ud2\n1:\n")
+      push_str(sb, ", %rax\n")
+      emit_index_trap(idx, sb, cx)
     }
     push_str(sb, "  addq %rax, %rbx\n  movq %rbx, %rax\n")
     return
@@ -1030,7 +1072,8 @@ pub emit_index_addr := fn(base : ptr(Expr), idx : ptr(Expr), in out sb : strbuf:
     if cx.vchk {
       push_str(sb, "  cmpq $")
       push_int(sb, sbf.len)
-      push_str(sb, ", %rax\n  jb 1f\n  ud2\n1:\n")
+      push_str(sb, ", %rax\n")
+      emit_index_trap(idx, sb, cx)
     }
     push_str(sb, "  addq %rax, %rbx\n  movq %rbx, %rax\n")
     return
@@ -1056,7 +1099,8 @@ pub emit_index_addr := fn(base : ptr(Expr), idx : ptr(Expr), in out sb : strbuf:
     if cx.vchk and s3dblen > 0 {
       push_str(sb, "  cmpq $")
       push_int(sb, s3dblen)
-      push_str(sb, ", %rax\n  jb 1f\n  ud2\n1:\n")
+      push_str(sb, ", %rax\n")
+      emit_index_trap(idx, sb, cx)
     }
     push_str(sb, "  addq %rax, %rbx\n  movq %rbx, %rax\n")
     return
@@ -1094,7 +1138,8 @@ pub emit_index_addr := fn(base : ptr(Expr), idx : ptr(Expr), in out sb : strbuf:
     if cx.vchk and fib.flen > 0 {
       push_str(sb, "  cmpq $")
       push_int(sb, fib.flen)
-      push_str(sb, ", %rax\n  jb 1f\n  ud2\n1:\n")
+      push_str(sb, ", %rax\n")
+      emit_index_trap(idx, sb, cx)
     }
     ## ARRAY-FIELD element STRIDE (words): a `[T; N]` field's elements are `field_words(T)` words each —
     ## 1 for a scalar/word element (byte-identical to the old hardcoded stride 1), `struct_words(T)` for a
@@ -1119,7 +1164,7 @@ pub emit_index_addr := fn(base : ptr(Expr), idx : ptr(Expr), in out sb : strbuf:
   ## modeled: the uniform `index * stride` math below would use the tuple's FIRST-component stride and
   ## silently mis-address the wider component's words (`(40, (1,1))`'s `t.1.0`/`t.1.1` → 81 not 42), so
   ## fail LOUD instead. A UNIFORM array-of-arrays base has no `tcomps` → unaffected; a single-level `t.N`
-  ## has a Var base; `t.N.field` goes through the Field path (idx_field_index).
+  ## has a Var base; `t.N.field` goes through the Field path (idx_field_hop).
   match deref(base) {
     Expr::Index(ib, ii) => {
       ibv := var_name_span(ib)
@@ -1181,7 +1226,7 @@ pub emit_index_addr := fn(base : ptr(Expr), idx : ptr(Expr), in out sb : strbuf:
     ## CHECKED BOUNDS (I11 / Types §5, §358) against the VIEW's runtime length, the same `jb`/`ud2`
     ## shape every other index uses: `jb` is unsigned, so a negative i64 index also traps. Dropped in
     ## an `unchecked` scope (CG-7), like the bound spelling's own check.
-    if cx.vchk { push_str(sb, "  cmpq %rdx, %rax\n  jb 1f\n  ud2\n1:\n") }
+    if cx.vchk { push_str(sb, "  cmpq %rdx, %rax\n"); emit_index_trap(idx, sb, cx) }
     push_str(sb, "  imulq $")
     push_int(sb, i64(sasl) * 8)
     push_str(sb, ", %rax\n  addq %rax, %rbx\n  movq %rbx, %rax\n")
@@ -1252,16 +1297,19 @@ pub emit_index_addr := fn(base : ptr(Expr), idx : ptr(Expr), in out sb : strbuf:
         if ent.snl == 1 {
           push_str(sb, "  cmpq -")
           push_int(sb, i64(ent.off * 8))
-          push_str(sb, "(%rbp), %rax\n  jb 1f\n  ud2\n1:\n")
+          push_str(sb, "(%rbp), %rax\n")
+          emit_index_trap(idx, sb, cx)
         } else {
           push_str(sb, "  cmpq $")
           push_int(sb, i64(ent.sns))
-          push_str(sb, ", %rax\n  jb 1f\n  ud2\n1:\n")
+          push_str(sb, ", %rax\n")
+          emit_index_trap(idx, sb, cx)
         }
       } else {
         push_str(sb, "  cmpq $")
         push_int(sb, i64(ent.snl))
-        push_str(sb, ", %rax\n  jb 1f\n  ud2\n1:\n")
+        push_str(sb, ", %rax\n")
+        emit_index_trap(idx, sb, cx)
       }
     }
     if ent.is_ref { push_str(sb, "  movq -"); push_int(sb, i64((ent.off + 1) * 8)) } else {
@@ -1317,7 +1365,8 @@ pub emit_index_addr := fn(base : ptr(Expr), idx : ptr(Expr), in out sb : strbuf:
   if cx.vchk and ent.ek == 5 and ent.is_ref == false and (ent.eek == 0 or ent.eek == 9) {
     push_str(sb, "  cmpq $")
     push_int(sb, i64(ent.snl))
-    push_str(sb, ", %rax\n  jb 1f\n  ud2\n1:\n")
+    push_str(sb, ", %rax\n")
+    emit_index_trap(idx, sb, cx)
   }
   ## CHECKED BOUNDS for a LITERAL-bound AGGREGATE-element frame array (`[P; N]`/`[E; N]`/`[str; N]`, eek
   ## 2/3/4): `ent.snl` holds the element TYPE span, not the count, so the element COUNT is recovered from
@@ -1325,11 +1374,18 @@ pub emit_index_addr := fn(base : ptr(Expr), idx : ptr(Expr), in out sb : strbuf:
   ## `jb`/`ud2` trap as the scalar case, on the raw index in %rax before scaling. `aggn > 0` guards the
   ## recovery (a 0 would emit `cmpq $0` → an always-trap); a by-ref array PARAM (`is_ref`) has no fills.
   if cx.vchk and ent.ek == 5 and ent.is_ref == false and (ent.eek == 2 or ent.eek == 3 or ent.eek == 4 or ent.eek == 7) {
+    if ent.estride == 0 {
+      ## #1992: elements of no bytes reserve no fillers, so the length is unknown here; dividing trapped the compiler.
+      ebn := var_name_span(base)
+      if ebn.n != 0 { lower_show_src_line(cx.src, ebn.s) }
+      panic("selfhost: an element of an array of empty structs (the source line above) is not lowered — an empty struct has no bytes to read or write")
+    }
     aggn := agg_arr_fill_count(cx.slots, bslot) / ent.estride
     if aggn > 0 {
       push_str(sb, "  cmpq $")
       push_int(sb, i64(aggn))
-      push_str(sb, ", %rax\n  jb 1f\n  ud2\n1:\n")
+      push_str(sb, ", %rax\n")
+      emit_index_trap(idx, sb, cx)
     }
   }
   ## CHECKED BOUNDS for a typed ARRAY-SLICE local (`ek == 5`, `is_ref`, `snl == 1`): its length is the
@@ -1344,7 +1400,8 @@ pub emit_index_addr := fn(base : ptr(Expr), idx : ptr(Expr), in out sb : strbuf:
   if cx.vchk and ent.ek == 5 and ent.is_ref and ent.snl == 1 and ent.eek == 0 and ent.sns == 0 {
     push_str(sb, "  cmpq -")
     push_int(sb, i64(ent.off * 8))
-    push_str(sb, "(%rbp), %rax\n  jb 1f\n  ud2\n1:\n")
+    push_str(sb, "(%rbp), %rax\n")
+    emit_index_trap(idx, sb, cx)
   }
   ## CHECKED BOUNDS for a view LOCAL of any other element kind (#1274): a struct, enum, `str`, pointer
   ## or float element (`eek` 2/3/4/7/9), inferred `xs := t[0..2]` or annotated `xs : Slice(P) = …`.
@@ -1355,7 +1412,8 @@ pub emit_index_addr := fn(base : ptr(Expr), idx : ptr(Expr), in out sb : strbuf:
   if cx.vchk and ent.ek == 5 and ent.is_ref and ent.is_param == false and ent.eek != 0 {
     push_str(sb, "  cmpq -")
     push_int(sb, i64(ent.off * 8))
-    push_str(sb, "(%rbp), %rax\n  jb 1f\n  ud2\n1:\n")
+    push_str(sb, "(%rbp), %rax\n")
+    emit_index_trap(idx, sb, cx)
   }
   ## CHECKED BOUNDS for a SLICE PARAM (`sns == 1`): the runtime len is word 1 of the {ptr,len} block the
   ## slot points to — load the block address, compare the index (in %rax) against `8(block)`. `%rcx` is a
@@ -1363,7 +1421,8 @@ pub emit_index_addr := fn(base : ptr(Expr), idx : ptr(Expr), in out sb : strbuf:
   if cx.vchk and ent.ek == 5 and ent.is_ref and ent.snl == 1 and ent.eek == 0 and ent.sns == 1 {
     push_str(sb, "  movq -")
     push_int(sb, i64((ent.off + 1) * 8))
-    push_str(sb, "(%rbp), %rcx\n  cmpq 8(%rcx), %rax\n  jb 1f\n  ud2\n1:\n")
+    push_str(sb, "(%rbp), %rcx\n  cmpq 8(%rcx), %rax\n")
+    emit_index_trap(idx, sb, cx)
   }
   ## CHECKED BOUNDS for a STRUCT/ENUM-element SLICE PARAM. Its slot keeps the element type span for
   ## `s[i].field`, so it cannot use the scalar slice-param `sns == 1` marker; param-ness is
@@ -1372,7 +1431,8 @@ pub emit_index_addr := fn(base : ptr(Expr), idx : ptr(Expr), in out sb : strbuf:
   if cx.vchk and ent.ek == 5 and ent.is_ref and ent.is_param and (ent.eek == 2 or ent.eek == 3) and ent_slice_param_elem.n != 0 {
     push_str(sb, "  movq -")
     push_int(sb, i64((ent.off + 1) * 8))
-    push_str(sb, "(%rbp), %rcx\n  cmpq 8(%rcx), %rax\n  jb 1f\n  ud2\n1:\n")
+    push_str(sb, "(%rbp), %rcx\n  cmpq 8(%rcx), %rax\n")
+    emit_index_trap(idx, sb, cx)
   }
   ## CHECKED BOUNDS for a BY-REF SCALAR FIXED-ARRAY PARAM (`a : [T; N]`, ek 5, is_ref, scalar element
   ## eek 0, `snl == 0`): its static length N is in `sns` (bind_param) — trap an out-of-range index like a
@@ -1382,7 +1442,8 @@ pub emit_index_addr := fn(base : ptr(Expr), idx : ptr(Expr), in out sb : strbuf:
   if cx.vchk and ent.ek == 5 and ent.is_ref and ent.eek == 0 and ent.snl == 0 and ent.sns > 0 {
     push_str(sb, "  cmpq $")
     push_int(sb, i64(ent.sns))
-    push_str(sb, ", %rax\n  jb 1f\n  ud2\n1:\n")
+    push_str(sb, ", %rax\n")
+    emit_index_trap(idx, sb, cx)
   }
   ## CHECKED BOUNDS for a concrete fixed-array PARAMETER of ANY element kind (`a : [T; N]`: ek 5,
   ## is_ref, is_param — #1287's review). Its slot is the caller's element-0 pointer and it owns no
@@ -1400,7 +1461,8 @@ pub emit_index_addr := fn(base : ptr(Expr), idx : ptr(Expr), in out sb : strbuf:
     if pn > 0 {
       push_str(sb, "  cmpq $")
       push_int(sb, i64(pn))
-      push_str(sb, ", %rax\n  jb 1f\n  ud2\n1:\n")
+      push_str(sb, ", %rax\n")
+      emit_index_trap(idx, sb, cx)
     }
   }
   ## CLAYOUT S3(d) — THE element stride, in BYTES, from the one shared query. Identical to the

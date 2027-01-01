@@ -205,7 +205,7 @@ fv_decl_ok := fn(bp : ptr(mut IbB), d : Decl, pos : usize) -> bool {
   if d.name_len != 0 and lower::extern_symbol(src, d.name_start, d.name_len).n != 0 { return false }
   if ir::sig_has_fixed_array(d) or ir::sig_has_narrow_view(ib_b_decls(bp), src, d) { return false }
   if ir::f32cell::sig_f32_cell(ib_b_decls(bp), src, d) { return false }
-  ## no call through a value reads an array result, so its address is refused with the legacy one (`refuse_array_fn_address`)
+  ## an array result crosses only between functions built here, and a call through a value shows no callee (`lower::isel::SX_AR`)
   if lower::fixed_array_return_span(src, d.ret_ts, d.ret_tl).n != 0 { return false }
   no : Option(usize) = fv_count(src, pos)
   match no { Some(n) => { n == d.arity }; None => { false } }
@@ -399,6 +399,56 @@ fv_no := fn(bp : ptr(mut IbB), e : ptr(Expr), c : Construct) -> CallOut {
   ib_refuse_call(bp, e, NyWhy.NwOutside, c)
   CallOut.CoRefused
 }
+## #2531: whether the instance `own`, which calls a function value, answers what a caller the legacy x86_64
+## emitter builds may not take from it: an enum of the program's own, an enum that holds another of more than one
+## word (`Option(E)`, `Result(E, u8)`), or a value wider than 7 words. That caller uses each wrongly in some places,
+## or is refused. Left to legacy, such an instance keeps its programs as they were.
+fv_result_held := fn(bp : ptr(mut IbB), in out a : rt::Arena, own : Decl) -> bool {
+  if own.ret_tl == 0 { return false }
+  ro : Option(IbSpan) = ib_sp(bp, a, own.ret_ts, own.ret_tl)
+  match ro {
+    None => { true }
+    Some(r) => {
+      so : Option(IbSt) = ib_agg_named(bp, a, r.s, r.n)
+      match so {
+        None => { false }
+        Some(st) => { st.size > 56 or (ib_st_is_enum(bp, st) and fv_enum_held(bp, a, st)) }
+      }
+    }
+  }
+}
+## Whether the enum `st` is the program's own (not an instance of a generic one) or holds an enum of more than
+## one word.
+fv_enum_held := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt) -> bool {
+  decls := ib_b_decls(bp)
+  src := ib_b_src(bp)
+  d : Decl = deref(ib_decl_ptr(decls, st.di))
+  if not d.is_generic { return true }
+  mut f := d.fields_head
+  loop {
+    match f {
+      None => { break }
+      Some(fq) => {
+        fd := deref(ast::fld_p(fq))
+        mut i : usize = 0
+        while i < fd.arity {
+          co : Option(IbSpan) = ib_variant_comp_span_in(decls, src, a, st, fq, i)
+          match co {
+            None => { return true }
+            Some(c) => {
+              mut fc := false
+              eo : Option(IbSt) = ib_enum_named_in(decls, src, a, c.s, c.n, fc)
+              match eo { Some(es) => { if es.size > 8 { return true } }; None => {} }
+            }
+          }
+          i = i + 1
+        }
+        f = fd.next
+      }
+    }
+  }
+  false
+}
 ## A call through the function value `cv`: the callee first, then the arguments in source order (OP-10), each
 ## passed as a direct call's (`ib_arg`), then `call_ind`.
 pub ib_fn_call := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cv : IbFnV, na : usize, ah : Option(ptr(mut Arg))) -> CallOut {
@@ -406,6 +456,7 @@ pub ib_fn_call := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cv 
   decls := ib_b_decls(bp)
   bv : IbB = deref(bp)
   own : Decl = deref(ib_decl_ptr(decls, bv.di))
+  if own.is_generic and fv_result_held(bp, a, own) { return fv_no(bp, e, Construct.ECallFnValue) }
   no : Option(usize) = fv_count(src, cv.pos)
   mut np : usize = 0
   match no { Some(n) => { np = n }; None => { return fv_no(bp, e, Construct.ECallFnValue) } }
@@ -436,10 +487,19 @@ pub ib_fn_call := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cv 
         mut w : usize = 0
         match wo { ArWords(k) => { w = k }; ArNo(c) => {} }
         if fc or w == 0 or w > 7 { return fv_no(bp, e, Construct.ECallResultAgg) }
-        ## The value may name a function the legacy emitter made, which returns no array (`lower::isel::SX_AR`).
+        ## The value may name a function the legacy emitter made (`lower::isel::SX_AR`).
         if ib_span_is_fixed_array(src, rs.s, rs.n) { return fv_no(bp, e, Construct.ECallResultAgg) }
         agg = ib_agg_named(bp, a, rs.s, rs.n)
-        match agg { Some(st) => { if st.size != 8 * w { return fv_no(bp, e, Construct.ECallResultAgg) } }; None => { return fv_no(bp, e, Construct.ECallResultAgg) } }
+        match agg {
+          Some(st) => {
+            if st.size != 8 * w { return fv_no(bp, e, Construct.ECallResultAgg) }
+            ## #2531: in an instance a struct result stays with the legacy emitter, whose program does not link (it
+            ## calls a function named like the value). Linked, it would hand the struct to a caller that emitter
+            ## built, plain or generic, and some of those use such a result wrongly. Nothing here knows the callers.
+            if own.is_generic and not ib_st_is_enum(bp, st) { return fv_no(bp, e, Construct.ECallResultAgg) }
+          }
+          None => { return fv_no(bp, e, Construct.ECallResultAgg) }
+        }
       }
     }
   }

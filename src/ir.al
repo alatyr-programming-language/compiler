@@ -32,6 +32,8 @@
 (FGlobal, fglobal_of, fglobal_is, fglobal_is_double, fglobal_bits, fglobal_cell) := fglobal
 ## Which types put an `f32` in memory (`src/ir/f32cell.al`); the selectors name that module themselves.
 (f32_cells_plan, f32_in_type, fc_is_float) := f32cell
+## Functions that never return (`src/ir/build_never.al`), for the builder.
+(decl_never, fn_returns, never_end, never_named) := build_never
 ## The golden builds `ir --self-test` runs (`src/ir/golden.al`).
 (golden_run) := golden
 arg_p := ast::arg_p
@@ -54,7 +56,7 @@ pub Mode := enum { MdWrap, MdChk, MdHw, MdNone }
 pub Cc := enum { CcEq, CcNe, CcLt, CcLe, CcGt, CcGe, CcNone }
 
 ## The kind a trap names (§3.6). `TkNone` is "this op does not trap".
-pub TrapKind := enum { TkOverflow, TkDivZero, TkDivOverflow, TkShiftRange, TkNarrow, TkBounds, TkMatchNoArm, TkUnwrap, TkRequire, TkPanic, TkNone }
+pub TrapKind := enum { TkOverflow, TkDivZero, TkDivOverflow, TkShiftRange, TkNarrow, TkBounds, TkMatchNoArm, TkUnwrap, TkRequire, TkPanic, TkNever, TkNone }
 
 ## An operand's kind. `OkFn` names a function of the same IR program by its index (a call V8 can
 ## check); `OkSym` names a symbol outside the program (a legacy-emitted function, a global); `OkLit`
@@ -181,13 +183,13 @@ pub trap_name := fn(t : TrapKind) -> str {
     TkOverflow => { "overflow" }; TkDivZero => { "div_zero" }; TkDivOverflow => { "div_overflow" }
     TkShiftRange => { "shift_range" }; TkNarrow => { "narrow" }; TkBounds => { "bounds" }
     TkMatchNoArm => { "match_no_arm" }; TkUnwrap => { "unwrap" }; TkRequire => { "require" }
-    TkPanic => { "panic" }; TkNone => { "" }
+    TkPanic => { "panic" }; TkNever => { "never" }; TkNone => { "" }
   }
 }
 trap_is_none := fn(t : TrapKind) -> bool {
   match t {
     TkNone => { true }
-    TkOverflow | TkDivZero | TkDivOverflow | TkShiftRange | TkNarrow | TkBounds | TkMatchNoArm | TkUnwrap | TkRequire | TkPanic => { false }
+    TkOverflow | TkDivZero | TkDivOverflow | TkShiftRange | TkNarrow | TkBounds | TkMatchNoArm | TkUnwrap | TkRequire | TkPanic | TkNever => { false }
   }
 }
 ## Whether this `syscall` is one of the two a `panic` makes: it carries the panic's trap kind. Its number
@@ -214,6 +216,10 @@ pub opndk_is_frame := fn(k : OpndK) -> bool {
 }
 opndk_is_fn := fn(k : OpndK) -> bool {
   match k { OkFn => { true }; OkNone | OkVReg | OkImm | OkFrame | OkSym | OkLabel | OkLit => { false } }
+}
+
+opndk_is_sym := fn(k : OpndK) -> bool {
+  match k { OkSym => { true }; OkNone | OkVReg | OkImm | OkFrame | OkFn | OkLabel | OkLit => { false } }
 }
 
 ## The textual mnemonic of an op.
@@ -349,6 +355,17 @@ op_is_terminator := fn(o : Op) -> bool {
       | OpFCmp | OpFAdd | OpFSub | OpFMul | OpFDiv | OpFNeg | OpIToF | OpFToI | OpFExt | OpFDemote | OpBits
       | OpLoad | OpStore | OpBSwap | OpCopy | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall
       | OpBlock | OpLoop | OpIf | OpElse | OpUnch | OpEnd | OpBrIf | OpTrapIf => { false }
+  }
+}
+## The call of an `@extern` declaration, by the target's C ABI.
+op_is_call_c := fn(o : Op) -> bool {
+  match o {
+    OpCallC => { true }
+    OpConst | OpFConst | OpAddrSym | OpAddrFrame | OpFnAddr | OpMov | OpAdd | OpSub | OpMul | OpDiv | OpRem
+      | OpAnd | OpOr | OpXor | OpNot | OpNeg | OpShl | OpShr | OpRotl | OpRotr | OpExt | OpFit | OpTrunc | OpCmp
+      | OpFCmp | OpFAdd | OpFSub | OpFMul | OpFDiv | OpFNeg | OpIToF | OpFToI | OpFExt | OpFDemote | OpBits
+      | OpLoad | OpStore | OpBSwap | OpCopy | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpSyscall | OpBlock
+      | OpLoop | OpIf | OpElse | OpUnch | OpEnd | OpBr | OpBrIf | OpSwitch | OpRet | OpTrap | OpTrapIf => { false }
   }
 }
 ## The region an opening op creates.
@@ -564,6 +581,9 @@ pub IrFn := struct {
   ## #2000: the builder received a BYTE-tier struct parameter by copying the caller's §6.1 image
   ## (`fn_byte_param`).
   byte_param : bool,
+  ## #1992: whether the function holds an array or a view of slices of scalars or of `str`, and whether an address
+  ## of something wider than a scalar leaves it (`fn_slice_escapes`).
+  slice_run : bool, place_out : bool,
 }
 
 ## A program: its functions, in order (an `OkFn` operand is an index into `fns`), and the symbols its
@@ -747,7 +767,7 @@ pub fn_new := fn(in out a : rt::Arena, name_p : ptr(u8), name_n : usize, has_ret
   pw := wb_new(a, 8)
   nf := IrFn(name_p = name_p, name_n = name_n, nparams = 0, has_ret = has_ret, ret_ty = ret_ty, ret_sg = ret_sg,
              ret_words = 0, vregs = vw, frames = fw, insts = iw, pool = pw, nlabels = 0, folded_comp = false,
-             deref_whole = false, agg_field = false, view_step = false, view_cross = false, f32_cell = false, place_scalar = false, byte_param = false)
+             deref_whole = false, agg_field = false, view_step = false, view_cross = false, f32_cell = false, place_scalar = false, byte_param = false, slice_run = false, place_out = false)
   deref(f) = nf
   f
 }
@@ -801,6 +821,8 @@ pub fn_set_deref_whole := fn(f : ptr(mut IrFn)) { deref(f).deref_whole = true }
 ## word, #1727), so their selectors leave such a function to the legacy emitter.
 pub fn_agg_field := fn(f : ptr(mut IrFn)) -> bool { fv : IrFn = deref(f); fv.agg_field }
 pub fn_set_agg_field := fn(f : ptr(mut IrFn)) { deref(f).agg_field = true }
+## Puts the mark back to `on`: a layout query asks for a type's layout and builds no value of it.
+pub fn_put_agg_field := fn(f : ptr(mut IrFn), on : bool) { deref(f).agg_field = on }
 pub fn_set_view_step := fn(f : ptr(mut IrFn)) { deref(f).view_step = true; fv : IrFn = deref(f); if fv.view_cross { fn_set_agg_field(f) } }
 pub fn_set_view_cross := fn(f : ptr(mut IrFn)) { deref(f).view_cross = true; fv : IrFn = deref(f); if fv.view_step { fn_set_agg_field(f) } }
 pub fn_place_scalar := fn(f : ptr(mut IrFn)) -> bool { fv : IrFn = deref(f); fv.place_scalar }
@@ -812,6 +834,12 @@ pub fn_set_place_scalar := fn(f : ptr(mut IrFn)) { deref(f).place_scalar = true 
 ## callees fence with a trap (#169). Their selectors therefore leave such a function to the legacy emitter.
 pub fn_byte_param := fn(f : ptr(mut IrFn)) -> bool { fv : IrFn = deref(f); fv.byte_param }
 pub fn_set_byte_param := fn(f : ptr(mut IrFn)) { deref(f).byte_param = true }
+## #1992: whether a slice of scalars or of `str` that `f` reads out of an array or a view may be written through an
+## address `f` lets out. x86_64's legacy emitter refuses the array itself, and its selector leaves `f` to that refusal.
+pub fn_slice_escapes := fn(f : ptr(mut IrFn)) -> bool { fv : IrFn = deref(f); fv.slice_run and fv.place_out }
+pub fn_slice_run := fn(f : ptr(mut IrFn)) -> bool { fv : IrFn = deref(f); fv.slice_run }
+pub fn_set_slice_run := fn(f : ptr(mut IrFn)) { deref(f).slice_run = true }
+pub fn_set_place_out := fn(f : ptr(mut IrFn)) { deref(f).place_out = true }
 fn_nlabels := fn(f : ptr(mut IrFn)) -> usize { fv : IrFn = deref(f); fv.nlabels }
 fn_vregs := fn(f : ptr(mut IrFn)) -> ptr(mut WBuf) { fv : IrFn = deref(f); fv.vregs }
 fn_frames := fn(f : ptr(mut IrFn)) -> ptr(mut WBuf) { fv : IrFn = deref(f); fv.frames }
@@ -960,7 +988,7 @@ put_trap := fn(in out sb : rt::StrBuf, t : TrapKind) { s := trap_name(t); put(sb
 put_op := fn(in out sb : rt::StrBuf, o : Op) { s := op_name(o); put(sb, s) }
 put_fn_name := fn(in out sb : rt::StrBuf, f : ptr(mut IrFn)) { s := irfn_name(f); put(sb, s) }
 put_rule := fn(in out sb : rt::StrBuf, r : VRule) { s := vrule_name(r); put(sb, s) }
-put_construct := fn(in out sb : rt::StrBuf, c : Construct) { s := construct_name(c); put(sb, s) }
+pub put_construct := fn(in out sb : rt::StrBuf, c : Construct) { s := construct_name(c); put(sb, s) }
 put_indent := fn(in out sb : rt::StrBuf, depth : usize) {
   mut d : usize = 0
   while d <= depth { put(sb, "  "); d = d + 1 }
@@ -1558,8 +1586,25 @@ v8_args_are_vregs := fn(f : ptr(mut IrFn), ip : ptr(mut IrInst)) -> bool {
   }
   true
 }
+## The most arguments of a `call_c`: every target passes them in registers, or refuses the call.
+pub call_c_max := fn() -> usize { 8 }
+## Whether a value of type `t` may cross a `call_c`: one integer-class word.
+pub call_c_ty_ok := fn(t : Kty) -> bool { kty_is_int(t) or kty_is_bool(t) or kty_is_ptr(t) }
+## A `call_c` names a symbol, never an IR function (which has this compiler's convention, not C's), and its
+## argument and result vregs carry the declaration's own types, so a selector reads each width from them.
+v8_call_c := fn(f : ptr(mut IrFn), ip : ptr(mut IrInst)) -> bool {
+  if not opndk_is_sym(i_ak(ip)) or i_n(ip) > call_c_max() { return false }
+  mut j : usize = 0
+  while j < i_n(ip) {
+    if not call_c_ty_ok(vreg_ty(f, call_arg(f, ip, j))) { return false }
+    j = j + 1
+  }
+  if no_dst(ip) { return true }
+  opndk_is_vreg(i_dk(ip)) and vreg_in(f, i_dv(ip)) and call_c_ty_ok(vreg_ty(f, usize(i_dv(ip))))
+}
 v8_call := fn(p : IrProg, f : ptr(mut IrFn), ip : ptr(mut IrInst)) -> bool {
   if not v8_args_are_vregs(f, ip) { return false }
+  if op_is_call_c(i_op(ip)) { return v8_call_c(f, ip) }
   if not opndk_is_fn(i_ak(ip)) { return true }
   ci := i_av(ip)
   if ci < 0 or usize(ci) >= prog_len(p) { return false }
@@ -2019,7 +2064,7 @@ pub construct_name := fn(c : Construct) -> str {
     EDerefPointee => { "expr Deref: pointee type neither spelled by the operand's declaration nor recorded by sema" }
     EDerefUnlaid => { "expr Deref: pointee aggregate the builder does not lay out" }
     EDerefTier => { "expr Deref: struct pointee not laid out one word per field" }
-    EDerefLevered => { "expr Deref: @packed or byte-layout struct pointee" }
+    EDerefLevered => { "expr Deref: @packed struct pointee" }
     EDerefNested => { "expr Deref: struct pointee with an array or aggregate field" }
     EDerefNarrow => { "expr Deref: scalar narrower than a word through a pointer" }
     EDerefNestedNarrow => { "expr Deref: struct pointee with a sub-word scalar in a nested aggregate field" }
@@ -2097,7 +2142,8 @@ pub construct_name := fn(c : Construct) -> str {
 pub expr_present := fn(e : ptr(Expr)) -> bool { unchecked bitcast(usize, e) != 0 }
 
 ## A source offset, unless it names no source position (a span a desugar synthesized, #523).
-real_span := fn(s : usize) -> Option(u64) {
+real_span := fn(s0 : usize) -> Option(u64) {
+  s := ast::source_name_at(s0)
   if ast::span_is_synthetic(s) { return Option(u64).None }
   Option(u64).Some(u64(s))
 }
@@ -2376,7 +2422,7 @@ ap_report_note := fn(in out sb : rt::StrBuf, src : ptr(u8), di : usize, d : Decl
 mut IR_VERIFY_FAILED : usize = 0
 pub verify_failures := fn() -> usize { IR_VERIFY_FAILED }
 ## `<module>::<name>` of a declaration, or `<name>` in the default module.
-put_qual_name := fn(in out sb : rt::StrBuf, src : ptr(u8), d : Decl) {
+pub put_qual_name := fn(in out sb : rt::StrBuf, src : ptr(u8), d : Decl) {
   if d.mod_len != 0 { mnm := str_at((src + d.mod_start), d.mod_len); put(sb, mnm); put(sb, "::") }
   fnm := str_at((src + d.name_start), d.name_len)
   put(sb, fnm)
@@ -2808,8 +2854,14 @@ pub place_held := fn(decls : ptr(rt::Vec), src : ptr(u8), di : usize) -> bool {
   if not AP_PLACE or not d.is_fn or not sig_has_place_scalar(decls, src, d) { return false }
   ap_held(decls, src, di, d)
 }
+## #2188: whether the program being emitted has no legacy function at all (`aarch64::irprog`). Both ends of
+## every call are then IR-built, so the plan has nothing to hold.
+mut AP_ALL_IR : bool = false
+pub ap_set_all_ir := fn(on : bool) { AP_ALL_IR = on }
+pub ap_all_ir := fn() -> bool { AP_ALL_IR }
 ## Whether the plan holds declaration `di` (with `d` its declaration) to its legacy emission.
 ap_held := fn(decls : ptr(rt::Vec), src : ptr(u8), di : usize, d : Decl) -> bool {
+  if AP_ALL_IR { return false }
   if not ap_cand(decls, src, d) { return false }
   if not AP_ON { return true }
   match AP_ST { Some(w) => { wb_get(w, di) == 2 }; None => { true } }
@@ -3361,32 +3413,45 @@ pub ap_trial_result := fn(k : usize, ok : bool) {
 
 ## Build declaration `di` of `decls` and verify it, for a selector.
 pub select_input := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), di : usize, in out a : rt::Arena) -> SelIn {
+  mut why := BuildWhy(c = Construct.CEmpty, w = NyWhy.NwOutside, span = 0)
+  select_input_why(p, decls, src, di, a, why)
+}
+## `select_input`, answering in `why` what the builder refused and where (#2188: a caller with no legacy
+## emitter behind it reports the refusal instead of falling back).
+pub select_input_why := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), di : usize, in out a : rt::Arena, in out why : BuildWhy) -> SelIn {
   ## unchecked-ok: `decls` holds Decl record addresses (the parser's `rt::Vec` of handles).
   dp : ptr(Decl) = unchecked bitcast(ptr(Decl), rt::vec_get(deref(decls), di))
   d : Decl = deref(dp)
   if not d.is_fn or d.name_len == 0 { return SelIn.SiLegacy }
   ## A fixed-array parameter function a legacy caller may reach stays legacy (the band comment above).
-  if ap_held(decls, src, di, d) { return SelIn.SiLegacy }
-  mut why := BuildWhy(c = Construct.CEmpty, w = NyWhy.NwOutside, span = u64(d.name_start))
+  if ap_held(decls, src, di, d) { x86why_note(src, d, no_targs(), "held: a legacy caller may pass its fixed-array parameter"); return SelIn.SiLegacy }
+  why.span = u64(d.name_start)
   ## #1781: the builder reads the tree sema typed, with each identity-class `bitcast` the emit entry
   ## erased put back for the build; the legacy lowerers read the erased one again after it.
   ast::bitcast_identity_unerase()
   out : BuildOut = build_one(p, decls, src, di, a, why)
   ast::bitcast_identity_reerase()
+  x86why_refusal(src, d, no_targs(), out, why)
   sel_verified(p, src, d, out, a)
 }
 ## #1994: the selector's input for mono's instance `ii` of generic function `gi` at the written type
 ## arguments `t`, built by `build_inst` (in the instance's record context) and verified as any function.
 ## The instance's label and convention are the selector's to check; `SiLegacy` keeps the legacy body.
 pub select_input_inst := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), gi : usize, ii : usize, t : IrTArgs, in out a : rt::Arena) -> SelIn {
+  mut why := BuildWhy(c = Construct.CEmpty, w = NyWhy.NwOutside, span = 0)
+  select_input_inst_why(p, decls, src, gi, ii, t, a, why)
+}
+## `select_input_inst`, answering in `why` what the builder refused and where, as `select_input_why`.
+pub select_input_inst_why := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), gi : usize, ii : usize, t : IrTArgs, in out a : rt::Arena, in out why : BuildWhy) -> SelIn {
   ## unchecked-ok: `decls` holds Decl record addresses (the parser's `rt::Vec` of handles).
   dp : ptr(Decl) = unchecked bitcast(ptr(Decl), rt::vec_get(deref(decls), gi))
   d : Decl = deref(dp)
-  mut why := BuildWhy(c = Construct.CEmpty, w = NyWhy.NwOutside, span = u64(d.name_start))
+  why.span = u64(d.name_start)
   ## #1781, as in `select_input`: the build reads the unerased tree, the legacy lowerers the erased one.
   ast::bitcast_identity_unerase()
   out : BuildOut = build_inst(p, decls, src, gi, ii, t, a, why)
   ast::bitcast_identity_reerase()
+  x86why_refusal(src, d, t, out, why)
   sel_verified(p, src, d, out, a)
 }
 ## #1994 slice 3: generic `gi` as its instance at `t` presents its result to a selector (`build`'s
@@ -3761,6 +3826,31 @@ st_plant := fn(p : IrProg, in out a : rt::Arena, which : usize) -> VRule {
     ox56 := o_vreg(y)
     k2 := e_binc(f, a, Op.OpAdd, Sgn.SgS, Kty.KI64, r, ox55, ox56, TrapKind.TkOverflow, 5)
     k3 := e_plain(f, a, Op.OpEnd)
+  } else if which == 14 {
+    ## V8 — a `call_c` of an IR function, which has no C convention.
+    mut cc := inst0(Op.OpCallC)
+    set_dst(cc, r)
+    ox60 := o_fn(FnId(0))
+    set_a(cc, ox60)
+    cc.pool = pool_push(f, a, usize(x))
+    k1 := pool_push(f, a, usize(y))
+    cc.n = 2
+    k2 := emit(f, a, cc)
+  } else if which == 15 {
+    ## V8 — a `call_c` with a float argument, which the integer registers do not carry.
+    fv := new_vreg(f, a, Kty.KF64, Sgn.SgNone)
+    ox61 := o_none()
+    mut fc := inst0(Op.OpFConst)
+    fc.ty = Kty.KF64
+    set_dst(fc, fv)
+    k1 := emit(f, a, fc)
+    mut cf := inst0(Op.OpCallC)
+    set_dst(cf, r)
+    ox62 := o_sym(SymId(0))
+    set_a(cf, ox62)
+    cf.pool = pool_push(f, a, usize(fv))
+    cf.n = 1
+    k2 := emit(f, a, cf)
   } else {
     ## V10 — a `wrap` op outside any `unchecked` region, not proven.
     ox57 := o_vreg(x)
@@ -3781,11 +3871,11 @@ st_want := fn(which : usize) -> VRule {
   if which == 4 or which == 5 { return VRule.V5 }
   if which == 6 { return VRule.V6 }
   if which == 7 or which == 8 or which == 9 { return VRule.V7 }
-  if which == 10 { return VRule.V8 }
+  if which == 10 or which == 14 or which == 15 { return VRule.V8 }
   if which == 11 { return VRule.V9 }
   VRule.V10
 }
-st_plants := fn() -> usize { 14 }
+st_plants := fn() -> usize { 16 }
 
 st_line := fn(in out sb : rt::StrBuf, ok : bool, what : str) {
   if ok { put(sb, "ok   ") } else { put(sb, "FAIL ") }
@@ -4952,6 +5042,90 @@ pub x86fn_legacy_entry := fn() {
   X86FN_LEGACY = X86FN_LEGACY + 1
   if X86FN_PENDING { X86FN_PENDING = false } else { X86FN_UNPAIRED = X86FN_UNPAIRED + 1 }
 }
+## Why the shared IR did not take a function, as the x86_64 emission itself met it (#1992): `alatyr ir` runs
+## another front half without the library modules beside the file, so its verdict may name another cause.
+##   #x86why <file>:<line>:<col> <module>::<name>[<T1>;<T2>;<T3>] | <cause>[ @ <file>:<line>:<col>]
+## The channel is fd 95, on the terms of the one above; it is apart because the census accepts only its own
+## rows there. A function the planning passes try more than once has a row for each try.
+mut X86WHY_PROBED : bool = false
+mut X86WHY_OPEN : bool = false
+x86why_fd := fn() -> usize { 95 }
+pub x86why_open := fn() -> bool {
+  if not X86WHY_PROBED {
+    X86WHY_PROBED = true
+    X86WHY_OPEN = rt::sys_write(1, x86why_fd(), 0, 0) == 0
+  }
+  X86WHY_OPEN
+}
+## A row the open channel does not take whole would read as "nothing stopped this function".
+x86why_flush := fn(in out sb : rt::StrBuf) {
+  rowlen : usize = sb.len
+  w := rt::sb_flush(sb, x86why_fd())
+  if w != isize(rowlen) { panic("selfhost: ir — a row of the fd 95 channel could not be written") }
+}
+no_targs := fn() -> IrTArgs { IrTArgs(ts = 0, tl = 0, ts2 = 0, tl2 = 0, ts3 = 0, tl3 = 0) }
+x86why_head := fn(in out sb : rt::StrBuf, src : ptr(u8), d : Decl, t : IrTArgs) {
+  put(sb, "#x86why ")
+  put_src_loc(sb, src, d.name_start)
+  put(sb, " ")
+  put_qual_name(sb, src, d)
+  if t.tl != 0 {
+    put(sb, "[")
+    put(sb, str_at((src + t.ts), t.tl))
+    if t.tl2 != 0 { put(sb, ";"); put(sb, str_at((src + t.ts2), t.tl2)) }
+    if t.tl3 != 0 { put(sb, ";"); put(sb, str_at((src + t.ts3), t.tl3)) }
+    put(sb, "]")
+  }
+  put(sb, " | ")
+}
+## The builder's refusal `why` of `d`, if it refused.
+x86why_refusal := fn(src : ptr(u8), d : Decl, t : IrTArgs, out : BuildOut, why : BuildWhy) {
+  if not x86why_open() { return }
+  match out {
+    Built(f) => {}
+    Refused => {
+      mut sb := sign_buf()
+      x86why_head(sb, src, d, t)
+      ww : NyWhy = why.w
+      if nywhy_is_gap(ww) { put(sb, nywhy_name(ww)); put(sb, ": ") }
+      wc : Construct = why.c
+      put_construct(sb, wc)
+      put(sb, " @ ")
+      put_src_loc(sb, src, usize(why.span))
+      put(sb, "\n")
+      x86why_flush(sb)
+    }
+  }
+}
+## A refusal made outside the builder: a plan's, or the selector's.
+pub x86why_note := fn(src : ptr(u8), d : Decl, t : IrTArgs, cause : str) {
+  if not x86why_open() { return }
+  mut sb := sign_buf()
+  x86why_head(sb, src, d, t)
+  put(sb, cause)
+  put(sb, "\n")
+  x86why_flush(sb)
+}
+## A refusal of the selector at instruction `at` of the built `f`, or outside its instructions (`None`).
+pub x86why_sel := fn(p : IrProg, f : ptr(mut IrFn), src : ptr(u8), d : Decl, t : IrTArgs, at : Option(usize)) {
+  if not x86why_open() { return }
+  mut sb := sign_buf()
+  x86why_head(sb, src, d, t)
+  put(sb, "selector: ")
+  match at {
+    Some(i) => {
+      ip := fn_inst(f, i)
+      put_op(sb, i_op(ip))
+      if op_is_call(i_op(ip)) { put(sb, " "); put_a(sb, p, ip) }
+      put(sb, " @ ")
+      put_inst_loc(sb, src, ip, d.name_start)
+    }
+    None => { put(sb, "label, parameters or frame") }
+  }
+  put(sb, "\n")
+  x86why_flush(sb)
+}
+op_is_call := fn(o : Op) -> bool { op_name(o) == "call" }
 ## docs/ir-slice-1.md §8.4 (e4) — the RECORDS a consumer can read at one of x86's legacy signedness
 ## decisions, in the context the emitter is in (the record-context stack above): for each operand, the
 ## record with no context, in the current instance alone, and in the current instance and iteration
@@ -5128,6 +5302,11 @@ pub vty_word := fn(v : i64, t : VTy) -> Option(i64) { build::vty_canon(v, t) }
 ## The words a tuple or fixed-array result `[s, s+n)` crosses a call in, else 0 (`build::tuples`).
 pub run_ret_words := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> usize {
   build::tuples::ib_run_words(decls, src, s, n)
+}
+## Is `t` the type `bool`?
+pub vty_is_bool := fn(t : VTy) -> bool {
+  c : VCls = t.cls
+  match c { VcBool => { true }; VcAbsent | VcUnknown | VcLit | VcInt | VcPtr | VcFloat | VcAgg => { false } }
 }
 pub vty_known := fn(t : VTy) -> bool { c : VCls = t.cls; vcls_known(c) }
 pub vty_is_int := fn(t : VTy) -> bool { c : VCls = t.cls; vcls_is_int(c) }

@@ -2201,7 +2201,7 @@ manifest_validate_target_call := fn(in out a : rt::Arena, mtext : str, open : us
   machine_off := MANIFEST_FIELD_OFFSET
   mut mixed := false
   mut fields := ["arch", "os", "env", "container"]
-  mut i := 0
+  mut i : usize = 0
   while i < 4 {
     if manifest_call_field_value(mtext, open, end, fields[i]) {
       mixed = true
@@ -2976,7 +2976,8 @@ cli_twin_arch := fn(twin : usize) -> str {
 ## This compiler's is gnu, the env `manifest_target_model` already resolves for a manifest that
 ## writes `Machine.Linux` without one (`CLI_TARGET_ENV`'s reset value), so both agree. Over a package
 ## (`keep_manifest`) the verb keeps the manifest's resolved Linux projections
-## (`manifest_target_command_reject` refuses every other os for it) and replaces only the arch.
+## (`manifest_target_command_reject` refuses every other os for it, but macos for `aarch64-ir`) and
+## replaces only the arch.
 cli_twin_target_model := fn(arch : str, keep_manifest : bool) -> i64 {
   if not keep_manifest {
     CLI_TARGET_OS = manifest_os_code("Os.linux")
@@ -3560,6 +3561,8 @@ manifest_target_command_reject := fn(in out a : rt::Arena, pkg_al : str, backend
     return 45
   }
   if mode == 3 { return 0 }
+  ## #2206 — `aarch64-ir` writes the program of a `Machine.Macos` that starts at its own entry.
+  if CLI_A64_IR and CLI_TARGET_OS == 3 and CLI_TARGET_STARTUP == 0 { return 0 }
   if CLI_TARGET_OS != 0 {
     manifest_located_error(a, "config: the selected Machine has no linker/ABI implementation in this command", pkg_al, "machine")
     return 45
@@ -4298,6 +4301,7 @@ cli_help := fn(in out a : rt::Arena, fd : usize, status : usize) -> usize {
   ## environment switch (Codegen §3.1).
   kq := rt::push_str(b, "Developer commands:\n")
   kw := rt::push_str(b, "  wat | aarch64 | riscv64 <file.al>  emit that backend's output to stdout\n")
+  ky := rt::push_str(b, "  aarch64-ir <file.al>  emit aarch64 from the shared IR alone; a function it cannot emit is refused; Mach-O for a Machine.Macos package\n")
   k9 := rt::push_str(b, "  ir       report the shared IR builder's answer per function\n")
   ka := rt::push_str(b, "  x86-ir   emit x86_64 selecting from the shared IR each function it builds (the default; this verb spells it out)\n")
   kb := rt::push_str(b, "  x86-legacy  emit x86_64 with the legacy emitter alone, never selecting from the shared IR\n\n")
@@ -5154,7 +5158,9 @@ amb_any_in := fn(toks : rt::Vec, lo : usize, hi : usize, src : str, in out names
 ## Locate the compiler's shipped `lib/` directory by reading `/proc/self/exe` (a kernel symlink to
 ## the running binary) → its directory → `/../lib` (the dev/install layout `<root>/{target,bin}/exe`
 ## + `<root>/lib`). Returns 0-len on failure; callers then skip injection (per-file existence is also
-## checked, so a wrong guess simply yields no ambient modules).
+## checked, so a wrong guess simply yields no ambient modules). The `..` are collapsed, since a library
+## file's path is written into the trap comments of the assembly: the same compiler in `seed/` and in
+## `target/` must emit the same text (`scripts/fixpoint.sh` compares them).
 pub lib_dir := fn(in out a : rt::Arena) -> str {
   exe_c := cstr(a, "/proc/self/exe")
   mut buf := rt::strbuf(a, 8192)
@@ -5170,8 +5176,10 @@ pub lib_dir := fn(in out a : rt::Arena) -> str {
   i = 0
   while i < cut { if bytes(exe)[i] == 47 { prev = i + 1 } ; i = i + 1 }
   dirbase := str_at(eb + prev, cut - prev)
-  if dirbase == "debug" or dirbase == "release" { return cat2(a, str_at(eb, cut), "/../../lib") }
-  return cat2(a, str_at(eb, cut), "/../lib")
+  mut up := "/../lib"
+  if dirbase == "debug" or dirbase == "release" { up = "/../../lib" }
+  dir := cat2(a, str_at(eb, cut), up)
+  normalize_path(a, dir)
 }
 
 ## Return the absolute path of this compiler. `--target all` re-enters the existing single-target
@@ -6278,6 +6286,18 @@ emit_dump_status := fn(nwrote : isize, want : usize) -> usize {
 ## no module defined: 138 LINK rows on aarch64/riscv64 and 70 ASSEMBLE rows on wasm (§2.2). 0 = not a
 ## twin package emit; otherwise 1 + the driver's twin code (0 wasm, 1 aarch64, 2 riscv64).
 mut CLI_TWIN_PKG : usize = 0
+## `alatyr aarch64-ir` (#2188): the `aarch64` verb with every function from the shared IR (mode 8 with this set).
+mut CLI_A64_IR : bool = false
+## Write an `aarch64-ir` program: nothing and status 1 when a function was refused (each is already a
+## located line on stderr), 70 when the verifier refused a built one (docs/ir.md §5).
+cli_a64_ir_status := fn(paths : str, in out a : rt::Arena, pkg : bool) -> usize {
+  mut isb := driver::compile_aarch64_ir(paths, a, pkg, pkg and CLI_TARGET_OS == 3)
+  if ir::verify_failures() != 0 { return 70 }
+  if driver::a64_ir_refused() != 0 { return 1 }
+  islen := isb.len
+  iw := rt::sb_flush(isb, 1)
+  emit_dump_status(iw, islen)
+}
 
 ## `cmd` without its `i`-th NUL-terminated argument.
 cli_drop_arg := fn(in out a : rt::Arena, cmd : str, i : usize) -> str {
@@ -6362,6 +6382,7 @@ pub run_cli := fn(in out a : rt::Arena) -> usize {
     if a1 == "plan" { mode = 12; fi = 2 }
     if a1 == "wat" { mode = 7; fi = 2 }
     if a1 == "aarch64" { mode = 8; fi = 2 }
+    if a1 == "aarch64-ir" { mode = 8; fi = 2; CLI_A64_IR = true }
     if a1 == "riscv64" { mode = 9; fi = 2 }
     if a1 == "fmt" { mode = 10; fi = 2 }
     if a1 == "selftest-regalloc" { mode = 11; fi = 2 }
@@ -6442,6 +6463,7 @@ pub run_cli := fn(in out a : rt::Arena) -> usize {
     ## surface exits nonzero having emitted NOTHING (the emitter is not even called).
     asbc := driver::check_file_emit(apath, a)
     if asbc != 0 { return asbc }
+    if CLI_A64_IR { return cli_a64_ir_status(apath, a, false) }
     mut asb := driver::compile_file_aarch64(apath, a)
     ## IR slice 1c: a built function the verifier refused is a located internal error, never emitted (docs/ir.md §5).
     if ir::verify_failures() != 0 { return 70 }
@@ -6763,7 +6785,8 @@ pub run_cli := fn(in out a : rt::Arena) -> usize {
     manifest_target_model(a, pkg_arg)
     ## The verb keeps the manifest's Linux env and replaces its arch, so the composed target must still
     ## be a per-arch appendix §1 row; one outside the set is a Config diagnostic (Manifest appendix §3.1).
-    if not manifest_linux_env_supported(manifest_arch_code(twin_arch), CLI_TARGET_ENV) {
+    ## `Machine.Macos` has no env.
+    if CLI_TARGET_OS != 3 and not manifest_linux_env_supported(manifest_arch_code(twin_arch), CLI_TARGET_ENV) {
       mut env_anchor := "env"
       trec := manifest_target_record(a, pkg_arg)
       if manifest_target_field_value(trec, "machine") { env_anchor = "machine" }
@@ -7049,6 +7072,7 @@ pub run_cli := fn(in out a : rt::Arena) -> usize {
     ## let the twin emit it to stdout (the emit verbs' contract: a refused program writes nothing).
     tcrc := driver::check_files(paths, a, lim_ceiling)
     if tcrc != 0 { return tcrc }
+    if CLI_A64_IR { return cli_a64_ir_status(paths, a, true) }
     mut tsb := driver::compile_files_twin(paths, a, CLI_TWIN_PKG - 1)
     tsblen := tsb.len
     td := rt::sb_flush(tsb, 1)

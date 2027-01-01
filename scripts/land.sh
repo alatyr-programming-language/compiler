@@ -265,12 +265,34 @@ pr_seed_version_protected_deletions() { # file ; deleted diff lines on stdin -> 
 ## disagreement (#1019: `xb_ratchet` prints "do NOT raise the baseline" in prose, to a log, and
 ## nothing checks it). The landing moves it instead, in PHASE 6c, and only by the paths and rows the
 ## gate reported as newly covered — coverage added, never a disagreement on a path that had a test.
+## One edit blesses nothing: a PR that changes this file alone and only LOWERS `paths`/`rows`. It makes
+## the ratchet stricter, and its own gate measures the same tree against the lower line, so a number
+## below the measurement is red. A lowering beside any other file stays refused: that PR's gate would
+## not say which of the two moved the count.
 ## Defined up here so the self-test, which ends in `exit`, can reach it.
-pr_xbackend_baseline_edit_check() { # changed-paths -> 0 clean, 1 REFUSE
+xb_baseline_only_lowers() { # old-text new-text -> 0 `paths`/`rows` fell or held, one fell, all else equal
+  local k o n fell=0
+  [ "$(printf '%s\n' "$1" | grep -Ev '^(paths|rows)=')" = "$(printf '%s\n' "$2" | grep -Ev '^(paths|rows)=')" ] || return 1
+  for k in paths rows; do
+    o="$(printf '%s\n' "$1" | sed -n "s/^$k=//p")"; n="$(printf '%s\n' "$2" | sed -n "s/^$k=//p")"
+    ## Two lines of one key, an empty value or a non-number: unreadable, so not a lowering.
+    case "$o" in ''|0?*|*[!0-9]*) return 1 ;; esac
+    case "$n" in ''|0?*|*[!0-9]*) return 1 ;; esac
+    [ "$n" -le "$o" ] || return 1
+    [ "$n" = "$o" ] || fell=1
+  done
+  [ "$fell" = 1 ]
+}
+pr_xbackend_baseline_edit_check() { # changed-paths [old-text new-text] -> 0 clean, 1 REFUSE
   printf '%s\n' "$1" | grep -qx "scripts/xbackend_diff.baseline" || return 0
+  if [ "$1" = scripts/xbackend_diff.baseline ] && xb_baseline_only_lowers "${2:-}" "${3:-}"; then
+    echo "  xbackend baseline: this PR only lowers it, and changes nothing else"
+    return 0
+  fi
   echo "  REFUSE: this PR edits scripts/xbackend_diff.baseline. The baseline moves at landing"
   echo "          (scripts/land.sh PHASE 6c) by exactly the newly covered paths and rows the gate"
   echo "          printed; a PR that moves it by hand is blessing its own disagreement (#1019)."
+  echo "          Only a PR that changes this one file, and only lowers paths= or rows=, may edit it."
   return 1
 }
 
@@ -1350,8 +1372,8 @@ xb_follow() { # top gate-log PR...
           printf 'Checked before publishing (scripts/land.sh xb_follow_commit_check): the commit changes\n\n'
           git diff --name-only "$top" "$tree" | sed 's/^/  /'
           printf '\nand nothing else, its one parent is the gated object %s, and each file is the\n' "$(git rev-parse --short "$top")"
-          printf 'parent'"'"'s moved by exactly the gate'"'"'s figures above, no floor lower. A PR never moves these\n'
-          printf 'numbers: the xbackend baseline is refused in land.sh PHASE 2 (#1019), the floors are the\n'
+          printf 'parent'"'"'s moved by exactly the gate'"'"'s figures above, no floor lower. A PR never raises these\n'
+          printf 'numbers: land.sh PHASE 2 takes a lone lowering of the xbackend baseline (#1019, #2628), the floors are the\n'
           printf 'landing'"'"'s to move (alatyr-integrate, #1786).\n'
         } | git commit-tree "$tree" -p "$top")" ||
     { echo "  REFUSE: git commit-tree failed"; return 1; }
@@ -1834,7 +1856,7 @@ oracle_follow_gate_ok() { # merge gate-log -> 0 ok, 1 REFUSE
 # THE GATE OF THE GATE. Counted, recorded in files, and run in a SUBSHELL: an unbound variable or
 # an arithmetic error inside a driven function unwinds to top level and ENDS THE SCRIPT, so the
 # diagnostic written for that case can never print. The marker check below is what notices.
-LAND_SELFTEST_EXPECTED=336  # the exact count run, compared with -ne; +2 #1106, +4 #1091, +4 #1090, +3 #1089, +5 #1093, +2 #1130, +9 #1264, +9 #1264 pre-walk, +4 #1126 S2, +10 #1312, +5 #1319, +17 #1383, +5 #1386, +7 #1526, +2 #1566, +17 #1648, +2 #1877, +23 #1957, +16 #2044, +10 #2074, +7 #2064, +5 #2079, +9 #2074 carry, +5 #2143, +9 #2164, +14 #2149, +2 #2177, +8 #1333, +11 #1750, +5 #2017, +6 #2290, +11 #1438
+LAND_SELFTEST_EXPECTED=352  # the exact count run, compared with -ne; +2 #1106, +4 #1091, +4 #1090, +3 #1089, +5 #1093, +2 #1130, +9 #1264, +9 #1264 pre-walk, +4 #1126 S2, +10 #1312, +5 #1319, +17 #1383, +5 #1386, +7 #1526, +2 #1566, +17 #1648, +2 #1877, +23 #1957, +16 #2044, +10 #2074, +7 #2064, +5 #2079, +9 #2074 carry, +5 #2143, +9 #2164, +14 #2149, +2 #2177, +8 #1333, +11 #1750, +5 #2017, +6 #2290, +11 #1438, +16 #2628
 ## Can this checkout push? An SSH remote authenticates without a credential helper; an HTTPS one needs
 ## either a helper or a token in the environment. Empty answers on all three means the push at PHASE 7
 ## would stall waiting for a prompt that has no terminal to appear on (#1085, ~30 minutes of nothing).
@@ -1934,7 +1956,7 @@ land_shape_self_test() { # work-dir
   _ck $? append-only-refused-a-pure-append
   pr_seed_version_append_only_check src/lower.al 4 >/dev/null 2>&1
   _ck $? append-only-fired-on-a-PR-that-does-not-touch-seed/VERSION
-  ## The xbackend baseline: a PR never moves the line the ratchet holds (#1019).
+  ## The xbackend baseline: a PR never raises the line the ratchet holds (#1019).
   out="$(pr_xbackend_baseline_edit_check "src/lower.al
 test/issue502_deref_inferred_str_operand.al" 2>&1)"; rc=$?
   [ "$rc" = 0 ]; _ck $? "baseline-edit-allowed-a-PR-that-touches-no-baseline"
@@ -1946,6 +1968,25 @@ src/lower.al" 2>&1)"; rc=$?
   pr_xbackend_baseline_edit_check "scripts/xbackend_diff.baseline.bak
 docs/xbackend_diff.baseline-notes.md" >/dev/null 2>&1
   _ck $? "baseline-edit-allowed-a-lookalike-path"
+  ## The one edit allowed: this file alone, `paths`/`rows` lower, every other line as it was.
+  _xo="$(printf 'paths=10\nrows=20\nhw-defined=8\nunexplained=3')"
+  for _xn in 'paths=9\nrows=18\nhw-defined=8\nunexplained=3' 'paths=10\nrows=19\nhw-defined=8\nunexplained=3'; do
+    pr_xbackend_baseline_edit_check scripts/xbackend_diff.baseline "$_xo" "$(printf "$_xn")" >/dev/null 2>&1
+    _ck $? "baseline-edit-refused-a-lone-lowering($_xn)"
+  done
+  for _xn in 'paths=11\nrows=18\nhw-defined=8\nunexplained=3' 'paths=9\nrows=21\nhw-defined=8\nunexplained=3' \
+             'paths=10\nrows=20\nhw-defined=8\nunexplained=3' 'paths=9\nrows=18\nhw-defined=9\nunexplained=3' \
+             'paths=9\nrows=18\nhw-defined=8\nunexplained=2' 'paths=9\nrows=18\nhw-defined=8' \
+             'paths=\nrows=18\nhw-defined=8\nunexplained=3' 'rows=18\nhw-defined=8\nunexplained=3' \
+             'paths=9\npaths=99\nrows=18\nhw-defined=8\nunexplained=3' \
+             'paths=09\nrows=18\nhw-defined=8\nunexplained=3' 'paths=-9\nrows=18\nhw-defined=8\nunexplained=3' \
+             'paths= 9\nrows=18\nhw-defined=8\nunexplained=3' ''; do
+    pr_xbackend_baseline_edit_check scripts/xbackend_diff.baseline "$_xo" "$(printf "$_xn")" >/dev/null 2>&1
+    [ $? = 1 ]; _ck $? "baseline-edit-took-what-is-not-a-lowering($_xn)"
+  done
+  pr_xbackend_baseline_edit_check "scripts/xbackend_diff.baseline
+src/lower.al" "$_xo" "$(printf 'paths=9\nrows=18\nhw-defined=8\nunexplained=3')" >/dev/null 2>&1
+  [ $? = 1 ]; _ck $? "baseline-edit-took-a-lowering-beside-another-file"
   ## A PR that closes an issue leaves no line of it in the table (#2064).
   _dt="$(printf '# issue\trule\tdifference\trows|none\n11\tr\td\trows\n14\tr\td\tnone')"
   out="$(pr_deviation_issues_closed_by_pr_check "$_dt" "Fix the exit. Closes #14" 2>&1)"; rc=$?
@@ -3365,7 +3406,8 @@ for _sf in seed/VERSION seed/HISTORY.md; do
         pr_seed_version_protected_deletions "$_sf")"
   dels=$((dels + ${_n:-0}))
 done
-pr_xbackend_baseline_edit_check "$CHANGED" || shape_fail=1
+pr_xbackend_baseline_edit_check "$CHANGED" "$(git show "$(git merge-base "$BASE" "$HEAD_SHA"):scripts/xbackend_diff.baseline" 2>/dev/null)" \
+  "$(git show "$HEAD_SHA:scripts/xbackend_diff.baseline" 2>/dev/null)" || shape_fail=1
 if git cat-file -e "$HEAD_SHA:scripts/known-deviations.issues.tsv" 2>/dev/null; then
   DEV_OPEN="$(gh issue list -R "$REPO" --state open --limit 5000 --json number --jq '.[].number' 2>/dev/null)" || DEV_OPEN=""
   DEV_TABLE="$(land_deviation_table "$BASE" "$HEAD_SHA")"
@@ -3568,7 +3610,7 @@ fi
 ## The gate held the line on existing paths and reported what it newly covered. Once this lands those
 ## paths ARE existing, so a baseline that did not move would refuse the NEXT landing on rows this one
 ## legitimately added: every gate on main red on the ratchet alone, which is what #1309's landing did.
-## The landing owns the move, oracle or not; the PR cannot (PHASE 2 refuses it, #1019). The numbers
+## The landing owns the rise, oracle or not; the PR cannot (PHASE 2 takes only a lone lowering, #1019, #2628). The numbers
 ## are the gate's own line (full.sh's target/full_xbackend.log of THIS gate), and the commit sits on
 ## the object the gate's verdict covers: the merge, or its one-file oracle commit.
 ## The IR coverage floors the same gate grew move in the same commit (#1957); their lines are in the

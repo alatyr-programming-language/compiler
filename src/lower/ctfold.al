@@ -833,7 +833,8 @@ pub lower_show_src_line := fn(src : ptr(u8), off0 : usize) {
 ## the owning module name exactly like its semantic/config renderers. A plain in-memory compile has
 ## no table and therefore treats offset zero as the beginning of its one source file. This helper
 ## allocates only in the failing path; successful compiler output is unchanged.
-pub codegen_reject := fn(src : ptr(u8), off : usize, mod_s : usize, mod_l : usize, message : str, file : Option(usize), a : rt::Arena) {
+pub codegen_reject := fn(src : ptr(u8), off0 : usize, mod_s : usize, mod_l : usize, message : str, file : Option(usize), a : rt::Arena) {
+  off := ast::source_name_at(off0)
   base := unchecked bitcast(usize, src)
   mut fbase := 0
   mut file_s := mod_s

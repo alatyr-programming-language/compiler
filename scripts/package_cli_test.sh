@@ -74,7 +74,7 @@ run_help_version() {
   # cheap pre-build stage instead of going red here with a diagnostic that never names a version.
   # The revision is a TARGET, not conformance (compiler#1000; spec 9438d00, Overview §6 and TOOL-21):
   # the line says so and names where the known deviations are published (#1126 S3).
-  printf 'alatyr 0.8.29, spec 1.15.0 (a target revision, not conformance; known deviations: https://github.com/alatyr-programming-language/compiler/blob/main/scripts/known-deviations.issues.tsv)\n' >"$want"
+  printf 'alatyr 0.10.0, spec 1.15.0 (a target revision, not conformance; known deviations: https://github.com/alatyr-programming-language/compiler/blob/main/scripts/known-deviations.issues.tsv)\n' >"$want"
   version_ok=1
   for arg in --version -V version; do
     (cd "$tmp" && "$CC" "$arg") >"$out" 2>"$err"
@@ -4062,12 +4062,12 @@ run_pkg_exit issue403_bare_private_legal issue403-bare-private-legal 42
 # refuses it only as `unbound name`, this slice with its own located class.
 run_pkg_exit issue703_global_module_scope issue703-global-module-scope 42
 # #1744: module-path calls the shared IR now builds on x86_64, beside one it still refuses for a type
-# both modules declare, and a module-path call into an overload set the IR refuses (legacy picks the member).
+# both modules declare, and a module-path call into an overload set.
 run_pkg_exit issue1744_qualified_callee_ir issue1744-qualified-callee-ir 42
 run_pkg_exit issue1744_qualified_overload_ir issue1744-qualified-overload-ir 42
 # #1772: bare calls to a name several modules declare, built through the shared IR on x86_64 as the
 # calling module binds them (own declaration, alias import, projection), beside decoys that would change
-# the answer, and a bare call into the module's own overload set that keeps the legacy emitter.
+# the answer, and a bare call into the module's own overload set.
 run_pkg_exit issue1772_bare_callee_ir issue1772-bare-callee-ir 42
 # #2292: the same for a name an ancestor module declares or imports (Modules §3, MOD-16).
 run_pkg_exit issue2292_ancestor_callee_ir issue2292-ancestor-callee-ir 42
@@ -4109,6 +4109,8 @@ run_pkg_check_build_located issue1753_method_recv_reject 5 main "type mismatch"
 run_pkg_check_build_located issue1753_method_recv_reject_late 4 main "type mismatch"
 run_pkg_check_build_located issue1753_method_recv_reject_libgen 6 main "type mismatch"
 run_pkg_exit issue1753_method_recv_scoped issue1753-method-recv-scoped 42
+run_pkg_check_build_located issue2562_type_position_reject 4 main "unbound name"
+run_pkg_exit issue2562_type_position issue2562-type-position 42
 # #1755 review B1 / Modules §3, §5 — an unqualified call never names a same-named fn of an unrelated
 # module: `pick(mk())` is judged against the root's own `pick(u64)` and refused. #1755's first head
 # (e43bebee) counted `zed::pick` into an overload set, skipped the check and answered 206.
