@@ -285,7 +285,9 @@ sxc_extern_takes := fn(x : SxX, ip : ptr(mut ir::IrInst), ci : i64, d : Decl, nf
   mut j : usize = 0
   while j < nf {
     ts := abi_c_param_tyspan(x.decls, x.src, ci, j)
-    if ts.n != 0 and str_at((x.src + ts.s), ts.n) != "str" and abi_c_is_slice(x.src, ts.s, ts.n) { return false }
+    if ts.n != 0 and (lower_layout::is_view_type(x.src, ts.s, ts.n) or lower_layout::view_elem_span(x.src, ts.s, ts.n).n != 0) {
+      if str_at((x.src + ts.s), ts.n) != "str" { return false }
+    }
     if abi_c_param_is_agg(x.decls, x.src, ci, j) { if not c or not sxc_extern_agg(x, d, ts.s, ts.n, a) { return false } }
     else if sxc_is_f(x, v, j) { fs = true }
     j = j + 1

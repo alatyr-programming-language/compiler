@@ -362,7 +362,7 @@ pub abi_c_ret_is_float := fn(decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena,
   fn_returns_float(d, src) or (ac_is_f64(decls, src, a, d.ret_ts, d.ret_tl) and ac_c_answers(decls, src, d))
 }
 ## A `Slice(T)`, whose type a signature may record by its head alone.
-pub abi_c_is_slice := fn(src : ptr(u8), s : usize, n : usize) -> bool {
+ac_is_slice := fn(src : ptr(u8), s : usize, n : usize) -> bool {
   b := base_type_name(src, s, n)
   is_view_type(src, s, n) or str_at((src + b.s), b.n) == "Slice"
 }
@@ -370,7 +370,7 @@ pub abi_c_is_slice := fn(src : ptr(u8), s : usize, n : usize) -> bool {
 ## integer, a `bool`, a pointer, or an `f64`. Not an `f32`, which they pass as an `f64`, nor a brand or an alias of
 ## a float unless C answers, nor a slice, a tuple or an array.
 ac_scalar_placed := fn(decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, d : Decl, s : usize, n : usize) -> bool {
-  if is_niche_folded(src, s, n) or abi_c_is_slice(src, s, n) or struct_decl_of(decls, src, s, n) >= 0 or enum_decl_of(decls, src, s, n) >= 0 { return false }
+  if is_niche_folded(src, s, n) or ac_is_slice(src, s, n) or struct_decl_of(decls, src, s, n) >= 0 or enum_decl_of(decls, src, s, n) >= 0 { return false }
   c : AcWord = ac_value_word(decls, src, a, s, n, 1, 0)
   match c {
     AwInt => { true }
@@ -386,9 +386,9 @@ ac_wide_placed := fn(decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, s : usi
 }
 ## Whether every by-value part of `d` beside a struct `abi_c_has_spread` names is placed as C does, by either
 ## emitter: a scalar (`ac_scalar_placed`), a struct in memory that lies as C's (`ac_wide_placed`), and no slice,
-## which is two words in C and one address between functions here. The result is such a part too.
+## whose narrow elements the legacy emitter keeps at another stride. The result is such a part too.
 pub abi_c_parts_placed := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl, a : rt::Arena) -> bool {
-  if d.ret_tl != 0 and (abi_c_is_slice(src, d.ret_ts, d.ret_tl) or not ac_wide_placed(decls, src, a, d.ret_ts, d.ret_tl)) { return false }
+  if d.ret_tl != 0 and (ac_is_slice(src, d.ret_ts, d.ret_tl) or not ac_wide_placed(decls, src, a, d.ret_ts, d.ret_tl)) { return false }
   if d.ret_tl != 0 and not ir::build_never::decl_never(decls, src, d) and struct_decl_of(decls, src, d.ret_ts, d.ret_tl) < 0 and not ac_scalar_placed(decls, src, a, d, d.ret_ts, d.ret_tl) { return false }
   mut pp := d.params_head
   mut res := true
@@ -398,7 +398,7 @@ pub abi_c_parts_placed := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl, a : 
         pm := deref(param_p(ppq))
         agg := struct_decl_of(decls, src, pm.ts, pm.tl) >= 0 or enum_decl_of(decls, src, pm.ts, pm.tl) >= 0 or str_at((src + pm.ts), pm.tl) == "str"
         rest := type_is_variadic_rest(src, pm.ts, pm.tl)
-        if str_at((src + pm.ts), pm.tl) != "str" and abi_c_is_slice(src, pm.ts, pm.tl) { res = false }
+        if str_at((src + pm.ts), pm.tl) != "str" and ac_is_slice(src, pm.ts, pm.tl) { res = false }
         if not abi_c_by_place(pm) and not ac_wide_placed(decls, src, a, pm.ts, pm.tl) { res = false }
         if not abi_c_by_place(pm) and not agg and not rest and not ac_scalar_placed(decls, src, a, d, pm.ts, pm.tl) { res = false }
         pp = pm.next
@@ -432,7 +432,7 @@ ac_spread_placed := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl, a : rt::Ar
   res
 }
 ac_struct_placed := fn(decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, s : usize, n : usize) -> bool {
-  not abi_c_is_slice(src, s, n) and not abi_c_is_u8_pair(decls, src, s, n) and ac_wide_placed(decls, src, a, s, n)
+  not ac_is_slice(src, s, n) and not abi_c_is_u8_pair(decls, src, s, n) and ac_wide_placed(decls, src, a, s, n)
 }
 ## The located refusal of a by-value struct, a parameter or the result of the `@abi(c)` function `d`, whose words
 ## have no class (`ac_struct_word`), and of a signature the legacy emitter does not place whole (`ac_spread_placed`).

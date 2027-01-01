@@ -25514,6 +25514,17 @@ main := fn() -> u64 {
   if f(a, 1.5) == 42 { 42 } else { 1 }
 }' 'typedef struct { long a[2]; } A; long f(A a, float x) { return x == 1.5f ? a.a[0] + a.a[1] : 0; }' 'aggregate with a nested, array or generic field beside a parameter or a result' $m
 done
+check_abi_c_place slice_u32 'f := @extern @abi(c) fn(k : i64, s : Slice(u32), z : i64) -> i64
+main := fn() -> u64 {
+  m : [u32; 3] = [1, 2, 3]
+  if f(5, m[0..3], 7) == 1237 { 42 } else { 1 }
+}' 'typedef struct { unsigned *p; long n; } S; long f(long k, S s, long z) { return k == 5 && s.n == 3 ? s.p[0] * 1000 + s.p[1] * 100 + s.p[2] * 10 + z : 0; }' 42
+check_abi_c_place slice_beside_array 'A := struct { a : [i64; 2] }
+f := @extern @abi(c) fn(s : Slice(u32), a : A) -> i64
+main := fn() -> u64 {
+  m : [u32; 3] = [1, 2, 3]
+  if f(m[0..3], A(a = [40, 2])) == 42 { 42 } else { 1 }
+}' 'typedef struct { unsigned *p; long n; } S; typedef struct { long a[2]; } A; long f(S s, A a) { return s.p[1] == 2 ? a.a[0] + a.a[1] : 0; }' 'aggregate with a nested, array or generic field beside a parameter or a result'
 check_abi_c_place beside_slice_f64 'Real := brand(f64)
 f := @abi(c) fn(r : Real, s : Slice(i32)) -> i64 { i64(s[0]) * 100 + i64(s[1]) * 10 + i64(s[2]) }
 main := fn() -> u64 {
