@@ -25575,6 +25575,41 @@ main := fn() -> u64 {
   s : S = f(1, A(a = [1, 7]))
   if s.x[0] == 1.5 { 42 } else { 1 }
 }' '' 'selfhost: @abi(c) aggregate with a' $m
+  ## A call through a function value does not know that the function has C's convention. So a function the program
+  ## also uses as a value keeps the older rule: a result in %rax and %rdx, and a struct with two fields in one word
+  ## refused. By name alone the same two structs cross.
+  check_abi_c_place value_result 'In := struct { u : f64 }
+S := struct { a : In, b : i64 }
+f := @abi(c) fn(p : i64) -> S { S(a = In(u = 27.5), b = p + 1) }
+main := fn() -> u64 {
+  h : fn(i64) -> S = f
+  x : S = h(88)
+  if x.a.u == 27.5 and x.b == 89 { 42 } else { 1 }
+}' '' 42 $m
+  check_abi_c_place value_result_and_call 'In := struct { u : f64 }
+S := struct { a : In, b : i64 }
+f := @abi(c) fn(p : i64) -> S { S(a = In(u = 27.5), b = p + 1) }
+run := fn(h : fn(i64) -> S) -> S { h(88) }
+main := fn() -> u64 {
+  y : S = f(40)
+  x : S = run(f)
+  if y.a.u == 27.5 and y.b == 41 and x.a.u == 27.5 and x.b == 89 { 42 } else { 1 }
+}' '' 42 $m
+  check_abi_c_place value_u16_pair 'S := struct { a : u16, b : u16 }
+f := @abi(c) fn(s : S) -> u64 { u64(s.a) * 2 + u64(s.b) }
+main := fn() -> u64 {
+  h : fn(S) -> u64 = f
+  h(S(a = 20, b = 2))
+}' '' 'where the program also uses the function as a value' $m
+  check_abi_c_place called_u16_pair 'S := struct { a : u16, b : u16 }
+f := @abi(c) fn(s : S) -> u64 { u64(s.a) * 2 + u64(s.b) }
+main := fn() -> u64 { f(S(a = 20, b = 2)) }' '' 42 $m
+  ## The last two fields share a word in C and have one each here.
+  check_abi_c_place last_two_narrow 'S := struct { a : i64, b : i64, c : u32, d : u32 }
+f := @extern @abi(c) fn(s : S) -> i64
+main := fn() -> u64 {
+  if f(S(a = 7, b = 9, c = 11, d = 15)) == 42 { 42 } else { 1 }
+}' 'typedef struct { long a, b; unsigned c, d; } S; long f(S s) { return s.a + s.b + s.c + s.d; }' 'selfhost: @abi(c) aggregate with a' $m
 done
 check_abi_c_place slice_u32 'f := @extern @abi(c) fn(k : i64, s : Slice(u32), z : i64) -> i64
 main := fn() -> u64 {

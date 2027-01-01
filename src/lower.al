@@ -99,6 +99,8 @@ ecallee_is := ast::ecallee_is
 ## already names `emit_call_args`/`nstack_args`/`align_pad`/the float classifiers, and a child-to-child
 ## call is a SIBLING reach Modules §3 gives no legal spelling.
 (callee_is_abi_c, callee_decl_is_abi_c, abi_c_param_words, abi_c_param_tyspan, abi_c_eightbyte_is_sse, abi_c_param_is_agg, abi_c_has_narrow_place, abi_c_has_alien_place, abi_c_part_is_c, abi_c_struct_crosses, abi_c_has_spread, abi_c_parts_placed, abi_c_param_is_float, abi_c_ret_is_float, abi_c_enum_is_int, abi_c_refuse_alien_place, abi_c_ret_mem_call, abi_c_arg_disp, emit_abi_c_call_args, emit_abi_c_ret_agg, emit_abi_c_ret_agg_def, emit_abi_c_canon) := abi_c
+## Which functions the program uses as values (`src/lower/fnuse.al`), which `abi_c` asks.
+fu_read := fnuse::fu_read
 ## AGGREGATE PLACE RESOLUTION + ADDRESSING (`src/lower/place.al`) — a CHILD module under MOD-12,
 ## imported by BARE NAME so the ~120 call sites are unchanged and the boundary stays
 ## `@inline`-transparent. The seam was picked by CO-CHANGE: these are the functions the four
@@ -36091,7 +36093,7 @@ emit_fn_pool := fn(d : Decl, di : usize, in out sb : strbuf::StrBuf, p : ptr(PCt
           mut ei : usize = 0
           while ei < w {
             push_str(sb, "  movq ")
-            if abi_c_eightbyte_is_sse(p.decls, p.src, deref(p.mar), ts.s, ts.n, ei) {
+            if abi_c_eightbyte_is_sse(p.decls, p.src, deref(p.mar), d, ts.s, ts.n, ei) {
               emit_xmmreg(sb, dj.sbase + scnt)
               scnt += 1
             } else {
@@ -36348,7 +36350,7 @@ emit_fn_pool := fn(d : Decl, di : usize, in out sb : strbuf::StrBuf, p : ptr(PCt
   ## struct emits only no-op self-moves → byte-identical; a scalar/float return is untouched. Gated on
   ## `fn_abi_c` → dormant for the self-host build (fixpoint-neutral; the split `:\n` string concatenates
   ## to the same bytes as the old `:\n  movq %rbp…`).
-  if fn_abi_c and rstruct { emit_abi_c_ret_agg_def(p.decls, p.src, deref(p.mar), ers, erl, sb) }
+  if fn_abi_c and rstruct { emit_abi_c_ret_agg_def(p.decls, p.src, deref(p.mar), d, ers, erl, sb) }
   emit_csreg_moves(sb, cs_save_base, false)
   push_str(sb, "  movq %rbp, %rsp\n  popq %rbp\n  ret\n")
   sf := 0
@@ -39047,6 +39049,7 @@ pub emit_program := fn(decls : ptr(rt::Vec), in out sb : strbuf::StrBuf, src : p
   ## declaration the naming module may not see. Expression-position references are checked by the
   ## reachability walk below, whose `_mark_ms`/`_mark_ml` is the same exact attribution.
   vis_check_program(decls, src)
+  fu_read(decls, src, mar)
   rb := rt::bump(deref(mar), cnt * 8)
   for i in 0..cnt { rb_set(rb, i, 0) }
   ## `compile_files_mode` prepends this exact marker only for the TOOL-5 runner. Keep @test roots

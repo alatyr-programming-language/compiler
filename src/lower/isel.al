@@ -1449,7 +1449,7 @@ sx_inst := fn(in out sb : rt::StrBuf, x : SxX, in out a : rt::Arena, i : usize, 
           None => {
             if not sx_agg_ret(sb, x, ip, d) { return false }
             ## An `@abi(c)` one gives an SSE eightbyte back in %xmm0, %xmm1.
-            if sxc_is_c(x.src, d) { emit_abi_c_ret_agg_def(x.decls, x.src, a, d.ret_ts, d.ret_tl, sb) }
+            if sxc_is_c(x.src, d) { emit_abi_c_ret_agg_def(x.decls, x.src, a, d, d.ret_ts, d.ret_tl, sb) }
           }
         }
       }

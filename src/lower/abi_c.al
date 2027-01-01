@@ -364,8 +364,11 @@ ac_crosses := fn(src : ptr(u8), d : Decl) -> bool {
 ## Whether the struct `[s, s + n)` crosses by value in the `@abi(c)` function `d`. One whose bytes are C's crosses:
 ## in memory when it is wider than two words, by C's classes otherwise. One that is unlike C's crosses between two
 ## functions of this program alone, and any other one wherever it goes, if it is wide or has a word for each field.
+## That last rule is the whole one for a function the program uses as a value: a call through the value places the
+## words so and cannot ask (`lower::fnuse`).
 pub abi_c_struct_crosses := fn(decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, d : Decl, s : usize, n : usize) -> bool {
   whole := struct_words(decls, src, s, n, a) > 2 or ac_word_per_field(decls, src, a, s, n)
+  if fnuse::fu_used(d) { return whole or abi_c_is_u8_pair(decls, src, s, n) }
   m : AcImage = ac_image(decls, src, a, s, n)
   y : AcLay = m.lay
   match y {
@@ -394,13 +397,15 @@ ac_field_sse := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, ei
   false
 }
 
-## Whether eightbyte `ei` of the `@abi(c)` struct `[s, s + n)` is of the SSE class. Asked for an argument (which
-## register the word rides in) and for a result (which one it arrives in), after `abi_c_refuse_unclassed` or
-## `abi_c_struct_crosses` admitted the struct.
-pub abi_c_eightbyte_is_sse := fn(decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, s : usize, n : usize, ei : usize) -> bool {
+## Whether eightbyte `ei` of the struct `[s, s + n)` is of the SSE class in the `@abi(c)` function `d`. Asked for an
+## argument (which register the word rides in) and for a result (which one it arrives in), after
+## `abi_c_refuse_unclassed` or `abi_c_struct_crosses` admitted the struct.
+pub abi_c_eightbyte_is_sse := fn(decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, d : Decl, s : usize, n : usize, ei : usize) -> bool {
   if struct_decl_of(decls, src, s, n) < 0 { return false }
+  older := fnuse::fu_used(d)
+  if older and abi_c_is_u8_pair(decls, src, s, n) { return false }
   m : AcImage = ac_image(decls, src, a, s, n)
-  if ac_lay_placed(m.lay) { return ac_is_sse(if ei == 0 { m.w0 } else { m.w1 }) }
+  if not older and ac_lay_placed(m.lay) { return ac_is_sse(if ei == 0 { m.w0 } else { m.w1 }) }
   if not ac_word_per_field(decls, src, a, s, n) { panic("selfhost: @abi(c) aggregate with a non-eightbyte-aligned field: its class was asked before `abi_c_refuse_unclassed`") }
   ac_field_sse(decls, src, s, n, ei)
 }
@@ -435,10 +440,11 @@ ac_is_f64 := fn(decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, s : usize, n
   ac_is_sse(l.cls) and l.bytes == 8
 }
 ## Whether C itself answers the `@abi(c)` declaration `d`: an `@extern` whose symbol no `@export` of this program
-## defines. A definition takes a brand or an alias of a float in an integer register, for its callers here and
-## through a function value place it so; C takes it where it takes the float.
+## defines, and that the program does not use as a value. A definition takes a brand or an alias of a float in an
+## integer register, for its callers here and through a function value place it so; C takes it where it takes the
+## float.
 ac_c_answers := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool {
-  if not callee_is_abi_c(src, d.name_start, d.name_len) { return false }
+  if not callee_is_abi_c(src, d.name_start, d.name_len) or fnuse::fu_used(d) { return false }
   ex := extern_symbol(src, d.name_start, d.name_len)
   if ex.n == 0 { return false }
   cnt := rt::vec_len(deref(decls))
@@ -557,7 +563,7 @@ abi_c_refuse_unclassed := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl, a : 
   }
   if bad {
     lower_show_src_line(src, at)
-    panic("selfhost: @abi(c) aggregate with a non-eightbyte-aligned field, passed or returned by value, is not supported on x86_64 yet: a field this compiler keeps elsewhere than C does, as a brand or an alias of a narrow type beside another field, an `f32` beside a 64-bit field, a view, an enum with a payload, or an array of 2- or 4-byte elements (#1992)")
+    panic("selfhost: @abi(c) aggregate with a non-eightbyte-aligned field, passed or returned by value, is not supported on x86_64 yet: a field this compiler keeps elsewhere than C does, as a brand or an alias of a narrow type beside another field, an `f32` beside a 64-bit field, a view, an enum with a payload, or an array of 2- or 4-byte elements; or a struct with two fields in one word, where the program also uses the function as a value (#1992)")
   }
   if not abi_c_has_spread(decls, src, d, a) or ac_spread_placed(decls, src, d, a) { return }
   lower_show_src_line(src, at)
@@ -577,7 +583,7 @@ abi_c_arg_int_words := fn(decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, ci
     mut c : usize = 0
     mut ei : usize = 0
     while ei < nw {
-      if abi_c_eightbyte_is_sse(decls, src, a, ts.s, ts.n, ei) == false { c = c + 1 }
+      if abi_c_eightbyte_is_sse(decls, src, a, deref(lower_ctx::decl_get(decls, usize(cidx))), ts.s, ts.n, ei) == false { c = c + 1 }
       ei += 1
     }
     return c
@@ -604,7 +610,7 @@ abi_c_arg_sse_words := fn(decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, ci
     mut c : usize = 0
     mut ei : usize = 0
     while ei < nw {
-      if abi_c_eightbyte_is_sse(decls, src, a, ts.s, ts.n, ei) { c = c + 1 }
+      if abi_c_eightbyte_is_sse(decls, src, a, deref(lower_ctx::decl_get(decls, usize(cidx))), ts.s, ts.n, ei) { c = c + 1 }
       ei += 1
     }
     return c
@@ -1197,7 +1203,7 @@ pub emit_abi_c_call_args := fn(args_head : Option(ptr(mut Arg)), nvals : usize, 
           push_str(sb, "  movq ")
           push_int(sb, i64(ei * 8))
           push_str(sb, "(%rax), ")
-          if abi_c_eightbyte_is_sse(cx.decls, cx.src, a, ts.s, ts.n, ei) {
+          if abi_c_eightbyte_is_sse(cx.decls, cx.src, a, deref(lower_ctx::decl_get(cx.decls, usize(cidx))), ts.s, ts.n, ei) {
             emit_xmmreg(sb, sbase + scnt)
             scnt += 1
           } else {
@@ -1265,7 +1271,7 @@ pub emit_abi_c_ret_agg := fn(decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena,
   mut ic : usize = 0
   mut ei : usize = 0
   while ei < nw {
-    if abi_c_eightbyte_is_sse(decls, src, a, d.ret_ts, d.ret_tl, ei) == false {
+    if abi_c_eightbyte_is_sse(decls, src, a, d, d.ret_ts, d.ret_tl, ei) == false {
       if ic != ei {
         push_str(sb, "  movq ")
         emit_retreg(sb, ic)
@@ -1281,7 +1287,7 @@ pub emit_abi_c_ret_agg := fn(decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena,
   mut sc := 0
   mut ej : usize = 0
   while ej < nw {
-    if abi_c_eightbyte_is_sse(decls, src, a, d.ret_ts, d.ret_tl, ej) {
+    if abi_c_eightbyte_is_sse(decls, src, a, d, d.ret_ts, d.ret_tl, ej) {
       push_str(sb, "  movq ")
       emit_xmmreg(sb, sc)
       push_str(sb, ", ")
@@ -1305,7 +1311,7 @@ pub emit_abi_c_ret_agg := fn(decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena,
 ## `ret_ts`/`ret_tl` = the EFFECTIVE return type span. A >16-byte struct (sret) fails loud upstream in
 ## `emit_fn`, so this only sees ≤ 2 eightbytes. Gated on `fn_def_is_abi_c`; `src/`+`lib/` declare no
 ## `@abi(c)` fn → this never fires on the self-build → the TOOL-1 fixpoint stays byte-identical.
-pub emit_abi_c_ret_agg_def := fn(decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, ret_ts : usize, ret_tl : usize, in out sb : strbuf::StrBuf) {
+pub emit_abi_c_ret_agg_def := fn(decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, d : Decl, ret_ts : usize, ret_tl : usize, in out sb : strbuf::StrBuf) {
   di := struct_decl_of(decls, src, ret_ts, ret_tl)
   if di < 0 { return }
   nw := struct_words(decls, src, ret_ts, ret_tl, a)
@@ -1314,7 +1320,7 @@ pub emit_abi_c_ret_agg_def := fn(decls : ptr(rt::Vec), src : ptr(u8), a : rt::Ar
   mut sc := 0
   mut ei : usize = 0
   while ei < nw {
-    if abi_c_eightbyte_is_sse(decls, src, a, ret_ts, ret_tl, ei) {
+    if abi_c_eightbyte_is_sse(decls, src, a, d, ret_ts, ret_tl, ei) {
       push_str(sb, "  movq ")
       emit_retreg(sb, ei)
       push_str(sb, ", ")
@@ -1329,7 +1335,7 @@ pub emit_abi_c_ret_agg_def := fn(decls : ptr(rt::Vec), src : ptr(u8), a : rt::Ar
   mut ic : usize = 0
   mut ej : usize = 0
   while ej < nw {
-    if abi_c_eightbyte_is_sse(decls, src, a, ret_ts, ret_tl, ej) == false {
+    if abi_c_eightbyte_is_sse(decls, src, a, d, ret_ts, ret_tl, ej) == false {
       if ic != ej {
         push_str(sb, "  movq ")
         emit_retreg(sb, ej)

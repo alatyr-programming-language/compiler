@@ -25,6 +25,8 @@ pub sxc_idx := fn(x : SxX, d : Decl) -> Option(i64) {
   }
   Option(i64).None
 }
+## The declaration at the index `ci`.
+sxc_decl := fn(x : SxX, ci : i64) -> Decl { deref(lower_ctx::decl_get(x.decls, usize(ci))) }
 ## Whether this selector places a struct at the type span `s`/`n` in an `@abi(c)` signature. The two-`u8`
 ## struct, whose bytes share one eightbyte, is asked apart (`sxc_pair`). One that does not cross is left to
 ## `emit_fn`, which refuses it with its source line (`abi_c_struct_crosses`). The words of a struct
@@ -129,7 +131,7 @@ pub sxc_params := fn(in out sb : rt::StrBuf, x : SxX, ci : i64, np : usize, a : 
         mut ni : usize = 0
         while e < w {
           sx_put(sb, "  movq ")
-          if abi_c_eightbyte_is_sse(x.decls, x.src, a, ts.s, ts.n, e) { emit_xmmreg(sb, p.sbase + e - ni) } else { emit_argreg(sb, p.ibase + ni); ni = ni + 1 }
+          if abi_c_eightbyte_is_sse(x.decls, x.src, a, sxc_decl(x, ci), ts.s, ts.n, e) { emit_xmmreg(sb, p.sbase + e - ni) } else { emit_argreg(sb, p.ibase + ni); ni = ni + 1 }
           sx_put(sb, ", "); sx_int(sb, at + 8 * i64(e)); sx_put(sb, "(%rbp)\n")
           e = e + 1
         }
@@ -182,7 +184,7 @@ sxc_after := fn(x : SxX, v : SxcArgs, ci : i64, nf : usize, a : rt::Arena, j : u
     ts := abi_c_param_tyspan(x.decls, x.src, ci, j)
     mut e : usize = 0
     while e < w {
-      if abi_c_eightbyte_is_sse(x.decls, x.src, a, ts.s, ts.n, e) { f = f + 1 }
+      if abi_c_eightbyte_is_sse(x.decls, x.src, a, sxc_decl(x, ci), ts.s, ts.n, e) { f = f + 1 }
       e = e + 1
     }
   } else if sxc_sse(x, v, ci, nf, a, j) { f = 1 }
@@ -220,7 +222,7 @@ sxc_arg := fn(in out sb : rt::StrBuf, x : SxX, v : SxcArgs, ci : i64, nf : usize
   mut e : usize = 0
   mut ni : usize = 0
   while e < w {
-    f := w <= 2 and abi_c_eightbyte_is_sse(x.decls, x.src, a, ts.s, ts.n, e)
+    f := w <= 2 and abi_c_eightbyte_is_sse(x.decls, x.src, a, sxc_decl(x, ci), ts.s, ts.n, e)
     sx_put(sb, "  movq "); sx_u(sb, e * 8); sx_put(sb, "(%rax), %r10\n")
     sxc_put_word(sb, p, e, ni, f)
     if not f { ni = ni + 1 }
