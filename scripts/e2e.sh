@@ -672,14 +672,15 @@ check_abi_c_narrow_place() { # type, C type, want...
   echo "FAIL $name: got $got, want one of: $*"; fail=1
 }
 ## A place of another shape across `@abi(c)`: `want` is the exit code, or a text the refusal must hold, which
-## then must also show the source line of the function or the call. No answer of the program itself is taken for it.
+## then must also show the source line of the function or the call. No answer of the program itself is taken for it,
+## and no refusal for an exit code: the source line it shows may hold the same number.
 ## With a fifth argument, `x86-legacy`, the older emitter builds the program.
 check_abi_c_place() { # name, Alatyr source, C source, want, [emitter]
   local name="abi_c_place_$1${5:+($5)}" d="$T/e2e_abi_c_place_$1${5:+_$5}" got
   command -v cc >/dev/null 2>&1 || { echo "skip $name: cc absent"; return; }
   mkdir -p "$d"; printf '%s\n' "$2" > "$d/p.al"; printf '%s\n' "$3" > "$d/c.c"
   if ! "$CC" ${5:+"$5"} "$d/p.al" > "$d/p.s" 2>"$d/p.err"; then
-    if grep -qF "$4" "$d/p.err" && grep -qE '^(@export.* )?f := |  (if )?f\(' "$d/p.err"; then echo "ok   $name: refused, located"
+    if [[ "$4" == *[!0-9]* ]] && grep -qF "$4" "$d/p.err" && grep -qE '^(@export.* )?f := |  (if )?f\(' "$d/p.err"; then echo "ok   $name: refused, located"
     else echo "FAIL $name: refused, want $4: $(head -c 300 "$d/p.err")"; fail=1; fi
     return
   fi
@@ -24681,7 +24682,7 @@ run_ffi struct_u8_arg 51
 ## exercises its direction's argument and return path, and both language sides read both fields.
 run_ffi issue168_u8_pair_to_c 68
 run_ffi issue168_u8_pair_from_c 68
-## The bounded slice must not widen the old located refusal: two u16 fields remain unsupported.
+## The bounded slice must not widen the old located refusal: two u16 in an array remain unsupported.
 build_reject_has ffi/issue168_u8_pair_unsupported "selfhost: @abi(c) aggregate with a non-eightbyte-aligned field"
 ## Increment 2 — FLOAT/SSE class. `float_call`: f64 scalar args in %xmm0/%xmm1 + an f64 RETURN read
 ## from %xmm0 (subd = a - b, ORDER-SENSITIVE). `float_mix`: MIXED i64+f64 scalar args on INDEPENDENT
@@ -25513,6 +25514,67 @@ main := fn() -> u64 {
   a : A = A(a = [40, 2])
   if f(a, 1.5) == 42 { 42 } else { 1 }
 }' 'typedef struct { long a[2]; } A; long f(A a, float x) { return x == 1.5f ? a.a[0] + a.a[1] : 0; }' 'aggregate with a nested, array or generic field beside a parameter or a result' $m
+  ## A struct crosses by C's classes when its bytes are C's, whatever its fields are: an `f32` in the byte tier is
+  ## the single C reads, and a narrow field shares its eightbyte with the nested struct after it.
+  check_abi_c_place f32_alone 'S := struct { a : f32 }
+f := @extern @abi(c) fn(s : S, k : i64) -> S
+main := fn() -> u64 {
+  s : S = S(a = 1.5)
+  r : S = f(s, 5)
+  if r.a == 2.5 { 42 } else { 1 }
+}' 'typedef struct { float a; } S; S f(S s, long k) { S r = {s.a == 1.5f && k == 5 ? 2.5f : 0}; return r; }' 42 $m
+  check_abi_c_place f32_usize 'S := struct { a : f32, k : usize }
+f := @extern @abi(c) fn(s : S, k : i64) -> S
+main := fn() -> u64 {
+  s : S = S(a = 1.5, k = 7)
+  r : S = f(s, 5)
+  if r.a == 2.5 and r.k == 12 { 42 } else { 1 }
+}' 'typedef struct { float a; unsigned long k; } S; S f(S s, long k) { S r = {s.a + 1, s.k + k}; return r; }' 42 $m
+  check_abi_c_place u16_pair 'S := struct { a : u16, b : u16 }
+f := @extern @abi(c) fn(s : S, k : i64) -> S
+main := fn() -> u64 {
+  s : S = S(a = 60000, b = 5)
+  r : S = f(s, 5)
+  if r.a == 10 and r.b == 60000 { 42 } else { 1 }
+}' 'typedef struct { unsigned short a, b; } S; S f(S s, long k) { S r = {s.b + k, s.a}; return r; }' 42 $m
+  check_abi_c_place bytes_f32 'S := struct { b : [u8; 8], a : f32 }
+f := @extern @abi(c) fn(s : S, k : i64) -> S
+main := fn() -> u64 {
+  s : S = S(b = [1, 2, 3, 4, 5, 6, 7, 8], a = 1.5)
+  r : S = f(s, 5)
+  if r.a == 6.5 and r.b[0] == 8 { 42 } else { 1 }
+}' 'typedef struct { unsigned char b[8]; float a; } S; S f(S s, long k) { S r = {{s.b[7], 2}, s.a + k}; return r; }' 42 $m
+  check_abi_c_place narrow_nested 'I := struct { a : [u8; 12] }
+S := struct { k : i16, i : I }
+f := @extern @abi(c) fn(s : S) -> i64
+main := fn() -> u64 {
+  s : S = S(k = 0 - 5, i = I(a = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]))
+  if f(s) == 42 { 42 } else { 1 }
+}' 'typedef struct { unsigned char a[12]; } I; typedef struct { short k; I i; } S; long f(S s) { return s.k == -5 && s.i.a[0] == 1 && s.i.a[11] == 12 ? 42 : 1; }' 42 $m
+  ## An alias of a narrow type keeps a word here and C packs it, so beside a struct with an array the signature is
+  ## refused. So are two results this compiler does not return whole, with no C on the other side.
+  check_abi_c_place alias_pair 'Q := i32
+S := struct { k : Q, b : Q }
+A := struct { a : [i64; 2] }
+f := @extern @abi(c) fn(s : S, a : A) -> i64
+main := fn() -> u64 {
+  s : S = S(k = 4, b = 5)
+  if f(s, A(a = [1, 7])) == 42 { 42 } else { 1 }
+}' 'typedef struct { int k, b; } S; typedef struct { long a[2]; } A; long f(S s, A a) { return s.k == 4 && s.b == 5 && a.a[1] == 7 ? 42 : 1; }' 'selfhost: @abi(c) aggregate with a' $m
+  check_abi_c_place result_mixed_arrays 'S := struct { b : [u8; 3], k : [i64; 1] }
+A := struct { a : [i64; 2] }
+f := @abi(c) fn(p : A) -> S { S(b = [1, 2, 3], k = [p.a[1]]) }
+main := fn() -> u64 {
+  s : S = f(A(a = [1, 7]))
+  if s.b[0] == 1 and s.b[2] == 3 and s.k[0] == 7 { 42 } else { 1 }
+}' '' 'selfhost: @abi(c) aggregate with a' $m
+  check_abi_c_place result_f32_array 'S := struct { x : [f32; 1] }
+A := struct { a : [i64; 2] }
+f := @abi(c) fn(z : i64, a : A) -> S { S(x = [1.5]) }
+main := fn() -> u64 {
+  s : S = f(1, A(a = [1, 7]))
+  if s.x[0] == 1.5 { 42 } else { 1 }
+}' '' 'selfhost: @abi(c) aggregate with a' $m
 done
 check_abi_c_place slice_u32 'f := @extern @abi(c) fn(k : i64, s : Slice(u32), z : i64) -> i64
 main := fn() -> u64 {

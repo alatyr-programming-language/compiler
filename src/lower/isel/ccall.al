@@ -26,9 +26,8 @@ pub sxc_idx := fn(x : SxX, d : Decl) -> Option(i64) {
   Option(i64).None
 }
 ## Whether this selector places a struct at the type span `s`/`n` in an `@abi(c)` signature. The two-`u8`
-## struct, whose bytes share one eightbyte, is asked apart (`sxc_pair`). A narrow field beside others keeps a
-## word of its own here (`struct_words`), so a struct whose words have no class is left to `emit_fn`, which
-## refuses it with its source line when C is on the other side (`abi_c_struct_crosses`). The words of a struct
+## struct, whose bytes share one eightbyte, is asked apart (`sxc_pair`). One that does not cross is left to
+## `emit_fn`, which refuses it with its source line (`abi_c_struct_crosses`). The words of a struct
 ## over sixteen bytes lie in memory whatever they hold.
 sxc_struct := fn(x : SxX, d : Decl, s : usize, n : usize, a : rt::Arena) -> bool {
   if struct_decl_of(x.decls, x.src, s, n) < 0 or sxc_pair(x, s, n) { return false }
@@ -304,7 +303,7 @@ sxc_extern_agg := fn(x : SxX, d : Decl, s : usize, n : usize, a : rt::Arena) -> 
   if str_at((x.src + s), n) == "str" { return true }
   if struct_decl_of(x.decls, x.src, s, n) < 0 { return abi_c_enum_is_int(x.decls, x.src, s, n) }
   if sxc_pair(x, s, n) { return true }
-  if lower_layout::is_packed(x.decls, x.src, s, n) or not abi_c_struct_is_c(x.decls, x.src, s, n, a) { return false }
+  if not abi_c_part_is_c(x.decls, x.src, a, s, n) { return false }
   ## The classes and the copy are by the word, which a struct in the byte tier does not have.
   lower_layout::std_struct_is_word_granular(x.decls, x.src, s, n, a) and sxc_struct(x, d, s, n, a)
 }
