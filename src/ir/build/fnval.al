@@ -205,7 +205,7 @@ fv_decl_ok := fn(bp : ptr(mut IbB), d : Decl, pos : usize) -> bool {
   if d.name_len != 0 and lower::extern_symbol(src, d.name_start, d.name_len).n != 0 { return false }
   if ir::sig_has_fixed_array(d) or ir::sig_has_narrow_view(ib_b_decls(bp), src, d) { return false }
   if ir::f32cell::sig_f32_cell(ib_b_decls(bp), src, d) { return false }
-  ## no call through a value reads an array result, so its address is refused with the legacy one (`refuse_array_fn_address`)
+  ## an array result crosses only between functions built here, and a call through a value shows no callee (`lower::isel::SX_AR`)
   if lower::fixed_array_return_span(src, d.ret_ts, d.ret_tl).n != 0 { return false }
   no : Option(usize) = fv_count(src, pos)
   match no { Some(n) => { n == d.arity }; None => { false } }
@@ -436,7 +436,7 @@ pub ib_fn_call := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cv 
         mut w : usize = 0
         match wo { ArWords(k) => { w = k }; ArNo(c) => {} }
         if fc or w == 0 or w > 7 { return fv_no(bp, e, Construct.ECallResultAgg) }
-        ## The value may name a function the legacy emitter made, which returns no array (`lower::isel::SX_AR`).
+        ## The value may name a function the legacy emitter made (`lower::isel::SX_AR`).
         if ib_span_is_fixed_array(src, rs.s, rs.n) { return fv_no(bp, e, Construct.ECallResultAgg) }
         agg = ib_agg_named(bp, a, rs.s, rs.n)
         match agg { Some(st) => { if st.size != 8 * w { return fv_no(bp, e, Construct.ECallResultAgg) } }; None => { return fv_no(bp, e, Construct.ECallResultAgg) } }

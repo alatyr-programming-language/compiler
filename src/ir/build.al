@@ -24,10 +24,15 @@ stmt_any := ast::stmt_any
 stmt_next := ast::stmt_next
 param_p := ast::param_p
 streq := lower_ctx::streq
+(co_call_held, ib_callee_of) := callee
+(lq_bytes) := layoutq
+(ta_omitted) := targs
 ## Array places below a name: fields of places, elements' fields (`src/ir/build/deep.al`).
 (ib_bs_agarr_copy_decl, ib_agarr_field_at, ib_agarr_field_ty, ib_agarr_pure_field, ib_arr_pure_field, ib_deep_agarr, ib_deep_agarr_ty, ib_deep_arr, ib_place_steps, ib_roots_global) := deep
 ## Views of structs, enums and views; view fields; array parameters of such elements (`src/ir/build/views.al`).
-(ib_view_ty_el, ib_vel_mem, ib_pair_inner, ib_mark_view, ib_cross_view, ib_call_view, IbVF, ib_vf_el, ib_view_fld, ib_view_fty, ib_view_fld_crosses, ib_view_fld_of, ib_view_fld_value, ib_ref_view_value, ib_bs_view_fld_store, ib_view_expr_el, ib_view_el, ib_pair_elem, ib_pair_elem_value, ib_view_agg_place, ib_view_agg_type, ib_place_in_view, ib_agarr_param_of) := views
+(ib_view_ty_el, ib_vel_mem, ib_pair_inner, ib_mark_st_slice_run, ib_mark_view, ib_cross_view, ib_call_view, IbVF, ib_vf_el, ib_view_fld, ib_view_fty, ib_view_fld_crosses, ib_view_fld_of, ib_view_fld_value, ib_ref_view_value, ib_st_view_el, ib_is_st_view, ib_st_view_value, ib_st_elem_view_value, ib_bs_view_fld_store, ib_view_expr_el, ib_view_el, ib_pair_elem, ib_pair_elem_value, ib_view_agg_place, ib_view_agg_type, ib_place_in_view, ib_agarr_param_of) := views
+## Whether a callee passes a view on as the address of its elements (`src/ir/build/handon.al`).
+(ib_wants_elems) := handon
 ## Raw unions (`src/ir/build/unions.al`).
 (ib_union_named, ib_st_is_union, ib_union_lit_into, ib_union_store_ok) := unions
 ## Tuples and fixed arrays across a call, and unannotated literals (`src/ir/build/tuples.al`).
@@ -1220,7 +1225,15 @@ ib_bx_global_at := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), di
   match lower_layout::brand_ctor_value(ib_b_decls(bp), src, d.value) { Some(bv) => { lit = ib_num_value(bv) }; None => {} }
   match lit {
     Some(v) => { if not mutable { d := ib_konst(bp, a, k, ib_canon(v, k)); return Option(VRegId).Some(d) } }
-    None => {}
+    ## Epic #1992: a constant expression over literals (`MIN : i64 = 0 - 9223372036854775807 - 1`) is its
+    ## exact value (Comptime §1.1, CT-16), folded as in a body (`ib_lit_fold`). x86_64 lays down no cell
+    ## for an immutable scalar, so a `load` of it could not be selected.
+    None => {
+      if not mutable and kty_is_int(k.ty) {
+        xv : Option(i64) = ib_lit_fold(bp, d.value)
+        match xv { Some(x) => { if ib_fold_fits(x, k) { return Option(VRegId).Some(ib_konst(bp, a, k, ib_canon(x, k))) } }; None => {} }
+      }
+    }
   }
   f := ib_b_f(bp)
   pa := ib_global_addr(bp, a, di, d)
@@ -1259,22 +1272,29 @@ ib_bx_logic := fn(bp : ptr(mut IbB), in out a : rt::Arena, b : AstBin, l : ptr(E
   lk : AstLogic = ib_logic_of(b)
   ## `a and b`: b when a, else false. `a or b`: true when a, else b. `not a`: false when a, else true.
   if ib_logic_is_and(lk) {
-    rv := ib_bool_operand(bp, a, r)?
-    ib_mov(bp, a, res, rv)
+    if not ib_logic_right(bp, a, r, res) { return Option(VRegId).None }
   } else {
     t1 := ib_konst(bp, a, ib_bool_ks(), ib_logic_then(lk))
     ib_mov(bp, a, res, t1)
   }
   ib_plain(bp, a, Op.OpElse)
   if ib_logic_is_or(lk) {
-    rv2 := ib_bool_operand(bp, a, r)?
-    ib_mov(bp, a, res, rv2)
+    if not ib_logic_right(bp, a, r, res) { return Option(VRegId).None }
   } else {
     f1 := ib_konst(bp, a, ib_bool_ks(), ib_logic_else(lk))
     ib_mov(bp, a, res, f1)
   }
   ib_plain(bp, a, Op.OpEnd)
   Option(VRegId).Some(res)
+}
+## The right operand of `and` / `or`, moved into `res` in its own branch. One that diverges
+## (`c or panic(…)`) assigns nothing: the other branch still falls through, so the operator does too.
+## Answers false when the operand is refused.
+ib_logic_right := fn(bp : ptr(mut IbB), in out a : rt::Arena, r : ptr(Expr), res : VRegId) -> bool {
+  vo : Option(VRegId) = ib_bool_operand(bp, a, r)
+  match vo { Some(v) => { ib_mov(bp, a, res, v) }; None => { if not ib_branch_ok(bp, false) { return false } } }
+  ib_b_set_term(bp, false)
+  true
 }
 ## The three short-circuit operators.
 AstLogic := enum { LAnd, LOr, LNot }
@@ -1893,7 +1913,7 @@ ib_call := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs : usize
   ## (`conv_kind`), so only a brand that sema also reads as a scalar name can be routed. Every other
   ## brand is asked the same question by the same helper, so it is asked once, here.
   bu := lower_layout::brand_underlying(ib_b_decls(bp), src, cs, cl)
-  if bu.n != 0 and na == 1 and not ib_fn_named(bp, cs, cl) {
+  if bu.n != 0 and na == 1 and not ib_fn_meant(bp, cs, cl) {
     cvs : Option(CallOut) = ib_call_brand_convert(bp, a, e, cs, cl, na, ah)
     match cvs { Some(co) => { return co }; None => {} }
   }
@@ -1904,7 +1924,7 @@ ib_call := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs : usize
   }
   ## Slice 5a: `B(v)` of a brand or a required type — the contract construction of Types §8.1 (no
   ## conversion matched above: `ib_call_brand_convert`).
-  if bu.n != 0 and na == 1 and not ib_fn_named(bp, cs, cl) {
+  if bu.n != 0 and na == 1 and not ib_fn_meant(bp, cs, cl) {
     bcv : Option(VRegId) = ib_bx_brand_ctor(bp, a, e, cs, cl, bu.s, bu.n, ah)
     return ib_call_out(bcv)
   }
@@ -1925,7 +1945,13 @@ ib_call := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs : usize
   lo : Option(LayoutQ) = ib_layout_q_of(nm)
   match lo {
     Some(q) => {
-      if na == 1 { lv : Option(VRegId) = ib_bx_layout_q(bp, a, e, q, ah); return ib_call_out(lv) }
+      if na == 1 {
+        ## The answer is a constant: laying out a union for it marks nothing (`ib_union_named`).
+        was := fn_agg_field(ib_b_f(bp))
+        lv : Option(VRegId) = ib_bx_layout_q(bp, a, e, q, ah)
+        fn_put_agg_field(ib_b_f(bp), was)
+        return ib_call_out(lv)
+      }
     }
     None => {}
   }
@@ -1988,6 +2014,37 @@ ib_bx_panic := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), na : u
   ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallBuiltin)
   CallOut.CoRefused
 }
+## After the call `e` of a function that never returns: the block ends there (`never_end`).
+ib_never_end := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) {
+  never_end(ib_b_f(bp), a, ib_span_of(bp, e))
+  ib_b_set_term(bp, true)
+}
+## Is `e` a call that never returns: of `panic`, or of a function of type `Never`? Then it is built (or
+## refused) here, for a position whose value is no vreg, and there is no value to go on with.
+ib_diverging_call := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> bool {
+  match deref(e) {
+    Expr::Call(cs, cl, na, ah) => {
+      mut never := lower_layout::intrinsic_callee(ib_b_decls(bp), ib_b_src(bp), cs, cl) == "panic"
+      if not never {
+        ce : IbCallee = ib_callee(bp, a, cs, cl)
+        match ce {
+          CeFn(i) => { never = decl_never(ib_b_decls(bp), ib_b_src(bp), deref(ib_decl_ptr(ib_b_decls(bp), usize(i)))) }
+          CeGen(i) => { never = decl_never(ib_b_decls(bp), ib_b_src(bp), deref(ib_decl_ptr(ib_b_decls(bp), usize(i)))) }
+          CeNo(c) => {}
+        }
+      }
+      if never { co : CallOut = ib_call(bp, a, e, cs, cl, na, ah) }
+      return never
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
+      | Expr::Bitcast | Expr::Loop => {}
+  }
+  false
+}
+## May the build go on after a branch that answered `ok`: it left a value, or it diverged?
+ib_branch_ok := fn(bp : ptr(mut IbB), ok : bool) -> bool { ok or (ib_b_term(bp) and not ib_b_failed(bp)) }
 ## The abort of `panic`: `write(2, pa, len)`, then `exit(1)`. The length is `lno`, or the constant `sl` of a
 ## literal message.
 ib_panic_abort := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pa : VRegId, lno : Option(VRegId), sl : usize) -> CallOut {
@@ -2198,7 +2255,8 @@ ib_rotate := fn(bp : ptr(mut IbB), in out a : rt::Arena, sk : ShiftK, k : IbKS, 
 ib_call_user := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs : usize, cl : usize, na : usize, ah : Option(ptr(mut Arg))) -> CallOut {
   tpo : Option(IbTpl) = ib_print_tpl(bp, a, cs, cl, na)
   match tpo { Some(tp) => { return ib_print(bp, a, e, tp, ah) }; None => {} }
-  ce : IbCallee = ib_callee(bp, a, cs, cl)
+  ce : IbCallee = ib_callee_of(bp, a, cs, cl, na, ah)
+  if not co_call_held(bp, a, ce, cs, cl, ah) { return ib_call_out(ib_no_call(bp, e, Construct.ECallOverload)) }
   match ce { CeFn(x) => { return ib_call_decl(bp, a, e, usize(x), na, ah) }; CeGen(g) => {}; CeNo(c) => {} }
   fo : Option(IbFull) = ib_omitted(bp, a, cs, cl, na, ah)
   match fo { Some(fc) => { return ib_call_full(bp, a, e, cs, cl, fc) }; None => {} }
@@ -2215,7 +2273,11 @@ ib_call_user := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs : 
     }
   }
   match ce {
-    CeGen(g2) => { return ib_call_generic(bp, a, e, cs, cl, usize(g2), na, ah) }
+    CeGen(g2) => {
+      to : Option(IbFull) = ta_omitted(bp, a, usize(g2), na, ah)
+      match to { Some(tc) => { return ib_call_full(bp, a, e, cs, cl, tc) }; None => {} }
+      return ib_call_generic(bp, a, e, cs, cl, usize(g2), na, ah)
+    }
     CeNo(c2) => { ib_refuse_call(bp, e, NyWhy.NwOutside, c2) }
     CeFn(x2) => {}
   }
@@ -2670,7 +2732,7 @@ ib_omitted := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : usize
   if na == 0 { return none }
   decls := ib_b_decls(bp)
   src := ib_b_src(bp)
-  if ib_name_local(bp, cs, cl) and (cs == 0 or str_at((src + cs - 1), 1) != ".") { return none }
+  if ib_name_local(bp, cs, cl) and not ib_after_dot(src, cs) { return none }
   bn : IbSpan = ib_last_segment(src, cs, cl)
   cnt := rt::vec_len(deref(decls))
   th := lower_layout::lni_hash(src, bn.s, bn.n)
@@ -2863,22 +2925,169 @@ ib_sig_resolves_here := fn(bp : ptr(mut IbB), d : Decl) -> bool {
   }
   true
 }
+## The next position from `p` on that is neither whitespace nor in a `##` comment.
+ib_attr_skip := fn(src : ptr(u8), p0 : usize) -> usize {
+  mut p := p0
+  loop {
+    c := str_at((src + p), 1)
+    if c == " " or c == "\n" or c == "\t" or c == "\r" { p = p + 1 }
+    else if str_at((src + p), 2) == "##" { while str_at((src + p), 1) != "\n" { p = p + 1 } }
+    else { return p }
+  }
+  p
+}
+## The position just past attribute `want` in the run of attributes before a value, which starts at `p0`.
+pub ib_attr_find := fn(src : ptr(u8), p0 : usize, want : str) -> Option(usize) {
+  mut p := ib_attr_skip(src, p0)
+  while str_at((src + p), 1) == "@" {
+    p = ib_attr_skip(src, p + 1)
+    ws := p
+    while lower_layout::ll_ident_byte(src, p) { p = p + 1 }
+    if str_at((src + ws), p - ws) == want { return Option(usize).Some(p) }
+    p = ib_attr_skip(src, p)
+    if str_at((src + p), 1) == "(" {
+      p = p + 1
+      mut depth := 1
+      while depth > 0 {
+        c := str_at((src + p), 1)
+        if c == "\"" {
+          p = p + 1
+          while str_at((src + p), 1) != "\"" { p = p + 1 }
+        } else if c == "(" { depth = depth + 1 }
+        else if c == ")" { depth = depth - 1 }
+        p = p + 1
+      }
+    }
+    p = ib_attr_skip(src, p)
+  }
+  Option(usize).None
+}
+## The attribute `want` of the value bound to the name `[name_s, name_s+name_l)`, as `ib_attr_find` answers.
+pub ib_value_attr := fn(src : ptr(u8), name_s : usize, name_l : usize, want : str) -> Option(usize) {
+  p := ib_attr_skip(src, name_s + name_l)
+  if str_at((src + p), 2) != ":=" { return Option(usize).None }
+  ib_attr_find(src, p + 2, want)
+}
+## Is the calling convention of the fn named at `[name_s, name_s+name_l)` C's on aarch64 (Functions §6.2): no
+## `@abi` in its attribute run, or `@abi(c)` or `@abi(aapcs64)`? Another selector, a user-defined `Abi` value
+## among them, names other registers, and so may one of those two names that the program declares itself. The
+## parser keeps no selector, so it is read from the source.
+ib_abi_is_aapcs64 := fn(decls : ptr(rt::Vec), src : ptr(u8), name_s : usize, name_l : usize) -> bool {
+  ao : Option(usize) = ib_value_attr(src, name_s, name_l, "abi")
+  match ao {
+    None => { true }
+    Some(q) => {
+      mut p := ib_attr_skip(src, q)
+      if str_at((src + p), 1) != "(" { return false }
+      s := ib_attr_skip(src, p + 1)
+      p = s
+      while lower_layout::ll_ident_byte(src, p) { p = p + 1 }
+      sel := str_at((src + s), p - s)
+      if sel != "c" and sel != "aapcs64" { return false }
+      n : IbNamed = ib_named_values(decls, src, sel)
+      n.hits == 0 and str_at((src + ib_attr_skip(src, p)), 1) == ")"
+    }
+  }
+}
+## How many declarations of the program, functions aside, have the bare name `nm`, and the last of them.
+IbNamed := struct { hits : usize, last : usize }
+ib_named_values := fn(decls : ptr(rt::Vec), src : ptr(u8), nm : str) -> IbNamed {
+  mut r := IbNamed(hits = 0, last = 0)
+  cnt := rt::vec_len(deref(decls))
+  mut i : usize = 0
+  while i < cnt {
+    d : Decl = deref(lower_ctx::decl_get(decls, i))
+    if not d.is_fn and d.name_len == nm.len and str_at((src + d.name_start), d.name_len) == nm { r.hits = r.hits + 1; r.last = i }
+    i = i + 1
+  }
+  r
+}
+## Does the type `[s, s+n)` of a C signature mean one thing in the whole program: a scalar's own name, a
+## pointer, or a brand or alias whose name, and every name down to its scalar, is declared once?
+## `ib_type_ks` asks a name with no regard for the module it is written in, and a struct `Id` here beside an
+## `Id := u64` elsewhere must not be passed as a word.
+ib_callc_ty_one := fn(decls : ptr(rt::Vec), src : ptr(u8), s0 : usize, n0 : usize) -> bool {
+  mut s := s0
+  mut n := n0
+  mut depth : usize = 0
+  while depth < 8 {
+    ko : Option(IbKS) = ib_name_ks(src, s, n)
+    match ko { Some(k) => { return true }; None => {} }
+    if n > 4 and str_at((src + s), 4) == "ptr(" { return true }
+    mut b := n
+    while b > 0 and lower_layout::ll_ident_byte(src, s + b - 1) { b = b - 1 }
+    r : IbNamed = ib_named_values(decls, src, str_at((src + s + b), n - b))
+    if r.hits != 1 { return false }
+    d : Decl = deref(lower_ctx::decl_get(decls, r.last))
+    if d.kind != lower_layout::DECL_KIND_VALUE { return false }
+    if d.arity == 1 and d.ret_tl != 0 { s = d.ret_ts; n = d.ret_tl }
+    else if d.alias_tl != 0 { s = d.alias_ts; n = d.alias_tl }
+    else { return false }
+    depth = depth + 1
+  }
+  false
+}
+## What `call_c` carries of an `@extern` declaration, and what C may call of an `@export`ed function (its body
+## reads its parameters and returns its result by the same rule): C's convention, no generic, at most
+## `call_c_max` parameters, each one integer-class word passed by value (no float, aggregate or `out`
+## parameter), and such a result or none. A C variadic's rest (`args : ...`, Functions §7.3) has no type to
+## judge here: each argument it takes is judged at the call. The instruction keeps the declaration's types on
+## its argument and result vregs, so a selector applies its target's C ABI and decides who extends a narrow
+## integer.
+pub ib_callc_sig_ok := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool {
+  if d.is_generic or d.arity > call_c_max() { return false }
+  if not ib_abi_is_aapcs64(decls, src, d.name_start, d.name_len) { return false }
+  if d.ret_tl != 0 and not ib_callc_ty_ok(decls, src, d.ret_ts, d.ret_tl) { return false }
+  mut pp := d.params_head
+  loop {
+    match pp {
+      Some(pq) => {
+        pm := deref(param_p(pq))
+        rest := lower_attrs::type_is_variadic_rest(src, pm.ts, pm.tl)
+        if not rest and (pm.pmode != 0 or not ib_callc_ty_ok(decls, src, pm.ts, pm.tl)) { return false }
+        pp = pm.next
+      }
+      None => { break }
+    }
+  }
+  true
+}
+ib_callc_ty_ok := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
+  if not ib_callc_ty_one(decls, src, s, n) { return false }
+  ko : Option(IbKS) = ib_type_ks(decls, src, s, n)
+  match ko { Some(k) => { call_c_ty_ok(k.ty) }; None => { false } }
+}
+## Whether the call of the `@extern` declaration `d` is built. Only a program with no legacy function has a
+## selector for `call_c` today (`aarch64-ir`, #2208); another target turns it on here.
+ib_callc_on := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool {
+  ap_all_ir() and ib_callc_sig_ok(decls, src, d)
+}
+## An argument the rest of a C variadic takes: at its own type, and an untyped integer literal at the
+## target's native signed integer. Its slot is canonical, so C's default promotion to `int` is already done.
+ib_callc_rest_arg := fn(bp : ptr(mut IbB), in out a : rt::Arena, ae : ptr(Expr)) -> Option(VRegId) {
+  mut k : IbKS = ib_ks_i64(Sgn.SgS)
+  if not vty_is_lit(sty_get_cur(ae)) { k = ib_ty(bp, ae)? }
+  if not call_c_ty_ok(k.ty) { return ib_no(bp, ae, NyWhy.NwOutside) }
+  ib_value_at(bp, a, ae, k)
+}
 ## The most value arguments the builder passes in one call.
 IB_MAX_ARGS : usize = 32
 ib_call_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), di : usize, na : usize, ah : Option(ptr(mut Arg))) -> CallOut {
   src := ib_b_src(bp)
   d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), di))
-  ## Only an Alatyr function with a body is called through the Alatyr convention; a syscall or an extern
-  ## is slice 2's `syscall` / `call_c`. More than `IB_MAX_ARGS` value arguments are outside the builder's
-  ## subset; each selector has its own limit (x86_64 passes the words past its registers on the stack,
+  ## Only an Alatyr function with a body is called through the Alatyr convention; an extern is a
+  ## `call_c`. More than `IB_MAX_ARGS` value arguments are outside the builder's subset;
+  ## each selector has its own limit (x86_64 passes the words past its registers on the stack,
   ## #2125; aarch64 and riscv64 decline a call past their registers, and the twin stays legacy).
   ## A slice variadic takes any number of arguments past its fixed parameters (Functions §7.2).
   rest : Option(Param) = ib_rest_param(d)
   mut varia := false
   match rest { Some(rp) => { varia = true }; None => {} }
-  if d.arity != na and (not varia or na + 1 < d.arity) { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallArity); return CallOut.CoRefused }
-  if d.arity > IB_MAX_ARGS or (na > IB_MAX_ARGS and not varia) { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallManyArgs); return CallOut.CoRefused }
-  if lower::extern_symbol(src, d.name_start, d.name_len).n != 0 {
+  ext := lower::extern_symbol(src, d.name_start, d.name_len).n != 0
+  va := ext and lower_attrs::decl_is_variadic(d, src, a)
+  if d.arity != na and (not varia and not va or na + 1 < d.arity) { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallArity); return CallOut.CoRefused }
+  if d.arity > IB_MAX_ARGS or na > IB_MAX_ARGS and not varia or va and na > call_c_max() { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallManyArgs); return CallOut.CoRefused }
+  if ext and not ib_callc_on(ib_b_decls(bp), src, d) {
     ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallExtern)
     return CallOut.CoRefused
   }
@@ -2887,7 +3096,8 @@ ib_call_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), di : 
   ## another module whose signature names a struct or enum that does not mean the same declaration from
   ## here, or that is ambiguous from here, is not called from the IR: the caller stays legacy, rather
   ## than resolve another module's `Error` or reject a valid program as ambiguous (#1731's review, B1).
-  if not ib_sig_resolves_here(bp, d) {
+  ## A variadic's rest is no type to resolve, and `call_c` admits no struct or enum anywhere else.
+  if not va and not ib_sig_resolves_here(bp, d) {
     ib_refuse_expr(bp, e, NyWhy.NwOutside)
     return CallOut.CoRefused
   }
@@ -2896,7 +3106,8 @@ ib_call_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), di : 
   mut res : Option(IbKS) = Option(IbKS).None
   ## Slice 3d: a one- or two-word struct result is received in a fresh frame object.
   mut agg : Option(IbSt) = Option(IbSt).None
-  if d.ret_tl != 0 {
+  never := decl_never(ib_b_decls(bp), src, d)
+  if d.ret_tl != 0 and not never {
     mut agg_ret := false
     mut rfc := false
     aro : IbAggRet = ib_agg_ret(ib_b_decls(bp), src, d.ret_ts, d.ret_tl, a, rfc)
@@ -2934,9 +3145,12 @@ ib_call_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), di : 
             pm := deref(param_p(pq))
             ## The slice variadic is the last parameter: its arguments are all that is left (below).
             if pm.pmode == 3 { break }
-            avo : Option(VRegId) = ib_arg(bp, a, e, d, pm, ga.e)
+            c_rest := va and lower_attrs::type_is_variadic_rest(src, pm.ts, pm.tl)
+            mut avo : Option(VRegId) = Option(VRegId).None
+            if c_rest { avo = ib_callc_rest_arg(bp, a, ga.e) } else { avo = ib_arg(bp, a, e, d, pm, ga.e) }
             match avo { Some(av) => { k1 := wb_push(args, a, usize(av)) }; None => { return CallOut.CoRefused } }
-            pp = pm.next
+            ## C's rest is the last parameter and takes every argument left.
+            if not c_rest { pp = pm.next }
           }
           None => { return CallOut.CoRefused }
         }
@@ -2965,7 +3179,9 @@ ib_call_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), di : 
     }
   }
   f := ib_b_f(bp)
-  mut it := inst0(Op.OpCall)
+  mut op := Op.OpCall
+  if ext { op = Op.OpCallC }
+  mut it := inst0(op)
   dnm := str_at((src + d.name_start), d.name_len)
   sym := prog_sym(ib_b_p(bp), a, di, dnm.ptr, dnm.len)
   ocallee := o_sym(sym)
@@ -2996,6 +3212,7 @@ ib_call_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), di : 
     None => {}
   }
   i0 := emit(f, a, it)
+  if never { ib_never_end(bp, a, e) }
   CallOut.CoVoid
 }
 ## IR-40 (#1786): a call to generic function `di`, built as a call to its INSTANCE. The builder does not
@@ -3015,8 +3232,8 @@ ib_call_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), di : 
 ##   type parameter is a pointer whatever the argument (`ptr(T)`); any other spelling that names a type
 ##   parameter (`Option(T)`, `[T; 4]`) is refused, and so is a signature type of another module that
 ##   does not resolve alike from here (#1731's rule, as `ib_sig_resolves_here`);
-## - the callee is not a member of an overload set, an extern, or guarded by `when`; an `@inline` one is
-##   substituted (`ib_inline_inst`).
+## - the callee is not a member of an overload set, an extern, or behind a `when` guard that does not fold to
+##   true; an `@inline` one is substituted (`ib_inline_inst`).
 ## The value arguments are passed in order with the type arguments left out, as the legacy caller erases
 ## them. The result is checked against sema's record of the call, which substitutes the instance's
 ## arguments (docs/ir.md §3.8 item 8).
@@ -3030,14 +3247,14 @@ ib_call_generic := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs
     ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallOverload)
     return CallOut.CoRefused
   }
-  if lower::extern_symbol(src, d.name_start, d.name_len).n != 0 { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallExtern); return CallOut.CoRefused }
+  ## An instance has no C symbol: `ib_callc_sig_ok` refuses every generic extern.
+  if lower::extern_symbol(src, d.name_start, d.name_len).n != 0 and not ib_callc_on(decls, src, d) { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallExtern); return CallOut.CoRefused }
   ## The legacy emitter routes a generic call to a non-generic function of the same name when the
   ## arguments fit it (`lower::nongen_type_match`), a choice made from the argument's shape; the IR call
   ## would name the generic's instance instead. Such a namesake, in any module, refuses the call when it
   ## takes as many arguments as the call writes, or when it stands beside the callee in one module, which
   ## a qualified call reads as the function meant (`lower::generic_decl_of`).
   if ib_nongen_namesake_fits(decls, src, d, Option(usize).Some(na), ib_span_is_qualified(src, cs, cl)) { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallGenericLegacy); return CallOut.CoRefused }
-  if expr_present(d.when_cond) { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallGeneric); return CallOut.CoRefused }
   if na != d.arity { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallGenericImplicit); return CallOut.CoRefused }
   if na - ntp > IB_MAX_ARGS { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallManyArgs); return CallOut.CoRefused }
   ## The instance a target defines is the one its legacy instance pass collected, and that pass binds a
@@ -3057,12 +3274,22 @@ ib_call_generic := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs
     ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallGenericTArg)
     return CallOut.CoRefused
   }
+  ## The guard fold stops the compiler at `Option(bool)`, whose niche has no layout yet, so such a call is
+  ## refused before it: a target that compiled the program still does.
+  if expr_present(d.when_cond) and (lower_layout::is_bool_niche_pending(src, t.ts, t.tl) or lower_layout::is_bool_niche_pending(src, t.ts2, t.tl2) or lower_layout::is_bool_niche_pending(src, t.ts3, t.tl3)) {
+    ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallGeneric)
+    return CallOut.CoRefused
+  }
+  ## A `when` guard that does not fold to true leaves it open whether the instance exists (CT-4).
+  ## So does one that compares a size the fold gets wrong (`lower::ir_guard_admits`).
+  if expr_present(d.when_cond) and not lower::ir_guard_admits(d, decls, src, t.ts, t.tl, t.ts2, t.tl2, t.ts3, t.tl3, a) { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallGeneric); return CallOut.CoRefused }
   ## The result first, as for a plain call.
   mut res : Option(IbKS) = Option(IbKS).None
   ## Slice 3 of #1994: a `-> T` result at a struct or enum argument is received in a fresh frame object,
   ## as a plain callee's aggregate result (`ib_call_decl`).
   mut agg : Option(IbSt) = Option(IbSt).None
-  if d.ret_tl != 0 {
+  never := decl_never(decls, src, d)
+  if d.ret_tl != 0 and not never {
     rko : Option(IbKS) = ib_gen_ks(bp, d, g, d.ret_ts, d.ret_tl)
     match rko {
       Some(kr) => {
@@ -3113,10 +3340,13 @@ ib_call_generic := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs
                   pao : Option(IbSpan) = ib_inst_agg_arg(decls, src, g, d.mod_start, d.mod_len, pm.ts, pm.tl, a)
                   match pao {
                     Some(pa) => {
+                      if pm.pmode != 0 and ib_pair_local(bp, av.e) and ib_names_pair(bp, a, pa) and ib_wants_elems(bp, a, d, pa.s, pa.n) { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallArgMode); return CallOut.CoRefused }
                       mut ps : Param = pm
                       ps.ts = pa.s
                       ps.tl = pa.n
-                      ao : Option(VRegId) = ib_arg(bp, a, e, d, ps, av.e)
+                      ## the legacy instance reads a local view of `str`s from its pair, as it does a struct's address
+                      mut ao : Option(VRegId) = if pm.pmode != 0 { ib_str_view_arg(bp, a, pa, av.e) } else { Option(VRegId).None }
+                      match ao { Some(sa) => {}; None => { ao = ib_arg(bp, a, e, d, ps, av.e) } }
                       match ao { Some(v) => { k2 := wb_push(args, a, usize(v)) }; None => { return CallOut.CoRefused } }
                     }
                     None => {
@@ -3173,6 +3403,7 @@ ib_call_generic := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs
     None => {}
   }
   i0 := emit(f, a, it)
+  if never { ib_never_end(bp, a, e) }
   CallOut.CoVoid
 }
 ## The most `@inline` instances substituted one inside another. The marker on a recursive function is
@@ -3755,7 +3986,14 @@ ib_arg := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cd : Decl, 
             vel := ib_view_el(vp)
             wpo : Option(IbVEl) = ib_view_ty_el(bp, a, pm.ts, pm.tl)
             match wpo {
-              Some(wel) => { if ib_vel_same(vel, wel) and (ib_vel_agg(wel) or (ib_vel_pair(wel) and wel.di != 0)) { ib_cross_view(bp, vel); return Option(VRegId).Some(ib_addr_obj(bp, a, vp.fr)) } }
+              Some(wel) => {
+                ## the callee may hand the parameter on as the address of the elements (`handon`): the call stays with
+                ## the legacy emitter
+                if ib_pair_local(bp, ae) and ib_vel_by_ref(ib_b_src(bp), wel) and ib_wants_elems(bp, a, cd, pm.ts, pm.tl) { return ib_no_call(bp, e, Construct.ECallArgMode) }
+                if ib_vel_same(vel, wel) and ib_vel_by_ref(ib_b_src(bp), wel) { ib_cross_view(bp, vel); return Option(VRegId).Some(ib_addr_obj(bp, a, vp.fr)) }
+                ## the callee is a legacy one that keeps the parameter's new pair to itself: its caller stays legacy too
+                if ib_vel_legacy_copy(ib_b_src(bp), wel) { return ib_no_call(bp, e, Construct.ECallArgMode) }
+              }
               None => {}
             }
           }
@@ -3764,7 +4002,8 @@ ib_arg := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cd : Decl, 
         pso : Option(IbSt) = ib_agg_named(bp, a, pm.ts, pm.tl)
         match pso {
           Some(pst) => {
-            if ib_st_is_enum(bp, pst) or ib_struct_param_ok(bp, a, pst, IbNk.NkUnsigned) {
+            if ib_st_is_enum(bp, pst) or ib_byte_ref_ok(bp, a, pst) or ib_struct_param_ok(bp, a, pst, IbNk.NkUnsigned) {
+              fn_set_place_out(ib_b_f(bp))
               plo : Option(IbPlace) = ib_by_place_arg(bp, a, ae)
               match plo {
                 Some(pl) => { if pl.di == pst.di { return Option(VRegId).Some(ib_place_ptr(bp, a, pl)) } }
@@ -3860,7 +4099,7 @@ ib_recv_ref := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pm : P
 ## names its type arguments keeps its name where the source has it, after the `.`; sema gives a call that
 ## omits them a name of its own, so there the receiver's own end is followed by the `.`.
 ib_reads_as_receiver := fn(src : ptr(u8), cs : usize, ae : ptr(Expr)) -> bool {
-  if cs != 0 and str_at((src + cs - 1), 1) == "." { return true }
+  if ib_after_dot(src, cs) { return true }
   match deref(ae) {
     Expr::Var(s, n) => { str_at((src + s + n), 1) == "." }
     Expr::Field(fb, fs, fl) => { str_at((src + fs + fl), 1) == "." }
@@ -3890,6 +4129,7 @@ ib_recv_ref_at := fn(bp : ptr(mut IbB), in out a : rt::Arena, po : Option(IbSpan
       match sto {
         Some(st) => {
           if not ib_st_is_enum(bp, st) and not ib_struct_word(bp, a, st) { return none }
+          fn_set_place_out(ib_b_f(bp))
           plo : Option(IbPlace) = ib_by_place_arg(bp, a, ae)
           match plo {
             Some(pl) => { if pl.di == st.di { return Option(VRegId).Some(ib_place_ptr(bp, a, pl)) } }
@@ -3908,7 +4148,7 @@ ib_recv_ref_at := fn(bp : ptr(mut IbB), in out a : rt::Arena, po : Option(IbSpan
 ib_is_receiver := fn(src : ptr(u8), e : ptr(Expr), ae : ptr(Expr)) -> bool {
   match deref(e) {
     Expr::Call(cs, cl, na, ah) => {
-      if cs == 0 or str_at((src + cs - 1), 1) != "." { return false }
+      if not ib_after_dot(src, cs) { return false }
       match ah {
         Some(hq) => { hd := deref(arg_p(hq)); hd.e == ae }
         None => { false }
@@ -4150,12 +4390,18 @@ ib_callee := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : usize)
     bv : IbB = deref(bp)
     mut only : u64 = gfound
     match found { Some(x) => { only = x }; None => {} }
-    if (cs == 0 or str_at((src + cs - 1), 1) != ".") and lower::callee_shadowed(decls, src, cs, cl, bv.mod_s, bv.mod_n, i64(only)) { return IbCallee.CeNo(Construct.ECallUnbound) }
+    if not ib_after_dot(src, cs) and lower::callee_shadowed(decls, src, cs, cl, bv.mod_s, bv.mod_n, i64(only)) { return IbCallee.CeNo(Construct.ECallUnbound) }
     match found { Some(x) => { return IbCallee.CeFn(x) }; None => { return IbCallee.CeGen(gfound) } }
   }
   qo : Option(IbCallee) = ib_callee_qual(bp, a, cs, cl)
   match qo { Some(q) => { return q }; None => {} }
   IbCallee.CeNo(ib_callee_none_why(bp, cs, cl))
+}
+## Whether the name at `cs` is written after a `.`, as a method is (`x.f()`); the end of a range is not
+## (`0..f(x)`, #2382).
+ib_after_dot := fn(src : ptr(u8), cs : usize) -> bool {
+  if cs == 0 or str_at((src + cs - 1), 1) != "." { return false }
+  cs == 1 or str_at((src + cs - 2), 1) != "."
 }
 ## Whether the callee span `[cs, cs+cl)` is a module path (`m::f`, `a::b::f`).
 ib_span_is_qualified := fn(src : ptr(u8), cs : usize, cl : usize) -> bool {
@@ -4176,6 +4422,7 @@ ib_span_is_qualified := fn(src : ptr(u8), cs : usize, cl : usize) -> bool {
 ## declaration belongs to a module the head names (`lower::qual_callee_in_head`): the resolver's
 ## fallbacks answer an unmatched head with a same-named function of ANOTHER module, and on a cut-down set
 ## `b::f` would call the entry module's `f` where the legacy emitter traps (review of PR #1748, B1).
+## A head that is no module is followed one hop (`lower::qual_callee_by_hop`): a re-export, or a type.
 ## `None` covers four cases: the span is not a module path, it is a method (UFCS) form (#1366), nothing
 ## resolves, or what resolves is not in the head's module. The caller names the cause in each case
 ## (`ECallQualified` for the last two). A resolved callee is still refused, by name, when its identity is
@@ -4189,10 +4436,15 @@ ib_callee_qual := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : u
   bv : IbB = deref(bp)
   src := bv.src
   if not ib_span_is_qualified(src, cs, cl) { return Option(IbCallee).None }
-  if cs != 0 and str_at((src + cs - 1), 1) == "." { return Option(IbCallee).None }
+  if ib_after_dot(src, cs) { return Option(IbCallee).None }
   ri : i64 = lower::resolve_callee_idx(bv.decls, src, cs, cl, bv.mod_s, bv.mod_n)
-  if not lower::qual_callee_in_head(bv.decls, src, cs, cl, bv.mod_s, bv.mod_n, ri) { return Option(IbCallee).None }
-  ib_callee_at(bp, a, ri)
+  if lower::qual_callee_in_head(bv.decls, src, cs, cl, bv.mod_s, bv.mod_n, ri) { return ib_callee_at(bp, a, ri) }
+  hi : i64 = lower::qual_callee_by_hop(bv.decls, src, cs, cl, bv.mod_s, bv.mod_n)
+  if hi < 0 { return Option(IbCallee).None }
+  ho : Option(IbCallee) = ib_callee_at(bp, a, hi)
+  ## An overload set is picked from by the resolver's own answer (`ib_callee_of`), which is not this one.
+  match ho { Some(c) => { match c { CeNo(w) => { return Option(IbCallee).None }; CeFn(x) => {}; CeGen(g) => {} } }; None => {} }
+  ho
 }
 ## A bare callee `f` whose name more than one module declares (#1772). A module scope binds a name once
 ## (Modules §5, Declarations §6.2), and an overload set is bindings in ONE scope (Functions §1.4), so
@@ -4202,15 +4454,19 @@ ib_callee_qual := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : u
 ## #2292). The function is the one x86's call emission binds the name to (`lower::resolve_callee_idx`, as
 ## for a qualified callee), taken only when `lower::bare_callee_own` confirms that binding: the resolver's
 ## last step answers a name nothing in scope binds with the first-declared function, which is a guess
-## here, refused as `ECallUnbound`. A method (UFCS) form (#1366) and a name the function itself binds (a
-## local or parameter shadows the module's, Declarations §6.1) are refused by their own causes.
+## here, refused as `ECallUnbound`. A method form `x.f(…)` is `f(x, …)` whatever its receiver (Grammar §3.4),
+## so it means the same function; one the module does not bind is refused as `ECallMethod`. A name the function
+## itself binds (a local or parameter shadows the module's, Declarations §6.1) is refused by its own cause.
 ib_callee_bare := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : usize) -> IbCallee {
   bv : IbB = deref(bp)
   src := bv.src
-  if cs != 0 and str_at((src + cs - 1), 1) == "." { return IbCallee.CeNo(Construct.ECallMethod) }
   if ib_name_local(bp, cs, cl) { return IbCallee.CeNo(Construct.ECallFnValue) }
   ri : i64 = lower::resolve_callee_idx(bv.decls, src, cs, cl, bv.mod_s, bv.mod_n)
-  if not lower::bare_callee_own(bv.decls, src, cs, cl, bv.mod_s, bv.mod_n, ri) { return IbCallee.CeNo(Construct.ECallUnbound) }
+  if not lower::bare_callee_own(bv.decls, src, cs, cl, bv.mod_s, bv.mod_n, ri) {
+    ## `parts.len()` names a built-in of the receiver's type, or a library function its type selects.
+    if ib_after_dot(src, cs) { return IbCallee.CeNo(Construct.ECallMethod) }
+    return IbCallee.CeNo(Construct.ECallUnbound)
+  }
   co : Option(IbCallee) = ib_callee_at(bp, a, ri)
   match co { Some(c) => { c }; None => { IbCallee.CeNo(Construct.ECallUnbound) } }
 }
@@ -4262,7 +4518,7 @@ ib_callee_none_why := fn(bp : ptr(mut IbB), cs : usize, cl : usize) -> Construct
   if ap_defer_marker(src, cs, cl) { return Construct.ECallDefer }
   if ib_name_local(bp, cs, cl) { return Construct.ECallFnValue }
   if ib_span_is_qualified(src, cs, cl) { return Construct.ECallQualified }
-  if cs != 0 and str_at((src + cs - 1), 1) == "." { return Construct.ECallMethod }
+  if ib_after_dot(src, cs) { return Construct.ECallMethod }
   cnt := rt::vec_len(deref(bv.decls))
   th := lower_layout::lni_hash(src, cs, cl)
   mut nj := lower_layout::lni_lo(bv.decls, cnt, th)
@@ -4376,10 +4632,17 @@ ib_struct_named := fn(bp : ptr(mut IbB), in out a : rt::Arena, s0 : usize, n0 : 
                 ## Slice 3n: a field of a struct or enum type the builder lays out is a sub-object at the
                 ## field's place (`ib_field_agg`); not inside a `@packed` struct.
                 if packed { return Option(IbSt).None }
+                ## Epic #1992: in a WORD-tier struct, a run of niche-folded `Option(ptr(T))` cells, one
+                ## pointer word each (`ib_folded_arr_len`, Types §6.2).
+                mut cells := false
+                if not lev {
+                  flo : Option(u64) = ib_folded_arr_len(bp, a, fd.ts, fd.tl)
+                  match flo { Some(fln) => { cells = true }; None => {} }
+                }
                 fsp : IbSpan = ib_type_span_full(bv.src, fd.ts, fd.tl)
                 ## An array of structs or enums, in a WORD-tier struct (`ib_agarr_field_ty`).
-                mut agf := false
-                if not lev {
+                mut agf := cells
+                if not agf and not lev {
                   gro : Option(IbAgArr) = ib_agarr_field_ty(bp, a, fd.ts, fd.tl, fd.wsize)
                   match gro { Some(gr) => { agf = true }; None => {} }
                 }
@@ -4390,6 +4653,7 @@ ib_struct_named := fn(bp : ptr(mut IbB), in out a : rt::Arena, s0 : usize, n0 : 
                   match vfo { Some(vfe) => { agf = true }; None => {} }
                 }
                 if not agf {
+                  if ib_member_elems(bv.decls, bv.src, a, fsp.s, fsp.n, false) { return Option(IbSt).None }
                   so : Option(IbSt) = ib_agg_named(bp, a, fsp.s, fsp.n)
                   match so { Some(sub) => {}; None => { return Option(IbSt).None } }
                 }
@@ -4648,6 +4912,16 @@ ib_copy_into := fn(bp : ptr(mut IbB), in out a : rt::Arena, dst : FrameId, src :
   it.n = n
   i := emit(ib_b_f(bp), a, it)
 }
+## `copy %p, $src, n`: the object `src` to where the pointer `p` points.
+ib_copy_to_vreg := fn(bp : ptr(mut IbB), in out a : rt::Arena, p : VRegId, src : FrameId, n : usize) {
+  mut it := inst0(Op.OpCopy)
+  opv := o_vreg(p)
+  set_a(it, opv)
+  osrc := o_frame(src)
+  set_b(it, osrc)
+  it.n = n
+  i := emit(ib_b_f(bp), a, it)
+}
 ## `zero $k, n`.
 ib_zero_obj := fn(bp : ptr(mut IbB), in out a : rt::Arena, fr : FrameId, n : usize) {
   mut it := inst0(Op.OpZero)
@@ -4698,7 +4972,7 @@ ib_agg_type_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> 
       fvo : Option(IbFnV) = ib_fn_callee(bp, cs, cl)
       match fvo { Some(cv) => { return ib_fn_result_agg(bp, a, cv) }; None => {} }
       if cl != 0 and ast::ecallee_is(cs) { return ib_fn_expr_result_agg(bp, a, ah) }
-      ce : IbCallee = ib_callee(bp, a, cs, cl)
+      ce : IbCallee = ib_callee_of(bp, a, cs, cl, na, ah)
       match ce {
         CeFn(di) => {
           d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), usize(di)))
@@ -4709,7 +4983,15 @@ ib_agg_type_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> 
       }
       fo : Option(IbFull) = ib_omitted(bp, a, cs, cl, na, ah)
       match fo { Some(gc) => { return ib_gen_call_agg_type(bp, a, gc.di, gc.na, Option(ptr(mut Arg)).Some(gc.ah)) }; None => {} }
-      match ce { CeGen(g2) => { return ib_gen_call_agg_type(bp, a, usize(g2), na, ah) }; CeFn(d2) => {}; CeNo(c2) => {} }
+      match ce {
+        CeGen(g2) => {
+          to : Option(IbFull) = ta_omitted(bp, a, usize(g2), na, ah)
+          match to { Some(tc) => { return ib_gen_call_agg_type(bp, a, tc.di, tc.na, Option(ptr(mut Arg)).Some(tc.ah)) }; None => {} }
+          return ib_gen_call_agg_type(bp, a, usize(g2), na, ah)
+        }
+        CeFn(d2) => {}
+        CeNo(c2) => {}
+      }
     }
     ## Slice 4a: an enum literal names its enum; a generic one names no instance, so only an annotation types it.
     Expr::EnumLit(es, el, vs, vl, np, ph) => { return ib_agg_named(bp, a, es, el) }
@@ -4814,7 +5096,7 @@ ib_deref_pointee := fn(bp : ptr(mut IbB), in out a : rt::Arena, pe : ptr(Expr)) 
       }
     }
     Expr::Call(cs, cl, na, ah) => {
-      ci : Option(u64) = ib_ptr_callee(bp, a, cs, cl)
+      ci : Option(u64) = ib_ptr_callee(bp, a, cs, cl, na, ah)
       match ci {
         Some(di) => {
           d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), usize(di)))
@@ -4922,14 +5204,15 @@ ib_gen_ret_pointee := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl
 }
 ## The concrete function a call to `[cs, cs+cl)` names when its declaration spells a result type: a
 ## generic callee's `ptr(T)` names its own parameter, not the instance's type, so it answers `None`.
-ib_ptr_callee := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : usize) -> Option(u64) {
-  ci : Option(u64) = ib_callee_decl(bp, a, cs, cl)
-  match ci {
-    Some(di) => {
+ib_ptr_callee := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : usize, na : usize, ah : Option(ptr(mut Arg))) -> Option(u64) {
+  ce : IbCallee = ib_callee_of(bp, a, cs, cl, na, ah)
+  match ce {
+    CeFn(di) => {
       d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), usize(di)))
-      if d.ret_tl != 0 and not d.is_generic { return ci }
+      if d.ret_tl != 0 and not d.is_generic { return Option(u64).Some(di) }
     }
-    None => {}
+    CeGen(g) => {}
+    CeNo(c) => {}
   }
   Option(u64).None
 }
@@ -4939,7 +5222,7 @@ ib_ptr_callee := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : us
 ib_deref_foreign := fn(bp : ptr(mut IbB), in out a : rt::Arena, pe : ptr(Expr)) -> bool {
   match deref(pe) {
     Expr::Call(cs, cl, na, ah) => {
-      ci : Option(u64) = ib_ptr_callee(bp, a, cs, cl)
+      ci : Option(u64) = ib_ptr_callee(bp, a, cs, cl, na, ah)
       match ci {
         Some(di) => {
           d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), usize(di)))
@@ -5038,7 +5321,7 @@ ib_deref_agg_type := fn(bp : ptr(mut IbB), in out a : rt::Arena, de : ptr(Expr),
     Some(ps) => {
       sto : Option(IbSt) = ib_agg_named(bp, a, ps.s, ps.n)
       match sto {
-        Some(st) => { if ib_st_is_enum(bp, st) or ib_struct_ptr_ok(bp, a, st) or ib_deref_byte_whole(bp, a, st) { return sto } }
+        Some(st) => { if ib_st_is_enum(bp, st) or ib_deref_byte_whole(bp, a, st) or ib_struct_ptr_ok(bp, a, st) { return sto } }
         None => {}
       }
     }
@@ -5050,14 +5333,24 @@ ib_deref_agg_type := fn(bp : ptr(mut IbB), in out a : rt::Arena, de : ptr(Expr),
 ## BYTE-tier struct (`lower_layout::layout_kind`) may: the read is a copy of its `size` bytes into a fresh
 ## object, and every offset the builder then reads the object at is `lower_layout::field_byte_place`, the
 ## §6.1 offset (Types §6.1) every legacy reader of such a pointee uses (`deref(p).f`), so the copy is the
-## legacy whole read (`movq` word by word into a §6.1 local) cut to the object. The object stays local:
-## a byte-tier struct still crosses no call (`ib_struct_word_why`), and a field through the pointer is
-## still refused (`ib_struct_ptr_why`), since x86_64's `p.f = v` writes the word offset (#1790). A
+## legacy whole read (`movq` word by word into a §6.1 local) cut to the object. A field through the
+## pointer is read and written at the same offsets (`ib_struct_ptr_why`). A
 ## `@packed` pointee stays refused (`EDerefLevered`): no legacy whole read of one was measured.
 ib_deref_byte_whole := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt) -> bool {
   bv : IbB = deref(bp)
   lk := lower_layout::layout_kind(bv.decls, bv.src, st.s, st.n, a)
   lower_layout::layout_kind_is_byte(lk)
+}
+## Epic #1992: may BYTE-tier struct `st` cross a call BY PLACE — an `out` / `in out` parameter, or the
+## address `ptr(x)` of a local or of such a parameter? The callee reads and writes the caller's own place
+## (Functions §2.1, §2.3), whose bytes are the §6.1 image: measured on x86_64's legacy emitter, whose
+## caller passes the address of its local laid out at the `field_byte_place` offsets and whose callee
+## reads and writes the fields there, at their widths. The twins are not measured, so asking marks the
+## function `fn_byte_param` and their selectors keep it legacy, as for a by-value one (#2000).
+ib_byte_ref_ok := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt) -> bool {
+  if ib_st_is_enum(bp, st) or not ib_deref_byte_whole(bp, a, st) { return false }
+  fn_set_byte_param(ib_b_f(bp))
+  true
 }
 ## #1723: why `deref(pe)` read whole is not built — the construct a refusal names — or `EDeref` when it
 ## can be: neither spelled nor recorded (`EDerefPointee`), names no aggregate the builder lays out
@@ -5153,8 +5446,24 @@ ib_folded_global_read := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Exp
   Option(IbObj).Some(IbObj(fr = cfr, fresh = true))
 }
 
-## The aggregate value `e` of struct type `st`, in memory. Sema must have recorded `e` as an aggregate.
+## The aggregate value `e` of struct type `st`, in memory. A view where the library's struct `Slice(T)` is due (a
+## tuple's component, a store into an `out` / `in out` view) is its own pair, the struct's two words.
 ib_agg := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), st : IbSt) -> Option(IbObj) {
+  if ib_b_failed(bp) { return Option(IbObj).None }
+  elo : Option(IbVEl) = ib_st_view_el(bp, a, st.s, st.n)
+  match elo {
+    Some(el) => {
+      if ib_is_view_expr(bp, a, e) {
+        wo : Option(IbVObj) = ib_view_value(bp, a, e, Option(IbVEl).Some(el))
+        match wo { Some(w) => { ib_cross_view(bp, el); return Option(IbObj).Some(IbObj(fr = w.fr, fresh = w.fresh)) }; None => { return Option(IbObj).None } }
+      }
+    }
+    None => {}
+  }
+  ib_agg_own(bp, a, e, st)
+}
+## The aggregate value `e` as a struct or enum. Sema must have recorded `e` as an aggregate.
+ib_agg_own := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), st : IbSt) -> Option(IbObj) {
   if ib_b_failed(bp) { return Option(IbObj).None }
   ## #1856: `unchecked v` is `v` built in an `unchecked` region, as `ib_bx` builds a scalar one.
   ino : Option(ptr(Expr)) = ib_unch_inner(e)
@@ -5172,6 +5481,7 @@ ib_agg := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), st : IbSt) 
   }
   ifo : Option(IbIfE) = ib_if_parts(e)
   match ifo { Some(ip) => { return ib_agg_if(bp, a, ip, st) }; None => {} }
+  if ib_diverging_call(bp, a, e) { return Option(IbObj).None }
   t : VTy = sty_get_cur(e)
   if not ib_vty_is_agg(t) {
     mut w : NyWhy = ib_vty_why(t)
@@ -5342,7 +5652,7 @@ ib_agg := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), st : IbSt) 
 ib_agg_call_why := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> Construct {
   match deref(e) {
     Expr::Call(cs, cl, na, ah) => {
-      ce : IbCallee = ib_callee(bp, a, cs, cl)
+      ce : IbCallee = ib_callee_of(bp, a, cs, cl, na, ah)
       match ce { CeFn(x) => { Construct.ECallAggPos }; CeGen(g) => { Construct.ECallGenericSig }; CeNo(c) => { c } }
     }
     Expr::Var | Expr::StructLit | Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::EnumLit
@@ -5462,7 +5772,7 @@ ib_agg_lit_into := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), st
                                 if not fp.addressable or fp.off < 0 { ib_refuse_expr(bp, e, NyWhy.NwOutside); return false }
                                 if not ib_agarr_into(bp, a, ga.e, ar, fr, boff + usize(fp.off)) { return false }
                               }
-                              None => { ib_refuse_expr(bp, e, NyWhy.NwOutside); return false }
+                              None => { if not ib_cells_into(bp, a, e, ga.e, st, fd, fr, boff) { return false } }
                             }
                           }
                         }
@@ -5485,6 +5795,64 @@ ib_agg_lit_into := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), st
   }
   match g { Some(gx) => { ib_refuse_expr(bp, e, NyWhy.NwOutside); return false }; None => {} }
   true
+}
+## Epic #1992: field `fd` of struct `st`, a run of niche-folded `Option(ptr(T))` cells
+## (`ib_folded_arr_len`), stored from the array literal `v` into object `fr`, the struct at byte `boff`:
+## each element in its own pointer word, left to right. In a fill `[v; N]` every element is one node, so
+## it is built once per cell only when it has no effect: a bare `Option.None` (`ib_none_lit`). `e` is the
+## struct literal a refusal names.
+ib_cells_into := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), v : ptr(Expr), st : IbSt, fd : ast::FieldDecl, fr : FrameId, boff : usize) -> bool {
+  bv : IbB = deref(bp)
+  no : Option(u64) = ib_folded_arr_len(bp, a, fd.ts, fd.tl)
+  mut n : usize = 0
+  match no { Some(x) => { n = usize(x) }; None => { ib_refuse_expr(bp, e, NyWhy.NwOutside); return false } }
+  fp := lower_layout::field_byte_place(bv.decls, bv.src, st.s, st.n, fd.ns, fd.nl, a)
+  es := lower_layout::arr_field_elem_span(bv.src, fd.ts, fd.tl)
+  esp : IbSpan = ib_type_span_full(bv.src, es.s, es.n)
+  so : Option(IbSt) = ib_agg_named(bp, a, esp.s, esp.n)
+  match so {
+    Some(el) => {
+      match deref(v) {
+        Expr::ArrayLit(nel, eh) => {
+          if nel != n or not fp.addressable or fp.off < 0 { ib_refuse_expr(bp, v, NyWhy.NwOutside); return false }
+          mut g : Option(ptr(mut Arg)) = eh
+          mut prev : Option(ptr(Expr)) = Option(ptr(Expr)).None
+          mut i : usize = 0
+          loop {
+            match g {
+              Some(gq) => {
+                ga := deref(arg_p(gq))
+                match prev { Some(pe) => { if pe == ga.e and not ib_none_lit(bp, ga.e) { ib_refuse_expr(bp, v, NyWhy.NwOutside); return false } }; None => {} }
+                if not ib_agg_into(bp, a, ga.e, el, fr, boff + usize(fp.off) + 8 * i) { return false }
+                prev = Option(ptr(Expr)).Some(ga.e)
+                i = i + 1
+                g = ga.next
+              }
+              None => { break }
+            }
+          }
+          if i == n { return true }
+        }
+        Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+          | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::Index | Expr::Try
+          | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
+          | Expr::Loop => {}
+      }
+    }
+    None => {}
+  }
+  ib_refuse_expr(bp, v, NyWhy.NwOutside)
+  false
+}
+## Is `e` an enum literal without a payload (`Option.None`)?
+ib_none_lit := fn(bp : ptr(mut IbB), e : ptr(Expr)) -> bool {
+  match deref(e) {
+    Expr::EnumLit(es, el, vs, vl, np, ph) => { np == 0 }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::Field | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
+      | Expr::Loop => { false }
+  }
 }
 ## `fd` moved `off` bytes further into its object.
 ib_fld_plus := fn(fd : IbFld, off : usize) -> IbFld { IbFld(off = ByteOff(usize(fd.off) + off), ty = fd.ty, sg = fd.sg, be = fd.be) }
@@ -5889,6 +6257,101 @@ ib_bs_tuple_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt
   }
   ib_refuse_assign(bp, h, Construct.SAssignAggNamed)
 }
+## Is `e` a `str` literal?
+ib_is_str_lit := fn(e : ptr(Expr)) -> bool {
+  match deref(e) {
+    Expr::StrLit(ss, sl, lbl, ps, pn) => { true }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit
+      | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
+      | Expr::Loop => { false }
+  }
+}
+## ── reads of module constants (epic #1992) ──
+
+## The `str` literal a constant struct's field holds (`app.version` of a package manifest, TOOL-15).
+ib_const_str_field := fn(bp : ptr(mut IbB), b : ptr(Expr), fs : usize, fl : usize) -> Option(ptr(Expr)) {
+  vo : Option(ptr(Expr)) = ib_const_field(bp, b, fs, fl)
+  match vo { Some(v) => { if ib_is_str_lit(v) { return vo } }; None => {} }
+  Option(ptr(Expr)).None
+}
+## The number literal a constant struct's field holds, in the kernel integer type `k` of the read.
+ib_const_num_field := fn(bp : ptr(mut IbB), b : ptr(Expr), fs : usize, fl : usize, k : IbKS) -> Option(i64) {
+  vo : Option(ptr(Expr)) = ib_const_field(bp, b, fs, fl)
+  match vo {
+    Some(v) => {
+      no : Option(i64) = ib_num_value(v)
+      match no { Some(n) => { if kty_is_int(k.ty) and ib_fold_fits(n, k) { return no } }; None => {} }
+    }
+    None => {}
+  }
+  Option(i64).None
+}
+## The initializer of the immutable module value that `b` names. The value is that expression's (Comptime
+## §1.1). `None` when `b` names something else; a local binding of the name shadows every global.
+ib_const_init := fn(bp : ptr(mut IbB), b : ptr(Expr)) -> Option(ptr(Expr)) {
+  vs := lower_layout::ex_var_ns(b)
+  vn := lower_layout::ex_var_nl(b)
+  if vn == 0 { return Option(ptr(Expr)).None }
+  src := ib_b_src(bp)
+  mut gd : Option(u64) = ib_decl_named_at(ib_b_decls(bp), src, vs, vn, false)
+  match gd {
+    Some(x0) => {}
+    None => {
+      bd : IbBind = ib_lookup(bp, vs, vn)
+      match bd {
+        BdNone => { gd = ib_global_decl(bp, vs, vn) }
+        BdVal | BdAgg | BdMem | BdArr | BdArrI | BdRef | BdView | BdStr | BdArrRef | BdMemRef => { return Option(ptr(Expr)).None }
+      }
+    }
+  }
+  x := gd?
+  d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), usize(x)))
+  if d.is_fn or ast::local_is_mut(src, d.name_start) or not expr_present(d.value) { return Option(ptr(Expr)).None }
+  Option(ptr(Expr)).Some(d.value)
+}
+## The `str` literal an immutable module value is (`NAME := "x"`, read as `NAME` or `m::NAME`).
+ib_const_str := fn(bp : ptr(mut IbB), b : ptr(Expr)) -> Option(ptr(Expr)) {
+  vo : Option(ptr(Expr)) = ib_const_init(bp, b)
+  match vo { Some(v) => { if ib_is_str_lit(v) { return vo } }; None => {} }
+  Option(ptr(Expr)).None
+}
+## The expression that gives field `f` of a constant struct its value: `b.f` where `b` names an immutable
+## module value whose initializer is a struct literal. The constant is its initializer's value (Comptime
+## §1.1), so the read is that expression's. `None` for anything else.
+ib_const_field := fn(bp : ptr(mut IbB), b : ptr(Expr), fs : usize, fl : usize) -> Option(ptr(Expr)) {
+  iv : Option(ptr(Expr)) = ib_const_init(bp, b)
+  v := iv?
+  if not lower_ctx::expr_is_struct_lit(v) { return Option(ptr(Expr)).None }
+  src := ib_b_src(bp)
+  ## The literal gives its fields in declaration order (sema's canonical form).
+  sdi := lower_layout::struct_decl_of(ib_b_decls(bp), src, lower_ctx::expr_struct_lit_ns(v), lower_ctx::expr_struct_lit_nl(v))
+  if sdi < 0 { return Option(ptr(Expr)).None }
+  sd : Decl = deref(ib_decl_ptr(ib_b_decls(bp), usize(sdi)))
+  mut fd : Option(ptr(mut ast::FieldDecl)) = sd.fields_head
+  mut g : Option(ptr(mut Arg)) = ib_struct_lit_args(v)
+  loop {
+    match fd {
+      Some(fq) => {
+        f := deref(ast::fld_p(fq))
+        match g {
+          Some(gq) => {
+            ga := deref(arg_p(gq))
+            if streq(src, f.ns, f.nl, fs, fl) {
+              return Option(ptr(Expr)).Some(ga.e)
+            }
+            g = ga.next
+          }
+          None => { break }
+        }
+        fd = f.next
+      }
+      None => { break }
+    }
+  }
+  Option(ptr(Expr)).None
+}
+
 ## `s := e` / `s : S = e` for a struct local: the struct type is the annotation's, else the one the
 ## initializer names. A fresh literal's object becomes the local's; any other value is copied into a
 ## fresh object of its own (a local never shares another's memory).
@@ -6189,7 +6652,7 @@ ib_enum_may_hold := fn(bp : ptr(mut IbB), in out a : rt::Arena, et : IbSt, pdi :
 ib_decl_init_why := fn(bp : ptr(mut IbB), in out a : rt::Arena, v : ptr(Expr)) -> Construct {
   match deref(v) {
     Expr::Call(cs, cl, na, ah) => {
-      ce : IbCallee = ib_callee(bp, a, cs, cl)
+      ce : IbCallee = ib_callee_of(bp, a, cs, cl, na, ah)
       match ce { CeFn(x) => { Construct.SAssignInitCall }; CeGen(g) => { Construct.ECallGenericSig }; CeNo(c) => { c } }
     }
     Expr::Var(s, n) => { Construct.SAssignInitName }
@@ -6517,7 +6980,24 @@ ib_variant_agg_in := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Aren
 ## of Types §7, held in the payload's two words.
 ib_view_pay := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Arena, s : usize, n : usize) -> bool {
   eo : Option(IbVEl) = ib_view_type_elem(decls, src, a, s, n)
-  match eo { Some(el) => { true }; None => { false } }
+  match eo { Some(el) => { not ib_member_elems(decls, src, a, s, n, true) }; None => { false } }
+}
+## Is `[ts, ts+tn)` a view of pointers, or of another scalar no kernel type names, in a package that names an alias
+## of a view? As a field or a payload such a view does not hold its pair: the legacy emitter stores the first two
+## ELEMENTS of a local one there and hands on their address (`emit_view_member_store` in `src/lower.al`), so a
+## struct or enum with one stays legacy on both sides (#2519). A payload (`pay`) that views `ptr(T)` holds its pair here.
+pub ib_member_elems := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Arena, ts : usize, tn : usize, pay : bool) -> bool {
+  u := lower_layout::targ_unalias(decls, src, ts, tn)
+  eo : Option(IbVEl) = ib_view_type_elem(decls, src, a, u.s, u.n)
+  match eo {
+    Some(el) => {
+      match el.ek {
+        IbEK.EkScalar => { (ib_vel_by_ref(src, el) or not pay and lower_layout::ptr_target_pointee_n(src, el.es, el.en) != 0) and lower::package_names_view_alias(decls, src) }
+        IbEK.EkAgg | IbEK.EkPair => { false }
+      }
+    }
+    None => { false }
+  }
 }
 ## Component `i` of variant `vq` of enum `st` when it is such a view: the place of its pair.
 ib_variant_view := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt, vq : ptr(mut FieldDecl), i : usize) -> Option(IbCompAgg) {
@@ -6878,7 +7358,13 @@ ib_agg_enum_lit_into := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr
 }
 ## A `match` arm the builder lowers: an integer or variant literal (kind 0), `_` (1), a range (5, 6). A
 ## value `match` takes each arm's value from its expression (a block arm is outside 4a).
-ib_arms_ok := fn(bp : ptr(mut IbB), scr : ptr(Expr), arms : Option(ptr(mut Arm)), md : u8) -> bool {
+## What an arm of a `match` yields: nothing (its statements), the function's result (its own tail), a
+## scalar assigned to the match's result vreg, a `str` whose pair is stored where that vreg points, a value
+## returned as the function's result, or an array stored at a given place.
+IbMd := enum { MdStmt, MdTail, MdValue, MdView, MdRet, MdArr }
+## Is each arm a value (one expression, no statements)?
+ib_md_value := fn(md : IbMd) -> bool { match md { MdStmt | MdTail => { false }; MdValue | MdView | MdRet | MdArr => { true } } }
+ib_arms_ok := fn(bp : ptr(mut IbB), scr : ptr(Expr), arms : Option(ptr(mut Arm)), md : IbMd) -> bool {
   mut g : Option(ptr(mut Arm)) = arms
   mut n : usize = 0
   loop {
@@ -6886,7 +7372,7 @@ ib_arms_ok := fn(bp : ptr(mut IbB), scr : ptr(Expr), arms : Option(ptr(mut Arm))
       Some(gq) => {
         arm := deref(ast::arm_p(gq))
         if arm.wild != 0 and arm.wild != 1 and arm.wild != 5 and arm.wild != 6 { ib_refuse_expr(bp, scr, NyWhy.NwOutside); return false }
-        if md >= 2 and stmt_any(arm.body_stmts) { ib_refuse_expr(bp, scr, NyWhy.NwOutside); return false }
+        if ib_md_value(md) and stmt_any(arm.body_stmts) { ib_refuse_expr(bp, scr, NyWhy.NwOutside); return false }
         n = n + 1
         g = arm.next
       }
@@ -7049,10 +7535,9 @@ ib_arm_binds := fn(bp : ptr(mut IbB), in out a : rt::Arena, arm : Arm, st : IbSt
     None => { false }
   }
 }
-## One arm's body in a scope of its own: its bindings, then its statements (`md` 0), its statements in
-## tail position (1), its value moved into `res` (2), its value returned as the function's result (3), or
-## its array value stored at `dst` (4).
-ib_arm_body := fn(bp : ptr(mut IbB), in out a : rt::Arena, scr : ptr(Expr), arm : Arm, md : u8, res : Option(VRegId), rk : IbKS, eo : Option(IbSt), fro : Option(FrameId), dst : Option(IbArrAt)) {
+## One arm's body in a scope of its own: its bindings, then what `md` says it yields (`IbMd`): a value goes
+## into `res`, or to the array place `dst`.
+ib_arm_body := fn(bp : ptr(mut IbB), in out a : rt::Arena, scr : ptr(Expr), arm : Arm, md : IbMd, res : Option(VRegId), rk : IbKS, eo : Option(IbSt), fro : Option(FrameId), dst : Option(IbArrAt)) {
   mark := ib_scope_mark(bp)
   match eo {
     Some(st) => {
@@ -7064,26 +7549,32 @@ ib_arm_body := fn(bp : ptr(mut IbB), in out a : rt::Arena, scr : ptr(Expr), arm 
     None => {}
   }
   if not ib_b_failed(bp) {
-    if md == 2 {
-      vo : Option(VRegId) = ib_bx(bp, a, arm.body)
-      match vo {
-        Some(v0) => {
-          co : Option(VRegId) = ib_coerce(bp, a, v0, rk, arm.body)
-          match co { Some(v) => { match res { Some(r) => { ib_mov(bp, a, r, v) }; None => {} } }; None => {} }
+    match md {
+      MdValue => {
+        vo : Option(VRegId) = ib_bx(bp, a, arm.body)
+        match vo {
+          Some(v0) => {
+            co : Option(VRegId) = ib_coerce(bp, a, v0, rk, arm.body)
+            match co { Some(v) => { match res { Some(r) => { ib_mov(bp, a, r, v) }; None => {} } }; None => {} }
+          }
+          None => {}
         }
-        None => {}
       }
+      MdView => {
+        wo : Option(IbVObj) = ib_view_value(bp, a, arm.body, Option(IbVEl).Some(ib_str_el()))
+        match wo { Some(w) => { match res { Some(wr) => { ib_copy_to_vreg(bp, a, wr, w.fr, 16) }; None => {} } }; None => {} }
+      }
+      MdRet => { ib_ret_expr(bp, a, arm.body) }
+      MdArr => { match dst { Some(dp) => { ok := ib_arr_into(bp, a, arm.body, dp) }; None => { ib_refuse_expr(bp, scr, NyWhy.NwOutside) } } }
+      MdTail => { ib_bs_tail(bp, a, arm.body_stmts) }
+      MdStmt => { ib_bs(bp, a, arm.body_stmts) }
     }
-    if md == 3 { ib_ret_expr(bp, a, arm.body) }
-    if md == 4 { match dst { Some(dp) => { ok := ib_arr_into(bp, a, arm.body, dp) }; None => { ib_refuse_expr(bp, scr, NyWhy.NwOutside) } } }
-    if md == 1 { ib_bs_tail(bp, a, arm.body_stmts) }
-    if md == 0 { ib_bs(bp, a, arm.body_stmts) }
   }
   ib_scope_drop(bp, mark)
 }
 ## The arm chain over scrutinee value (or tag) `sv`: `if c0 { … } else { if c1 { … } else { … } }`,
 ## `_` as the last `else`, else `trap match_no_arm` there (D2).
-ib_match_chain := fn(bp : ptr(mut IbB), in out a : rt::Arena, scr : ptr(Expr), arms : Option(ptr(mut Arm)), md : u8, res : Option(VRegId), rk : IbKS, sv : VRegId, eo : Option(IbSt), fro : Option(FrameId), dst : Option(IbArrAt)) {
+ib_match_chain := fn(bp : ptr(mut IbB), in out a : rt::Arena, scr : ptr(Expr), arms : Option(ptr(mut Arm)), md : IbMd, res : Option(VRegId), rk : IbKS, sv : VRegId, eo : Option(IbSt), fro : Option(FrameId), dst : Option(IbArrAt)) {
   mut opened : usize = 0
   mut all_term := true
   mut ended := false
@@ -7122,11 +7613,11 @@ ib_match_chain := fn(bp : ptr(mut IbB), in out a : rt::Arena, scr : ptr(Expr), a
   }
   mut j : usize = 0
   while j < opened { ib_plain(bp, a, Op.OpEnd); j = j + 1 }
-  if md == 2 or md == 4 { ib_b_set_term(bp, false) } else { ib_b_set_term(bp, all_term) }
+  ib_b_set_term(bp, all_term)
 }
 ## `match scr { … }`: the scrutinee once — an enum value in memory (its tag loaded), or an integer or
 ## `bool` value — then the arm chain.
-ib_match := fn(bp : ptr(mut IbB), in out a : rt::Arena, scr : ptr(Expr), arms : Option(ptr(mut Arm)), md : u8, res : Option(VRegId), rk : IbKS, dst : Option(IbArrAt)) {
+ib_match := fn(bp : ptr(mut IbB), in out a : rt::Arena, scr : ptr(Expr), arms : Option(ptr(mut Arm)), md : IbMd, res : Option(VRegId), rk : IbKS, dst : Option(IbArrAt)) {
   if not ib_arms_ok(bp, scr, arms, md) { return }
   t : VTy = sty_get_cur(scr)
   if ib_vty_is_agg(t) {
@@ -7160,16 +7651,16 @@ ib_match := fn(bp : ptr(mut IbB), in out a : rt::Arena, scr : ptr(Expr), arms : 
 }
 ## A statement `match` (in tail position when `tail`: each arm's own tail is returned).
 ib_bs_match := fn(bp : ptr(mut IbB), in out a : rt::Arena, scr : ptr(Expr), arms : Option(ptr(mut Arm)), tail : bool) {
-  mut md : u8 = 0
-  if tail { md = 1 }
+  mut md : IbMd = IbMd.MdStmt
+  if tail { md = IbMd.MdTail }
   ib_match(bp, a, scr, arms, md, Option(VRegId).None, ib_bool_ks(), Option(IbArrAt).None)
 }
 ## A value `match`: one result vreg, assigned in each arm.
 ib_bx_match := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), scr : ptr(Expr), arms : Option(ptr(mut Arm))) -> Option(VRegId) {
   k := ib_ty(bp, e)?
   res := ib_fresh(bp, a, k)
-  ib_match(bp, a, scr, arms, 2, Option(VRegId).Some(res), k, Option(IbArrAt).None)
-  if ib_b_failed(bp) { return Option(VRegId).None }
+  ib_match(bp, a, scr, arms, IbMd.MdValue, Option(VRegId).Some(res), k, Option(IbArrAt).None)
+  if ib_b_failed(bp) or ib_b_term(bp) { return Option(VRegId).None }
   Option(VRegId).Some(res)
 }
 ## `e` (an enum literal) as the value of enum type `st`.
@@ -7465,7 +7956,7 @@ ib_try_build := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), inner
 ## agreement is PROVED for the WORD tier with 8-byte scalar fields — every model places field `i`
 ## at byte `8 * i` and moves the whole word (`test/ir_ptr_agree.al` writes in each and reads in the
 ## other) — and, since IR-37, for the WORD tier with narrow scalar fields, one word each
-## (`ib_struct_ptr_why`); a BYTE-tier, `@packed` or nested struct is `NotYet` there. A struct local's
+## (`ib_struct_ptr_why`), and for the BYTE tier at the §6.1 offsets; a `@packed` struct is `NotYet` there. A struct local's
 ## own fields (slice 3a) never cross, so any tier 3a builds is fine there.
 ## Likewise an address-taken scalar local must be an 8-byte kernel type. A scalar READ through `deref(p)`
 ## may be narrower (#1995, `ib_bx_deref`), and so may a STORE that leaves right the word a legacy reader
@@ -7589,7 +8080,9 @@ IbGRead := enum { GrPlace, GrLit, GrWhole, GrAddr }
 ## (`global_word_struct_cells`), and legacy-emitted functions read and write them at those words. So only
 ## a struct whose layout IS that word image qualifies: the test a struct reached through a pointer passes
 ## (`ib_struct_ptr_ok`), with scalar fields only (a nested struct's image is not proved for the data
-## emitters), one cell per field.
+## emitters), one cell per field, each field in a word of its own (`ib_struct_word_slots`), or on x86_64
+## the type's §6.1 image, which its data emitter lays down where `lower_layout::global_byte_image` says so
+## (the twins' emitters do not, and keep such a function legacy: `ir::fn_byte_param`).
 ##
 ## #1837, an IMMUTABLE struct global whose initializer is a struct literal of foldable words: x86_64 lays
 ## down no storage for it (`global_needs_storage`; the legacy emitter inlines its literal), so it is no
@@ -7625,7 +8118,9 @@ ib_global_struct := fn(bp : ptr(mut IbB), in out a : rt::Arena, gd : Option(u64)
       sto : Option(IbSt) = ib_struct_named(bp, a, ts, tn)
       match sto {
         Some(st) => {
+          ## A field has a word of its own, or the global holds the type's §6.1 image (#1992).
           if not ib_struct_scalar_fields(bp, a, st) or not ib_struct_ptr_ok(bp, a, st) { return Option(IbSt).None }
+          if not ib_struct_word_slots(bp, a, st) and not lower_layout::struct_is_byte_image(ib_b_decls(bp), src, st.s, st.n, a) { return Option(IbSt).None }
           ## A float field's cell holds the word of an integer literal, not the float it converts to.
           if ib_struct_has_float(bp, a, st) { return Option(IbSt).None }
           if lower_layout::global_word_struct_cells(d) != i64(ib_struct_nfields(bp, st)) { return Option(IbSt).None }
@@ -7858,17 +8353,23 @@ ib_struct_word_why := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt) -> 
 ## `6d3b6386` (`deref(p).f` and `p.f`, read and write, every integer width and `bool`): x86_64 and
 ## aarch64 move the field's whole word at byte `8 * i`, which is why a store through a pointer writes
 ## the canonical word (`ib_store_slot`); riscv64 and wasm trap at every such access, so nothing they
-## write can disagree. Refused, by name: a levered struct — BYTE tier or `@packed`, where x86_64's
-## `p.f = v` writes at the word offset while its reads take the §6.1 offset (#1790), and every twin
-## traps. IR-39 (#1786): a struct with an array or aggregate field is reached through a pointer when its
+## write can disagree. A BYTE-tier struct may too (epic #1992): its pointee is its §6.1 image, which
+## x86_64's legacy readers, both spellings, and its `deref(p).f = v` take at `field_byte_place`'s offset
+## and the field's width; the IR writes `p.f = v` there as well, where the spec puts the field, so a
+## store it builds and the legacy one agree (#1790). The twins trap at such an
+## access, so the function is marked `fn_byte_param` and they keep it legacy. Refused, by name: a
+## `@packed` struct, of which no legacy access through a pointer was measured. IR-39 (#1786): a struct with an array or aggregate field is reached through a pointer when its
 ## image is proved (`ib_struct_image_why`), and refused under the cause that image names otherwise.
 ib_struct_ptr_why := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt) -> Option(Construct) {
   wo : Option(Construct) = ib_struct_word_why(bp, a, st)
   match wo { None => { return wo }; Some(wc) => {} }
   bv : IbB = deref(bp)
   lk := lower_layout::layout_kind(bv.decls, bv.src, st.s, st.n, a)
-  if lower_layout::layout_kind_is_packed(lk) or lower_layout::layout_kind_is_byte(lk) {
-    return Option(Construct).Some(Construct.EDerefLevered)
+  if lower_layout::layout_kind_is_packed(lk) { return Option(Construct).Some(Construct.EDerefLevered) }
+  ## Epic #1992: a BYTE-tier struct, field by field at its Types §6.1 offset and width (above).
+  if lower_layout::layout_kind_is_byte(lk) {
+    fn_set_byte_param(ib_b_f(bp))
+    return Option(Construct).None
   }
   ## IR-39 (#1786): a struct with an array or aggregate field, when its WORD-tier image is proved
   ## (`ib_struct_image_why`); its own scalar fields may be narrower than their words, as above.
@@ -7881,9 +8382,61 @@ ib_struct_ptr_why := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt) -> O
   if not ib_struct_word_slots(bp, a, st) { return Option(Construct).Some(Construct.EDerefTier) }
   Option(Construct).None
 }
+## Does `ib_struct_ptr_why` find no cause? Asked at every field read through a pointer, and the proof walks
+## the struct's layout once per field, so the answer is kept per declaration and asking module (an instance
+## of a generic struct is a type of its own and is proved each time). A kept answer leaves the same mark on
+## the function: the BYTE tier's, or the one for a proved array or aggregate field.
+IbPtrAns := enum { PaNo, PaNoByte, PaWord, PaAgg, PaByte }
+mut _spo_d : [usize; 1024] = [0; 1024]
+mut _spo_m : [usize; 1024] = [0; 1024]
+mut _spo_a : [usize; 1024] = [0; 1024]
+mut _spo_vd : usize = 0
+mut _spo_vn : usize = 0
 ib_struct_ptr_ok := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt) -> bool {
-  wo : Option(Construct) = ib_struct_ptr_why(bp, a, st)
-  match wo { None => { true }; Some(wc) => { false } }
+  bv : IbB = deref(bp)
+  d : Decl = deref(ib_decl_ptr(bv.decls, st.di))
+  if d.is_generic {
+    go : Option(Construct) = ib_struct_ptr_why(bp, a, st)
+    match go { None => { return true }; Some(gc) => { return false } }
+  }
+  cnt := rt::vec_len(deref(bv.decls))
+  ## unchecked-ok: the vector's block address, kept as a key and never read through.
+  vd := unchecked bitcast(usize, deref(bv.decls).data)
+  if _spo_vd != vd or _spo_vn != cnt {
+    mut i : usize = 0
+    while i < 1024 { _spo_d[i] = 0; i = i + 1 }
+    _spo_vd = vd
+    _spo_vn = cnt
+  }
+  h := (st.di + bv.mod_s * 31) % 1024
+  if _spo_d[h] != st.di + 1 or _spo_m[h] != bv.mod_s {
+    wo : Option(Construct) = ib_struct_ptr_why(bp, a, st)
+    byte := ib_deref_byte_whole(bp, a, st)
+    mut r := IbPtrAns.PaNo
+    match wo {
+      None => { r = if byte { IbPtrAns.PaByte } else if ib_struct_scalar_fields(bp, a, st) { IbPtrAns.PaWord } else { IbPtrAns.PaAgg } }
+      Some(wc) => { if byte { r = IbPtrAns.PaNoByte } }
+    }
+    ## A proof that met a run of slices marked the function (`fn_set_slice_run`), a mark no kept answer leaves.
+    _spo_d[h] = if fn_slice_run(ib_b_f(bp)) { 0 } else { st.di + 1 }
+    _spo_m[h] = bv.mod_s
+    _spo_a[h] = ib_ptr_ans_code(r)
+  }
+  match ib_ptr_ans(_spo_a[h]) {
+    PaNo => { false }
+    PaNoByte => { fn_set_byte_param(ib_b_f(bp)); false }
+    PaWord => { true }
+    PaAgg => { fn_set_agg_field(ib_b_f(bp)); true }
+    PaByte => { fn_set_byte_param(ib_b_f(bp)); true }
+  }
+}
+ib_ptr_ans_code := fn(r : IbPtrAns) -> usize { match r { PaNo => { 0 }; PaNoByte => { 1 }; PaWord => { 2 }; PaAgg => { 3 }; PaByte => { 4 } } }
+ib_ptr_ans := fn(c : usize) -> IbPtrAns {
+  if c == 1 { return IbPtrAns.PaNoByte }
+  if c == 2 { return IbPtrAns.PaWord }
+  if c == 3 { return IbPtrAns.PaAgg }
+  if c == 4 { return IbPtrAns.PaByte }
+  IbPtrAns.PaNo
 }
 ## Does the layout give every field of struct `st` a word of its own — field `i` at byte `8 * i`, and
 ## the struct a word per field? Asked of a struct with scalar fields only.
@@ -7968,20 +8521,27 @@ ib_struct_image_why := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt, nk
                 w = w + r.n
               }
               None => {
-                ## An array of structs or enums: element `i` at word `i * stride / 8`, each one an image the
-                ## rule admits as a child.
-                mut cts : usize = fd.ts
-                mut ctl : usize = fd.tl
-                mut cn : usize = 1
-                gro : Option(IbAgArr) = ib_agarr_field_ty(bp, a, fd.ts, fd.tl, fd.wsize)
-                match gro { Some(gr) => { cts = gr.s; ctl = gr.sn; cn = gr.n }; None => {} }
-                mut cw : usize = 0
-                ## A view is its pair of words, over a run whose stride the legacy readers share.
-                if ib_view_fld_crosses(bp, a, cts, ctl) { cw = 2 } else {
-                  co : Option(Construct) = ib_agg_child_why(bp, a, cts, ctl, pm, cw)
-                  match co { Some(cc) => { return co }; None => {} }
+                ## A run of niche-folded cells is as many pointer words, as in the word prefix (`ib_prefix_at`).
+                no : Option(u64) = ib_folded_arr_len(bp, a, fd.ts, fd.tl)
+                match no {
+                  Some(nn) => { w = w + usize(nn) }
+                  None => {
+                    ## An array of structs or enums: element `i` at word `i * stride / 8`, each one an image the
+                    ## rule admits as a child.
+                    mut cts : usize = fd.ts
+                    mut ctl : usize = fd.tl
+                    mut cn : usize = 1
+                    gro : Option(IbAgArr) = ib_agarr_field_ty(bp, a, fd.ts, fd.tl, fd.wsize)
+                    match gro { Some(gr) => { cts = gr.s; ctl = gr.sn; cn = gr.n }; None => {} }
+                    mut cw : usize = 0
+                    ## A view is its pair of words, over a run whose stride the legacy readers share.
+                    if ib_view_fld_crosses(bp, a, cts, ctl) { cw = 2 } else {
+                      co : Option(Construct) = ib_agg_child_why(bp, a, cts, ctl, pm, cw)
+                      match co { Some(cc) => { return co }; None => {} }
+                    }
+                    w = w + cn * cw
+                  }
                 }
-                w = w + cn * cw
               }
             }
           }
@@ -8002,6 +8562,7 @@ ib_struct_image_why := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt, nk
 ib_agg_child_why := fn(bp : ptr(mut IbB), in out a : rt::Arena, ts : usize, tl : usize, pm : bool, in out w : usize) -> Option(Construct) {
   bv : IbB = deref(bp)
   fsp : IbSpan = ib_type_span_full(bv.src, ts, tl)
+  if ib_member_elems(bv.decls, bv.src, a, fsp.s, fsp.n, false) { return ib_image_no(pm, IbImgNo.InImage) }
   so : Option(IbSt) = ib_agg_named(bp, a, fsp.s, fsp.n)
   match so {
     Some(sub) => {
@@ -8105,7 +8666,7 @@ ib_bs_view_word_store := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut
       wide = false
       if wen != 0 {
         elo : Option(IbVEl) = ib_view_elem(bp, a, wes, wen)
-        match elo { Some(el) => { ib_cross_view(bp, el); wide = ib_view_wide(el) }; None => {} }
+        match elo { Some(el) => { ib_cross_view(bp, el); wide = ib_view_agreed(el) }; None => {} }
       }
     }
     BdStr(sf) => { fr = sf }
@@ -8243,8 +8804,10 @@ ib_bs_store_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stm
               match vo {
                 Some(v) => {
                   pb := ib_place_base(pl)
-                  ## A levered struct behind a vreg is an element of a frame array: its field has no word of its own.
-                  if opndk_is_frame(pl.bk) or ib_st_levered(bp, a, st) { ib_store_at(bp, a, pb, ib_fld_plus(fld, pl.off), v) } else { ib_store_slot(bp, a, pb, ib_fld_plus(fld, pl.off), v) }
+                  ## A field that shares its word with its neighbours (Types §6.1) is written at its own width: in
+                  ## a struct whose layout does not give every field a word of its own.
+                  own := opndk_is_frame(pl.bk) or (ib_st_levered(bp, a, st) and not ib_struct_word_slots(bp, a, st))
+                  if own { ib_store_at(bp, a, pb, ib_fld_plus(fld, pl.off), v) } else { ib_store_slot(bp, a, pb, ib_fld_plus(fld, pl.off), v) }
                 }
                 None => {}
               }
@@ -8319,8 +8882,11 @@ ib_bx_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b : pt
   vwo : Option(IbView) = ib_view_place(bp, a, b)
   match vwo { Some(vw) => { return ib_bx_view_field(bp, a, e, vw, fs, fl) }; None => {} }
   ## #2001: `r.name.len`, `xs[i].v.len` of a view field or element of any element type: the pair copied
-  ## out, then its word.
-  if ib_is_step(b) and ib_is_view_expr(bp, a, b) {
+  ## out, then its word. So is `NAME.len` of a `str` module constant (#2457).
+  so : Option(ptr(Expr)) = ib_const_str(bp, b)
+  mut own := false
+  match so { Some(sl) => { own = true }; None => { own = ib_is_step(b) and ib_is_view_expr(bp, a, b) } }
+  if own {
     wo : Option(IbVObj) = ib_view_value(bp, a, b, Option(IbVEl).None)
     match wo { Some(w) => { return ib_bx_view_field(bp, a, e, ib_view_at(w.fr, ib_vobj_el(w)), fs, fl) }; None => { return Option(VRegId).None } }
   }
@@ -8346,6 +8912,12 @@ ib_bx_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b : pt
     }
     None => {}
   }
+  ## A number field of a constant struct: its literal.
+  mut ck : IbKS = IbKS(ty = Kty.KNone, sg = Sgn.SgNone)
+  cko : Option(IbKS) = ib_vty_ks(sty_get_cur(e))
+  match cko { Some(k0) => { ck = k0 }; None => {} }
+  cno : Option(i64) = ib_const_num_field(bp, b, fs, fl, ck)
+  match cno { Some(cn) => { cd := ib_konst(bp, a, ck, ib_canon(cn, ck)); return Option(VRegId).Some(cd) }; None => {} }
   plo : Option(IbPlace) = ib_place_of(bp, a, b)
   match plo {
     Some(pl) => {
@@ -8404,13 +8976,12 @@ ib_ptr_name_at := fn(bp : ptr(mut IbB), s : usize, n : usize) -> Option(IbPtrAt)
   Option(IbPtrAt).None
 }
 ## #1863: `p.f`, `deref(p).f` and `deref(g(…)).f` — a scalar field of a struct behind a pointer, where
-## `ib_place_of` took no place. Three causes are lifted:
+## `ib_place_of` took no place. Two causes are lifted:
 ##   (a) the struct is not laid out whole through a pointer (`ib_struct_named` or `ib_struct_ptr_why`
 ##       refuses it: an array of non-word elements, an unproven aggregate child), but the field is in
 ##       its WORD PREFIX (`ib_prefix_field`);
 ##   (c) the pointer is the result of a direct call whose declared result is `ptr(S)`: the call is
 ##       built once, then the field is read under the same rules as through a pointer name.
-##   (d) the struct is BYTE-tier: the field at its §6.1 offset (`ib_byte_ptr_field`).
 ## The prefix rule is proved against x86_64's legacy layout (`lower_layout::field_byte_place`), as
 ## IR-39's image is, so the function is marked `fn_agg_field` and the twins keep it legacy.
 ib_bx_ptr_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b : ptr(Expr), fs : usize, fl : usize) -> Option(VRegId) {
@@ -8453,10 +9024,6 @@ ib_bx_ptr_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b 
   mut whole : bool = false
   match fo { Some(f0) => { whole = true }; None => {} }
   if not whole {
-    fo = ib_byte_ptr_field(bp, a, sto, fs, fl)
-    match fo { Some(f2) => { whole = true; fn_set_byte_param(ib_b_f(bp)) }; None => {} }
-  }
-  if not whole {
     fo = ib_prefix_field(bp, a, pa.s, pa.n, fs, fl)
     match fo { Some(f1) => { fn_set_agg_field(ib_b_f(bp)) }; None => {} }
   }
@@ -8475,18 +9042,6 @@ ib_bx_ptr_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), b 
     None => {}
   }
   ib_no(bp, e, NyWhy.NwOutside)
-}
-## #2237: scalar field `[fs, fs+fl)` of a BYTE-tier struct behind a pointer: its Types §6.1 offset and
-## its own width (`lower_layout::field_byte_place`), the offset and width x86_64's legacy `p.f` and
-## `deref(p).f` read (measured in #1790). Only the READ is built: x86_64's legacy `p.f = v` writes at the
-## word offset (#1790), so a store stays refused (`ib_struct_ptr_why`). The twins trap at such a read and
-## do not always hold that image, so the function is marked `fn_byte_param` and they keep it legacy.
-ib_byte_ptr_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, sto : Option(IbSt), fs : usize, fl : usize) -> Option(IbFld) {
-  match sto {
-    Some(st) => { if ib_deref_byte_whole(bp, a, st) { return ib_field(bp, a, st, fs, fl) } }
-    None => {}
-  }
-  Option(IbFld).None
 }
 ## #1863 (a): scalar field `[fs, fs+fl)` of the struct named `[s, s+n)` behind a pointer, by the WORD
 ## PREFIX rule. The struct need not be laid out whole: the field must come before every child whose
@@ -9512,6 +10067,53 @@ ib_view_type_elem := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Aren
   if sp.n == 0 { return Option(IbVEl).None }
   ib_view_elem_in(decls, src, a, sp.s, sp.n)
 }
+## Is `e` a view local bound as a pair of its own, not as the library's struct `Slice(T)`? `ib_by_place_arg` names no
+## place for such a one.
+ib_pair_local := fn(bp : ptr(mut IbB), e : ptr(Expr)) -> bool {
+  match deref(e) {
+    Expr::Var(s, n) => {
+      if ib_names_global(bp, s, n) { return false }
+      bd : IbBind = ib_lookup(bp, s, n)
+      match bd {
+        BdView(wf, wes, wen) => { true }
+        BdStr(sf) => { true }
+        BdAgg(fr, sd, ts, tn) => { false }
+        BdArr(af, ats, atn) => { false }
+        BdArrI(xf, xn, xes, xen) => { false }
+        BdArrRef(qv, qn, qes, qel) => { false }
+        BdRef(rv, rsd, rts, rtn) => { false }
+        BdVal(v, vts, vtn) => { false }
+        BdMem(mf, mns) => { false }
+        BdMemRef(mrv, mrn) => { false }
+        BdNone => { false }
+      }
+    }
+    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
+      | Expr::Loop => { false }
+  }
+}
+## The address of the local view of `str`s `e` for an `out` / `in out` parameter bound to the type argument `t`.
+ib_str_view_arg := fn(bp : ptr(mut IbB), in out a : rt::Arena, t : IbSpan, e : ptr(Expr)) -> Option(VRegId) {
+  if not ib_pair_local(bp, e) { return Option(VRegId).None }
+  wo : Option(IbView) = ib_view_place(bp, a, e)
+  to : Option(IbVEl) = ib_view_ty_el(bp, a, t.s, t.n)
+  match wo {
+    Some(w) => {
+      match to {
+        Some(el) => {
+          if el.utf8 or el.en != 3 or not ib_vel_same(ib_view_el(w), el) or not ib_spells_str(ib_b_src(bp), el.es, el.en) { return Option(VRegId).None }
+          ib_cross_view(bp, el)
+          return Option(VRegId).Some(ib_addr_obj(bp, a, w.fr))
+        }
+        None => {}
+      }
+    }
+    None => {}
+  }
+  Option(VRegId).None
+}
 ## The view local an index or field base names (`s[i]`, `s.len`). Answers `None` without refusing.
 ib_view_place := fn(bp : ptr(mut IbB), in out a : rt::Arena, b : ptr(Expr)) -> Option(IbView) {
   match deref(b) {
@@ -9531,7 +10133,11 @@ ib_view_place := fn(bp : ptr(mut IbB), in out a : rt::Arena, b : ptr(Expr)) -> O
         BdRef(rv, rsd, rts, rtn) => {}
         BdNone => {}
         BdVal(v, vts, vtn) => {}
-        BdAgg(fr, sd, ts, tn) => {}
+        ## A local of the library's struct `Slice(T)` is the same pair.
+        BdAgg(fr, sd, ts, tn) => {
+          seo : Option(IbVEl) = ib_st_view_el(bp, a, ts, tn)
+          match seo { Some(el) => { return Option(IbView).Some(ib_view_at(fr, el)) }; None => {} }
+        }
         BdMem(mf, mns) => {}
         BdMemRef(mrv, mrn) => {}
       }
@@ -9563,6 +10169,26 @@ ib_ek_eq := fn(x : IbEK, y : IbEK) -> bool {
 ib_vel_pair := fn(x : IbVEl) -> bool { ib_ek_pair(x.ek) }
 ## Is the element a struct or an enum?
 ib_vel_agg := fn(x : IbVEl) -> bool { ib_ek_eq(x.ek, IbEK.EkAgg) }
+## Is an `out` / `in out` view of `el` passed as the library's struct: elements that are structs, enums, views, or
+## scalars no kernel type names (a brand, a function value)?
+ib_vel_by_ref := fn(src : ptr(u8), el : IbVEl) -> bool {
+  match el.ek {
+    IbEK.EkAgg => { true }
+    IbEK.EkPair => { el.di != 0 }
+    IbEK.EkScalar => {
+      if el.utf8 or el.en == 0 { return false }
+      ko : Option(IbKS) = ib_name_ks(src, el.es, el.en)
+      match ko { Some(k) => { false }; None => { true } }
+    }
+  }
+}
+## Does x86_64's legacy emitter bind an `out` / `in out` view of `el` as a copy of the pair (`known_scalar_slice` in
+## `src/lower.al`), so that no caller sees it change?
+ib_vel_legacy_copy := fn(src : ptr(u8), el : IbVEl) -> bool {
+  if el.utf8 or el.en == 0 { return false }
+  w := str_at((src + el.es), el.en)
+  w == "str" or w == "u64" or w == "usize" or w == "i64" or w == "isize" or w == "f64"
+}
 ib_vobj_el := fn(w : IbVObj) -> IbVEl { IbVEl(ty = w.ty, sg = w.sg, stride = w.stride, es = w.es, en = w.en, utf8 = w.utf8, ek = w.ek, di = w.di) }
 ## Bind `[ns, ns+nl)` to the view in frame object `fr` of element layout `el`: a `str`, or a slice.
 ib_bind_view_el := fn(bp : ptr(mut IbB), in out a : rt::Arena, ns : usize, nl : usize, fr : FrameId, el : IbVEl) {
@@ -9572,7 +10198,7 @@ ib_bind_view_el := fn(bp : ptr(mut IbB), in out a : rt::Arena, ns : usize, nl : 
 ## The element layout of the view the call `[cs, cs+cl)(ah)` returns, when the builder builds that result: a
 ## plain callee's declared one, or, since slice 20, the `str` a generic's instance returns.
 ib_call_view_el := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : usize, na : usize, ah : Option(ptr(mut Arg))) -> Option(IbVEl) {
-  ce : IbCallee = ib_callee(bp, a, cs, cl)
+  ce : IbCallee = ib_callee_of(bp, a, cs, cl, na, ah)
   match ce {
     CeFn(di) => {
       d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), usize(di)))
@@ -9615,6 +10241,21 @@ ib_view_deref := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pe :
     None => { Option(IbVObj).None }
   }
 }
+## Does some arm of the chain `arms` have a value that is a view by its form (`ib_is_view_expr`)?
+ib_arms_view := fn(bp : ptr(mut IbB), in out a : rt::Arena, arms : Option(ptr(mut Arm))) -> bool {
+  mut g : Option(ptr(mut Arm)) = arms
+  loop {
+    match g {
+      Some(gq) => {
+        arm := deref(ast::arm_p(gq))
+        if not stmt_any(arm.body_stmts) and expr_present(arm.body) and ib_is_view_expr(bp, a, arm.body) { return true }
+        g = arm.next
+      }
+      None => { break }
+    }
+  }
+  false
+}
 ## Is `e` a view by its form — a range slice, a name bound to a view, or a call whose callee's declared
 ## result is a view the builder builds — so the view paths own it? Asking emits nothing.
 ib_is_view_expr := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> bool {
@@ -9622,7 +10263,13 @@ ib_is_view_expr := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) ->
     Expr::Slice(sb, lo, hi) => { true }
     Expr::Var(s, n) => {
       vo : Option(IbVEl) = ib_view_expr_el(bp, a, e)
-      match vo { Some(v) => { true }; None => { false } }
+      match vo {
+        Some(v) => { true }
+        None => {
+          co : Option(ptr(Expr)) = ib_const_str(bp, e)
+          match co { Some(cl) => { true }; None => { false } }
+        }
+      }
     }
     Expr::Call(cs, cl, na, ah) => {
       if ib_is_str_at(bp, cs, cl) or ib_is_bytes(bp, cs, cl) { return true }
@@ -9635,23 +10282,27 @@ ib_is_view_expr := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) ->
       lo : Option(IbVEl) = ib_view_lit_el(bp, a, ls, ll, lnf)
       match lo { Some(l) => { true }; None => { false } }
     }
+    Expr::Match(ms, marms) => { ib_arms_view(bp, a, marms) }
     ## IR-36: `unchecked str_at(p, n)` — the view its operand is.
     Expr::Unchecked(inner) => { ib_is_view_expr(bp, a, inner) }
     Expr::Field(fb, ffs, ffl) => {
+      co : Option(ptr(Expr)) = ib_const_str_field(bp, fb, ffs, ffl)
+      match co { Some(cl) => { return true }; None => {} }
       xo : Option(IbVF) = ib_view_fld_of(bp, a, fb, ffs, ffl)
-      match xo { Some(x) => { true }; None => { false } }
+      match xo { Some(x) => { true }; None => { ib_is_st_view(bp, a, e) } }
     }
     Expr::Index(xb, xi) => {
       peo : Option(IbVEl) = ib_pair_elem(bp, a, xb)
-      match peo { Some(pe) => { true }; None => { false } }
+      match peo { Some(pe) => { true }; None => { ib_is_st_view(bp, a, e) } }
     }
     Expr::Bitcast(inner, ts, tl) => {
       bo : Option(IbVEl) = ib_view_bytes_el(bp, a, ts, tl)
       match bo { Some(l) => { ib_is_view_expr(bp, a, inner) }; None => { false } }
     }
-    Expr::Deref(pe) => { ib_deref_is_str(bp, a, e, pe) }
-    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::Match
-      | Expr::EnumLit | Expr::AddrOf | Expr::ArrayLit | Expr::Try
+    Expr::Deref(pe) => { ib_deref_is_str(bp, a, e, pe) or ib_is_st_view(bp, a, e) }
+    Expr::Try(ti) => { ib_is_st_view(bp, a, e) }
+    Expr::Num | Expr::BoolLit | Expr::Bin
+      | Expr::EnumLit | Expr::AddrOf | Expr::ArrayLit
       | Expr::FloatLit | Expr::CompField | Expr::Lambda | Expr::FnRef => { false }
     Expr::Loop(lb) => {
       lo : Option(IbVEl) = ib_loop_view_el(bp, a, e)
@@ -9675,11 +10326,17 @@ ib_view_lit_el := fn(bp : ptr(mut IbB), in out a : rt::Arena, ls : usize, ll : u
   full : IbSpan = ib_type_span_full(src, lsp.s, lsp.n)
   es := lower_layout::view_elem_span(src, full.s, full.n)
   if es.n == 0 or str_at((src + full.s), 6) != "Slice(" { return Option(IbVEl).None }
-  bn := lower_layout::base_type_name(src, full.s, full.n)
-  sdi := lower_layout::struct_decl_of(bv.decls, src, bn.s, bn.n)
-  if sdi < 0 { return Option(IbVEl).None }
-  d : Decl = deref(ib_decl_ptr(bv.decls, usize(sdi)))
-  if not d.is_generic { return Option(IbVEl).None }
+  if not ib_slice_is_pair(bp, full.s, full.n) { return Option(IbVEl).None }
+  ib_view_elem(bp, a, es.s, es.n)
+}
+## Does the `Slice` that `[s, s+n)` spells declare exactly `ptr : ptr(…)` then `len : usize`, as the library's does?
+ib_slice_is_pair := fn(bp : ptr(mut IbB), s : usize, n : usize) -> bool {
+  src := ib_b_src(bp)
+  bn := lower_layout::base_type_name(src, s, n)
+  sdi := lower_layout::struct_decl_of(ib_b_decls(bp), src, bn.s, bn.n)
+  if sdi < 0 { return false }
+  d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), usize(sdi)))
+  if not d.is_generic { return false }
   ## Exactly `ptr : ptr(…)` then `len : usize`.
   mut f := d.fields_head
   mut k : usize = 0
@@ -9689,17 +10346,16 @@ ib_view_lit_el := fn(bp : ptr(mut IbB), in out a : rt::Arena, ls : usize, ll : u
         fd := deref(ast::fld_p(fq))
         ## A field's type span is its head (`ptr`); `ib_ptr_type_span` restores the `( … )` group.
         pts : IbSpan = ib_ptr_type_span(src, fd.ts, fd.tl)
-        if k == 0 and not (fd.nl == 3 and str_at((src + fd.ns), 3) == "ptr" and pts.n > 4 and str_at((src + pts.s), 4) == "ptr(") { return Option(IbVEl).None }
-        if k == 1 and not (fd.nl == 3 and str_at((src + fd.ns), 3) == "len" and fd.tl == 5 and str_at((src + fd.ts), 5) == "usize") { return Option(IbVEl).None }
-        if k > 1 { return Option(IbVEl).None }
+        if k == 0 and not (fd.nl == 3 and str_at((src + fd.ns), 3) == "ptr" and pts.n > 4 and str_at((src + pts.s), 4) == "ptr(") { return false }
+        if k == 1 and not (fd.nl == 3 and str_at((src + fd.ns), 3) == "len" and fd.tl == 5 and str_at((src + fd.ts), 5) == "usize") { return false }
+        if k > 1 { return false }
         k = k + 1
         f = fd.next
       }
       None => { break }
     }
   }
-  if k != 2 { return Option(IbVEl).None }
-  ib_view_elem(bp, a, es.s, es.n)
+  k == 2
 }
 ## The view literal `e` (`ib_view_lit_el`) into a fresh `{ptr, len}` object: the pointer, then the
 ## length, each built at its field's kernel type and stored in source order of the declaration (the
@@ -9752,7 +10408,7 @@ ib_view_lit := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), ls : u
 ## bounds `0 <= lo <= hi <= N`: proved in range, so no sub-slice check is owed (Stdlib appendix §3.5:
 ## sub-slicing is bounds-checked). Any other bound, and a range of a view local, is checked (`ib_sub_view`).
 ib_view_value := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), want : Option(IbVEl)) -> Option(IbVObj) {
-  if ib_b_failed(bp) { return Option(IbVObj).None }
+  if ib_b_failed(bp) or ib_diverging_call(bp, a, e) { return Option(IbVObj).None }
   mut got : Option(IbVObj) = Option(IbVObj).None
   match deref(e) {
     Expr::Slice(sb, lo, hi) => {
@@ -9763,7 +10419,10 @@ ib_view_value := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), want
       wo : Option(IbView) = ib_view_place(bp, a, e)
       match wo {
         Some(w) => { got = Option(IbVObj).Some(IbVObj(fr = w.fr, fresh = false, ty = w.ty, sg = w.sg, stride = w.stride, es = w.es, en = w.en, utf8 = w.utf8, ek = w.ek, di = w.di)) }
-        None => { got = ib_ref_view_value(bp, a, e) }
+        None => {
+          co : Option(ptr(Expr)) = ib_const_str(bp, e)
+          match co { Some(cl) => { got = ib_view_value(bp, a, cl, want) }; None => { got = ib_ref_view_value(bp, a, e) } }
+        }
       }
     }
     Expr::Call(cs, cl, na, ah) => {
@@ -9786,7 +10445,13 @@ ib_view_value := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), want
     Expr::StrLit(ss, sl, lbl, ps, pn) => { got = ib_view_strlit(bp, a, ss, sl, lbl) }
     Expr::StructLit(ls, ll, lnf, lfh) => { got = ib_view_lit(bp, a, e, ls, ll, lnf, lfh); ib_cross_got(bp, got) }
     ## #2001: the view field of a struct place, its pair copied out.
-    Expr::Field(fb, ffs, ffl) => { got = ib_view_fld_value(bp, a, fb, ffs, ffl); ib_cross_got(bp, got) }
+    Expr::Field(fb, ffs, ffl) => {
+      co : Option(ptr(Expr)) = ib_const_str_field(bp, fb, ffs, ffl)
+      match co {
+        Some(cl) => { got = ib_view_value(bp, a, cl, want) }
+        None => { got = ib_view_fld_value(bp, a, fb, ffs, ffl); ib_cross_got(bp, got) }
+      }
+    }
     Expr::If(ic, it, ix) => { got = ib_view_if(bp, a, IbIfE(c = ic, t = it, x = ix), want) }
     ## IR-36: `unchecked <view>` (`unchecked str_at(p, n)`) — its operand's view, built inside the
     ## `unchecked` region, as `ib_bx` builds a scalar operand.
@@ -9799,10 +10464,15 @@ ib_view_value := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), want
       ib_b_set_unch(bp, ou)
       ib_plain(bp, a, Op.OpEnd)
     }
-    Expr::Index(xb, xi) => { got = ib_pair_elem_value(bp, a, e, xb, xi); ib_cross_got(bp, got) }
+    Expr::Match(ms, marms) => { got = ib_view_match(bp, a, ms, marms) }
+    Expr::Index(xb, xi) => {
+      got = ib_pair_elem_value(bp, a, e, xb, xi)
+      ib_cross_got(bp, got)
+      if not ib_b_failed(bp) { match got { Some(gw) => {}; None => { got = ib_st_elem_view_value(bp, a, e, xb) } } }
+    }
     Expr::Bitcast(inner, ts, tl) => { got = ib_view_bitcast(bp, a, inner, ts, tl) }
     Expr::Deref(pe) => { if ib_deref_is_str(bp, a, e, pe) { got = ib_view_deref(bp, a, e, pe) } }
-    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::Match
+    Expr::Num | Expr::BoolLit | Expr::Bin
       | Expr::EnumLit | Expr::AddrOf | Expr::ArrayLit | Expr::Try
       | Expr::FloatLit | Expr::CompField | Expr::Lambda | Expr::FnRef => {}
     Expr::Loop(lb) => {
@@ -9815,7 +10485,9 @@ ib_view_value := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), want
       }
     }
   }
-  if ib_b_failed(bp) { return Option(IbVObj).None }
+  if ib_b_failed(bp) or ib_b_term(bp) { return Option(IbVObj).None }
+  match got { Some(gw) => {}; None => { got = ib_st_view_value(bp, a, e) } }
+  if ib_b_failed(bp) or ib_b_term(bp) { return Option(IbVObj).None }
   match got {
     Some(gw) => {
       match want {
@@ -10226,6 +10898,9 @@ ib_view_of_agarr := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), g
   match elo {
     Some(el) => {
       if el.stride != gp.stride { return Option(IbVObj).None }
+      ## the twins' legacy emitters read a view of `str`s or of a brand's words wrongly through a pointer, a field or
+      ## a payload, and trap where the array is made (#1992): the function that would hand them one stays theirs
+      if not ib_vel_agg(el) { fn_set_agg_field(ib_b_f(bp)) }
       base := ib_agarr_addr(bp, a, gp)
       nv := ib_konst(bp, a, ib_ks_i64(Sgn.SgU), i64(gp.n))
       return ib_sub_view(bp, a, e, base, nv, lo, hi, el)
@@ -10320,6 +10995,7 @@ ib_view_range := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), rb :
       match elo {
         Some(vw) => {
           if not kty_eq(vw.ty, ap.ty) or not sgn_eq(vw.sg, ap.sg) or vw.stride != ap.stride { ib_refuse_expr(bp, e, NyWhy.NwDisagree); return Option(IbVObj).None }
+          if ib_vel_by_ref(ib_b_src(bp), vw) { fn_set_agg_field(ib_b_f(bp)) }   ## as in `ib_view_of_agarr`
           if not lits {
             run : VRegId = if opndk_is_frame(ap.bk) { ib_addr_obj(bp, a, FrameId(usize(ap.bv))) } else { VRegId(usize(ap.bv)) }
             rp := ib_ptr_plus(bp, a, run, usize(ap.off))
@@ -10439,7 +11115,8 @@ ib_bs_view_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt)
     want = ib_view_ty_el(bp, a, lts.s, lts.n)
     match want { Some(w0) => {}; None => { ib_refuse_assign(bp, h, Construct.SAssignViewElem); return true } }
   } else {
-    if not ib_is_view_expr(bp, a, v) { return false }
+    ## A value held as the library's struct is bound as one: that local is a view and a place both.
+    if not ib_is_view_expr(bp, a, v) or ib_is_st_view(bp, a, v) { return false }
   }
   wo : Option(IbVObj) = ib_view_owned(bp, a, v, want)
   match wo { Some(w) => { ib_bind_view_el(bp, a, ns, nl, w.fr, ib_vobj_el(w)) }; None => {} }
@@ -10490,8 +11167,9 @@ ib_bx_view_index := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), v
   Option(VRegId).Some(lv)
 }
 
-## Does every emitter step a run of `el` alike: a `str`'s bytes, or elements of whole words?
-ib_view_wide := fn(el : IbVEl) -> bool { el.utf8 or el.stride >= 8 }
+## Does every emitter step a run of `el` alike: bytes (`str`, `u8`, `i8`), or elements of whole words? Not `bool`,
+## `u16` and `u32` (`ib_view_fty`).
+ib_view_agreed := fn(el : IbVEl) -> bool { el.utf8 or el.stride >= 8 or kty_eq(el.ty, Kty.KI8) }
 ## `s.len`, `s.ptr` of a view local: a `load` of that word, at sema's type of the read.
 ib_bx_view_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), vw : IbView, fs : usize, fl : usize) -> Option(VRegId) {
   src := ib_b_src(bp)
@@ -10504,9 +11182,9 @@ ib_bx_view_field := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), v
     return Option(VRegId).Some(ib_ext_to(bp, a, lv, k))
   }
   ## `.ptr` is the pair's pointer word whatever the element is. Only the element's STRIDE can differ
-  ## between the emitters (#1734), and only for one narrower than a word (`ib_view_wide`), whose `.ptr`
-  ## stays refused: code reached by that pointer may step the run by the other stride.
-  if fl == 3 and str_at((src + fs), 3) == "ptr" and ib_view_wide(ib_view_el(vw)) {
+  ## between the emitters (#1734); the `.ptr` of a run they step differently (`ib_view_agreed`) stays refused:
+  ## code reached by that pointer may step it by the other stride.
+  if fl == 3 and str_at((src + fs), 3) == "ptr" and ib_view_agreed(ib_view_el(vw)) {
     if not kty_is_ptr(k.ty) { return ib_no(bp, e, NyWhy.NwDisagree) }
     ib_cross_view(bp, ib_view_el(vw))
     return Option(VRegId).Some(ib_load_field(bp, a, vw.fr, ib_view_ptr_fld()))
@@ -10613,6 +11291,7 @@ ib_arr_lit := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), ap : Ib
 ## `deref(p)` (#1819). An `if` or `match` (#1855) copies the taken arm's value into a fresh object, and
 ## `unchecked v` (#1856) is `v` built in an `unchecked` region.
 ib_arr_value := fn(bp : ptr(mut IbB), in out a : rt::Arena, v : ptr(Expr), r : IbArr) -> Option(IbArrAt) {
+  if ib_diverging_call(bp, a, v) { return Option(IbArrAt).None }
   match deref(v) {
     Expr::ArrayLit(nel, eh) => {
       fr := new_frame(ib_b_f(bp), a, ib_arr_bytes(r), r.stride)
@@ -10632,8 +11311,8 @@ ib_arr_value := fn(bp : ptr(mut IbB), in out a : rt::Arena, v : ptr(Expr), r : I
     Expr::If(ic, it, ix) => { return ib_arr_if(bp, a, ic, it, ix, r) }
     Expr::Match(scr, arms) => {
       dst := ib_arr_at(new_frame(ib_b_f(bp), a, ib_arr_bytes(r), r.stride), ByteOff(0), r)
-      ib_match(bp, a, scr, arms, 4, Option(VRegId).None, ib_bool_ks(), Option(IbArrAt).Some(dst))
-      if ib_b_failed(bp) { return Option(IbArrAt).None }
+      ib_match(bp, a, scr, arms, IbMd.MdArr, Option(VRegId).None, ib_bool_ks(), Option(IbArrAt).Some(dst))
+      if ib_b_failed(bp) or ib_b_term(bp) { return Option(IbArrAt).None }
       return Option(IbArrAt).Some(dst)
     }
     Expr::Unchecked(inner) => {
@@ -10706,10 +11385,15 @@ ib_arr_if := fn(bp : ptr(mut IbB), in out a : rt::Arena, c : ptr(Expr), t : ptr(
   cv := ib_bool_operand(bp, a, c)?
   dst := ib_arr_at(new_frame(ib_b_f(bp), a, ib_arr_bytes(r), r.stride), ByteOff(0), r)
   ib_open_if(bp, a, cv)
-  if not ib_arr_into(bp, a, t, dst) { return Option(IbArrAt).None }
+  if not ib_branch_ok(bp, ib_arr_into(bp, a, t, dst)) { return Option(IbArrAt).None }
+  tt := ib_b_term(bp)
   ib_plain(bp, a, Op.OpElse)
-  if not ib_arr_into(bp, a, x, dst) { return Option(IbArrAt).None }
+  ib_b_set_term(bp, false)
+  if not ib_branch_ok(bp, ib_arr_into(bp, a, x, dst)) { return Option(IbArrAt).None }
+  et := ib_b_term(bp)
   ib_plain(bp, a, Op.OpEnd)
+  ib_b_set_term(bp, tt and et)
+  if tt and et { return Option(IbArrAt).None }
   Option(IbArrAt).Some(dst)
 }
 ## Store the array value `v` at the place `dst`, of its layout: a literal element by element, any other
@@ -10908,6 +11592,7 @@ ib_agarr_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, n : usize, es : usize
       }
       stride : usize = lower_layout::round_up_to(sz, al)
       if stride != sz { return Option(IbAgArr).None }
+      ib_mark_st_slice_run(bp, a, st.s, st.n)
       return Option(IbAgArr).Some(IbAgArr(n = n, di = st.di, s = st.s, sn = st.n, size = sz, align = al, stride = stride, ek = IbEK.EkAgg))
     }
     None => {}
@@ -11511,7 +12196,7 @@ ib_bs_deref_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut St
             Some(st) => {
               ## A BYTE-tier struct is its §6.1 image (Types §6.1): all `st.size` bytes of it move, as the
               ## whole read `deref(p)` takes them (`ib_deref_agg_type`).
-              if ib_st_is_enum(bp, st) or ib_struct_ptr_ok(bp, a, st) or ib_deref_byte_whole(bp, a, st) {
+              if ib_st_is_enum(bp, st) or ib_deref_byte_whole(bp, a, st) or ib_struct_ptr_ok(bp, a, st) {
                 pvo : Option(VRegId) = ib_deref_assign_ptr(bp, a, h, pe)
                 match pvo {
                   Some(pv) => {
@@ -11552,10 +12237,11 @@ ib_deref_assign_ptr := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut S
   }
   Option(VRegId).None
 }
-## `ptr(x)`: the address of a local in memory — a WORD-tier struct local's object, an address-taken
+## `ptr(x)`: the address of a local in memory — a WORD- or BYTE-tier struct local's object, an address-taken
 ## scalar local's (`ib_scan_taken` made it one), or a whole array local's (#1995). Sema's record of the
 ## expression must be a pointer.
 ib_bx_addr_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pl : ptr(Expr)) -> Option(VRegId) {
+  fn_set_place_out(ib_b_f(bp))
   match deref(pl) {
     Expr::Var(s, n) => {
       if ib_names_global(bp, s, n) { return ib_addr_global(bp, a, e, s, n) }
@@ -11564,7 +12250,7 @@ ib_bx_addr_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pl :
         BdAgg(fr, sd, ts, tn) => {
           sto : Option(IbSt) = ib_struct_bound(bp, a, sd, ts, tn)
           match sto {
-            Some(st) => { if ib_struct_word(bp, a, st) { return ib_addr_frame(bp, a, e, fr) } }
+            Some(st) => { if ib_byte_ref_ok(bp, a, st) or ib_struct_word(bp, a, st) { return ib_addr_frame(bp, a, e, fr) } }
             None => {}
           }
         }
@@ -11598,7 +12284,7 @@ ib_bx_addr_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pl :
           rso : Option(IbSt) = ib_struct_bound(bp, a, rsd, rts, rtn)
           match rso {
             Some(rst) => {
-              if ib_struct_word(bp, a, rst) {
+              if ib_byte_ref_ok(bp, a, rst) or ib_struct_word(bp, a, rst) {
                 rk := ib_ty(bp, e)?
                 if not kty_is_ptr(rk.ty) { return ib_no(bp, e, NyWhy.NwDisagree) }
                 return Option(VRegId).Some(rv)
@@ -11607,8 +12293,8 @@ ib_bx_addr_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pl :
             None => {}
           }
         }
-        ## A slice local is the same pair, so its address is a `ptr(Slice(T))`; not one of narrow elements,
-        ## whose run the reader behind the pointer may step by the other stride (`ib_view_wide`). The twins
+        ## A slice local is the same pair, so its address is a `ptr(Slice(T))`; not one whose
+        ## run the reader behind the pointer may step by another stride (`ib_view_agreed`). The twins
         ## decline the function as for a `str`, but for a view of structs, enums or views, which their legacy
         ## emitters take as the library's struct.
         BdView(wf, wes, wen) => {
@@ -11616,7 +12302,7 @@ ib_bx_addr_of := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pl :
             weo : Option(IbVEl) = ib_view_elem(bp, a, wes, wen)
             match weo {
               Some(we) => {
-                if ib_view_wide(we) {
+                if ib_view_agreed(we) {
                   ib_cross_view(bp, we)
                   if not ib_vel_agg(we) and we.di == 0 { fn_set_deref_whole(ib_b_f(bp)) }
                   return ib_addr_frame(bp, a, e, wf)
@@ -11673,7 +12359,7 @@ ib_addr_elem := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pl : 
 ## a narrower element, so `ptr(mut bs[i])` of one is refused; that is not measured again since.
 ib_addr_writes := fn(bp : ptr(mut IbB), pl : ptr(Expr)) -> bool {
   root := sema::sema_place_root_var(pl)
-  if root.n == 0 or ast::span_is_synthetic(root.s) { return true }
+  if root.n == 0 or not ast::is_source_name(root.s) { return true }
   ast::local_is_mut(ib_b_src(bp), root.s)
 }
 ## Whether `b` is a name that denotes a module value here: its span is one's own, or no binding of this
@@ -11913,8 +12599,8 @@ ib_names_in := fn(src : ptr(u8), ws : ptr(mut WBuf), s : usize, n : usize) -> bo
   false
 }
 ## The declaration a call's scalar place arguments are judged by: a plain callee, or a generic one (#1994).
-ib_place_callee := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : usize) -> Option(u64) {
-  ce : IbCallee = ib_callee(bp, a, cs, cl)
+ib_place_callee := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : usize, na : usize, ah : Option(ptr(mut Arg))) -> Option(u64) {
+  ce : IbCallee = ib_callee_of(bp, a, cs, cl, na, ah)
   match ce { CeFn(x) => { Option(u64).Some(x) }; CeGen(g) => { Option(u64).Some(g) }; CeNo(c) => { Option(u64).None } }
 }
 ## Whether parameter `pm` of declaration `di` takes the place of a scalar argument. One spelled exactly as a
@@ -11934,8 +12620,8 @@ ib_param_takes_place := fn(bp : ptr(mut IbB), in out a : rt::Arena, di : usize, 
 ## address is passed (`ib_scalar_place_arg`), so it lives in a frame object as an address-taken one does.
 ## The callee is resolved as the call resolves it (`ib_callee_decl`); one that does not resolve marks
 ## nothing, and the call is then refused before any argument is passed.
-ib_scan_place_args := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : usize, ah : Option(ptr(mut Arg))) {
-  dio : Option(u64) = ib_place_callee(bp, a, cs, cl)
+ib_scan_place_args := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : usize, na : usize, ah : Option(ptr(mut Arg))) {
+  dio : Option(u64) = ib_place_callee(bp, a, cs, cl, na, ah)
   match dio {
     Some(di) => {
       bv : IbB = deref(bp)
@@ -12051,7 +12737,7 @@ ib_scan_expr := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) {
     }
     Expr::Bin(op, l, r) => { ib_scan_expr(bp, a, l); ib_scan_expr(bp, a, r) }
     Expr::If(c, t, x) => { ib_scan_expr(bp, a, c); ib_scan_expr(bp, a, t); ib_scan_expr(bp, a, x) }
-    Expr::Call(cs, cl, na, ah) => { ib_scan_place_args(bp, a, cs, cl, ah); ib_scan_args(bp, a, ah) }
+    Expr::Call(cs, cl, na, ah) => { ib_scan_place_args(bp, a, cs, cl, na, ah); ib_scan_args(bp, a, ah) }
     Expr::StructLit(ss, sl, nf, fh) => { ib_scan_args(bp, a, fh) }
     Expr::Field(b, fs, fl) => { ib_scan_expr(bp, a, b) }
     Expr::Deref(p) => { ib_scan_expr(bp, a, p) }
@@ -12250,13 +12936,30 @@ ib_fn_named := fn(bp : ptr(mut IbB), cs : usize, cl : usize) -> bool {
   }
   false
 }
+## Does the callee name of a brand mean a function where it is written? One is named so, the name resolves to
+## it, and no nearer binding gives the name to the brand (Declarations §6.1, #2382).
+ib_fn_meant := fn(bp : ptr(mut IbB), cs : usize, cl : usize) -> bool {
+  if not ib_fn_named(bp, cs, cl) { return false }
+  bv : IbB = deref(bp)
+  ri : i64 = lower::resolve_callee_idx(bv.decls, bv.src, cs, cl, bv.mod_s, bv.mod_n)
+  ib_after_dot(bv.src, cs) or ri >= 0 and not lower::callee_shadowed(bv.decls, bv.src, cs, cl, bv.mod_s, bv.mod_n, ri)
+}
 ## `size(T)` / `align(T)` of a type NAME: a kernel scalar by the target-independent scalar table
 ## (`lower_layout::type_byte_size` / `type_byte_align`, the answer x86_64's fold gives), or a struct
 ## 3a lays out (its layout's size; a WORD-tier struct is 8-aligned), or an enum the builder lays out
-## (#1994). Any other operand — a value, an array or view — is outside 3a. The result is sema's record of the call.
+## (#1994). The operands `ir::build::layoutq` lists are answered there; any other is refused. The result is sema's record of the call.
 ib_bx_layout_q := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), q : LayoutQ, ah : Option(ptr(mut Arg))) -> Option(VRegId) {
   a0 := deref(arg_at(ah, "argument list ended early"))
   ae : ptr(Expr) = a0.e
+  oth : Option(usize) = lq_bytes(bp, a, ae, q)
+  match oth {
+    Some(b) => {
+      ok := ib_int_ty(bp, e)?
+      oc := ib_konst(bp, a, ok, i64(b))
+      return Option(VRegId).Some(oc)
+    }
+    None => {}
+  }
   match deref(ae) {
     Expr::Var(s, n) => {
       bd : IbBind = ib_lookup(bp, s, n)
@@ -12398,18 +13101,14 @@ ib_ret_expr := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) {
   match vo { Some(v) => { ib_ret_value(bp, a, v, e) }; None => {} }
 }
 ## #2315: an aggregate or view result that is the value of a `match` or an `if`, or a branch of one that
-## diverges (`panic(…)`). Such a value has no vreg to meet in, so each branch returns its own (Control
+## diverges (`panic(…)`, or a function of type `Never`). Such a value has no vreg to meet in, so each branch returns its own (Control
 ## Flow §3: the value is the taken branch's), as the same `match` written as the last statement does.
 ## Answers false, with nothing built, for any other expression.
 ib_ret_branches := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) -> bool {
   match deref(e) {
-    Expr::Match(scr, arms) => { ib_match(bp, a, scr, arms, 3, Option(VRegId).None, ib_bool_ks(), Option(IbArrAt).None); return true }
+    Expr::Match(scr, arms) => { ib_match(bp, a, scr, arms, IbMd.MdRet, Option(VRegId).None, ib_bool_ks(), Option(IbArrAt).None); return true }
     Expr::If(c, t, x) => { ib_ret_if(bp, a, c, t, x); return true }
-    Expr::Call(cs, cl, na, ah) => {
-      if lower_layout::intrinsic_callee(ib_b_decls(bp), ib_b_src(bp), cs, cl) != "panic" { return false }
-      co : CallOut = ib_bx_panic(bp, a, e, na, ah)
-      return true
-    }
+    Expr::Call => { return ib_diverging_call(bp, a, e) }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::StructLit | Expr::Field | Expr::EnumLit
       | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit
       | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
@@ -13634,11 +14333,10 @@ ib_bs_continue := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt),
 ib_bs_expr := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) {
   match deref(e) {
     Expr::Call(cs, cl, na, ah) => { co : CallOut = ib_call(bp, a, e, cs, cl, na, ah) }
-    ## #2289: in statement position the branches may be value-less (Control Flow §4): each is a statement.
-    Expr::If(c, t, x) => {
-      ko : Option(IbKS) = ib_vty_ks(sty_get_cur(e))
-      match ko { Some(k) => { v : Option(VRegId) = ib_bx(bp, a, e) }; None => { ib_bs_if_expr(bp, a, c, t, x) } }
-    }
+    ## #2289: in statement position the branches may be value-less (Control Flow §4): each is a statement,
+    ## its value discarded. Sema may still record a type for the `if`: the one of the branch that has a
+    ## value (`if c { f() } else { g() }`, `g` with a result), so the record does not decide.
+    Expr::If(c, t, x) => { ib_bs_if_expr(bp, a, c, t, x) }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::Match | Expr::StructLit | Expr::Field
       | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
       | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef
@@ -13729,8 +14427,22 @@ ib_bs_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), n
     ## Re-assigning an unannotated array local is not built yet (#1622 builds it at its declaration).
     BdArrI(xf, xn, xes, xen) => { ib_refuse_assign(bp, h, Construct.SAssignArrInf) }
     BdRef(rv, rsd, rts, rtn) => { ib_bs_ref_assign(bp, a, h, rv, rsd, rts, rtn, v) }
-    ## Re-pointing a view local is not built yet (#1576 step 1 builds a view only at its declaration).
-    BdView(wf, wes, wen) => { ib_refuse_assign(bp, h, Construct.SAssignView) }
+    ## Re-pointing a view local is not built yet (#1576 step 1 builds a view only at its declaration), but for the
+    ## elements whose view is passed as the library's struct, which such a local was before views took them.
+    BdView(wf, wes, wen) => {
+      mut done := false
+      elo : Option(IbVEl) = if wen == 0 { Option(IbVEl).None } else { ib_view_elem(bp, a, wes, wen) }
+      match elo {
+        Some(el) => {
+          if ib_vel_by_ref(src, el) {
+            wo : Option(IbVObj) = ib_view_value(bp, a, v, elo)
+            match wo { Some(w) => { ib_copy_obj(bp, a, wf, w.fr, 16); done = true }; None => {} }
+          }
+        }
+        None => {}
+      }
+      if not done and not ib_b_failed(bp) and not ib_b_term(bp) { ib_refuse_assign(bp, h, Construct.SAssignView) }
+    }
     ## Re-pointing a `str` local: evaluate the new value as a view, then copy its `{ptr, len}` into the
     ## existing frame object — the same 16 bytes `ib_view_owned` copies for a fresh declaration.
     BdStr(sf) => { ib_bs_str_assign(bp, a, h, sf, v) }
@@ -13935,8 +14647,8 @@ ib_if_parts := fn(e : ptr(Expr)) -> Option(IbIfE) {
   }
 }
 ## #2289: an `if` expression whose value is a struct or an enum of type `st` (Control Flow §4): one
-## zeroed object, filled by the branch taken (`ib_agg_into`). A branch that does not answer such a value,
-## a diverging one included, is refused where it stands.
+## zeroed object, filled by the branch taken (`ib_agg_into`). A branch that diverges fills nothing, and one
+## that answers no such value is refused where it stands.
 ## The operand of `unchecked v`.
 ib_unch_inner := fn(e : ptr(Expr)) -> Option(ptr(Expr)) {
   match deref(e) {
@@ -13954,18 +14666,34 @@ ib_agg_if := fn(bp : ptr(mut IbB), in out a : rt::Arena, p : IbIfE, st : IbSt) -
   match cv {
     Some(c) => {
       ib_open_if(bp, a, c)
-      if not ib_agg_into(bp, a, p.t, st, fr, 0) { return Option(IbObj).None }
+      if not ib_branch_ok(bp, ib_agg_into(bp, a, p.t, st, fr, 0)) { return Option(IbObj).None }
+      tt := ib_b_term(bp)
       ib_plain(bp, a, Op.OpElse)
-      if not ib_agg_into(bp, a, p.x, st, fr, 0) { return Option(IbObj).None }
+      ib_b_set_term(bp, false)
+      if not ib_branch_ok(bp, ib_agg_into(bp, a, p.x, st, fr, 0)) { return Option(IbObj).None }
+      et := ib_b_term(bp)
       ib_plain(bp, a, Op.OpEnd)
+      ib_b_set_term(bp, tt and et)
+      if tt and et { return Option(IbObj).None }
       return Option(IbObj).Some(IbObj(fr = fr, fresh = true))
     }
     None => {}
   }
   Option(IbObj).None
 }
+## `match scr { … }` as a view value: the matched arm's `{ptr, len}` pair stored in one object, whose
+## address the arms are given as the match's result (Control Flow §5: the value of a `match` is that of
+## the arm taken). Every arm is a `str` (`IbMd.MdView`); an arm that is another view is refused there.
+ib_view_match := fn(bp : ptr(mut IbB), in out a : rt::Arena, scr : ptr(Expr), arms : Option(ptr(mut Arm))) -> Option(IbVObj) {
+  fr := ib_new_obj(bp, a, ib_view_st())
+  ib_zero_obj(bp, a, fr, 16)
+  at := ib_addr_obj(bp, a, fr)
+  ib_match(bp, a, scr, arms, IbMd.MdView, Option(VRegId).Some(at), ib_bool_ks(), Option(IbArrAt).None)
+  if ib_b_failed(bp) or ib_b_term(bp) { return Option(IbVObj).None }
+  Option(IbVObj).Some(ib_vobj(fr, true, ib_str_el()))
+}
 ## #2289: an `if` expression whose value is a view (Types §7): one `{ptr, len}` object, filled by the
-## branch taken. Both branches must be views of one element layout.
+## branch taken. Both branches must be views of one element layout; one that diverges fills nothing.
 ib_view_if := fn(bp : ptr(mut IbB), in out a : rt::Arena, p : IbIfE, want : Option(IbVEl)) -> Option(IbVObj) {
   fr := ib_new_obj(bp, a, ib_view_st())
   ib_zero_obj(bp, a, fr, 16)
@@ -13973,24 +14701,21 @@ ib_view_if := fn(bp : ptr(mut IbB), in out a : rt::Arena, p : IbIfE, want : Opti
   match cv {
     Some(c) => {
       ib_open_if(bp, a, c)
+      mut el : Option(IbVEl) = want
       wt : Option(IbVObj) = ib_view_value(bp, a, p.t, want)
-      match wt {
-        Some(v1) => {
-          ib_copy_obj(bp, a, fr, v1.fr, 16)
-          ib_plain(bp, a, Op.OpElse)
-          el := ib_vobj_el(v1)
-          wx : Option(IbVObj) = ib_view_value(bp, a, p.x, Option(IbVEl).Some(el))
-          match wx {
-            Some(v2) => {
-              ib_copy_obj(bp, a, fr, v2.fr, 16)
-              ib_plain(bp, a, Op.OpEnd)
-              return Option(IbVObj).Some(ib_vobj(fr, true, el))
-            }
-            None => {}
-          }
-        }
-        None => {}
-      }
+      match wt { Some(v1) => { ib_copy_obj(bp, a, fr, v1.fr, 16); el = Option(IbVEl).Some(ib_vobj_el(v1)) }; None => {} }
+      if ib_b_failed(bp) { return Option(IbVObj).None }
+      tt := ib_b_term(bp)
+      ib_plain(bp, a, Op.OpElse)
+      ib_b_set_term(bp, false)
+      wx : Option(IbVObj) = ib_view_value(bp, a, p.x, el)
+      match wx { Some(v2) => { ib_copy_obj(bp, a, fr, v2.fr, 16); el = Option(IbVEl).Some(ib_vobj_el(v2)) }; None => {} }
+      if ib_b_failed(bp) { return Option(IbVObj).None }
+      et := ib_b_term(bp)
+      ib_plain(bp, a, Op.OpEnd)
+      ib_b_set_term(bp, tt and et)
+      if tt and et { return Option(IbVObj).None }
+      match el { Some(ve) => { return Option(IbVObj).Some(ib_vobj(fr, true, ve)) }; None => {} }
     }
     None => {}
   }
@@ -14035,7 +14760,11 @@ ib_bs_while := fn(bp : ptr(mut IbB), in out a : rt::Arena, c : ptr(Expr), body :
   i1 := e_open(f, a, Op.OpBlock, lx)
   i2 := e_open(f, a, Op.OpLoop, lt)
   co : Option(VRegId) = ib_bool_operand(bp, a, c)
-  match co { Some(cv) => { ib_bs_while_on(bp, a, cv, lx, lt, body) }; None => {} }
+  match co {
+    Some(cv) => { ib_bs_while_on(bp, a, cv, lx, lt, body) }
+    ## A condition that diverges ends the first turn, and nothing after the loop is reached.
+    None => { if ib_branch_ok(bp, false) { ib_plain(bp, a, Op.OpEnd); ib_plain(bp, a, Op.OpEnd) } }
+  }
 }
 ib_bs_while_on := fn(bp : ptr(mut IbB), in out a : rt::Arena, cv : VRegId, lx : LabelId, lt : LabelId, body : Option(ptr(mut Stmt))) {
   ib_open_if(bp, a, cv)
@@ -14304,7 +15033,8 @@ ib_bs_break_to := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt),
     }
     LrStr(sf) => { ib_bs_break_view(bp, a, sf, ib_str_el(), bv) }
   }
-  if ib_b_failed(bp) { return }
+  ## A value that diverges never reaches the loop's exit.
+  if ib_b_failed(bp) or ib_b_term(bp) { return }
   ib_loop_mark_broken(bp, a, ix)
   ib_br(bp, a, ib_loop_exit(bp, ix))
   ib_b_set_term(bp, true)
@@ -14356,11 +15086,13 @@ ib_build_one := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), di : usize, 
   ## measure of how much of the signature mass is still unexplained (it must stay 0).
   why.c = Construct.CSignature
   if d.is_generic { why.c = Construct.CGeneric; return BuildOut.Refused }
-  if d.is_fn and d.kind == lower_layout::DECL_KIND_SYSCALL { return ib_build_syscall(p, src, d, a, why) }
+  if d.is_fn and d.kind == lower_layout::DECL_KIND_SYSCALL { return ib_build_syscall(p, decls, src, d, a, why) }
   if not d.is_fn or lower::extern_symbol(src, d.name_start, d.name_len).n != 0 { why.c = Construct.CBodyless; return BuildOut.Refused }
   mut has_ret := false
   mut rk := IbKS(ty = Kty.KNone, sg = Sgn.SgNone)
-  if d.ret_tl != 0 {
+  ## A function that never returns has no result (`src/ir/build_never.al`).
+  owes := d.ret_tl != 0 and not decl_never(decls, src, d)
+  if owes {
     rko : Option(IbKS) = ib_type_ks(decls, src, d.ret_ts, d.ret_tl)
     match rko { Some(kk) => { rk = kk; has_ret = true }; None => {} }
   }
@@ -14371,7 +15103,7 @@ ib_build_one := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), di : usize, 
   mut rwords : usize = 0
   mut sig_fc := false
   mut view_ret := false
-  if d.ret_tl != 0 and not has_ret {
+  if owes and not has_ret {
     rr : IbAggRet = ib_agg_ret(decls, src, d.ret_ts, d.ret_tl, a, sig_fc)
     ## A view of structs, enums or views is its pair too; its element is asked for once the builder exists.
     match rr { ArWords(w) => { rwords = w }; ArNo(c) => { why.c = c; view_ret = ib_spells_view(src, d.ret_ts, d.ret_tl); if not view_ret { return BuildOut.Refused }; rwords = 2 } }
@@ -14517,6 +15249,8 @@ ib_build_body := fn(bp : ptr(mut IbB), in out a : rt::Arena, p : IrProg, f : ptr
       if has_ret { ib_refuse(bp, Construct.SReturn, NyWhy.NwOutside, Option(u64).None) } else { on2 := o_none(); i3 := e_ret(f, a, on2) }
     }
   }
+  ## A body of type `Never` that the builder sees coming back: refused, never given an exit of its own.
+  if decl_never(ib_b_decls(bp), ib_b_src(bp), d) and fn_returns(f) { ib_refuse(bp, Construct.SReturn, NyWhy.NwOutside, Option(u64).None) }
   fb : IbB = deref(bp)
   if fb.failed { why.c = fb.fail_c; why.w = fb.fail_w; why.span = fb.fail_s; return BuildOut.Refused }
   fid := prog_add(p, a, f)
@@ -14588,7 +15322,7 @@ ib_build_inst := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), gi : usize,
   mut rwords : usize = 0
   mut rsp := IbSpan(s = 0, n = 0)
   mut sig_fc := false
-  if d.ret_tl != 0 {
+  if d.ret_tl != 0 and not decl_never(decls, src, d) {
     rso : Option(IbInstTy) = ib_inst_ty(decls, src, g, d.ret_ts, d.ret_tl)
     match rso {
       Some(rt0) => { rk = rt0.k; has_ret = true }
@@ -14666,6 +15400,7 @@ ib_build_inst := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), gi : usize,
               pao : Option(IbSpan) = ib_inst_agg_arg(decls, src, g, d.mod_start, d.mod_len, pm.ts, pm.tl, a)
               match pao {
                 Some(pa) => {
+                  if pm.pmode != 0 and ib_inst_view_legacy(bp, a, d, pa) { why.c = Construct.ECallArgMode; return BuildOut.Refused }
                   mut ps : Param = pm
                   ps.ts = pa.s
                   ps.tl = pa.n
@@ -14733,6 +15468,21 @@ ib_targ_agg := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> 
     return not ed.is_generic
   }
   false
+}
+## Does the instance of `d` with an `out` / `in out` parameter of the type argument `t` stay with the legacy emitter? It
+## does for a view whose caller gives the address of the elements where the instance built here would read a pair
+## (#2519), and for every view of scalars, whose legacy caller gives either.
+ib_inst_view_legacy := fn(bp : ptr(mut IbB), in out a : rt::Arena, d : Decl, t : IbSpan) -> bool {
+  vo : Option(IbVEl) = ib_view_ty_el(bp, a, t.s, t.n)
+  match vo {
+    Some(v) => { not ib_vel_by_ref(ib_b_src(bp), v) or ib_wants_elems(bp, a, d, t.s, t.n) }
+    None => { false }
+  }
+}
+## Is the type argument `t` a view?
+ib_names_pair := fn(bp : ptr(mut IbB), in out a : rt::Arena, t : IbSpan) -> bool {
+  vo : Option(IbVEl) = ib_view_ty_el(bp, a, t.s, t.n)
+  match vo { Some(v) => { true }; None => { false } }
 }
 ## Slice 20: whether the written type argument `[s, s+n)` is the built-in `str`: a `{ptr, len}` pair of two
 ## words, with the same layout and the same convention on both sides of a call to legacy code.
@@ -15165,9 +15915,8 @@ ib_agg_param := fn(bp : ptr(mut IbB), in out a : rt::Arena, pm : Param) -> Optio
     Some(st) => {
       if pm.pmode != 0 and not ast::param_by_place(pm) { return Option(Construct).Some(Construct.CSigParamMode) }
       taken := ib_is_taken(bp, pm.ns, pm.nl)
-      ## `ptr(p)` of an enum or BYTE-tier parameter is not built, nor of an enum or BYTE-tier local
-      ## (`ib_bx_addr_of`).
-      if taken and (ib_st_is_enum(bp, st) or ib_deref_byte_whole(bp, a, st)) { return Option(Construct).Some(Construct.CSigParamTaken) }
+      ## `ptr(p)` of an enum parameter is not built, nor of an enum local (`ib_bx_addr_of`).
+      if taken and ib_st_is_enum(bp, st) { return Option(Construct).Some(Construct.CSigParamTaken) }
       if not ib_st_is_enum(bp, st) {
         if pm.pmode == 0 and ib_deref_byte_whole(bp, a, st) {
           ib_byte_param(bp, a, pm, st)
@@ -15175,8 +15924,10 @@ ib_agg_param := fn(bp : ptr(mut IbB), in out a : rt::Arena, pm : Param) -> Optio
         }
         mut nk : IbNk = IbNk.NkAny
         if ast::param_by_place(pm) { nk = IbNk.NkUnsigned }
-        wo : Option(Construct) = ib_struct_param_why(bp, a, st, nk)
-        match wo { Some(wc) => { return wo }; None => {} }
+        if not (ast::param_by_place(pm) and ib_byte_ref_ok(bp, a, st)) {
+          wo : Option(Construct) = ib_struct_param_why(bp, a, st, nk)
+          match wo { Some(wc) => { return wo }; None => {} }
+        }
       }
       rv := new_param(ib_b_f(bp), a, Kty.KPtr, Sgn.SgNone)
       ## #2239: an `in` parameter whose address is taken is a value of the callee's own (Functions §4.1),
@@ -15203,7 +15954,8 @@ ib_agg_param := fn(bp : ptr(mut IbB), in out a : rt::Arena, pm : Param) -> Optio
 ## always pass it, so their selectors decline the function (`ir::fn_byte_param`). The image is copied
 ## into a local object of `st.size` (`layout_type_size_bytes`) bytes and bound as a local value, which
 ## the builder already reads at the §6.1 offsets (#1758), so the callee owns its value (Functions: by
-## value). An `out` / `in out` one, and a `@packed` one, keep their refusal (`ib_struct_word_why`).
+## value). An `out` / `in out` one is bound by reference (`ib_byte_ref_ok`); a `@packed` one keeps its
+## refusal (`ib_struct_word_why`).
 ib_byte_param := fn(bp : ptr(mut IbB), in out a : rt::Arena, pm : Param, st : IbSt) {
   rv := new_param(ib_b_f(bp), a, Kty.KPtr, Sgn.SgNone)
   fr := ib_new_obj(bp, a, st)
@@ -15214,15 +15966,15 @@ ib_byte_param := fn(bp : ptr(mut IbB), in out a : rt::Arena, pm : Param, st : Ib
 }
 ## #1622: bind the view parameter `pm` (element layout `el`): it arrives as the address of the caller's
 ## `{ptr, len}` pair, which is copied into a view object of its own and bound as a view local, whose
-## address `ptr(s)` is (`ib_bx_addr_of`). An `in out` view of structs, enums or views is held by reference
+## address `ptr(s)` is (`ib_bx_addr_of`). An `out` / `in out` view of `ib_vel_by_ref` elements is held by reference
 ## like any struct (`lib/base/slice.al` declares the pair). Answers the construct that refuses it, if one
 ## does.
 ib_view_param := fn(bp : ptr(mut IbB), in out a : rt::Arena, pm : Param, el : IbVEl) -> Option(Construct) {
   if pm.pmode != 0 {
-    if ib_vel_agg(el) or (ib_vel_pair(el) and el.di != 0) { return ib_agg_param(bp, a, pm) }
+    if ib_vel_by_ref(ib_b_src(bp), el) { return ib_agg_param(bp, a, pm) }
     return Option(Construct).Some(Construct.CSigParamMode)
   }
-  if ib_is_taken(bp, pm.ns, pm.nl) and (el.utf8 or not ib_view_wide(el)) { return Option(Construct).Some(Construct.CSigParamTaken) }
+  if ib_is_taken(bp, pm.ns, pm.nl) and (el.utf8 or not ib_view_agreed(el)) { return Option(Construct).Some(Construct.CSigParamTaken) }
   vp := new_param(ib_b_f(bp), a, Kty.KPtr, Sgn.SgNone)
   vfr := ib_new_obj(bp, a, ib_view_st())
   ovp := o_vreg(vp)
@@ -15239,15 +15991,17 @@ ib_view_param := fn(bp : ptr(mut IbB), in out a : rt::Arena, pm : Param, el : Ib
 ##   fn name(%0 : num, %1 …) -> R { %r = syscall %0(%1, …); ret %r }
 ## so each selector spells the target's trap instruction and registers once (`docs/ir.md` §3.7), and
 ## a caller — IR-built or legacy — calls the trampoline's label like any function. Every parameter and
-## the result must be a one-word kernel scalar; a result the builder cannot build (`Never`) refuses.
-ib_build_syscall := fn(p : IrProg, src : ptr(u8), d : Decl, in out a : rt::Arena, in out why : BuildWhy) -> BuildOut {
+## the result must be a one-word kernel scalar. A call that does not return (`-> Never`, Stdlib §4.2) ends in
+## `trap never` instead of a `ret`.
+ib_build_syscall := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), d : Decl, in out a : rt::Arena, in out why : BuildWhy) -> BuildOut {
   ## Every refusal below is the syscall's SIGNATURE (a parameter or result that is not a one-word
   ## kernel scalar, a mode, or a non-integer call number) — named as its own class so the census does
   ## not fold it into the aggregate-signature mass.
   why.c = Construct.CSigSyscall
   mut has_ret := false
   mut rk := IbKS(ty = Kty.KNone, sg = Sgn.SgNone)
-  if d.ret_tl != 0 {
+  never := decl_never(decls, src, d)
+  if d.ret_tl != 0 and not never {
     rko : Option(IbKS) = ib_name_ks(src, d.ret_ts, d.ret_tl)
     match rko { Some(kk) => { rk = kk; has_ret = true }; None => { return BuildOut.Refused } }
     if kty_is_float(rk.ty) { return BuildOut.Refused }
@@ -15297,8 +16051,7 @@ ib_build_syscall := fn(p : IrProg, src : ptr(u8), d : Decl, in out a : rt::Arena
     k2 := e_ret(f, a, orv)
   } else {
     k3 := emit(f, a, it)
-    on := o_none()
-    k4 := e_ret(f, a, on)
+    if never { never_end(f, a, d.name_start) } else { on := o_none(); k4 := e_ret(f, a, on) }
   }
   fid := prog_add(p, a, f)
   BuildOut.Built(fid)

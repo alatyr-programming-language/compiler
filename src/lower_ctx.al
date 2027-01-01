@@ -821,6 +821,9 @@ pub LCtx := struct {
   ## single struct/enum-ctor argument in the function body (`scan_agg_arg_words`); -1 = none.
   ## (Handles one ctor arg per call — the common pass shape; reused across calls.)
   agg_tmp : i64,
+  ## The element of a store whose bounds check waits for the value (Types §6.4): the address of its index
+  ## expression (0 = none), and the frame slot where a failed check is noted (`emit_store_place_begin`).
+  late_idx : usize, late_slot : i64,
   ## INLINE tier — the base frame-slot offset of the scratch region for expanding an `@inline` call at
   ## the call site (§3.1/§3.5): the callee's params (and later body-locals) are bound into this region,
   ## aliased by name for the body emit, then the body is emitted inline. Sized to the widest `@inline`
