@@ -22409,6 +22409,8 @@ check_fn := fn(d : Decl, decls : ptr(rt::Vec), upto : usize, src : ptr(u8), a : 
   if failed and err / 4 == 0 {
     if fspan_word != 0 { err = fspan_word } else { err = located_err(d.name_start) }
   }
+  ## #2422 — a default's own function is made for a call that omits the argument, and refused there
+  if failed and ast::fn_is_lifted_default(src, d.name_start, d.name_len) { err = located_err(d.name_start) + err % 4 }
   ## Surface the captured error (`err`, carrying kind + source span) via the `Err` channel so a
   ## diagnostic can locate the failure. Both the old `Ok(1)` and this `Err` make `check_program`
   ## return non-zero (reject), so the exit-code verdict is unchanged — only the span is now available.
@@ -22433,7 +22435,10 @@ sema_record_defaults := fn(d : Decl, decls : ptr(rt::Vec), upto : usize, src : p
           r0 : Option(ast::DefaultRow) = ast::default_row(unchecked bitcast(ptr(Expr), pm.pps))
           match r0 {
             Some(row) => {
-              match row.call {
+              ## a function that no call needs is not declared
+              mut made := Option(ptr(Expr)).None
+              if row.wanted { made = row.call }
+              match made {
                 Some(ce) => {
                   mut failed_word := 0
                   mut fspan_word := 0

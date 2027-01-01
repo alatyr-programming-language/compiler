@@ -16,3 +16,6 @@
   answered for both (Modules §2, #2422).
 - There two different texts, arrays, structs, enums or floats of one name still share one place. A read of
   the one that is not kept now traps where it runs; it gave the other module's value (#2422).
+- On aarch64, riscv64 and wasm a call with named arguments is refused where such a default reads a name that
+  a local of the caller has too; on aarch64 also a struct or enum default of a function with type parameters,
+  unless it only reads a field of that name. `x86_64` and `aarch64-ir` build both (#2422).

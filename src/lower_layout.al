@@ -1864,6 +1864,17 @@ pub is_view_struct := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usi
 ## The declarations of the program being lowered, for a question asked where only the source is at hand.
 mut LAYOUT_DECLS : Option(ptr(rt::Vec)) = Option.None
 pub layout_decls_publish := fn(decls : ptr(rt::Vec)) { LAYOUT_DECLS = Option(ptr(rt::Vec)).Some(decls) }
+## The same for a while: `layout_decls_back` publishes again what was published before.
+mut LAYOUT_DECLS_WAS : Option(ptr(rt::Vec)) = Option.None
+pub layout_decls_lend := fn(decls : ptr(rt::Vec)) {
+  now := LAYOUT_DECLS
+  LAYOUT_DECLS_WAS = now
+  layout_decls_publish(decls)
+}
+pub layout_decls_back := fn() {
+  was := LAYOUT_DECLS_WAS
+  LAYOUT_DECLS = was
+}
 ## Whether the `Slice` spelled at `s` is a struct the program declares itself, not the prelude's view.
 pub own_slice_struct := fn(src : ptr(u8), s : usize) -> bool {
   match LAYOUT_DECLS {

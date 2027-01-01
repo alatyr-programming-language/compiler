@@ -1728,7 +1728,7 @@ d_capture_pass := fn(body : Option(ptr(mut Stmt)), fn_val : ptr(Expr), in out de
 
 ## Last `::`-segment of a (possibly `a::b::c`) name span → its (start,len). Byte access via the
 ## `str_at((src + s + i), 1) == ":"` idiom (mirrors `name_tail`) — a rebased-handle-safe 1-char view.
-d_span_tail := fn(src : ptr(u8), s : usize, n : usize) -> CSpan {
+pub d_span_tail := fn(src : ptr(u8), s : usize, n : usize) -> CSpan {
   mut i : usize = 0
   mut last : usize = 0
   while i < n {
@@ -2759,7 +2759,8 @@ d_desugar_index_ops := fn(decls : rt::Vec, na : ptr(mut rt::Arena), src : ptr(u8
 ## also becomes `__dflt<at>() -> u64 { W }`, declared beside the signature, and such a call passes
 ## `__dflt<at>()`. No program can bind that name, and the expression is still evaluated once for each call that
 ## omits the argument (§8). `lower::default_for` chooses call by call; here the defaults that read a name are
-## recorded, and a function is made only of one that some call may need it for and that a function can return.
+## recorded, each with the function made of it where a function can return it. That function is declared only once a
+## call is met that omits the argument and needs it (`d_want_defaults`).
 
 ## Do the words of `[s, e)` name a parameter of the list `ph`?
 d_default_text_param := fn(src : ptr(u8), s : usize, e : usize, ph : Option(ptr(mut Param))) -> bool {
@@ -2918,55 +2919,19 @@ d_default_names := fn(p0 : usize, e : usize, ms : usize, ml : usize, decls : rt:
   }
   false
 }
-## May some call of `d`, whose default reads the names of `[ts, ts+tn)`, stand where one of them means
-## something else? Another module's text spells the function's name, or a function of its own module binds one
-## of the names. More than the calls that need it is no harm: `lower::default_for` decides at the call.
-d_default_needed := fn(d : Decl, ts : usize, tn : usize, decls : rt::Vec, src : ptr(u8)) -> bool {
-  mut i : usize = 0
-  while i < rt::vec_len(decls) {
-    f := deref(decl_at(Decl, rt::vec_get(decls, i)))
-    if f.is_fn and streq(src, f.mod_start, f.mod_len, d.mod_start, d.mod_len) {
-      mut p := ts
-      loop {
-        w := lower_layout::default_next_name(src, p, ts + tn)
-        if w.n == 0 { break }
-        if d_bind_count_params(f.params_head, w.s, w.n, src) != 0 or d_bind_count_stmts(f.body_stmts, w.s, w.n, src) != 0
-           or d_bind_count_expr(f.value, w.s, w.n, src) != 0 { return true }
-        p = w.s + w.n
-      }
-    }
-    i = i + 1
-  }
-  end := ast::src_extent()
-  n := d.name_len
-  mut q : usize = 0
-  while q + n <= end {
-    if str_at((src + q), n) == str_at((src + d.name_start), n) and not lower_layout::ll_ident_byte(src, q + n)
-       and (q == 0 or not lower_layout::ll_ident_byte(src, q - 1)) {
-      m : Option(lower_layout::ModSpan) = lower_layout::spelling_module_at(src, q)
-      match m {
-        Some(ms) => { if not streq(src, ms.s, ms.l, d.mod_start, d.mod_len) { return true } }
-        None => {}
-      }
-    }
-    q = q + 1
-  }
-  false
-}
-## Declare the function of no parameters that gives `e`, of the type `ty`, in the module of `d`, and answer the call
-## of it. It is named after the place `at` of the source.
+## Make the function of no parameters that gives `e`, of the type `ty`, in the module of `d`, for the row made next
+## (`ast::default_hold`), and answer the call of it. It is named after the place `at` of the source.
 d_default_fn := fn(e : ptr(Expr), ty : CSpan, at : usize, d : Decl, in out decls : rt::Vec, na : ptr(mut rt::Arena), tar : ptr(mut rt::Arena), src : ptr(u8)) -> ptr(Expr) {
   mut nl : usize = 0
   ## unchecked-ok: the source base as an integer; a synthesized name is an offset from it (`d_iterfor_name`)
   ns := d_default_fn_name(na, unchecked bitcast(usize, src), at, lower_attrs::decl_is_pub(src, d.name_start), ptr(nl))
-  ast::synth_origin_mark(ns, at)
   ev : Expr = deref(e)
   value := parser::newnode(na, ev)
   fd := Decl(name_start = ns, name_len = nl, value = value, is_fn = true, kind = 1, arity = 0, is_generic = false, params_head = Option.None, body_stmts = Option.None, fields_head = Option.None, ret_ts = ty.s, ret_tl = ty.n, mod_start = d.mod_start, mod_len = d.mod_len, when_cond = d.when_cond, alias_ts = 0, alias_tl = 0)
   h := rt::bump(deref(tar), size(Decl))
   ## unchecked-ok: a fresh record of `size(Decl)` bytes, as `d_lift_expr` makes one
   deref(unchecked bitcast(ptr(mut Decl), h)) = fd
-  rt::vec_push(decls, h)
+  ast::default_hold(h, ns)
   ce := Expr.Call(ns, nl, 0, Option.None)
   parser::newnode(na, ce)
 }
@@ -3087,7 +3052,7 @@ d_default_call := fn(cs : usize, cl : usize, e : ptr(Expr), d : Decl, in out dec
   if not lower_layout::type_is_scalar_or_str(ptr(decls), src, fd.ret_ts, fd.ret_tl) { return none }
   Option(ptr(Expr)).Some(d_default_fn(e, CSpan(s = fd.ret_ts, n = fd.ret_tl), cs, d, decls, na, tar, src))
 }
-## Record the defaults of `d` that read a name, and make a function of each one that needs it.
+## Record the defaults of `d` that read a name, and make a function of each one that can be one.
 d_lift_defaults_of := fn(d : Decl, in out decls : rt::Vec, na : ptr(mut rt::Arena), tar : ptr(mut rt::Arena), src : ptr(u8)) {
   mut p : Option(ptr(mut Param)) = d.params_head
   loop {
@@ -3108,13 +3073,12 @@ d_lift_defaults_of := fn(d : Decl, in out decls : rt::Vec, na : ptr(mut rt::Aren
             params := d_default_text_param(src, t.s, t.s + t.n, d.params_head)
                or d_default_text_param(src, pm.ts, d_default_type_end(src, pm.ts + pm.tl), d.params_head)
             if params {
-              if not reads and d_default_needed(d, t.s, t.n, decls, src) { call = d_default_parts(e, d, decls, na, tar, src) }
-            } else if d_default_liftable(e, t.s, t.n, ty.s, ty.n, d.mod_start, d.mod_len, decls, src)
-                      and d_default_needed(d, t.s, t.n, decls, src) {
+              if not reads { call = d_default_parts(e, d, decls, na, tar, src) }
+            } else if d_default_liftable(e, t.s, t.n, ty.s, ty.n, d.mod_start, d.mod_len, decls, src) {
               call = Option(ptr(Expr)).Some(d_default_fn(e, CSpan(s = ty.s, n = ty.n), pm.ns, d, decls, na, tar, src))
             }
             ## unchecked-ok: the node's address is the table's key
-            ast::default_mark(ast::DefaultRow(e = unchecked bitcast(usize, e), pm = pq, ds = d.mod_start, dl = d.mod_len, call = call, reads = reads))
+            ast::default_mark(ast::DefaultRow(e = unchecked bitcast(usize, e), pm = pq, ds = d.mod_start, dl = d.mod_len, call = call, reads = reads, generic = d.is_generic, wanted = false))
           }
         }
         p = pm.next
@@ -3152,6 +3116,12 @@ d_lift_defaults := fn(in out decls : rt::Vec, na : ptr(mut rt::Arena), tar : ptr
     i = i + 1
   }
 }
+## Declare the functions of the defaults that the calls written from the declaration `from` on omit and need. `early`:
+## the calls are as the source has them, before the named ones are written out.
+d_want_defaults := fn(in out decls : rt::Vec, from : usize, early : bool, na : ptr(mut rt::Arena), src : ptr(u8)) {
+  if ast::default_any_held() { lower::want_defaults(ptr(decls), from, early, src, na) }
+  ast::default_drain(decls)
+}
 
 ## Entry point: scan every fn decl (incl. synthetic ones appended during the walk — the loop re-reads
 ## the count) for lambdas. Require-typed aliases are not functions, but their inline predicate is an
@@ -3163,7 +3133,16 @@ d_lift_lambdas := fn(in out decls : rt::Vec, na : ptr(mut rt::Arena), tar : ptr(
   mut i : usize = 0
   nmc::nc_begin()
   nmc::nc_rewrite_defaults(decls, na, src)
-  while i < rt::vec_len(decls) {
+  mut asked : usize = 0
+  loop {
+    if i == rt::vec_len(decls) {
+      ## every call so far is written out; what they need is walked in turn
+      if asked == i { break }
+      from := asked
+      asked = i
+      d_want_defaults(decls, from, false, na, src)
+      if i == rt::vec_len(decls) { break }
+    }
     d := deref(decl_at(Decl, rt::vec_get(decls, i)))
     nmc::nc_enter(i, d.mod_start, d.mod_len)
     ## Most non-function declarations carry a Num(0) placeholder, so this is a no-op for them. A
@@ -6568,6 +6547,37 @@ pub d_ovl_bind_count := fn(vs : usize, vl : usize, src : ptr(u8)) -> usize {
   D_BC_AT[h] = D_BC_NOW
   n
 }
+## How many of them are locals and not parameters.
+pub d_ovl_local_count := fn(vs : usize, vl : usize, src : ptr(u8)) -> usize {
+  d_ovl_bind_count(vs, vl, src) - d_bind_count_params(D_QUAL_PH, vs, vl, src)
+}
+## Does a local of that name, bound before `before`, show that it holds a struct: by its written type, by a struct
+## literal, or as what a match takes out of a value? aarch64 then reads the field `K.p` of a module's `K` from it.
+pub d_ovl_struct_before := fn(decls : ptr(rt::Vec), vs : usize, vl : usize, before : usize, src : ptr(u8)) -> bool {
+  D_BC_BEFORE = before
+  D_BC_STRUCTS = Option(ptr(rt::Vec)).Some(decls)
+  n := d_bind_count_body(vs, vl, src)
+  D_BC_STRUCTS = Option(ptr(rt::Vec)).None
+  n != 0
+}
+mut D_BC_STRUCTS : Option(ptr(rt::Vec)) = Option(ptr(rt::Vec)).None
+mut D_BC_BEFORE : usize = 0
+d_bind_struct := fn(decls : ptr(rt::Vec), ns : usize, nl : usize, src : ptr(u8)) -> bool {
+  at := local_type_span(src, ns, nl)
+  if at.n != 0 {
+    mut h : usize = 0
+    while h < at.n and str_at((src + at.s + h), 1) != "(" { h += 1 }
+    if h == at.n { return struct_decl_of(decls, src, at.s, at.n) >= 0 }
+    ## an instance of a generic type
+    g := str_at((src + at.s), h)
+    return not (h == 0 or g == "ptr" or g == "slice" or g == "Option" or g == "Result" or g == "fn" or str_at((src + at.s), 1) == "[")
+  }
+  t : ir::VTy = ir::sty_bind_get(ns)
+  not (ir::vty_is_int(t) or ir::vty_is_lit(t) or ir::vty_is_bool(t) or ir::vty_is_ptr(t) or ir::vty_is_float(t))
+}
+d_bind_shown := fn(ns : usize, nl : usize, v : ptr(Expr), src : ptr(u8)) -> bool {
+  match D_BC_STRUCTS { Some(dp) => { local_type_span(src, ns, nl).n != 0 or lower_layout::ex_struct_lit_nl(v) != 0 }; None => { true } }
+}
 mut D_BC_S : [usize; 512] = [0; 512]
 mut D_BC_N : [usize; 512] = [0; 512]
 mut D_BC_CNT : [usize; 512] = [0; 512]
@@ -6587,6 +6597,7 @@ mut D_QUAL_SHARED : bool = false
 ## Is the binding `[ns, ns+nl)` one `d_bind_count_*` counts: of the name `[vs, vs+vl)`, or, asked with an
 ## empty name (`d_ovl_enter`), of any name a module-level value has and no parameter?
 d_bind_counts := fn(ns : usize, nl : usize, vs : usize, vl : usize, src : ptr(u8)) -> bool {
+  match D_BC_STRUCTS { Some(dp) => { return ns < D_BC_BEFORE and streq(src, ns, nl, vs, vl) and d_bind_struct(dp, ns, nl, src) }; None => {} }
   if vl != 0 { return streq(src, ns, nl, vs, vl) }
   nl != 0 and lower::module_value_named(src, ns, nl) and d_bind_count_params(D_QUAL_PH, ns, nl, src) == 0
 }
@@ -6684,7 +6695,7 @@ d_bind_count_stmts := fn(head : Option(ptr(mut Stmt)), vs : usize, vl : usize, s
         x := deref(stmt_p(Stmt, stq))
         match x {
           Stmt::Assign(ns, nl, v, nx) => {
-            if d_bind_counts(ns, nl, vs, vl, src) and not ast::assign_is_reassign(src, ns, nl) { n += 1 }
+            if d_bind_counts(ns, nl, vs, vl, src) and not ast::assign_is_reassign(src, ns, nl) and d_bind_shown(ns, nl, v, src) { n += 1 }
             n += d_bind_count_expr(v, vs, vl, src)
           }
           Stmt::If(c, th, el, nx) => { n += d_bind_count_expr(c, vs, vl, src); n += d_bind_count_stmts(th, vs, vl, src); n += d_bind_count_stmts(el, vs, vl, src) }
@@ -8397,6 +8408,18 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
   ## #2422 — before any instance is collected: a default's own function takes its instances and records with
   ## the rest.
   d_lift_defaults(decls, ptr(na), ptr(tar), srcb)
+  D_TWIN = false
+  D_TWIN_A64 = false
+  if not D_A64_IR {
+    mut early : usize = 0
+    while early < rt::vec_len(decls) {
+      from := early
+      early = rt::vec_len(decls)
+      d_want_defaults(decls, from, true, ptr(na), srcb)
+    }
+    D_TWIN = backend == 0 or backend == 1 or backend == 2
+    D_TWIN_A64 = backend == 1
+  }
   ## The IR-only emission has no private list: it emits mono's instances, each built in the record context
   ## sema's per-instance walk fills, so it collects the set and hands it over. It runs the desugars first,
   ## as the x86_64 build does: the list then holds what the calls they create name, and sema types the
@@ -8434,6 +8457,8 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
   ## §5.1 fill omitted trailing parameter-defaults (same filler the x86_64 emit runs) so defaults are
   ## uniform across backends. No-op for a program with no defaults.
   lower::fill_program(ptr(decls), srcb, ptr(na))
+  D_TWIN = false
+  D_TWIN_A64 = false
   ## #683 — user conversions (`T(v)` through a `@convert fn(U) -> T`) are renamed to the @convert's
   ## own callee here, BEFORE the prune below walks callees by name, so the three twins emit them as
   ## ordinary calls. See `d_desugar_convert`.
@@ -8640,6 +8665,11 @@ pub compile_files_twin := fn(paths : str, in out a : Arena, backend : usize) -> 
 ## `a64_ir_refused` before it writes the output. `macho`: Mach-O text, for `Machine.Macos` (#2206).
 mut D_A64_IR : bool = false
 pub a64_ir_only := fn() -> bool { D_A64_IR }
+## #2422 — are the calls being completed for an emitter that builds a function from its tree, and is it aarch64?
+mut D_TWIN : bool = false
+mut D_TWIN_A64 : bool = false
+pub twin_fills := fn() -> bool { D_TWIN }
+pub twin_fills_a64 := fn() -> bool { D_TWIN_A64 }
 mut D_A64_MACHO : bool = false
 pub compile_aarch64_ir := fn(paths : str, in out a : Arena, pkg : bool, macho : bool) -> strbuf::StrBuf {
   D_A64_MACHO = macho

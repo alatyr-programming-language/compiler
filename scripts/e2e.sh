@@ -5662,6 +5662,83 @@ show := fn(on : bool, v : u64 = W) -> u64 { v }
 g := fn(W : u32) -> u64 { show(true) + u64(W) - 5 }
 main := fn() -> u64 { g(5) }
 EOF
+  ## a named call is written out after the types are recorded; in a function built from its tree a local of a
+  ## name the default reads may then be written over the module's value (#432): refused, at the call
+  held_program issue2422_named_call_beside_a_local 42 x86_64 aarch64-ir <<'EOF'
+g2 := fn(x : u64) -> u64 { x + 1 }
+K : u64 = 1
+f := fn(a : u64, d : u64 = g2(K)) -> u64 { a + d }
+main := fn() -> u64 { K : u64 = 9
+  f(a = 40) }
+EOF
+  held_refused issue2422_named_call_beside_a_local_twins 'this default reads a name that means something else here' aarch64 riscv64 wasm <<'EOF'
+g2 := fn(x : u64) -> u64 { x + 1 }
+K : u64 = 1
+f := fn(a : u64, d : u64 = g2(K)) -> u64 { a + d }
+main := fn() -> u64 { K : u64 = 9
+  f(a = 40) }
+EOF
+  ## aarch64 passes a struct or enum that a call makes to a function with type parameters wrong: the default
+  ## stands as it is written where the module's value is read all the same, else it is refused
+  held_program issue2422_generic_enum_default_beside_a_local 42 x86_64 aarch64 riscv64 aarch64-ir <<'EOF'
+S := struct { p : u64, q : u64 }
+K : S = S(p = 2, q = 5)
+take := fn(T : type, a : T, d : Option(u64) = Option(u64).Some(K.p)) -> u64 {
+  u64(a) + (match d { Some(z) => { z }; None => { 7 } })
+}
+par := fn(K : u64) -> u64 { take(u64, 20) + K - 9 }
+main := fn() -> u64 { K : u64 = 9
+  par(9) + take(u64, 18) + K - 9 }
+EOF
+  held_refused issue2422_generic_enum_default_beside_a_struct 'this default reads a name that means something else here' aarch64 <<'EOF'
+S := struct { p : u64, q : u64 }
+K : S = S(p = 2, q = 5)
+take := fn(T : type, a : T, d : Option(u64) = Option(u64).Some(K.p)) -> u64 {
+  u64(a) + (match d { Some(z) => { z }; None => { 7 } })
+}
+main := fn() -> u64 { K : S = S(p = 9, q = 8)
+  take(u64, 40) + K.p - 9 }
+EOF
+  held_refused issue2422_generic_enum_default_of_a_local_name 'this default reads a name that means something else here' aarch64 <<'EOF'
+K : u64 = 1
+take := fn(T : type, a : T, d : Option(u64) = Option(u64).Some(K + 1)) -> u64 {
+  u64(a) + (match d { Some(z) => { z }; None => { 7 } })
+}
+main := fn() -> u64 { K : u64 = 9
+  take(u64, 40) + K - 9 }
+EOF
+  ## a call that writes every argument needs no default: nothing of it is judged or built
+  held_program issue2422_every_argument_written 42 x86_64 aarch64 riscv64 wasm aarch64-ir <<'EOF'
+@@ m.al
+pub S := struct { p : u64, q : u64 }
+DEFS : S = S(p = 2, q = 5)
+pub open := fn(a : u64, mode : u64 = DEFS.p) -> u64 { a + mode }
+@@ main.al
+DEFS : m::S = m::S(p = 9, q = 5)
+main := fn() -> u64 { m::open(40, 2) }
+EOF
+  held_program issue2422_every_argument_written_bare 42 x86_64 aarch64 riscv64 wasm aarch64-ir <<'EOF'
+@@ m.al
+pub S := struct { p : u64, q : u64 }
+DEFS : S = S(p = 2, q = 5)
+pub open := fn(a : u64, mode : u64 = DEFS.p) -> u64 { a + mode }
+@@ main.al
+(open) := m
+DEFS : m::S = m::S(p = 9, q = 5)
+main := fn() -> u64 { v : u64 = 20
+  v.open(1) + open(mode = 1, a = 20) }
+EOF
+  held_program issue2422_every_argument_written_member 42 x86_64 aarch64 riscv64 wasm aarch64-ir <<'EOF'
+@@ m.al
+pub S := struct { p : u64, q : u64 }
+DEFS : S = S(p = 2, q = 5)
+pub open := fn(a : u64, mode : u64 = DEFS.p) -> u64 { a + mode }
+pub put := fn(a : u64, b : u64) -> u64 { a + b }
+pub put := fn(a : bool, b : u64, mode : u64 = DEFS.p) -> u64 { b + mode }
+@@ main.al
+DEFS : m::S = m::S(p = 9, q = 5)
+main := fn() -> u64 { m::put(40, 2) }
+EOF
   held_program issue2422_named_call_in_default 42 x86_64 aarch64 riscv64 wasm <<'EOF'
 @@ m.al
 pub S := struct { a : u64, b : u64 }
