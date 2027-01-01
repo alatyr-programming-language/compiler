@@ -7801,6 +7801,11 @@ d_is_cell := fn(d : Decl, decls : rt::Vec, src : ptr(u8)) -> bool {
   c : Option(ConstInt) = d_first_int(d, 0, decls, src)
   match c { Some(k) => { k.v >= 0 }; None => { false } }
 }
+## Is `d` another name (`f := h7`)? A call through it must not find a function of that name elsewhere, so the two stay
+## a clash (#2382).
+d_plain_alias := fn(d : Decl, src : ptr(u8)) -> bool {
+  lower_layout::value_type_written(src, d).n == 0 and (d.ret_tl != 0 or d.alias_tl != 0)
+}
 ## Of the kept values of one name that share a label, keep the entry module's, else the first: each read of another
 ## one traps where it runs (`d_reads_lost`). Where the entry module's name means a value that is not kept, none is.
 d_settle_values := fn(kb : ptr(mut u8), decls : rt::Vec, src : ptr(u8)) {
@@ -7817,7 +7822,7 @@ d_settle_values := fn(kb : ptr(mut u8), decls : rt::Vec, src : ptr(u8)) {
         if j != i and rt::rec_get(kb, j) != 0 and rt::rec_get(kb, i) != 0 and not here {
           o := deref(decl_at(Decl, rt::vec_get(decls, j)))
           if streq(src, o.name_start, o.name_len, d.name_start, d.name_len) and d_emits_bare_label(o, decls, src)
-             and not d_labels_apart(d, o, decls, src) and (j < i or o.is_fn or d_in_entry(o.mod_start, o.mod_len, src)) { rt::rec_set(kb, i, 0) }
+             and not d_labels_apart(d, o, decls, src) and not (o.is_fn and d_plain_alias(d, src)) and (j < i or o.is_fn or d_in_entry(o.mod_start, o.mod_len, src)) { rt::rec_set(kb, i, 0) }
         }
       }
     }
