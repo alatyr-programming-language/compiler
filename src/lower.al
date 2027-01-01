@@ -38146,6 +38146,7 @@ twin_pick := fn(row : ast::DefaultRow, ce : ptr(Expr), decls : ptr(rt::Vec), src
   te := t.s + t.n
   mut p := t.s
   mut stands := true
+  mut over := false
   loop {
     w := lower_layout::default_next_name(src, p, te)
     if w.n == 0 { break }
@@ -38159,18 +38160,18 @@ twin_pick := fn(row : ast::DefaultRow, ce : ptr(Expr), decls : ptr(rt::Vec), src
         ## a local with this name may be written over the module's value in such a function (#432); in the default's
         ## own module that is later than the call where the local is declared behind it
         if written and not lost and default_value_named(decls, src, w.s, w.n, at) and driver::d_ovl_local_count(w.s, w.n, src) != 0 {
-          if driver::d_ovl_local_before(w.s, w.n, cs, src) or not near { return TwinPick.Neither }
-          if not owner and driver::d_ovl_struct_before(decls, w.s, w.n, 4611686018427387904, src) { return TwinPick.Neither }
+          if driver::d_ovl_local_before(w.s, w.n, cs, src) or not near { over = true }
+          if not owner and driver::d_ovl_struct_before(decls, w.s, w.n, 4611686018427387904, src) { over = true }
         }
         if not called {
-          over := if owner { driver::d_ovl_struct_before(decls, w.s, w.n, cs, src) } else { not near or driver::d_ovl_value_before(w.s, w.n, cs, src) }
-          if over { stands = false }
+          reads := if owner { driver::d_ovl_struct_before(decls, w.s, w.n, cs, src) } else { not near or driver::d_ovl_value_before(w.s, w.n, cs, src) }
+          if reads { stands = false }
         }
       }
       DefName::Other | DefName::Unread => { stands = false }
     }
   }
-  if not lost { return TwinPick.Call }
+  if not lost and not over { return TwinPick.Call }
   if stands and (near or not written) { TwinPick.Stands } else { TwinPick.Neither }
 }
 ## The argument that the default `e` is for the call `[cs, cs+cl)` in module `[ms, ms+ml)`, or a refusal.
