@@ -5664,6 +5664,13 @@ main := fn() -> u64 { g(5) }
 EOF
   ## a named call is written out after the types are recorded; in a function built from its tree a local of a
   ## name the default reads may then be written over the module's value (#432): refused, at the call
+  held_program issue2422_named_call_beside_an_index 42 x86_64 aarch64 riscv64 wasm aarch64-ir <<'EOF'
+K : u64 = 1
+add := fn(a : u64, b : u64 = K + 1) -> u64 { a + b }
+main := fn() -> u64 { mut w : u64 = 0
+  for K in 0..2 { w += add(a = 19) }
+  w }
+EOF
   held_program issue2422_named_call_beside_a_local 42 x86_64 aarch64-ir <<'EOF'
 g2 := fn(x : u64) -> u64 { x + 1 }
 K : u64 = 1
