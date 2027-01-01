@@ -165,6 +165,29 @@ fv_result := fn(src : ptr(u8), pos : usize) -> Option(IbSpan) {
   Option(IbSpan).Some(full)
 }
 
+## #1994: the type `w` of the signature at `pos`, as the body being built reads it. In an instance a
+## signature written as a type (`less : fn(a : K, b : K) -> bool`) spells the generic's type parameters, and
+## each stands for the instance's argument (`ib_sp`). A function's own text (`f := fn(…)`, after a `=`) spells
+## types of its own scope: it is read as written, and refused when it uses a type parameter's name. `None`:
+## the type is not read here.
+fv_ty := fn(bp : ptr(mut IbB), in out a : rt::Arena, pos : usize, w : IbSpan) -> Option(IbSpan) {
+  if w.n == 0 { return Option(IbSpan).Some(w) }
+  ro : Option(IbSpan) = ib_sp(bp, a, w.s, w.n)
+  match ro {
+    Some(r) => {
+      if (r.s != w.s or r.n != w.n) and fv_own_text(ib_b_src(bp), pos) { return Option(IbSpan).None }
+      ro
+    }
+    None => { Option(IbSpan).None }
+  }
+}
+## Whether the signature at `pos` is a function's own text, the value of a `=`, not a type.
+fv_own_text := fn(src : ptr(u8), pos : usize) -> bool {
+  mut p := pos
+  while p > 0 and fv_blank(fv_byte(src, p - 1)) { p = p - 1 }
+  p > 0 and fv_byte(src, p - 1) == "="
+}
+
 ## The `fn` keyword of the signature the named function `d` is written with, or 0.
 fv_decl_pos := fn(src : ptr(u8), d : Decl) -> usize {
   end := ast::src_extent()
@@ -343,8 +366,14 @@ pub ib_fn_expr_call := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)
 ## The struct or enum a call through `cv` answers, `None` for any other result.
 pub ib_fn_result_agg := fn(bp : ptr(mut IbB), in out a : rt::Arena, cv : IbFnV) -> Option(IbSt) {
   ro : Option(IbSpan) = fv_result(ib_b_src(bp), cv.pos)
-  match ro { Some(r) => { if r.n != 0 { return ib_agg_named(bp, a, r.s, r.n) } }; None => {} }
-  Option(IbSt).None
+  match ro {
+    Some(r) => {
+      if r.n == 0 { return Option(IbSt).None }
+      w : IbSpan = fv_ty(bp, a, cv.pos, r)?
+      ib_agg_named(bp, a, w.s, w.n)
+    }
+    None => { Option(IbSt).None }
+  }
 }
 ## The same for `fs[i](x)`, whose callee is argument 0.
 pub ib_fn_expr_result_agg := fn(bp : ptr(mut IbB), in out a : rt::Arena, ah : Option(ptr(mut Arg))) -> Option(IbSt) {
@@ -370,6 +399,56 @@ fv_no := fn(bp : ptr(mut IbB), e : ptr(Expr), c : Construct) -> CallOut {
   ib_refuse_call(bp, e, NyWhy.NwOutside, c)
   CallOut.CoRefused
 }
+## #2531: whether the instance `own`, which calls a function value, answers what a caller the legacy x86_64
+## emitter builds may not take from it: an enum of the program's own, an enum that holds another of more than one
+## word (`Option(E)`, `Result(E, u8)`), or a value wider than 7 words. That caller uses each wrongly in some places,
+## or is refused. Left to legacy, such an instance keeps its programs as they were.
+fv_result_held := fn(bp : ptr(mut IbB), in out a : rt::Arena, own : Decl) -> bool {
+  if own.ret_tl == 0 { return false }
+  ro : Option(IbSpan) = ib_sp(bp, a, own.ret_ts, own.ret_tl)
+  match ro {
+    None => { true }
+    Some(r) => {
+      so : Option(IbSt) = ib_agg_named(bp, a, r.s, r.n)
+      match so {
+        None => { false }
+        Some(st) => { st.size > 56 or (ib_st_is_enum(bp, st) and fv_enum_held(bp, a, st)) }
+      }
+    }
+  }
+}
+## Whether the enum `st` is the program's own (not an instance of a generic one) or holds an enum of more than
+## one word.
+fv_enum_held := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt) -> bool {
+  decls := ib_b_decls(bp)
+  src := ib_b_src(bp)
+  d : Decl = deref(ib_decl_ptr(decls, st.di))
+  if not d.is_generic { return true }
+  mut f := d.fields_head
+  loop {
+    match f {
+      None => { break }
+      Some(fq) => {
+        fd := deref(ast::fld_p(fq))
+        mut i : usize = 0
+        while i < fd.arity {
+          co : Option(IbSpan) = ib_variant_comp_span_in(decls, src, a, st, fq, i)
+          match co {
+            None => { return true }
+            Some(c) => {
+              mut fc := false
+              eo : Option(IbSt) = ib_enum_named_in(decls, src, a, c.s, c.n, fc)
+              match eo { Some(es) => { if es.size > 8 { return true } }; None => {} }
+            }
+          }
+          i = i + 1
+        }
+        f = fd.next
+      }
+    }
+  }
+  false
+}
 ## A call through the function value `cv`: the callee first, then the arguments in source order (OP-10), each
 ## passed as a direct call's (`ib_arg`), then `call_ind`.
 pub ib_fn_call := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cv : IbFnV, na : usize, ah : Option(ptr(mut Arg))) -> CallOut {
@@ -377,7 +456,7 @@ pub ib_fn_call := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cv 
   decls := ib_b_decls(bp)
   bv : IbB = deref(bp)
   own : Decl = deref(ib_decl_ptr(decls, bv.di))
-  if own.is_generic { return fv_no(bp, e, Construct.ECallFnValue) }
+  if own.is_generic and fv_result_held(bp, a, own) { return fv_no(bp, e, Construct.ECallFnValue) }
   no : Option(usize) = fv_count(src, cv.pos)
   mut np : usize = 0
   match no { Some(n) => { np = n }; None => { return fv_no(bp, e, Construct.ECallFnValue) } }
@@ -386,6 +465,8 @@ pub ib_fn_call := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cv 
   ro : Option(IbSpan) = fv_result(src, cv.pos)
   mut rs := IbSpan(s = 0, n = 0)
   match ro { Some(r) => { rs = r }; None => { return fv_no(bp, e, Construct.ECallResult) } }
+  rso : Option(IbSpan) = fv_ty(bp, a, cv.pos, rs)
+  match rso { Some(r) => { rs = r }; None => { return fv_no(bp, e, Construct.ECallResult) } }
   mut res : Option(IbKS) = Option(IbKS).None
   mut agg : Option(IbSt) = Option(IbSt).None
   if rs.n != 0 {
@@ -409,7 +490,16 @@ pub ib_fn_call := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cv 
         ## The value may name a function the legacy emitter made (`lower::isel::SX_AR`).
         if ib_span_is_fixed_array(src, rs.s, rs.n) { return fv_no(bp, e, Construct.ECallResultAgg) }
         agg = ib_agg_named(bp, a, rs.s, rs.n)
-        match agg { Some(st) => { if st.size != 8 * w { return fv_no(bp, e, Construct.ECallResultAgg) } }; None => { return fv_no(bp, e, Construct.ECallResultAgg) } }
+        match agg {
+          Some(st) => {
+            if st.size != 8 * w { return fv_no(bp, e, Construct.ECallResultAgg) }
+            ## #2531: in an instance a struct result stays with the legacy emitter, whose program does not link (it
+            ## calls a function named like the value). Linked, it would hand the struct to a caller that emitter
+            ## built, plain or generic, and some of those use such a result wrongly. Nothing here knows the callers.
+            if own.is_generic and not ib_st_is_enum(bp, st) { return fv_no(bp, e, Construct.ECallResultAgg) }
+          }
+          None => { return fv_no(bp, e, Construct.ECallResultAgg) }
+        }
       }
     }
   }
@@ -422,13 +512,20 @@ pub ib_fn_call := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cv 
     match g {
       Some(gq) => {
         ga := deref(arg_p(gq))
-        pt : IbSpan = fv_param(src, cv.pos, j)
+        pw : IbSpan = fv_param(src, cv.pos, j)
+        mut pt := IbSpan(s = 0, n = 0)
+        pto : Option(IbSpan) = fv_ty(bp, a, cv.pos, pw)
+        match pto { Some(pr) => { pt = pr }; None => {} }
         if pt.n == 0 or fc_is_float(decls, src, pt.s, pt.n) or f32_in_type(src, pt.s, pt.n) { return fv_no(bp, e, Construct.ECallArgType) }
         ## A view goes only between functions that agree on its element width: whole words do.
         veo : Option(IbVEl) = ib_view_ty_el(bp, a, pt.s, pt.n)
         match veo { Some(ve) => { if not ve.utf8 and ve.stride < 8 { return fv_no(bp, e, Construct.ECallArgType) } }; None => {} }
         pm := Param(ns = 0, nl = 0, next = Option(ptr(mut Param)).None, ts = pt.s, tl = pt.n, pmode = 0, pps = 0, ppl = 0)
-        avo : Option(VRegId) = ib_arg(bp, a, e, own, pm, ga.e)
+        ## The type is the instance's own already (`fv_ty`), so a scalar one is asked directly: `ib_arg` leaves
+        ## the scalar parameters of a generic declaration to the calls that substitute them.
+        ko : Option(IbKS) = ib_type_ks(decls, src, pt.s, pt.n)
+        mut avo : Option(VRegId) = Option(VRegId).None
+        match ko { Some(want) => { avo = ib_value_at(bp, a, ga.e, want) }; None => { avo = ib_arg(bp, a, e, own, pm, ga.e) } }
         match avo { Some(av) => { k1 := wb_push(args, a, usize(av)) }; None => { return CallOut.CoRefused } }
         j = j + 1
         g = ga.next

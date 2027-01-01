@@ -390,12 +390,17 @@
 # issue2584_named_arg_nested). With #2577 merged, and a view named by an alias left as main passes it, corpus 1074;
 # the other counts do not move (omen, `scripts/ir_census.sh --gate --targets`).
 #
+# #2531: a generic instance calls through its function-typed parameter (`oset_*`, `omap_*`, `option::map`,
+# `result::map` and their kin), except one that calls for a struct, or answers an enum of the program, an enum that
+# holds another, or more than 7 words. Measured by the gate on main `67c31d66` (`scripts/ir_census.sh --gate
+# --part targets`): lib 219 -> 195, corpus 1074 -> 1073; the other counts do not move.
+#
 # #1992, calls of `@extern` functions and `@abi(c)` signatures with floats: the IR builder builds the call and the
 # x86_64 selector places its arguments and result by System V AMD64. Measured on omen with this change's own
 # compiler (`scripts/ir_census.sh --gate --targets --jobs 4`), with main 67c31d660 (seed 0.10.0) merged:
 # corpus 1074 -> 1037; src, lib, pilots and refused do not move.
 src=4
-lib=219
-corpus=1037
+lib=195
+corpus=1036
 pilots=39
 refused=313

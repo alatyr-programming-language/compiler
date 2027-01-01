@@ -1352,6 +1352,18 @@ takes its recorded type with the instance's arguments put in (`existing := deref
 `K = ptr(u64)`). `eq(a, b)` of two pointers is the library's generic, unless their pointee may be the
 `String` that `alloc::string` declares an `eq` for (`ib_ptr_differs`).
 
+**Slice 25 (a function as an argument).** An instance takes a `fn(…)` parameter as one code address and calls
+through it (§3.7). The signature is written with the generic's type parameters
+(`less : fn(a : K, b : K) -> bool`), so each type in it is read with the instance's arguments put in (`fv_ty`).
+A function's own signature, the text after the `=` of `h := inc`, keeps the types it is written with. What a
+plain function refuses in such a call (a float, a capture, a narrow view) an instance refuses too (#2531).
+An instance that calls a function value answering a struct is not built at all, on any target. The legacy x86_64
+emitter does not link such a call. Built here alone, the callee would hand its struct to callers that emitter built,
+and in some places those use the struct result of a generic call wrongly, in plain functions as in generics: a
+program that does not link would answer a wrong value or crash. A call answering an enum is built, unless the
+instance itself answers an enum of the program, an enum that holds another of more than one word, or a value wider
+than 7 words (`fv_result_held`): a caller that emitter built may take such a result wrongly.
+
 **Functions that never return, and the process entry.** The builder's divergence rule was made for `panic`: a
 sub-build that answers no value with `term` set, and nothing refused, has diverged. A call of a function of type
 `Never` now follows it (`ib_never_end`), so it may stand wherever `panic` may: as a statement, as the function's
