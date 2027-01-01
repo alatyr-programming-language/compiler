@@ -2201,7 +2201,7 @@ manifest_validate_target_call := fn(in out a : rt::Arena, mtext : str, open : us
   machine_off := MANIFEST_FIELD_OFFSET
   mut mixed := false
   mut fields := ["arch", "os", "env", "container"]
-  mut i := 0
+  mut i : usize = 0
   while i < 4 {
     if manifest_call_field_value(mtext, open, end, fields[i]) {
       mixed = true
