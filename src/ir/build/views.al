@@ -128,7 +128,7 @@ pub ib_view_fty := fn(bp : ptr(mut IbB), in out a : rt::Arena, ts : usize, tn : 
   src := ib_b_src(bp)
   full : IbSpan = ib_type_span_full(src, ts, tn)
   if not ib_spells_str(src, full.s, full.n) and lower_layout::view_elem_span(src, full.s, full.n).n == 0 { return Option(IbVEl).None }
-  if lower_layout::field_words(ib_b_decls(bp), src, full.s, full.n, 1, a) != 2 { return Option(IbVEl).None }
+  if lower_layout::field_words(ib_b_decls(bp), src, full.s, full.n, 1, a) != 2 or ib_member_elems(ib_b_decls(bp), src, a, full.s, full.n, false) { return Option(IbVEl).None }
   eo : Option(IbVEl) = ib_view_ty_el(bp, a, full.s, full.n)
   match eo { Some(el) => { if not el.utf8 and el.stride < 8 and not kty_eq(el.ty, Kty.KI8) { return Option(IbVEl).None } }; None => {} }
   eo

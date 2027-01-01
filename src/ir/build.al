@@ -24,7 +24,7 @@ stmt_any := ast::stmt_any
 stmt_next := ast::stmt_next
 param_p := ast::param_p
 streq := lower_ctx::streq
-(ib_callee_of) := callee
+(co_call_held, ib_callee_of) := callee
 (xc_on, xc_sysv) := externc
 (lq_bytes) := layoutq
 (ta_omitted) := targs
@@ -32,6 +32,8 @@ streq := lower_ctx::streq
 (ib_bs_agarr_copy_decl, ib_agarr_field_at, ib_agarr_field_ty, ib_agarr_pure_field, ib_arr_pure_field, ib_deep_agarr, ib_deep_agarr_ty, ib_deep_arr, ib_place_steps, ib_roots_global) := deep
 ## Views of structs, enums and views; view fields; array parameters of such elements (`src/ir/build/views.al`).
 (ib_view_ty_el, ib_vel_mem, ib_pair_inner, ib_mark_st_slice_run, ib_mark_view, ib_cross_view, ib_call_view, IbVF, ib_vf_el, ib_view_fld, ib_view_fty, ib_view_fld_crosses, ib_view_fld_of, ib_view_fld_value, ib_ref_view_value, ib_st_view_el, ib_is_st_view, ib_st_view_value, ib_st_elem_view_value, ib_bs_view_fld_store, ib_view_expr_el, ib_view_el, ib_pair_elem, ib_pair_elem_value, ib_view_agg_place, ib_view_agg_type, ib_place_in_view, ib_agarr_param_of) := views
+## Whether a callee passes a view on as the address of its elements (`src/ir/build/handon.al`).
+(ib_wants_elems) := handon
 ## Raw unions (`src/ir/build/unions.al`).
 (ib_union_named, ib_st_is_union, ib_union_lit_into, ib_union_store_ok) := unions
 ## Tuples and fixed arrays across a call, and unannotated literals (`src/ir/build/tuples.al`).
@@ -1912,7 +1914,7 @@ ib_call := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs : usize
   ## (`conv_kind`), so only a brand that sema also reads as a scalar name can be routed. Every other
   ## brand is asked the same question by the same helper, so it is asked once, here.
   bu := lower_layout::brand_underlying(ib_b_decls(bp), src, cs, cl)
-  if bu.n != 0 and na == 1 and not ib_fn_named(bp, cs, cl) {
+  if bu.n != 0 and na == 1 and not ib_fn_meant(bp, cs, cl) {
     cvs : Option(CallOut) = ib_call_brand_convert(bp, a, e, cs, cl, na, ah)
     match cvs { Some(co) => { return co }; None => {} }
   }
@@ -1923,7 +1925,7 @@ ib_call := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs : usize
   }
   ## Slice 5a: `B(v)` of a brand or a required type — the contract construction of Types §8.1 (no
   ## conversion matched above: `ib_call_brand_convert`).
-  if bu.n != 0 and na == 1 and not ib_fn_named(bp, cs, cl) {
+  if bu.n != 0 and na == 1 and not ib_fn_meant(bp, cs, cl) {
     bcv : Option(VRegId) = ib_bx_brand_ctor(bp, a, e, cs, cl, bu.s, bu.n, ah)
     return ib_call_out(bcv)
   }
@@ -2255,6 +2257,7 @@ ib_call_user := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs : 
   tpo : Option(IbTpl) = ib_print_tpl(bp, a, cs, cl, na)
   match tpo { Some(tp) => { return ib_print(bp, a, e, tp, ah) }; None => {} }
   ce : IbCallee = ib_callee_of(bp, a, cs, cl, na, ah)
+  if not co_call_held(bp, a, ce, cs, cl, ah) { return ib_call_out(ib_no_call(bp, e, Construct.ECallOverload)) }
   match ce { CeFn(x) => { return ib_call_decl(bp, a, e, usize(x), na, ah) }; CeGen(g) => {}; CeNo(c) => {} }
   fo : Option(IbFull) = ib_omitted(bp, a, cs, cl, na, ah)
   match fo { Some(fc) => { return ib_call_full(bp, a, e, cs, cl, fc) }; None => {} }
@@ -2730,7 +2733,7 @@ ib_omitted := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : usize
   if na == 0 { return none }
   decls := ib_b_decls(bp)
   src := ib_b_src(bp)
-  if ib_name_local(bp, cs, cl) and (cs == 0 or str_at((src + cs - 1), 1) != ".") { return none }
+  if ib_name_local(bp, cs, cl) and not ib_after_dot(src, cs) { return none }
   bn : IbSpan = ib_last_segment(src, cs, cl)
   cnt := rt::vec_len(deref(decls))
   th := lower_layout::lni_hash(src, bn.s, bn.n)
@@ -3338,10 +3341,13 @@ ib_call_generic := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs
                   pao : Option(IbSpan) = ib_inst_agg_arg(decls, src, g, d.mod_start, d.mod_len, pm.ts, pm.tl, a)
                   match pao {
                     Some(pa) => {
+                      if pm.pmode != 0 and ib_pair_local(bp, av.e) and ib_names_pair(bp, a, pa) and ib_wants_elems(bp, a, d, pa.s, pa.n) { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallArgMode); return CallOut.CoRefused }
                       mut ps : Param = pm
                       ps.ts = pa.s
                       ps.tl = pa.n
-                      ao : Option(VRegId) = ib_arg(bp, a, e, d, ps, av.e)
+                      ## the legacy instance reads a local view of `str`s from its pair, as it does a struct's address
+                      mut ao : Option(VRegId) = if pm.pmode != 0 { ib_str_view_arg(bp, a, pa, av.e) } else { Option(VRegId).None }
+                      match ao { Some(sa) => {}; None => { ao = ib_arg(bp, a, e, d, ps, av.e) } }
                       match ao { Some(v) => { k2 := wb_push(args, a, usize(v)) }; None => { return CallOut.CoRefused } }
                     }
                     None => {
@@ -3982,6 +3988,9 @@ ib_arg := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cd : Decl, 
             wpo : Option(IbVEl) = ib_view_ty_el(bp, a, pm.ts, pm.tl)
             match wpo {
               Some(wel) => {
+                ## the callee may hand the parameter on as the address of the elements (`handon`): the call stays with
+                ## the legacy emitter
+                if ib_pair_local(bp, ae) and ib_vel_by_ref(ib_b_src(bp), wel) and ib_wants_elems(bp, a, cd, pm.ts, pm.tl) { return ib_no_call(bp, e, Construct.ECallArgMode) }
                 if ib_vel_same(vel, wel) and ib_vel_by_ref(ib_b_src(bp), wel) { ib_cross_view(bp, vel); return Option(VRegId).Some(ib_addr_obj(bp, a, vp.fr)) }
                 ## the callee is a legacy one that keeps the parameter's new pair to itself: its caller stays legacy too
                 if ib_vel_legacy_copy(ib_b_src(bp), wel) { return ib_no_call(bp, e, Construct.ECallArgMode) }
@@ -4091,7 +4100,7 @@ ib_recv_ref := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pm : P
 ## names its type arguments keeps its name where the source has it, after the `.`; sema gives a call that
 ## omits them a name of its own, so there the receiver's own end is followed by the `.`.
 ib_reads_as_receiver := fn(src : ptr(u8), cs : usize, ae : ptr(Expr)) -> bool {
-  if cs != 0 and str_at((src + cs - 1), 1) == "." { return true }
+  if ib_after_dot(src, cs) { return true }
   match deref(ae) {
     Expr::Var(s, n) => { str_at((src + s + n), 1) == "." }
     Expr::Field(fb, fs, fl) => { str_at((src + fs + fl), 1) == "." }
@@ -4140,7 +4149,7 @@ ib_recv_ref_at := fn(bp : ptr(mut IbB), in out a : rt::Arena, po : Option(IbSpan
 ib_is_receiver := fn(src : ptr(u8), e : ptr(Expr), ae : ptr(Expr)) -> bool {
   match deref(e) {
     Expr::Call(cs, cl, na, ah) => {
-      if cs == 0 or str_at((src + cs - 1), 1) != "." { return false }
+      if not ib_after_dot(src, cs) { return false }
       match ah {
         Some(hq) => { hd := deref(arg_p(hq)); hd.e == ae }
         None => { false }
@@ -4389,6 +4398,12 @@ ib_callee := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : usize)
   match qo { Some(q) => { return q }; None => {} }
   IbCallee.CeNo(ib_callee_none_why(bp, cs, cl))
 }
+## Whether the name at `cs` is written after a `.`, as a method is (`x.f()`); the end of a range is not
+## (`0..f(x)`, #2382).
+ib_after_dot := fn(src : ptr(u8), cs : usize) -> bool {
+  if cs == 0 or str_at((src + cs - 1), 1) != "." { return false }
+  cs == 1 or str_at((src + cs - 2), 1) != "."
+}
 ## Whether the callee span `[cs, cs+cl)` is a module path (`m::f`, `a::b::f`).
 ib_span_is_qualified := fn(src : ptr(u8), cs : usize, cl : usize) -> bool {
   mut i : usize = 0
@@ -4397,12 +4412,6 @@ ib_span_is_qualified := fn(src : ptr(u8), cs : usize, cl : usize) -> bool {
     i = i + 1
   }
   false
-}
-## Does a member dot stand right before `cs` (`x.f(…)`, a method form)? The second dot of a range
-## (`0..f(x)`, Grammar §3.4) is not one.
-ib_after_dot := fn(src : ptr(u8), cs : usize) -> bool {
-  if cs == 0 or str_at((src + cs - 1), 1) != "." { return false }
-  cs < 2 or str_at((src + cs - 2), 1) != "."
 }
 ## A qualified callee `m::f` that the front half did not rewrite to a declaration's name span (x86, the
 ## self-build, `alatyr ir --modules`, and a twin build whose declaration set `driver::d_resolve_and_prune`
@@ -4645,6 +4654,7 @@ ib_struct_named := fn(bp : ptr(mut IbB), in out a : rt::Arena, s0 : usize, n0 : 
                   match vfo { Some(vfe) => { agf = true }; None => {} }
                 }
                 if not agf {
+                  if ib_member_elems(bv.decls, bv.src, a, fsp.s, fsp.n, false) { return Option(IbSt).None }
                   so : Option(IbSt) = ib_agg_named(bp, a, fsp.s, fsp.n)
                   match so { Some(sub) => {}; None => { return Option(IbSt).None } }
                 }
@@ -6971,7 +6981,24 @@ ib_variant_agg_in := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Aren
 ## of Types §7, held in the payload's two words.
 ib_view_pay := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Arena, s : usize, n : usize) -> bool {
   eo : Option(IbVEl) = ib_view_type_elem(decls, src, a, s, n)
-  match eo { Some(el) => { true }; None => { false } }
+  match eo { Some(el) => { not ib_member_elems(decls, src, a, s, n, true) }; None => { false } }
+}
+## Is `[ts, ts+tn)` a view of pointers, or of another scalar no kernel type names, in a package that names an alias
+## of a view? As a field or a payload such a view does not hold its pair: the legacy emitter stores the first two
+## ELEMENTS of a local one there and hands on their address (`emit_view_member_store` in `src/lower.al`), so a
+## struct or enum with one stays legacy on both sides (#2519). A payload (`pay`) that views `ptr(T)` holds its pair here.
+pub ib_member_elems := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Arena, ts : usize, tn : usize, pay : bool) -> bool {
+  u := lower_layout::targ_unalias(decls, src, ts, tn)
+  eo : Option(IbVEl) = ib_view_type_elem(decls, src, a, u.s, u.n)
+  match eo {
+    Some(el) => {
+      match el.ek {
+        IbEK.EkScalar => { (ib_vel_by_ref(src, el) or not pay and lower_layout::ptr_target_pointee_n(src, el.es, el.en) != 0) and lower::package_names_view_alias(decls, src) }
+        IbEK.EkAgg | IbEK.EkPair => { false }
+      }
+    }
+    None => { false }
+  }
 }
 ## Component `i` of variant `vq` of enum `st` when it is such a view: the place of its pair.
 ib_variant_view := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt, vq : ptr(mut FieldDecl), i : usize) -> Option(IbCompAgg) {
@@ -8536,6 +8563,7 @@ ib_struct_image_why := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt, nk
 ib_agg_child_why := fn(bp : ptr(mut IbB), in out a : rt::Arena, ts : usize, tl : usize, pm : bool, in out w : usize) -> Option(Construct) {
   bv : IbB = deref(bp)
   fsp : IbSpan = ib_type_span_full(bv.src, ts, tl)
+  if ib_member_elems(bv.decls, bv.src, a, fsp.s, fsp.n, false) { return ib_image_no(pm, IbImgNo.InImage) }
   so : Option(IbSt) = ib_agg_named(bp, a, fsp.s, fsp.n)
   match so {
     Some(sub) => {
@@ -10039,6 +10067,53 @@ ib_view_type_elem := fn(decls : ptr(rt::Vec), src : ptr(u8), in out a : rt::Aren
   sp := lower_layout::view_elem_span(src, tw.s, tw.n)
   if sp.n == 0 { return Option(IbVEl).None }
   ib_view_elem_in(decls, src, a, sp.s, sp.n)
+}
+## Is `e` a view local bound as a pair of its own, not as the library's struct `Slice(T)`? `ib_by_place_arg` names no
+## place for such a one.
+ib_pair_local := fn(bp : ptr(mut IbB), e : ptr(Expr)) -> bool {
+  match deref(e) {
+    Expr::Var(s, n) => {
+      if ib_names_global(bp, s, n) { return false }
+      bd : IbBind = ib_lookup(bp, s, n)
+      match bd {
+        BdView(wf, wes, wen) => { true }
+        BdStr(sf) => { true }
+        BdAgg(fr, sd, ts, tn) => { false }
+        BdArr(af, ats, atn) => { false }
+        BdArrI(xf, xn, xes, xen) => { false }
+        BdArrRef(qv, qn, qes, qel) => { false }
+        BdRef(rv, rsd, rts, rtn) => { false }
+        BdVal(v, vts, vtn) => { false }
+        BdMem(mf, mns) => { false }
+        BdMemRef(mrv, mrn) => { false }
+        BdNone => { false }
+      }
+    }
+    Expr::Num | Expr::BoolLit | Expr::Bin | Expr::If | Expr::Match | Expr::Call | Expr::StructLit | Expr::Field
+      | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try
+      | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
+      | Expr::Loop => { false }
+  }
+}
+## The address of the local view of `str`s `e` for an `out` / `in out` parameter bound to the type argument `t`.
+ib_str_view_arg := fn(bp : ptr(mut IbB), in out a : rt::Arena, t : IbSpan, e : ptr(Expr)) -> Option(VRegId) {
+  if not ib_pair_local(bp, e) { return Option(VRegId).None }
+  wo : Option(IbView) = ib_view_place(bp, a, e)
+  to : Option(IbVEl) = ib_view_ty_el(bp, a, t.s, t.n)
+  match wo {
+    Some(w) => {
+      match to {
+        Some(el) => {
+          if el.utf8 or el.en != 3 or not ib_vel_same(ib_view_el(w), el) or not ib_spells_str(ib_b_src(bp), el.es, el.en) { return Option(VRegId).None }
+          ib_cross_view(bp, el)
+          return Option(VRegId).Some(ib_addr_obj(bp, a, w.fr))
+        }
+        None => {}
+      }
+    }
+    None => {}
+  }
+  Option(VRegId).None
 }
 ## The view local an index or field base names (`s[i]`, `s.len`). Answers `None` without refusing.
 ib_view_place := fn(bp : ptr(mut IbB), in out a : rt::Arena, b : ptr(Expr)) -> Option(IbView) {
@@ -12285,7 +12360,7 @@ ib_addr_elem := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), pl : 
 ## a narrower element, so `ptr(mut bs[i])` of one is refused; that is not measured again since.
 ib_addr_writes := fn(bp : ptr(mut IbB), pl : ptr(Expr)) -> bool {
   root := sema::sema_place_root_var(pl)
-  if root.n == 0 or ast::span_is_synthetic(root.s) { return true }
+  if root.n == 0 or not ast::is_source_name(root.s) { return true }
   ast::local_is_mut(ib_b_src(bp), root.s)
 }
 ## Whether `b` is a name that denotes a module value here: its span is one's own, or no binding of this
@@ -12861,6 +12936,14 @@ ib_fn_named := fn(bp : ptr(mut IbB), cs : usize, cl : usize) -> bool {
     jc = jc + 1
   }
   false
+}
+## Does the callee name of a brand mean a function where it is written? One is named so, the name resolves to
+## it, and no nearer binding gives the name to the brand (Declarations §6.1, #2382).
+ib_fn_meant := fn(bp : ptr(mut IbB), cs : usize, cl : usize) -> bool {
+  if not ib_fn_named(bp, cs, cl) { return false }
+  bv : IbB = deref(bp)
+  ri : i64 = lower::resolve_callee_idx(bv.decls, bv.src, cs, cl, bv.mod_s, bv.mod_n)
+  ib_after_dot(bv.src, cs) or ri >= 0 and not lower::callee_shadowed(bv.decls, bv.src, cs, cl, bv.mod_s, bv.mod_n, ri)
 }
 ## `size(T)` / `align(T)` of a type NAME: a kernel scalar by the target-independent scalar table
 ## (`lower_layout::type_byte_size` / `type_byte_align`, the answer x86_64's fold gives), or a struct
@@ -15318,6 +15401,7 @@ ib_build_inst := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), gi : usize,
               pao : Option(IbSpan) = ib_inst_agg_arg(decls, src, g, d.mod_start, d.mod_len, pm.ts, pm.tl, a)
               match pao {
                 Some(pa) => {
+                  if pm.pmode != 0 and ib_inst_view_legacy(bp, a, d, pa) { why.c = Construct.ECallArgMode; return BuildOut.Refused }
                   mut ps : Param = pm
                   ps.ts = pa.s
                   ps.tl = pa.n
@@ -15385,6 +15469,21 @@ ib_targ_agg := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> 
     return not ed.is_generic
   }
   false
+}
+## Does the instance of `d` with an `out` / `in out` parameter of the type argument `t` stay with the legacy emitter? It
+## does for a view whose caller gives the address of the elements where the instance built here would read a pair
+## (#2519), and for every view of scalars, whose legacy caller gives either.
+ib_inst_view_legacy := fn(bp : ptr(mut IbB), in out a : rt::Arena, d : Decl, t : IbSpan) -> bool {
+  vo : Option(IbVEl) = ib_view_ty_el(bp, a, t.s, t.n)
+  match vo {
+    Some(v) => { not ib_vel_by_ref(ib_b_src(bp), v) or ib_wants_elems(bp, a, d, t.s, t.n) }
+    None => { false }
+  }
+}
+## Is the type argument `t` a view?
+ib_names_pair := fn(bp : ptr(mut IbB), in out a : rt::Arena, t : IbSpan) -> bool {
+  vo : Option(IbVEl) = ib_view_ty_el(bp, a, t.s, t.n)
+  match vo { Some(v) => { true }; None => { false } }
 }
 ## Slice 20: whether the written type argument `[s, s+n)` is the built-in `str`: a `{ptr, len}` pair of two
 ## words, with the same layout and the same convention on both sides of a call to legacy code.

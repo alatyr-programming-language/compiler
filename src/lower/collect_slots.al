@@ -53,6 +53,21 @@ folded_bind_span := fn(v : ptr(Expr), slots : ptr(SVec), decls : ptr(rt::Vec), s
   CSpan(s = 0, n = 0)
 }
 
+## Is the local `[ns, ns+nl)` declared with a type that is an alias of a view (`h : V = t`)?
+annotated_by_alias := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : usize) -> bool {
+  lt := ast::local_type_span(src, ns, nl)
+  names_view_alias(decls, src, lt.s, lt.n)
+}
+
+## Mark the slot entry bound last as a copy of the view `from`, `annotated` or not (`SlotEntry.elems_copy`, `param_copy`).
+mark_view_copy := fn(slots : ptr(SVec), from : SlotEntry, annotated : bool) {
+  k := svec_len(slots) - 1
+  mut e : SlotEntry = deref(svec_at(SlotEntry, slots, k))
+  e.param_copy = from.param_copy or (annotated and from.is_param)
+  e.elems_copy = from.elems_copy or (annotated and not e.param_copy)
+  slot_put(slots, k, e)
+}
+
 ## Reserve the local `[ns, ns+nl)` as a typed view when `v` is one over a module-global array (`global_view_of`).
 bind_global_view := fn(v : ptr(Expr), in out slots : SVec, decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : usize, a : rt::Arena) -> bool {
   go : Option(GView) = global_view_of(v, ptr(slots), decls, src, a)
@@ -190,10 +205,6 @@ loop_word_type := fn(v : ptr(Expr), src : ptr(u8), ns : usize, nl : usize, decls
     ts = sp.s
     tn = sp.n
   }
-  one_word_agg_type(ts, tn, src, decls, a, synth, sub)
-}
-## The type `[ts, tn)` through this instance, when it is a struct or an enum of one word; 0/0 for any other.
-one_word_agg_type := fn(ts : usize, tn : usize, src : ptr(u8), decls : ptr(rt::Vec), a : rt::Arena, synth : ptr(mut rt::Arena), sub : ptr(Subst)) -> CSpan {
   t := ann_named_type(src, ts, tn, decls, sub)
   if is_niche_folded(src, t.s, t.n) { return CSpan(s = 0, n = 0) }
   b := base_type_name(src, t.s, t.n)
@@ -208,24 +219,6 @@ one_word_agg_type := fn(ts : usize, tn : usize, src : ptr(u8), decls : ptr(rt::V
   }
   if enum_decl_of(decls, src, b.s, b.n) >= 0 and enum_inst_words(decls, src, t.s, t.n, a) == 0 { return t }
   CSpan(s = 0, n = 0)
-}
-## The element type of `e := s[i]` over a view held as a struct (`named_view_elem`), when the element is a struct or
-## an enum of exactly one word; 0/0 for any other value. In a scalar slot its fields would be read off the slot
-## beside it.
-view_word_elem_type := fn(v : ptr(Expr), slots : ptr(SVec), src : ptr(u8), decls : ptr(rt::Vec), a : rt::Arena, synth : ptr(mut rt::Arena), sub : ptr(Subst)) -> CSpan {
-  ix := field_base_index(v)
-  if not ix.is_ix { return CSpan(s = 0, n = 0) }
-  vn := var_name_span(ix.arr)
-  if vn.n == 0 or slot_of(slots, src, vn.s, vn.n) < 0 { return CSpan(s = 0, n = 0) }
-  ent := deref(svec_at(SlotEntry, slots, entry_of(slots, src, vn.s, vn.n)))
-  bn := base_type_name(src, ent.sns, ent.snl)
-  if ent.ek != 2 or str_at((src + bn.s), bn.n) != "Slice" { return CSpan(s = 0, n = 0) }
-  et := typearg_at(src, bn.s, bn.n, 0)
-  if et.n == 0 { return CSpan(s = 0, n = 0) }
-  t := one_word_agg_type(et.s, et.n, src, decls, a, synth, sub)
-  b := base_type_name(src, t.s, t.n)
-  if t.n != 0 and struct_decl_of(decls, src, b.s, b.n) >= 0 and standard_struct_bytes(decls, src, b.s, b.n, a) != 8 { return CSpan(s = 0, n = 0) }
-  t
 }
 ## #2246 — the locals of a value loop's body (`x := loop { … }`, `f(loop { … })`). A `:=` there opens a new
 ## name (Declarations §6.1), so each local gets a slot of its own even where the function has one of that
@@ -1300,8 +1293,8 @@ pub collect_slots := fn(in out slots : SVec, head : Option(ptr(mut Stmt)), src :
               ## `t.len` then read the neighbouring slot (0) and, for a str PARAM source, the stored word
               ## was the caller's pair ADDRESS rather than the data pointer. Both SILENT.
               bind_str_slot(slots, src, ns, nl)
-            } else if view_var_kind(v, ptr(slots), src) == 5 {
-              ## §7.2 — `t := <Slice(T) var>`, annotated or not: reserve `t` as a slice VIEW local (2 words {ptr, len}),
+            } else if view_var_kind(v, ptr(slots), src) == 5 and not annotated_by_alias(decls, src, ns, nl) {
+              ## §7.2 — `t := <Slice(T) var>`, annotated or not (an alias of a view aside, #2519): reserve `t` as a slice VIEW local (2 words {ptr, len}),
               ## carrying the SOURCE slot's element stride / kind / type span so `t.len`, `t[i]` and
               ## `for x in t` read it exactly like the source view. Same silent word-1 drop as above.
               ## (`Slice(u8)`/`Slice(u32)` PARAMS never had the bug: an element type outside the
@@ -1309,7 +1302,9 @@ pub collect_slots := fn(in out slots : SVec, head : Option(ptr(mut Stmt)), src :
               ## decl — `ek 2` — whose ordinary 2-word struct-var copy path was already correct.)
               vsvn := var_name_span(v)
               vsent := deref(svec_at(SlotEntry, ptr(slots), entry_of(ptr(slots), src, vsvn.s, vsvn.n)))
+              fresh := slot_of(ptr(slots), src, ns, nl) < 0
               bind_slice_slot(slots, src, ns, nl, vsent.estride, vsent.eek, vsent.sns, vsent.snl)
+              if fresh { mark_view_copy(ptr(slots), vsent, local_type_span(src, ns, nl).n != 0) }
             } else if field_read_agg(v, ptr(slots), decls, src, a).kind == 2 {
               ## `x := s.f` where `f` is a STRUCT field — reserve `x` as that struct; the emit copies the
               ## field's words from the base struct (an aggregate-field extract, not a scalar).
@@ -1355,10 +1350,6 @@ pub collect_slots := fn(in out slots : SVec, head : Option(ptr(mut Stmt)), src :
               lwt := loop_word_type(v, src, ns, nl, decls, a, synth, sub)
               if struct_decl_of(decls, src, base_type_name(src, lwt.s, lwt.n).s, base_type_name(src, lwt.s, lwt.n).n) >= 0 { bind_struct_slot(slots, decls, src, ns, nl, lwt.s, lwt.n, 1) }
               else { bind_enum_slot(slots, decls, src, ns, nl, lwt.s, lwt.n, 1) }
-            } else if view_word_elem_type(v, ptr(slots), src, decls, a, synth, sub).n != 0 {
-              ewt := view_word_elem_type(v, ptr(slots), src, decls, a, synth, sub)
-              if struct_decl_of(decls, src, base_type_name(src, ewt.s, ewt.n).s, base_type_name(src, ewt.s, ewt.n).n) >= 0 { bind_struct_slot(slots, decls, src, ns, nl, ewt.s, ewt.n, 1) }
-              else { bind_enum_slot(slots, decls, src, ns, nl, ewt.s, ewt.n, 1) }
             } else {
               ## a `name := arr[i]` of an AGGREGATE-element array binds `name` as that aggregate
               ## (a whole-element READ into a struct/enum local); any other value is a scalar slot.

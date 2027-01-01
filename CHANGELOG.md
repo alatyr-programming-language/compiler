@@ -134,6 +134,231 @@ under `## Unreleased`. The entries already there stay until the next release.
 
 ## Unreleased
 
+## 0.10.0 — 2027-01-01
+
+- On wasm an enum literal with a struct payload, passed as an argument (`f(Option(S).Some(S(…)))`), carries
+  the payload; the callee read a field of it as the variant and ran no `match` arm, without a diagnostic.
+  A field read of such a payload binding still traps there (#1505, Control Flow §5.3). PATCH.
+- **Codegen (x86_64): a store through a pointer to a struct with fields narrower than a word writes the
+  field's own bytes** (#1790). `p.f = v` stored a whole word at the field's word index, over another field
+  or past the object. A `mut` module global of such a struct now has the same layout (Types §6.1) for a
+  direct access, a copy of it and a pointer to it, so each sees what the others wrote; before, a read
+  through a pointer, `in out G` and `t := G` answered other fields. A global that holds the struct in an
+  array, in another struct or in an enum payload has it at that layout too, `f32` fields included.
+  Such a struct as a field of a struct of whole words (`T(k = 1, s = G)`) is read and stored at the same byte
+  layout, `t.s.f`, `mk().s.f`, `xs[i].s.f` and `p.s.f`; before, every field after the first answered another
+  value. `p.s = G` copies the whole struct instead of its first word, and `p.s.f = v` through a pointer
+  parameter compiles.
+  A struct field of such a global (`x := G.s`, a payload, `f(G.s)`, an `in out` argument) is copied from or
+  bound at its own place, and `v.xs[i].f` of an array field reads and stores the element's own bytes. A
+  module global of an enum whose variant holds a struct of more than one word beside another value is refused
+  with its line: the arm would bind other words.
+  An `out` / `in out` argument is the address of the place itself, at any depth (`f(g[1])`, `f(g[1].s)`,
+  `f(p.xs[1])`), or it is refused with its line; before, the first word of the value could be passed as the
+  address. The same places passed by value (`f(g[1])`, `f(xs[1].s)`) are a copy. `deref(p) = v` moves exactly the
+  bytes of the struct from every kind of value, `return v.w.s` returns the struct, and an `f32` field of a
+  struct with narrow fields, `@packed` ones included, reads back what was stored.
+  An array of narrow structs in a module global, or in a field of a struct of whole words, is refused as an array
+  argument: its elements lie at another distance than an array parameter reads them.
+  A whole struct stored to a field or element at any depth (`x.xs[i] = S(…)`, `g[1].s = mk()`) moves exactly its
+  own bytes, and `q := ptr(mut g)`, `ptr(mut x.s)` and `ptr(mut xs[i])` are pointers to the struct, so `q.f = v`
+  stores through them. The struct read out of such a place (`c := x.xs[1]`, `Some(x.s)`, a branch value, `return
+  g.s`, `for e in v` over a parameter) comes whole. In a variant of several values each value has the one word its
+  match arm reads, and a struct that fits it is bound with its fields; before, a value after an empty or a long
+  struct was read from another word, and the fields read 0.
+  A field `xs : [u8; N]` of such a struct is read and stored through a pointer at its own bytes, in a global and in a
+  local; it was reached at the word offset, over another field or past the object. An enum stored two or more
+  structs down (`G.w.s = Some(9)`) keeps its payload in a global. A store evaluates its place before its value
+  (Memory §1.6), a scalar's too (`g[f()].s = h()`), and checks the index of the element it stores after the value
+  (Types §6.4). A whole array stored to a field through a pointer or an `in out`
+  parameter (`p.xs = [1, 2]`) is refused with its line; it wrote one zero word, for a short array over what follows
+  it. An element of a view of such structs (`f(v[1])`, `f(b.v[i])`) is bound as an `out` / `in out`
+  argument; `f(deref(p)[1])` is refused with its line. A view `G[lo..hi]` of a global array of structs or enums
+  points at the elements, where it read the first one as an address; it is refused with its line when the
+  elements are narrow and the global keeps them further apart than a view steps.
+- **A store into a deeper place is a store (#1992, Grammar §3.3).** `h.hs[i].v[j] = v`, and any other place of
+  two or more steps that no narrower rule read, was taken for a discarded value: the store and every statement
+  after it in the block were dropped without a diagnostic. The store is now made and the block runs on.
+- **Values the x86_64 back end got wrong are right (#1992).** Elements of a `[S; N]` parameter of structs, arrays of
+  `str` passed and read, and views whose elements are structs, enums or views answer their own values; the
+  arguments a `...T` gathers are evaluated in source order (OP-10); a tuple local in a loop no longer overwrites an
+  outer one of the same name. `bitcast` between two structs or two enums runs on aarch64, riscv64 and wasm.
+- **More programs build (#1992).** `fs[i](x)` of an array of functions, `[u8; N]` and `[i8; N]` results that are
+  literals or forwarded calls, word arrays as results, and tuples inside tuples. An array result needs every function
+  that may call its function built from the shared IR too; otherwise the program builds, or is refused, as before.
+- **A discarded wide result no longer overwrites memory (#1992).** A call written as a statement whose result is a tuple
+  or an enum of eight words or more reads its own arguments.
+- **A slice's own words read right for every element type (#1992).** `s.ptr`, `ptr(s)`, `s.len = n`, `s.ptr = p` and
+  the same through a struct field answer for slices of structs, enums, `str` and slices, where several of them gave a
+  wrong value or crashed.
+- **A store to the `len` or `ptr` of an `in out` view reaches the caller's place (#1992).** `s.len = 1` on an `in
+  out s : str` or `Slice(T)` was lost, or wrote the word beside the pair, on x86_64; so was the store of a callee
+  called by name with `deref(p)`, `t[i]`, `t[i].key` or a `str` global, and `G.len = 1` on a `str` global itself.
+  An annotated copy `z : Slice(T) = s` of such a parameter is the caller's pair, as `z := s` is. Through a type
+  argument written `[u64]`, which passes the address of the elements, a store to `s.len` or `s.ptr` wrote over the
+  caller's data and is now refused with its source line. A field store the emitter cannot place is refused with its
+  source line too, and so is an element of a module-global `[str; N]` given to an `in out` parameter. A call through
+  a function value (`f := cut; f(t[1])`) still loses the store (#2519).
+- **A view named by an alias is passed as before (#1992).** `V := Slice(T)`, `in out s : V` keeps the form it had,
+  with its known wrong answers (#2519). A field that is a view of pointers in such a package holds the first two
+  elements of a local view, as before. A view taken from a tuple, an element of an array of structs, a field of a
+  generic struct or a payload, and handed on to a parameter that takes the elements, answered right before in some
+  forms and is wrong now (#2519).
+- **A view given as a type argument, and a view of pointers (#1992).** `f := fn(U : type, in out s : U)` called
+  `f(Slice(P), t)` with a view local `t` of structs or enums crashed or lost the store on x86_64; on the default
+  route its elements are now read, stored and addressed (`ptr(mut s[1])`) in the caller's array. A function that
+  passes such a view on to a parameter written `[P]` or by an alias keeps the form it had. Under `x86-legacy` it still
+  crashes (#2519). A store into its `str` element is refused
+  with its source line. A copy of a `Slice(ptr(P))`, a field read through an element of it
+  (`s[1].a`, also of an array or a tuple of pointers), and an array element, a field or a place behind a pointer
+  given to an `in out e : ptr(P)` parameter reach the pointer; they read or wrote the word beside it.
+- **An element of a view of structs or enums is stored in the caller's array (#1992).** `z : Slice(P) = s; z[1]
+  = v` and `s[1] = v` for a parameter written `s : Slice(P)` were refused or lost on x86_64. So is a `str` literal, a
+  slice of a `str`, a view local or the `str` a named call or a field of a local or a parameter gives, stored into an
+  element of a `Slice(str)`: it wrote the pointer and kept the old length; any other `str` value still does
+  through a parameter (#2519), and is refused through a local declared `z : Slice(str)`.
+- **A field read or stored off a local that is held as one plain word is refused with its source line (#1992).**
+  `x := if c { s[1] } else { s[0] }; x.v`, and `for p in ps { p.v }` over pointers to structs, used the slot beside
+  the local. It is refused also where it is never reached.
+- **An element of a generic struct, and a struct named `Slice` (#1992).** An element of a view
+  written `Slice(Bx(T))`, an instance of a generic struct, still is not stored right (#2519). A struct of the
+  program's own named `Slice` is a view only with exactly two fields, `ptr` first and `len`
+  second. A literal of a
+  generic struct or enum stored through a pointer (`deref(p) = Bx(T)(k = 1, v = v)`) moves the whole of a `T` of
+  two words or more; it moved one word. A
+  variant that holds such a value beside another payload value (`E(T).A(1, v)`) is refused with its source line.
+  That includes programs that never read the wide value and answered right before (`E.Bad(42, "message")` read
+  by `Bad(n, _)`). A field of that wide value read in a `match` arm (`A(n, y) => { y.a }`) is refused too, also
+  where the arm is never taken.
+- **A struct with fields narrower than a word is stored through a pointer at each field's own width** on
+  x86_64 (#2456, Types §6.1). `p.z = v` and `p.x = v` on such a struct wrote a whole word at another
+  field's place, which changed the neighbouring fields or crashed the program (#1790). Still wrong: such a
+  store in a function that the shared IR does not build. PATCH.
+- On x86_64 a `match` whose arms are `str` values from different places (`0 => { "none" }; 1 => { APP.version }`)
+  now builds; it was refused at the build before. The length of a constant struct's `str` field
+  (`APP.version.len`) is that of the string instead of 0 (#2457, Control Flow §5, Comptime §1.1). PATCH.
+- **`alatyr aarch64-ir` builds a call by argument names, a call that omits its allocator, and the `at` and
+  `index_set` operators (#2576).** A function with one of these was refused. The arguments run in the order written.
+  A method that several types of a module have is chosen by the type of the receiver. Two forms are refused, at the
+  place of the call or the operator: a call of a name with several functions, one of which could take it with its
+  allocator left out, where the type of the first argument does not settle which one is called; and a call that takes
+  a default whose names the calling function may read otherwise (#2422). In a function with
+  a local named like a module-level value (#432), some calls of the first form are refused that build when the local
+  has another name.
+- **A named call evaluates its arguments in the order written (#2584).** `sub(b = f(), a = g())` ran `g` before
+  `f`, because the arguments were put in parameter order first; Functions §5.4 orders them as written. Where the
+  two orders can be told apart, the call goes through a function the compiler makes, whose parameters stand in the
+  written order; every other named call compiles as before. Refused with the callee's line: a call that leaves a
+  parameter to a default which would run before a written argument, unless their order cannot be seen (which runs
+  first is open in the specification, spec #290): beside a default that is a call, an argument may not be a call, may
+  not run a conversion or an operator the program defines, may not trap (`n + 1`, `t[k]`, `u8(n)`) and may not read
+  what the default could change; one with effects out of order to a variadic
+  callee, to a callee with a type parameter of its own name, or where two overloads take the same names; and named
+  arguments in a call of a local function value that hides a function of its name.
+- **A named call, a call that omits its allocator and a call that is passed a capturing closure mean the function
+  their name is bound to in the calling module (#2584).** Each took the last function of that name in the program,
+  so another module's defaults, parameter order or body could get into the call without a diagnostic.
+- **A named call may be written over several lines, with comments and with any string in an argument (#2584).** The
+  argument names were found by a scan of the text, which refused the first two and could crash the compiler.
+- **A named call is a call wherever it stands in a function (#2584).** Inside an array, tuple or enum literal,
+  `two(b = 1, a = 2)` could compile to a wrong value; in an assignment to a field or an element, an index, a `break` or
+  a default it was refused.
+- **A closure keeps the value a captured variable had where the closure was built** (Memory §6.1, §6.4, #2598).
+  A captured variable was read, by its name, at each call: a later assignment changed it, and an inner scope or
+  the function the closure was handed to could put another variable in its place. A call of a capturing closure
+  inside a `match` arm, a struct, enum or array literal, a value `loop`, a `bitcast` or the index of an
+  assigned element passed no captures at all. A lambda that read an outer variable only inside a `loop`, `if` or
+  `match` used as a value did not capture it. All of these gave a wrong value with no diagnostic.
+- **A closure's name follows its scope** (Declarations §6.1, #2598). A `match` payload, a `for` variable or a local
+  of another block with the closure's name is no longer taken for the closure and refused as "used as a VALUE".
+  That refusal now shows the line of the use. Where such a variable is read and a further declaration of the same
+  name may have taken its slot (#432), the program is refused at that declaration, on every target; this includes
+  some programs main answers right. The same holds for a variable of the closure's body that has the name of a
+  captured one.
+- **A name inside a type argument is no capture, at any depth** (Memory §6.1, #2570, #2598), also where a named
+  call writes it (`pick(T = u64, a = 2)`). A closure with `size(Slice(u8))` or `f([u64; 3], a)` in it was refused
+  with "unbound name", or gave a wrong value.
+- **Capturing a variable that has no value yet is refused where the closure is built** ("unbound name", Types
+  §9.4, #2598), even when it is assigned before the first call: the capture reads it there.
+- **A captured variable has a place of its own where another variable of the function takes its name** (#432, #2598).
+  A variable's place is found by its name, so `s := S(...)`, captured, then `s : u64 = 3` in an inner block and `f(s)`
+  gave a wrong value or trapped. A captured variable of a certain type that another one hides is now told apart from it.
+  Four kinds are not, and there a further declaration of another layout is still refused where it is
+  read ("declared again with another layout", or "may have another layout" where it cannot be told): a variable
+  that gives an array type its length or that `dyn_over` puts in an environment, one a lambda with a call by that
+  name reads, and one that an inner variable of the same struct, `str` or float type hides too. Some programs the
+  wasm target answered right are refused for the last one: rename the inner variable.
+- **A captured float is a float where its declaration shows it** (#2598): a literal, arithmetic, an item, a field, a
+  value `if`, `match` or `loop` of such, `deref`, `?`, a conversion and a call, also a generic one. It was read as an
+  integer. A float that comes from a `match` payload, a tuple, a field of a generic struct or a method call is still
+  read as an integer, unless its type is written.
+- **A variable captured for a named call has a type, or is refused** (#2598). Such a capture was once an unbound
+  name. Where the declaration shows no type (`c := match o { Option::Some(v) => v; ... }`), or only a type parameter of
+  the function, the program is refused at the capture: write the type. So is one captured for a named call of an
+  overload set that has a generic member.
+- **A captured parameter keeps its type** (#2598): an `f64` one, or an alias of it, was read as an integer, and an
+  integer one was not passed on aarch64 and riscv64.
+- **A captured variable that another one of its name hides keeps the type its own declaration shows** (#2598), where
+  that type and its layout are certain: a number, `bool`, `char`, float, `str`, struct, enum, a slice of words, `str` or
+  `u8`, and a local array or tuple whose elements are all of a whole word or `bool` and that the closure reads by its
+  parts. A captured number has the type the program gives it, not the one the closure returns: in a closure that
+  returns `u64`, `c := -3` is below zero.
+- **Any other capture is passed as before, not copied** (#2598): an array or a tuple with narrower or wider elements,
+  one that is a parameter or a copy of another variable, one read as a whole, and a variable whose type its
+  declaration does not show. It has the type another variable of its name lends it, and is refused where it was. If it
+  is written again behind the closure, the program is refused ("capturing a non-scalar local"). A by-value
+  argument is no write, and neither is a call before the closure whose function keeps no address of the variable.
+- **A closure that mixes a captured `i64` with a `u64` is refused** ("implicit signed/unsigned conversion", #2598), as
+  the same mix is outside a closure: a captured parameter, and a hidden variable whose value is signed or a number that
+  may be below zero, also through another variable (`mut a := 3`, `a = 0 - 5`, `c := a`), and a signed capture returned
+  where a `u64` is due.
+- **A closure given to a function whose name another module has too** (#2598) is checked and copied for against the
+  function the call reaches, no longer against the first one of that name.
+- **A closure whose only capture stands in a value `if` with statements can no longer be handed to a function**
+  (#2598). The capture was not seen, so the closure passed as a non-capturing one.
+
+## 0.9.0 — 2026-12-30
+
+- **`alatyr aarch64-ir <file.al | package.al>` emits an AArch64 program from the shared IR alone (#2188).**
+  Two modules of a package may each have a function of the same name: the `aarch64` verb drops every
+  module but the entry one of such a package, and its program traps at the first call into another module.
+  A function the IR path does not support is a located line on stderr, with nothing on stdout and exit
+  status 1. The `aarch64` verb is unchanged.
+- **`alatyr aarch64-ir` passes the ninth and later argument words on the stack (#2189).** A function with
+  more than eight parameter words, and every call of one, was refused.
+- **`alatyr aarch64-ir` emits generic instances (#2190).** A program that called a generic function was
+  refused at the call. The instance is built and named as x86_64 does; one the shared IR does not build is
+  a located line that names it.
+- **`alatyr aarch64-ir` returns an aggregate of more than eight words (#2194).** The caller passes the
+  address of the result in `x8` (ABI appendix §4.4). A function with such a result, and every call of one,
+  was refused.
+- **`alatyr aarch64-ir` writes Mach-O assembler text for a package whose target is `Machine.Macos` (#2206).**
+  Apple's `as` takes it and `ld -lSystem -e __start` links it. An `@abi(syscall)` declaration the
+  program calls is refused (ABI appendix §5). The verb refused the target before.
+- **`alatyr aarch64-ir` calls `@extern` functions (#2208).** At most eight integer, `bool` or pointer parameters
+  and such a result, by the target's C ABI. A program with such a call also emits every `@export("name")`
+  function. Refused are an export C could not call that way or that the verb cannot emit, two symbols of one
+  name, a signature type whose name the program declares twice, and an `@extern` with an `@abi` other than `c`
+  or `aapcs64`. A function that called an `@extern` one was refused.
+- **`alatyr aarch64-ir` calls C variadics (#2210).** An `@extern @abi(c)` function with `args : ...` takes
+  integer, `bool` and pointer arguments, at most eight in total: in registers on Linux, the rest on the stack
+  on macOS. A function that called one was refused.
+- On aarch64, riscv64 and wasm, a function with a float traps where a block's local or a `for` variable
+  would share the place of the local or parameter it hides and give a wrong value (Declarations §6.1). It
+  is built where the hidden one is not read again or is written first (#2297).
+- A bare call means the nearest binding of its name when that is a type or a brand from a listed
+  projection, a parent module's alias of another function, or a name after `..`, also where the only
+  function of the name is in an unrelated module (Modules §3, Declarations §6.1). It ran that function, a
+  wrong value (#2382).
+- On x86_64 a generic call that leaves its type argument out gives its struct result; it was read as zero
+  (`g(w).v` with `g := fn(T : type, w : T) -> T`, #2557).
+- **An argument of a generic call is checked against the function the call names (#2562).** `vec::free(u64,
+  nope)` with an undeclared `nope` was accepted, because another module's generic `free` has a type
+  parameter at that position.
+- **A local lambda may pass a primitive type to a generic function (#2570).** A lambda with
+  `pick(u64, x)` in its body was refused as `unbound name`: the type's name was taken for a captured
+  one.
+
 ## 0.8.30 — 2026-12-26
 
 - A message or an assembly comment that names a standard-library file spells its path without `..`

@@ -385,8 +385,12 @@
 # With main 562d7931 merged, measured the same way: corpus 1376 -> 1107; the other counts as above.
 # Both stacks together (#2526 and #2498, main 562d7931), measured on omen (`--gate --targets --jobs 4`):
 # src 38 -> 4, lib 247 -> 219, corpus 1376 -> 1071, pilots 56 -> 39, refused 318 -> 313.
+# With #2590 merged as well, corpus 1076: its new fixtures hold eight functions the IR builder does not take yet
+# (3 in issue2584_closure_callee_module, 2 in issue2584_elided_callee_module, 2 in issue2584_named_arg_names, 1 in
+# issue2584_named_arg_nested). With #2577 merged, and a view named by an alias left as main passes it, corpus 1074;
+# the other counts do not move (omen, `scripts/ir_census.sh --gate --targets`).
 src=4
 lib=219
-corpus=1071
+corpus=1074
 pilots=39
 refused=313

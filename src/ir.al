@@ -2145,7 +2145,8 @@ pub construct_name := fn(c : Construct) -> str {
 pub expr_present := fn(e : ptr(Expr)) -> bool { unchecked bitcast(usize, e) != 0 }
 
 ## A source offset, unless it names no source position (a span a desugar synthesized, #523).
-real_span := fn(s : usize) -> Option(u64) {
+real_span := fn(s0 : usize) -> Option(u64) {
+  s := ast::source_name_at(s0)
   if ast::span_is_synthetic(s) { return Option(u64).None }
   Option(u64).Some(u64(s))
 }

@@ -447,7 +447,8 @@ pub name_tail := fn(src : ptr(u8), s : usize, n : usize) -> LSpan {
     ## `rt::addr` (address arithmetic), not a checked integer `+` (I11 / CG-8).
     c := str_at(((src + s) + i), 1)
     if c == "(" and cp >= 0 { i = n }
-    else if c == ":" { cp = i64(i); i = i + 2 }
+    ## a lone `:` at the end, of a parameter that is no declaration (`$T : type`), is no path
+    else if c == ":" and i + 1 < n { cp = i64(i); i = i + 2 }
     else { i = i + 1 }
   }
   if cp >= 0 {
@@ -1438,6 +1439,12 @@ type_decl_in_module := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : 
     }
   }
   res
+}
+## The first offset at or after `from` that is not a space.
+pub ll_skip_blanks := fn(src : ptr(u8), from : usize) -> usize {
+  mut p := from
+  while str_at((src + p), 1) == " " { p += 1 }
+  p
 }
 
 ## Is byte `i` an identifier byte? (the projection-list scan below needs it)
@@ -4690,18 +4697,23 @@ pub gen_call_ok := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usiz
   cnt == lead
 }
 
-## The offset of the `(` that opens the TUPLE type of the parameter declared at `[ns, ns+nl)`, or -1
-## when the annotation is absent, inferred, or not a tuple.
-pub param_tuple_open_at := fn(src : ptr(u8), ns : usize, nl : usize) -> i64 {
+## The offset of the `(` that opens the TUPLE type of the parameter declared at `[ns, ns+nl)`, none
+## when the annotation is absent, inferred, or not a tuple. The offset of a name the driver made is no `i64`.
+pub param_tuple_open_at := fn(src : ptr(u8), ns : usize, nl : usize) -> Option(usize) {
   mut i := ns + nl
   mut go := true
   while go { if str_at((src + i), 1) == " " { i = i + 1 } else { go = false } }
-  if str_at((src + i), 1) != ":" { return 0 - 1 }
+  if str_at((src + i), 1) != ":" { return Option.None }
   i = i + 1
   go = true
   while go { if str_at((src + i), 1) == " " { i = i + 1 } else { go = false } }
-  if str_at((src + i), 1) == "(" { return i64(i) }
-  0 - 1
+  if str_at((src + i), 1) == "(" { return Option.Some(i) }
+  Option.None
+}
+## Is the type of the parameter declared at `[ns, ns+nl)` written as a tuple?
+pub param_is_tuple := fn(src : ptr(u8), ns : usize, nl : usize) -> bool {
+  at : Option(usize) = param_tuple_open_at(src, ns, nl)
+  match at { Some(_o) => { true }; None => { false } }
 }
 
 ## How many elements the tuple type of the parameter named `[ns, ns+nl)` has, PROVIDED every element
@@ -4716,13 +4728,13 @@ pub param_tuple_allscalar_n := fn(params_head : Option(ptr(mut Param)), src : pt
       Some(pq) => {
         pm := deref(param_p(pq))
         if streq(src, pm.ns, pm.nl, ns, nl) {
-          open := param_tuple_open_at(src, pm.ns, pm.nl)
-          if open >= 0 {
+          at : Option(usize) = param_tuple_open_at(src, pm.ns, pm.nl)
+          match at { None => {}; Some(open) => {
             mut k := 0
             mut allscalar := true
             mut go := true
             while go {
-              cs := typearg_at(src, usize(open), 0, usize(k))
+              cs := typearg_at(src, open, 0, usize(k))
               if cs.n == 0 { go = false } else {
                 bn := base_type_name(src, cs.s, cs.n)
                 if struct_decl_of(decls, src, bn.s, bn.n) >= 0 { allscalar = false }
@@ -4731,7 +4743,7 @@ pub param_tuple_allscalar_n := fn(params_head : Option(ptr(mut Param)), src : pt
               }
             }
             if allscalar { res = k }
-          }
+          } }
         }
         p = pm.next
       }
@@ -7929,6 +7941,31 @@ tn_bound := fn(decls : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : usize, s : 
   TypeBound.No
 }
 
+## Whether the bare name `[s, s+n)` written in the module `[ms, ms+ml)` means a type, a brand or a value of
+## the program there, aliases and listed projections followed (Declarations §6.1); not a function.
+pub name_means_decl_in := fn(decls : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : usize, s : usize, n : usize) -> bool {
+  t := type_name_walk(decls, src, ms, ml, s, n, false)
+  match t {
+    TypeName::Decl(i) => { true }
+    TypeName::Path(ps, pn) => { false }
+    TypeName::Free => { false }
+  }
+}
+
+## The type `[s, s+n)` with every pointer around it taken off (`ptr(mut Box(u64))` is `Box(u64)`); 0/0 for a
+## bare `ptr`.
+pub type_behind_ptrs := fn(src : ptr(u8), s : usize, n : usize) -> LSpan {
+  mut t := targ_trim(src, s, n)
+  loop {
+    b := base_type_name(src, t.s, t.n)
+    if str_at((src + b.s), b.n) != "ptr" { return t }
+    p := typearg_at(src, b.s, b.n, 0)
+    if p.n == 0 { return p }
+    t = targ_trim(src, p.s, p.n)
+    if t.n > 4 and str_at((src + t.s), 4) == "mut " { t = targ_trim(src, t.s + 4, t.n - 4) }
+  }
+  t
+}
 ## What the type name `[s, s+n)` written in the module `[ms, ms+ml)` means, aliases followed.
 pub type_name_in := fn(decls : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : usize, s : usize, n : usize) -> TypeName {
   type_name_walk(decls, src, ms, ml, s, n, true)

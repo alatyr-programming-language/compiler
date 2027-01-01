@@ -1659,9 +1659,10 @@ check_ir_dev_verb() {
   for anc in geo__child::by_near geo__child::by_own geo__child::by_imp geo__child__leaf::by_near geo__child__leaf::by_own geo__child__leaf::by_imp; do
     grep -qx "fn $anc Built" "$rep" || ok=0
   done
-  # A nearer brand of the name shadows the ancestor's function: such a call is never built as a call to it.
+  # A nearer brand of the name shadows the ancestor's function: the call is the brand's value, and no call.
   for anc in geo__tag::by_brand geo__tag::by_only geo__tag__deep::by_brand; do
-    grep -qF "fn $anc NotYet(call: bare name neither" "$rep" || ok=0
+    grep -qx "fn $anc Built" "$rep" || ok=0
+    awk -v h="fn $anc Built" '$0 == h { on = 1; next } on && /^}/ { exit } on && /= call / { bad = 1 } END { exit bad }' "$rep" || ok=0
   done
   if [ "$rc" = 0 ] && [ "$ok" = 1 ] && grep -q 'verify_failed=0$' "$rep"; then
     echo "ok   ir --modules #2292 ancestor callee: names an ancestor declares or imports are built"
@@ -2255,6 +2256,444 @@ EOF
   run_a64_ir package 42
 }
 
+# #2576 — a call that omits its allocator, on `aarch64-ir`, takes the parameters and defaults of the function its
+# name means in the calling module, not those of another module's namesake. And a default that reads a constant of
+# its own module is refused in a module that has a constant of the same name (#2422). Each is refused or wrong
+# without its half of the change.
+ir_a64_call_module_held_test() {
+  local d="$T/ir_a64_call_module_held_test" p rc
+  rm -rf "$d"
+  mkdir -p "$d/elided/src" "$d/held/src" "$d/methods/src" "$d/shared/src" || { echo "FAIL ir_a64_call_module: scratch"; fail=1; return; }
+  for p in elided held methods shared; do
+    cat > "$d/$p/package.al" <<'EOF'
+app := Package(
+  version = "0.1.0",
+  source_dir = "src",
+  target_dir = "target",
+  targets = [
+    Target(arch = Arch.x86_64, os = Os.linux, env = Env.gnu, container = Container.elf, kind = Kind.executable, output = "issue2576"),
+  ],
+)
+EOF
+  done
+  cat > "$d/elided/src/other.al" <<'EOF'
+take := fn(ar : ptr(mut Arena), x : u64, y : u64 = 12) -> u64 { x + y }
+pub run := fn(ar : ptr(mut Arena)) -> u64 { take(30) }
+EOF
+  cat > "$d/elided/src/main.al" <<'EOF'
+take := fn(ar : ptr(mut Arena), x : u64, y : u64 = 2) -> u64 { x + y }
+outer := fn(ar : ptr(mut Arena)) -> u64 { take(40) }
+main := fn() -> u64 {
+  mut ar := Arena(base = unchecked bitcast(ptr(mut bits8), usize(4096)), cap = 0, off = 0)
+  if other::run(ptr(mut ar)) != 42 { return 1 }
+  outer(ptr(mut ar))
+}
+EOF
+  cat > "$d/held/src/m.al" <<'EOF'
+W : u64 = 40
+pub show := fn(on : bool, width : u64 = W) -> u64 { if on { width + 2 } else { 0 } }
+EOF
+  cat > "$d/held/src/main.al" <<'EOF'
+(show) := m
+W : u64 = 5
+main := fn() -> u64 {
+  if W != 5 { return 1 }
+  show(on = true)
+}
+EOF
+  "$CC" aarch64-ir "$d/held/package.al" > "$d/held.s" 2> "$d/held.err"; rc=$?
+  if [ "$rc" = 1 ] && [ ! -s "$d/held.s" ] && grep -q '^alatyr: aarch64-ir: main::main cannot be emitted: this call takes a default .*(#2422).* at .*main\.al:5:3$' "$d/held.err"; then
+    echo "ok   a64_ir_refusal(default_module)"
+  else
+    echo "FAIL a64_ir_refusal(default_module): rc=$rc, stdout $(wc -c < "$d/held.s") bytes"; sed 's/^/     /' "$d/held.err" | head -4; fail=1
+  fi
+  # the same for a method call: each module has a `put` for its own type, and `main` reaches two of them, by an alias
+  # and through a type of the other module
+  cat > "$d/methods/src/a.al" <<'EOF'
+pub A := struct { v : u64 }
+pub put := fn(self : A, ar : ptr(mut Arena), y : u64 = 2) -> u64 { self.v + y }
+pub run := fn(ar : ptr(mut Arena)) -> u64 {
+  x := A(v = 8)
+  x.put()
+}
+EOF
+  cat > "$d/methods/src/b.al" <<'EOF'
+pub B := struct { v : u64 }
+pub put := fn(self : B, ar : ptr(mut Arena), y : u64 = 4) -> u64 { self.v + y }
+EOF
+  cat > "$d/methods/src/c.al" <<'EOF'
+C := struct { v : u64 }
+put := fn(self : C, ar : ptr(mut Arena), y : u64 = 9) -> u64 { self.v + y }
+pub run := fn(ar : ptr(mut Arena)) -> u64 {
+  x := C(v = 1)
+  x.put()
+}
+EOF
+  cat > "$d/methods/src/main.al" <<'EOF'
+(A) := a
+(B) := b
+put := b::put
+alias := fn(ar : ptr(mut Arena)) -> u64 {
+  x := B(v = 6)
+  x.put()
+}
+path := fn(ar : ptr(mut Arena)) -> u64 {
+  x := A(v = 10)
+  A::put(x)
+}
+main := fn() -> u64 {
+  mut ar := Arena(base = unchecked bitcast(ptr(mut bits8), usize(4096)), cap = 0, off = 0)
+  if a::run(ptr(mut ar)) != 10 { return 1 }
+  if c::run(ptr(mut ar)) != 10 { return 2 }
+  if alias(ptr(mut ar)) != 10 { return 3 }
+  30 + path(ptr(mut ar))
+}
+EOF
+  # the `at` and `index_set` of the program's own type, which a rewrite makes calls as well
+  cat > "$d/index_ops.al" <<'EOF'
+B := struct { x : u64, y : u64 }
+at := fn(self : B, i : usize) -> u64 { if i == 0 { self.x } else { self.y } }
+index_set := fn(in out self : B, i : usize, v : u64) { if i == 0 { self.x = v } else { self.y = v } }
+main := fn() -> u64 {
+  mut b := B(x = 1, y = 2)
+  b[0] = 40
+  b[0] + b[1]
+}
+EOF
+  # one overload of `index_set` is chosen by the types, and its own default is the one it takes
+  cat > "$d/index_two.al" <<'EOF'
+A := struct { v : u64 }
+B := struct { v : u64 }
+index_set := fn(in out self : A, i : usize, v : u64, k : u64 = 2) { self.v = v + k }
+index_set := fn(in out self : B, i : usize, v : u64, k : u64 = 9) { self.v = v + k }
+main := fn() -> u64 {
+  mut a := A(v = 1)
+  a[1] = 40
+  a.v
+}
+EOF
+  # methods of one name on several types, each call written in full: another type's method, which could read the same
+  # arguments as leaving out its allocator, is not the one called
+  cat > "$d/method_written.al" <<'EOF'
+A := struct { v : u64 }
+B := struct { v : u64 }
+C := struct { v : u64 }
+put := fn(self : A, ar : ptr(mut Arena), k : u64) -> u64 { self.v + k }
+put := fn(self : B, ar : ptr(mut Arena)) -> u64 { self.v + 2 }
+def := fn(self : A, ar : ptr(mut Arena), k : u64, y : u64 = 9) -> u64 { self.v + k + y }
+def := fn(self : B, ar : ptr(mut Arena), y : u64 = 2) -> u64 { self.v + y }
+end := fn(self : A, k : u64, ar : ptr(mut Arena)) -> u64 { self.v + k }
+end := fn(self : B, ar : ptr(mut Arena)) -> u64 { self.v + 2 }
+num := fn(self : u8, ar : ptr(mut Arena), k : u64) -> u64 { u64(self) + k }
+num := fn(self : u64, ar : ptr(mut Arena)) -> u64 { self + 2 }
+add := fn(self : A, ar : ptr(mut Arena), k : u64) -> u64 { self.v + k }
+add := fn(self : C, ar : ptr(mut Arena), k : u64, z : u64) -> u64 { self.v + k + z }
+add := fn(self : B, k : u64) -> u64 { self.v + k }
+via := fn(self : ptr(A), ar : ptr(mut Arena), k : u64) -> u64 { self.v + k }
+via := fn(self : ptr(B), ar : ptr(mut Arena)) -> u64 { self.v + 2 }
+gen := fn(T : type, x : T, ar : ptr(mut Arena)) -> u64 { x.put(ar) }
+run := fn(ar : ptr(mut Arena)) -> u64 {
+  x := B(v = 40)
+  p := ptr(x)
+  n : u64 = 40
+  r := x.put(ar)
+  if r != 42 { return 1 }
+  if x.def(ar) != 42 { return 2 }
+  if x.end(ar) != 42 { return 3 }
+  if n.num(ar) != 42 { return 4 }
+  if x.add(2) != 42 { return 5 }
+  if p.via(ar) != 42 { return 6 }
+  if gen(B, x, ar) != 42 { return 7 }
+  x.put(ar)
+}
+main := fn() -> u64 {
+  mut ar := Arena(base = unchecked bitcast(ptr(mut bits8), usize(4096)), cap = 0, off = 0)
+  run(ptr(mut ar))
+}
+EOF
+  # and each call completed for the method of its receiver's type
+  cat > "$d/method_elided.al" <<'EOF'
+A := struct { v : u64 }
+B := struct { v : u64 }
+W := struct { q : u64, f : A }
+put := fn(self : A, ar : ptr(mut Arena), y : u64 = 2) -> u64 { self.v + y }
+put := fn(self : B, ar : ptr(mut Arena), y : u64 = 9) -> u64 { self.v + y }
+sum := fn(self : A, ar : ptr(mut Arena), a : u64, y : u64 = 2) -> u64 { self.v + a + y }
+sum := fn(self : B, ar : ptr(mut Arena), a : u64, y : u64 = 9) -> u64 { self.v + a + y }
+num := fn(self : u64, ar : ptr(mut Arena), y : u64 = 2) -> u64 { self + y }
+num := fn(self : u8, ar : ptr(mut Arena), y : u64 = 9) -> u64 { u64(self) + y }
+mk := fn(self : B, ar : ptr(mut Arena)) -> A { A(v = self.v) }
+low := fn(self : A, ar : ptr(mut Arena)) -> u64 { self.v + 2 }
+low := fn(self : B, ar : ptr(mut Arena), k : u64) -> u64 { self.v + k }
+run := fn(ar : ptr(mut Arena)) -> u64 {
+  a := A(v = 40)
+  b := B(v = 33)
+  w := W(q = 1, f = a)
+  n : u64 = 40
+  s : u8 = 33
+  if a.put() != 42 { return 1 }
+  if b.put() != 42 { return 2 }
+  if a.sum(0) != 42 { return 3 }
+  if b.sum(0) != 42 { return 4 }
+  if n.num() != 42 { return 5 }
+  if s.num() != 42 { return 6 }
+  if w.f.put() != 42 { return 7 }
+  if b.mk().put() != 35 { return 8 }
+  if a.low() != 42 { return 9 }
+  if b.low(9) != 42 { return 10 }
+  a.low(ar)
+}
+main := fn() -> u64 {
+  mut ar := Arena(base = unchecked bitcast(ptr(mut bits8), usize(4096)), cap = 0, off = 0)
+  run(ptr(mut ar))
+}
+EOF
+  # the calling function has a local with the name of a module-level value, where the records of the check are not
+  # read (#432): the call is held to its method where it is built, when its locals are known. The value is in the
+  # module of the call, then private to another one; and the methods in the other order, and a method called
+  # with its allocator left out
+  cat > "$d/method_shared.al" <<'EOF'
+A := struct { v : u64 }
+B := struct { v : u64 }
+W := struct { q : u64, f : B }
+x : u64 = 5
+n : u64 = 5
+w : u64 = 5
+put := fn(self : A, ar : ptr(mut Arena), k : u64) -> u64 { self.v + k }
+put := fn(self : B, ar : ptr(mut Arena)) -> u64 { self.v + 2 }
+num := fn(self : u8, ar : ptr(mut Arena), k : u64) -> u64 { u64(self) + k }
+num := fn(self : u64, ar : ptr(mut Arena)) -> u64 { self + 2 }
+local := fn(ar : ptr(mut Arena)) -> u64 {
+  x := B(v = 40)
+  x.put(ar)
+}
+annotated := fn(ar : ptr(mut Arena)) -> u64 {
+  x : B = B(v = 40)
+  x.put(ar)
+}
+other := fn(ar : ptr(mut Arena)) -> u64 {
+  n : u64 = 1
+  z := B(v = 39 + n)
+  z.put(ar)
+}
+field := fn(ar : ptr(mut Arena)) -> u64 {
+  w := W(q = 1, f = B(v = 40))
+  w.f.put(ar)
+}
+payload := fn(ar : ptr(mut Arena), o : Option(B)) -> u64 { match o { Some(x) => { x.put(ar) }; None => { 1 } } }
+inner := fn(ar : ptr(mut Arena)) -> u64 {
+  mut r : u64 = 0
+  if ar.cap == 0 {
+    x := B(v = 40)
+    r = x.put(ar)
+  }
+  r
+}
+counted := fn(ar : ptr(mut Arena)) -> u64 {
+  mut r : u64 = 0
+  for x in u64(40)..u64(41) { r = x.num(ar) }
+  r
+}
+run := fn(ar : ptr(mut Arena)) -> u64 {
+  if local(ar) != 42 { return 1 }
+  if annotated(ar) != 42 { return 2 }
+  if other(ar) != 42 { return 3 }
+  if field(ar) != 42 { return 4 }
+  if payload(ar, Option(B).Some(B(v = 40))) != 42 { return 5 }
+  if inner(ar) != 42 { return 6 }
+  if counted(ar) != 42 { return 7 }
+  42
+}
+main := fn() -> u64 {
+  mut ar := Arena(base = unchecked bitcast(ptr(mut bits8), usize(4096)), cap = 0, off = 0)
+  run(ptr(mut ar))
+}
+EOF
+  cat > "$d/method_shared_reversed.al" <<'EOF'
+A := struct { v : u64 }
+B := struct { v : u64 }
+x : u64 = 5
+n : u64 = 5
+put := fn(self : B, ar : ptr(mut Arena)) -> u64 { self.v + 2 }
+put := fn(self : A, ar : ptr(mut Arena), k : u64) -> u64 { self.v + k }
+add := fn(self : A, ar : ptr(mut Arena), k : u64) -> u64 { self.v + k }
+add := fn(self : B, k : u64) -> u64 { self.v + k }
+local := fn(ar : ptr(mut Arena)) -> u64 {
+  x := B(v = 40)
+  x.put(ar)
+}
+annotated := fn(ar : ptr(mut Arena)) -> u64 {
+  x : B = B(v = 40)
+  x.put(ar)
+}
+other := fn(ar : ptr(mut Arena)) -> u64 {
+  n : u64 = 1
+  z := B(v = 39 + n)
+  z.put(ar)
+}
+literal := fn(ar : ptr(mut Arena)) -> u64 {
+  x := B(v = 40)
+  x.add(2)
+}
+run := fn(ar : ptr(mut Arena)) -> u64 {
+  if local(ar) != 42 { return 1 }
+  if annotated(ar) != 42 { return 2 }
+  if other(ar) != 42 { return 3 }
+  if literal(ar) != 42 { return 4 }
+  42
+}
+main := fn() -> u64 {
+  mut ar := Arena(base = unchecked bitcast(ptr(mut bits8), usize(4096)), cap = 0, off = 0)
+  run(ptr(mut ar))
+}
+EOF
+  cat > "$d/shared/src/other.al" <<'EOF'
+x : u64 = 5
+n : u64 = 5
+pub sum := fn() -> u64 { x + n }
+EOF
+  cat > "$d/shared/src/main.al" <<'EOF'
+A := struct { v : u64 }
+B := struct { v : u64 }
+put := fn(self : A, ar : ptr(mut Arena), k : u64) -> u64 { self.v + k }
+put := fn(self : B, ar : ptr(mut Arena)) -> u64 { self.v + 2 }
+local := fn(ar : ptr(mut Arena)) -> u64 {
+  x := B(v = 40)
+  x.put(ar)
+}
+annotated := fn(ar : ptr(mut Arena)) -> u64 {
+  x : B = B(v = 40)
+  x.put(ar)
+}
+beside := fn(ar : ptr(mut Arena)) -> u64 {
+  n : u64 = 1
+  z := B(v = 39 + n)
+  z.put(ar)
+}
+generic := fn(T : type, x : T, ar : ptr(mut Arena)) -> u64 {
+  n : u64 = 1
+  x.put(ar) + n - 1
+}
+run := fn(ar : ptr(mut Arena)) -> u64 {
+  if local(ar) != 42 { return 1 }
+  if annotated(ar) != 42 { return 2 }
+  if beside(ar) != 42 { return 3 }
+  if other::sum() != 10 { return 4 }
+  if generic(B, B(v = 40), ar) != 42 { return 5 }
+  42
+}
+main := fn() -> u64 {
+  mut ar := Arena(base = unchecked bitcast(ptr(mut bits8), usize(4096)), cap = 0, off = 0)
+  run(ptr(mut ar))
+}
+EOF
+  # the same in a generic body, where the type of `x : T` is the one the instance gives; and with a type parameter
+  # that has the name of a struct, which its `x : A` then does not mean
+  cat > "$d/method_shared_generic.al" <<'EOF'
+A := struct { v : u64 }
+B := struct { v : u64 }
+n : u64 = 5
+put := fn(self : A, ar : ptr(mut Arena), k : u64) -> u64 { self.v + k }
+put := fn(self : B, ar : ptr(mut Arena)) -> u64 { self.v + 2 }
+low := fn(self : B, ar : ptr(mut Arena)) -> u64 { self.v + 2 }
+low := fn(self : A, ar : ptr(mut Arena), k : u64) -> u64 { self.v + k }
+sum := fn(self : A, ar : ptr(mut Arena), y : u64 = 9) -> u64 { self.v + y }
+sum := fn(self : B, ar : ptr(mut Arena), y : u64 = 2) -> u64 { self.v + y }
+ref := fn(self : ptr(A), ar : ptr(mut Arena), k : u64) -> u64 { self.v + k }
+ref := fn(self : ptr(B), ar : ptr(mut Arena)) -> u64 { self.v + 2 }
+one := fn(T : type, x : T, ar : ptr(mut Arena)) -> u64 {
+  n : u64 = 1
+  x.put(ar) + n - 1
+}
+two := fn(T : type, x : T, ar : ptr(mut Arena)) -> u64 {
+  n : u64 = 1
+  x.low(ar) + n - 1
+}
+three := fn(T : type, x : T, ar : ptr(mut Arena)) -> u64 {
+  n : u64 = 1
+  put(x, ar) + n - 1
+}
+four := fn(T : type, x : T, ar : ptr(mut Arena)) -> u64 {
+  n : u64 = 1
+  x.sum() + n - 1
+}
+five := fn(T : type, x : T, ar : ptr(mut Arena)) -> u64 {
+  n : u64 = 1
+  p := ptr(x)
+  p.ref(ar) + n - 1
+}
+run := fn(ar : ptr(mut Arena)) -> u64 {
+  if one(B, B(v = 40), ar) != 42 { return 1 }
+  if two(B, B(v = 40), ar) != 42 { return 2 }
+  if three(B, B(v = 40), ar) != 42 { return 3 }
+  if four(B, B(v = 40), ar) != 42 { return 4 }
+  if five(B, B(v = 40), ar) != 42 { return 5 }
+  42
+}
+main := fn() -> u64 {
+  mut ar := Arena(base = unchecked bitcast(ptr(mut bits8), usize(4096)), cap = 0, off = 0)
+  run(ptr(mut ar))
+}
+EOF
+  cat > "$d/method_type_param.al" <<'EOF'
+A := struct { v : u64 }
+B := struct { v : u64 }
+put := fn(self : A, ar : ptr(mut Arena), k : u64) -> u64 { self.v + k }
+put := fn(self : B, ar : ptr(mut Arena)) -> u64 { self.v + 2 }
+low := fn(self : B, ar : ptr(mut Arena)) -> u64 { self.v + 2 }
+low := fn(self : A, ar : ptr(mut Arena), k : u64) -> u64 { self.v + k }
+sum := fn(self : A, ar : ptr(mut Arena), y : u64 = 9) -> u64 { self.v + y }
+sum := fn(self : B, ar : ptr(mut Arena), y : u64 = 2) -> u64 { self.v + y }
+ref := fn(self : ptr(A), ar : ptr(mut Arena), k : u64) -> u64 { self.v + k }
+ref := fn(self : ptr(B), ar : ptr(mut Arena)) -> u64 { self.v + 2 }
+one := fn(A : type, x : A, ar : ptr(mut Arena)) -> u64 {
+  n : u64 = 1
+  x.put(ar) + n - 1
+}
+two := fn(A : type, x : A, ar : ptr(mut Arena)) -> u64 {
+  n : u64 = 1
+  x.low(ar) + n - 1
+}
+three := fn(A : type, x : A, ar : ptr(mut Arena)) -> u64 {
+  n : u64 = 1
+  put(x, ar) + n - 1
+}
+four := fn(A : type, x : A, ar : ptr(mut Arena)) -> u64 {
+  n : u64 = 1
+  x.sum() + n - 1
+}
+five := fn(A : type, x : A, ar : ptr(mut Arena)) -> u64 {
+  n : u64 = 1
+  p := ptr(x)
+  p.ref(ar) + n - 1
+}
+run := fn(ar : ptr(mut Arena)) -> u64 {
+  if one(B, B(v = 40), ar) != 42 { return 1 }
+  if two(B, B(v = 40), ar) != 42 { return 2 }
+  if three(B, B(v = 40), ar) != 42 { return 3 }
+  if four(B, B(v = 40), ar) != 42 { return 4 }
+  if five(B, B(v = 40), ar) != 42 { return 5 }
+  42
+}
+main := fn() -> u64 {
+  mut ar := Arena(base = unchecked bitcast(ptr(mut bits8), usize(4096)), cap = 0, off = 0)
+  run(ptr(mut ar))
+}
+EOF
+  local E2E_TEST="$d"
+  run_a64_ir elided/package 42
+  run_a64_ir methods/package 42
+  run_a64_ir index_ops 42
+  run_a64_ir index_two 42
+  run_a64_ir method_written 42
+  run_a64_ir method_elided 42
+  run_a64_ir method_shared 42
+  run_a64_ir method_shared_reversed 42
+  run_a64_ir shared/package 42
+  run_a64_ir method_shared_generic 42
+  run_a64_ir method_type_param 42
+}
+
 # Issue #41 / Modules §6.1–§7.2 — a qualified AArch64 call must execute and its named, non-generic
 # definitions must carry their module-qualified labels. The symbol arguments are deliberately not
 # searched in the fixture comments: this assertion reads the linked ELF produced from the emitted GAS.
@@ -2387,7 +2826,7 @@ held_program() { # label, want, target...  (sources on stdin)
   for t in "$@"; do
     case "$t" in
       x86_64)
-        ( cd "$d" && "$CC" -o prog "$in" ) >/dev/null 2>&1 || { echo "FAIL $label($t): compile/link"; fail=1; continue; }
+        ( cd "$d" && timeout 120 "$CC" -o prog "$in" ) >/dev/null 2>&1 || { echo "FAIL $label($t): compile/link"; fail=1; continue; }
         _e2e_exec "$d/prog" >/dev/null 2>&1; got=$? ;;
       aarch64|riscv64)
         tri="$t-unknown-linux-gnu"
@@ -2404,6 +2843,2114 @@ held_program() { # label, want, target...  (sources on stdin)
     if _e2e_runtime_failure "$label($t)" "$got"; then continue; fi
     if [ "$got" = "$want" ]; then echo "ok   $label($t): $got"; else echo "FAIL $label($t): got $got want $want"; fail=1; fi
   done
+}
+## The same for a program (on stdin) whose build must stop with the diagnostic `needle` at `line`.
+held_refusal() { # label, line (- where the refusal names none), needle
+  local label="$1" d="$T/held_refusal_$1" msg got
+  rm -rf "$d"; mkdir -p "$d" && cat > "$d/prog.al" || { echo "FAIL $label: scratch"; fail=1; return; }
+  msg="$( cd "$d" && "$CC" -o prog prog.al 2>&1 >/dev/null )"; got=$?
+  if [ "$got" = 1 ] && [ ! -e "$d/prog" ] && case "$2:$msg" in -:*"$3"*|[0-9]*:*"$3"*"at line $2"[,\ ]*) true ;; *) false ;; esac; then
+    echo "ok   $label: refused at line $2"
+  else echo "FAIL $label: rc=$got want a refusal [$3] at line $2, got: $msg"; fail=1; fi
+}
+## #2598 / Memory §6.1: these programs still contain legacy functions, so they are held here rather than in
+## test/, where the shared-IR corpus ceiling would rise. The basic shape runs on every backend; copy, agg and
+## positions retain x86_64 coverage and explicitly assert their known twin traps under #1195. The rows on scopes
+## name the backends that build their program.
+issue2598_capture_held_test() {
+  local d="$T/issue2598_capture_sources"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL issue2598_capture: scratch"; fail=1; return; }
+  cat > "$d/basic.al" <<'EOF'
+## #2598 / Memory §6.1 — a capture is a copy made where the closure is built, and every call passes it.
+O := enum { A(u64), B }
+main := fn() -> u64 {
+  mut c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  c = 5
+  if f(10) != 11 { return 1 }
+  d : u64 = 1
+  g := fn(n : u64) -> u64 { return n + d }
+  if c == 5 {
+    d : u64 = 7
+    if g(10) + d != 18 { return 2 }
+  }
+  o : O = O.A(3)
+  mut r : u64 = 0
+  match o { O::A(v) => { r = g(v) }; O::B => { r = 9 } }
+  if r != 4 { return 3 }
+  arr := [g(3), g(4)]
+  if arr[0] + arr[1] != 9 { return 4 }
+  return 42
+}
+EOF
+  held_program issue2598_capture_basic 42 x86_64 aarch64 riscv64 wasm < "$d/basic.al"
+  cat > "$d/copy.al" <<'EOF'
+## #2598 / Memory §6.1 — a capture is a copy placed in the environment where the closure is built. Each closure
+## below is used after its variable changed, where an inner scope binds the name again, or in a function that has
+## a local of that name; the value it reads is the one it was built with.
+twice := fn(g : fn(u64) -> u64, x : u64) -> u64 { return g(x) + g(x) }
+twice_own := fn(g : fn(u64) -> u64, x : u64) -> u64 {
+  c : u64 = 100
+  return g(x) + g(x) + c
+}
+step := fn(x : u64, in out acc : u64) -> u64 {
+  f := fn(n : u64) -> u64 { return n + acc }
+  acc = acc + 10
+  f(x)
+}
+main := fn() -> u64 {
+  mut c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  c = 5
+  if f(10) != 11 { return 1 }
+
+  d : u64 = 1
+  g := fn(n : u64) -> u64 { return n + d }
+  if c == 5 {
+    d : u64 = 7
+    if g(10) + d != 18 { return 2 }
+  }
+
+  mut h : u64 = 1
+  k := fn(n : u64) -> u64 { return n + h }
+  h = 5
+  if twice(k, 10) != 22 { return 3 }
+
+  mut acc : u64 = 1
+  mut s : u64 = 0
+  for i in 0..3 { s += step(1, acc) }
+  if s != 36 or acc != 31 { return 4 }
+
+  mut t : u64 = 1
+  w := fn(n : u64) -> u64 { return n + t }
+  s = 0
+  while t < 5 { t += 1 ; s += w(0) }
+  if s != 4 { return 5 }
+
+  mut a8 : u8 = 200
+  fa := fn(n : u64) -> u64 { return n + u64(a8) }
+  a8 = 1
+  if fa(1) != 201 { return 6 }
+  mut b : i64 = -5
+  fb := fn(n : i64) -> i64 { return n + b }
+  b = 100
+  if fb(7) != 2 { return 7 }
+  mut on : bool = true
+  fc := fn(n : u64) -> u64 { if on { return n }; return 0 }
+  on = false
+  if fc(3) != 3 { return 8 }
+  mut x : f64 = 2.5
+  fd := fn(n : u64) -> u64 { return n + u64(x * 2.0) }
+  x = 9.0
+  if fd(1) != 6 { return 9 }
+  mut i : i32 = -7
+  fi := fn(n : i32) -> i32 { return n + i }
+  i = 1
+  if fi(9) != 2 { return 10 }
+  if hidden_type() != 0 { return 12 }
+  return named()
+}
+## the name has another type in an earlier inner scope
+hidden_type := fn() -> u64 {
+  mut r : u64 = 0
+  if r == 0 {
+    c : u8 = 1
+    r = u64(c)
+  }
+  mut c : u64 = 300
+  f := fn(n : u64) -> u64 { return n + c }
+  c = 0
+  return f(r) - 301
+}
+## the function the closure is handed to has a `c` of its own
+named := fn() -> u64 {
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  if twice_own(f, 10) != 122 { return 11 }
+  return 42
+}
+EOF
+  held_program issue2598_capture_copy 42 x86_64 < "$d/copy.al"
+  held_program issue2598_capture_copy_twins 133 aarch64 riscv64 < "$d/copy.al"
+  held_program issue2598_capture_copy_wasm 134 wasm < "$d/copy.al"
+  cat > "$d/agg.al" <<'EOF'
+## #2598 / Memory §6.1 — a captured struct, enum and array is copied where the closure is built, as a scalar is.
+P := struct { a : u64, b : u64 }
+E := enum { X(u64), Y }
+main := fn() -> u64 {
+  mut p := P(a = 1, b = 2)
+  f := fn(n : u64) -> u64 { return n + p.a + p.b }
+  p.a = 50
+  if f(1) != 4 { return 1 }
+  mut q : P = P(a = 3, b = 4)
+  g := fn(n : u64) -> u64 { return n + q.a * q.b }
+  q = P(a = 9, b = 9)
+  if g(1) != 13 { return 2 }
+  mut arr : [u64; 3] = [1, 2, 3]
+  h := fn(n : u64) -> u64 { return n + arr[1] }
+  arr[1] = 90
+  if h(1) != 3 { return 3 }
+  mut e : E = E.X(5)
+  k := fn(n : u64) -> u64 { match e { E::X(v) => { return n + v }; E::Y => { return 0 } } }
+  e = E.Y
+  if k(1) != 6 { return 4 }
+  return 42
+}
+EOF
+  held_program issue2598_capture_copy_agg 42 x86_64 < "$d/agg.al"
+  held_program issue2598_capture_copy_agg_twins 133 aarch64 riscv64 < "$d/agg.al"
+  held_program issue2598_capture_copy_agg_wasm 134 wasm < "$d/agg.al"
+  cat > "$d/positions.al" <<'EOF'
+## #2598 — a call of a capturing closure passes the captures wherever it stands: in a struct literal, an enum
+## payload, an array literal, a `match` arm, a value `loop`, a `bitcast`, the index of an assigned element.
+P := struct { a : u64, b : u64 }
+O := enum { A(u64), B }
+apply := fn(g : fn(u64) -> u64, x : u64) -> u64 { return g(x) }
+main := fn() -> u64 {
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  p := P(a = f(1), b = 0)
+  if p.a != 2 { return 1 }
+  o := O.A(f(2))
+  match o { O::A(v) => { if v != 3 { return 2 } }; O::B => { return 2 } }
+  arr := [f(3), f(4)]
+  if arr[0] != 4 or arr[1] != 5 { return 3 }
+  m : u64 = match o { O::A(v) => f(v); O::B => 0 }
+  if m != 4 { return 4 }
+  l := loop { break f(9) }
+  if l != 10 { return 5 }
+  b := unchecked bitcast(i64, f(5))
+  if b != 6 { return 6 }
+  mut z : [u64; 9] = [0, 0, 0, 0, 0, 0, 7, 0, 0]
+  z[f(5)] = 8
+  if z[6] != 8 { return 7 }
+  return handed(o)
+}
+## a closure handed to a function inside a `match` arm
+handed := fn(o : O) -> u64 {
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  mut r : u64 = 0
+  match o { O::A(v) => { r = apply(f, v) }; O::B => { r = 9 } }
+  if r != 4 { return 8 }
+  return 42
+}
+EOF
+  held_program issue2598_capture_call_positions 42 x86_64 < "$d/positions.al"
+  held_program issue2598_capture_call_positions_twins 133 aarch64 riscv64 < "$d/positions.al"
+  held_program issue2598_capture_call_positions_wasm 134 wasm < "$d/positions.al"
+  ## A name means what its scope says (Declarations §5, §6.1). Another variable called `f` is no use of the
+  ## closure: the payload of a `match` arm, a local of an earlier block, a `for` variable.
+  held_program issue2598_other_f_match_binder 11 x86_64 aarch64 riscv64 wasm <<'EOF'
+O := enum { A(u64), B }
+add := fn(o : O) -> u64 {
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  if c == 9 { return f(1) }
+  match o { O::A(f) => f + 1; O::B => f(2) }
+}
+main := fn() -> u64 { return add(O.A(10)) }
+EOF
+  held_program issue2598_other_f_earlier_block 10 x86_64 <<'EOF'
+W := struct { x : u64, y : u64 }
+main := fn() -> u64 {
+  c : u64 = 1
+  mut t : u64 = 0
+  if c == 1 {
+    f : u64 = 5
+    s := W(x = f, y = f)
+    t = s.x + s.y
+  }
+  f := fn(n : u64) -> u64 { return n + c }
+  return t + f(0) - 1
+}
+EOF
+  held_program issue2598_other_f_for_variable 14 x86_64 <<'EOF'
+main := fn() -> u64 {
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  lo : u64 = 0
+  mut r : u64 = 0
+  for f in lo..3 { r = r + f }
+  return r + f(10)
+}
+EOF
+  held_program issue2598_other_f_block_then_call 19 x86_64 <<'EOF'
+main := fn() -> u64 {
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  mut r : u64 = 0
+  if c == 1 {
+    f : u64 = 4
+    r = f + f
+  }
+  return r + f(10)
+}
+EOF
+  ## The closure keeps its `c` where an inner scope binds the name: in a value `match`, `loop` and `if`.
+  held_program issue2598_shadow_value_match 11 x86_64 wasm <<'EOF'
+O := enum { A(u64), B }
+main := fn() -> u64 {
+  c : u64 = 1
+  o := O.B
+  f := fn(n : u64) -> u64 { return n + c }
+  r : u64 = match o { O::A(v) => { v }; O::B => {
+    c : u64 = 7
+    f(10) + c - 7
+  } }
+  return r
+}
+EOF
+  held_program issue2598_shadow_match_binder 11 x86_64 aarch64 riscv64 wasm <<'EOF'
+O := enum { A(u64), B }
+main := fn() -> u64 {
+  c : u64 = 1
+  o := O.A(7)
+  f := fn(n : u64) -> u64 { return n + c }
+  r : u64 = match o { O::A(c) => f(10) + c - 7; O::B => 0 }
+  return r
+}
+EOF
+  held_program issue2598_shadow_value_loop 11 x86_64 wasm <<'EOF'
+main := fn() -> u64 {
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  r : u64 = loop {
+    c : u64 = 7
+    break f(10) + c - 7
+  }
+  return r
+}
+EOF
+  held_program issue2598_shadow_value_if 11 x86_64 wasm <<'EOF'
+main := fn() -> u64 {
+  one : u64 = 1
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  r : u64 = if one == 1 {
+    c : u64 = 7
+    f(10) + c - 7
+  } else { 0 }
+  return r
+}
+EOF
+  ## The same inside the function the closure is handed to, where its parameter `g` may be hidden as well.
+  held_program issue2598_shadow_callee_value_loop 11 x86_64 <<'EOF'
+ap := fn(g : fn(u64) -> u64, x : u64) -> u64 {
+  r : u64 = loop {
+    c : u64 = 7
+    break g(x) + c - 7
+  }
+  return r
+}
+main := fn() -> u64 {
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  return ap(f, 10)
+}
+EOF
+  held_program issue2598_shadow_callee_value_if 11 x86_64 <<'EOF'
+ap := fn(g : fn(u64) -> u64, x : u64) -> u64 {
+  r : u64 = if x == 10 {
+    c : u64 = 7
+    g(x) + c - 7
+  } else { 0 }
+  return r
+}
+main := fn() -> u64 {
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  return ap(f, 10)
+}
+EOF
+  held_program issue2598_shadow_callee_parameter 19 x86_64 <<'EOF'
+ap := fn(g : fn(u64) -> u64, x : u64) -> u64 {
+  mut r : u64 = 0
+  if x == 10 {
+    g : u64 = 4
+    r = g + g
+  }
+  return r + g(x)
+}
+main := fn() -> u64 {
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  return ap(f, 10)
+}
+EOF
+  ## Scopes in scopes: a value `if` in a value `loop`, each with its own `d`, and then the closure again.
+  held_program issue2598_shadow_nested_values 33 x86_64 <<'EOF'
+main := fn() -> u64 {
+  c : u64 = 1
+  mut d : u64 = 2
+  h := fn(n : u64) -> u64 { return n + d + c }
+  d = 50
+  r : u64 = loop {
+    d : u64 = 3
+    q : u64 = if d == 3 {
+      d : u64 = 4
+      c : u64 = 100
+      h(10) + d + c - 100
+    } else { 0 }
+    break q + d
+  }
+  return r + h(10)
+}
+EOF
+  ## The hiding variable has another type than the captured one.
+  held_program issue2598_shadow_other_type 36 x86_64 aarch64 riscv64 wasm <<'EOF'
+main := fn() -> u64 {
+  one : u64 = 1
+  c : i8 = -3
+  h := fn(n : u64) -> u64 { if c < 0 { return n + 21 }; return n }
+  mut r : u64 = 0
+  if one == 1 {
+    c : u64 = 5
+    r = h(10) + c
+  }
+  return r
+}
+EOF
+  ## A variable that hides the closure may be hidden in turn by a payload, which has a slot of its own ...
+  held_program issue2598_other_f_payload_in_payload 22 x86_64 aarch64 riscv64 wasm <<'EOF'
+O := enum { A(u64), B }
+main := fn() -> u64 {
+  c : u64 = 1
+  o : O = O.A(4)
+  p : O = O.A(7)
+  f := fn(n : u64) -> u64 { return n + c }
+  mut r : u64 = 0
+  match o { O::A(f) => {
+    match p { O::A(f) => { r = f }; O::B => {} }
+    r = r + f
+  }; O::B => {} }
+  return r + f(10)
+}
+EOF
+  ## ... but a declaration takes the outer one's slot (#432), so the outer one could not be read behind it.
+  held_refusal issue2598_other_f_hidden_twice 8 "a variable with the name of a capturing closure is hidden by another one" <<'EOF'
+main := fn() -> u64 {
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  mut r : u64 = 0
+  if c == 1 {
+    f : u64 = 3
+    if f == 3 {
+      f : u64 = 5
+      r = f
+    }
+    r = r + f
+  }
+  return r + f(10)
+}
+EOF
+  ## The same for the parameter the closure arrives in, refused where the closure is handed over.
+  held_refusal issue2598_shadow_callee_parameter_twice 16 "a capturing lambda used as a VALUE" <<'EOF'
+ap := fn(g : fn(u64) -> u64, x : u64) -> u64 {
+  mut r : u64 = 0
+  if x == 10 {
+    g : u64 = 3
+    if g == 3 {
+      g : u64 = 5
+      r = g
+    }
+    r = r + g
+  }
+  return r + g(x)
+}
+main := fn() -> u64 {
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  return ap(f, 10)
+}
+EOF
+  ## Inside the closure too: what it captures in such a `loop`, `match` and `if`, and behind a scope that hides it.
+  held_program issue2598_body_value_forms 42 x86_64 <<'EOF'
+O := enum { A(u64), B }
+main := fn() -> u64 {
+  c : u64 = 1
+  o := O.A(3)
+  l := fn(n : u64) -> u64 { r : u64 = loop { break n + c }; return r }
+  if l(10) != 11 { return 1 }
+  m := fn(n : u64) -> u64 { r : u64 = match o { O::A(v) => v + c; O::B => 0 }; return n + r }
+  if m(10) != 14 { return 2 }
+  i := fn(n : u64) -> u64 {
+    r : u64 = if n == 10 {
+      z : u64 = c
+      z + n
+    } else { 0 }
+    return r
+  }
+  if i(10) != 11 { return 3 }
+  a := fn(n : u64) -> u64 { xs := [c, n + c]; return xs[0] + xs[1] }
+  if a(10) != 12 { return 4 }
+  s := fn(n : u64) -> u64 {
+    mut r : u64 = 0
+    if n == 10 {
+      c : u64 = 7
+      r = c
+    }
+    return r + n + c
+  }
+  if s(10) != 18 { return 5 }
+  return 42
+}
+EOF
+  ## It is refused only where the outer one is read behind the inner declaration: not one read before it ...
+  held_program issue2598_other_f_read_before 15 x86_64 <<'EOF'
+O := enum { A(u64), B }
+main := fn() -> u64 {
+  c : u64 = 4
+  f := fn(n : u64) -> u64 { return n + c }
+  o : O = O.A(2)
+  mut r : u64 = 0
+  match o { O::A(f) => {
+    r = f
+    if r == 2 {
+      f : u64 = 9
+      r = f
+    }
+  }; O::B => {} }
+  return r + f(2)
+}
+EOF
+  ## ... nor in a loop the `break` leaves before the next turn reads it, but one that the next turn reads.
+  held_program issue2598_other_f_read_once 21 x86_64 <<'EOF'
+O := enum { A(u64), B }
+main := fn() -> u64 {
+  c : u64 = 6
+  f := fn(n : u64) -> u64 { return n + c }
+  o : O = O.A(4)
+  mut r : u64 = 0
+  match o { O::A(f) => {
+    loop {
+      f : u64 = f + 9
+      r = f
+      break
+    }
+  }; O::B => {} }
+  return r + f(2)
+}
+EOF
+  held_refusal issue2598_other_f_read_next_turn 9 "a variable with the name of a capturing closure is hidden by another one" <<'EOF'
+O := enum { A(u64), B }
+main := fn() -> u64 {
+  c : u64 = 6
+  f := fn(n : u64) -> u64 { return n + c }
+  o : O = O.A(4)
+  mut r : u64 = 0
+  match o { O::A(f) => {
+    while r < 20 {
+      f : u64 = f + 9
+      r = r + f
+    }
+  }; O::B => {} }
+  return r + f(2)
+}
+EOF
+  ## In a `loop` used as a value a nested block has slots of its own, so the outer one is there behind it.
+  held_program issue2598_other_f_block_in_value_loop 21 x86_64 <<'EOF'
+main := fn() -> u64 {
+  c : u64 = 6
+  f := fn(n : u64) -> u64 { return n + c }
+  mut r : u64 = 0
+  t : u64 = loop {
+    f : u64 = 4
+    if c == 6 {
+      f : u64 = 9
+      r = f
+    }
+    break r + f
+  }
+  return t + f(2)
+}
+EOF
+  ## A variable of a `loop` used as a value that has the closure's name is not another variable of the function.
+  held_program issue2598_other_f_in_value_loop 6 x86_64 wasm <<'EOF'
+main := fn() -> u64 {
+  c : u64 = 6
+  f := fn(n : u64) -> u64 { return n + c }
+  a : u64 = f(1)
+  d : u64 = loop {
+    f : u64 = 9
+    break 3
+  }
+  return c
+}
+EOF
+  held_program issue2598_other_f_in_value_match 15 x86_64 wasm <<'EOF'
+O := enum { A(u64), B }
+main := fn() -> u64 {
+  c : u64 = 6
+  f := fn(n : u64) -> u64 { return n + c }
+  a : u64 = f(1)
+  o : O = O.A(2)
+  d : u64 = match o { O::A(v) => {
+    f : u64 = 9
+    v + 1
+  }; O::B => { 0 } }
+  return f(d) + c
+}
+EOF
+  ## The closure's own scope still binds its name once (Declarations §6.2).
+  held_refusal issue2598_closure_name_twice 5 "a name already bound in this scope cannot be re-declared" <<'EOF'
+main := fn() -> u64 {
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  a : u64 = f(1)
+  f := fn(n : u64) -> u64 { return n * 10 }
+  return f(a)
+}
+EOF
+  ## A name in a type is no capture, however deep in a type argument it stands.
+  held_program issue2598_body_nested_type_argument 42 x86_64 <<'EOF'
+two := fn(T : type, a : T, b : T) -> u64 { return 2 }
+main := fn() -> u64 {
+  c : u64 = 2
+  f := fn(n : usize) -> usize {
+    r := loop { break n + size(Slice(u8)) }
+    return r
+  }
+  if f(2) != 18 { return 1 }
+  g := fn(n : u64) -> u64 {
+    r : u64 = loop {
+      a : [u64; 3] = [n, 5, c]
+      break two([u64; 3], a, a) + n + c
+    }
+    return r
+  }
+  if g(3) != 7 { return 2 }
+  return 42
+}
+EOF
+  ## A variable of the closure's body may take the name of a captured one, but is not read behind a third one.
+  held_refusal issue2598_body_hidden_twice 5 "a variable of a lambda with the name of a variable it captures is hidden by another one" <<'EOF'
+main := fn() -> u64 {
+  c : u64 = 1
+  f := fn(n : u64) -> u64 {
+    c : u64 = c + 5
+    if n == 1 { c : u64 = 50 }
+    return n + c
+  }
+  return f(1)
+}
+EOF
+  ## A captured variable that another one of the function hides has a place of its own, whatever the two are.
+  held_program issue2598_capture_hidden_struct 5 x86_64 wasm <<'EOF'
+S := struct { x : u64, y : u64 }
+main := fn() -> u64 {
+  s := S(x = 1, y = 2)
+  f := fn(n : u64) -> u64 { return n + s.y }
+  one : u64 = 1
+  if one == 1 {
+    s : u64 = 3
+    return f(s)
+  }
+  return 0
+}
+EOF
+  held_program issue2598_capture_hidden_str 5 x86_64 <<'EOF'
+main := fn() -> u64 {
+  s : str = "ab"
+  f := fn(n : u64) -> u64 { return n + s.len }
+  one : u64 = 1
+  if one == 1 {
+    s : u64 = 3
+    return f(s)
+  }
+  return 0
+}
+EOF
+  held_program issue2598_capture_hidden_slice 8 x86_64 <<'EOF'
+main := fn() -> u64 {
+  a : [u64; 3] = [1, 5, 7]
+  s : Slice(u64) = a[0..3]
+  f := fn(n : u64) -> u64 { return n + s[1] }
+  one : u64 = 1
+  if one == 1 {
+    s : u64 = 3
+    return f(s)
+  }
+  return 0
+}
+EOF
+  held_program issue2598_capture_hidden_array 8 x86_64 <<'EOF'
+main := fn() -> u64 {
+  s : [u64; 3] = [1, 5, 7]
+  f := fn(n : u64) -> u64 { return n + s[1] }
+  one : u64 = 1
+  if one == 1 {
+    s : u64 = 3
+    return f(s)
+  }
+  return 0
+}
+EOF
+  held_program issue2598_capture_hidden_enum 8 x86_64 wasm <<'EOF'
+E := enum { A(u64), B }
+main := fn() -> u64 {
+  s : E = E.A(5)
+  f := fn(n : u64) -> u64 {
+    mut r : u64 = 0
+    match s { E::A(v) => { r = v }; E::B => { r = 0 } }
+    return n + r
+  }
+  one : u64 = 1
+  if one == 1 {
+    s : u64 = 3
+    return f(s)
+  }
+  return 0
+}
+EOF
+  held_program issue2598_capture_hidden_by_struct 14 x86_64 <<'EOF'
+S := struct { x : u64, y : u64, z : u64 }
+main := fn() -> u64 {
+  s : u8 = 3
+  f := fn(n : u64) -> u64 { return n + u64(s) }
+  one : u64 = 1
+  if one == 1 {
+    s : S = S(x = 1, y = 3, z = 5)
+    return f(10) + s.x
+  }
+  return 0
+}
+EOF
+  ## The inner one of the same type keeps the name, so a third one of another layout is refused, as is one that
+  ## `dyn_over` finds by its name.
+  held_refusal issue2598_capture_hidden_by_two 11 "a captured name is declared again and may have another layout" <<'EOF'
+P := struct { x : u64, y : u64 }
+Q := struct { a : u64, b : u64, d : u64 }
+main := fn() -> u64 {
+  c := P(x = 5, y = 9)
+  f := fn(n : u64) -> u64 { return n + c.x }
+  r := f(10)
+  if r == 11 {
+    c := P(x = 70, y = 71)
+    return c.y
+  } else {
+    c := Q(a = 1, b = 2, d = 8)
+    return c.d
+  }
+}
+EOF
+  held_program issue2598_capture_hidden_same_struct 15 x86_64 wasm <<'EOF'
+P := struct { x : u64, y : u64 }
+main := fn() -> u64 {
+  c := P(x = 5, y = 9)
+  f := fn(n : u64) -> u64 { return n + c.x }
+  mut r := f(10)
+  if r == 15 {
+    c := P(x = 70, y = 71)
+    r += c.y - 71
+  }
+  return r
+}
+EOF
+  ## An enum behind a parameter, which the text backend does not copy, and a slice hidden by an inferred one.
+  held_program issue2598_capture_hidden_enum_parameter 18 wasm <<'EOF'
+E := enum { A(u64), B }
+ev := fn(x : E) -> u64 { match x { E::A(v) => { return v }; E::B => { return 0 } } }
+w := fn(c : E, one : u64) -> u64 {
+  f := fn(n : u64) -> u64 { match c { E::A(v) => { return n + v }; E::B => { return n } } }
+  mut r : u64 = 0
+  if one == 1 {
+    c : E = E.A(6)
+    r = ev(c)
+  }
+  return r + f(10)
+}
+main := fn() -> u64 {
+  q : E = E.A(2)
+  return w(q, 1)
+}
+EOF
+  held_program issue2598_capture_hidden_slice_inferred 15 x86_64 wasm <<'EOF'
+main := fn() -> u64 {
+  a : [u64; 3] = [1, 5, 7]
+  c : Slice(u64) = a[0..3]
+  f := fn(n : u64) -> u64 { return n + c.len }
+  mut r := f(10)
+  if r == 13 {
+    c := a[0..2]
+    r = r + c.len
+  }
+  return r
+}
+EOF
+  ## A captured scalar and one hidden by a variable that is never read: an array, a tuple, an `Option`.
+  held_program issue2598_capture_scalar_hidden_unread 60 x86_64 aarch64 riscv64 wasm <<'EOF'
+by_array := fn(one : u64) -> u64 {
+  c : u64 = 5
+  f := fn(n : u64) -> u64 { return n + c }
+  if one == 1 { c : [u64; 3] = [70, 71, 72] }
+  return f(10)
+}
+by_tuple := fn(one : u64) -> u64 {
+  c : u8 = 5
+  f := fn(n : u64) -> u64 { return n + u64(c) }
+  if one == 1 { c : (u64, u64, u64) = (70, 71, 72) }
+  return f(10)
+}
+by_option := fn(one : u64, c : u32) -> u64 {
+  f := fn(n : u64) -> u64 { return n + u64(c) }
+  if one == 1 { c : Option(u64) = Option.Some(70) }
+  return f(10)
+}
+changed := fn(one : u64) -> u64 {
+  mut c : u64 = 5
+  f := fn(n : u64) -> u64 { return n + c }
+  if one == 1 { c : [u64; 3] = [70, 71, 72] }
+  c = 9
+  return f(10)
+}
+main := fn() -> u64 { return by_array(1) + by_tuple(1) + by_option(1, 5) + changed(1) }
+EOF
+  ## A captured integer of no written type is an integer of the type written where its name is declared again, or of
+  ## its own type where the value may not fit that one.
+  held_program issue2598_capture_inferred_hidden 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+wide := fn(x : u64) -> u64 { return x * 300 }
+below := fn(x : i64) -> i64 { return x - 300 }
+main := fn() -> u64 {
+  one : u64 = 1
+  a := 5
+  f := fn(n : u64) -> u64 { return n + a }
+  if f(10) != 15 { return 1 }
+  if one == 1 { a : u64 = 7 }
+  b := wide(1)
+  g := fn(n : u64) -> u64 { return n + b }
+  if g(10) != 310 { return 2 }
+  if one == 1 { b : u8 = 7 }
+  c := below(1)
+  h := fn(n : u64) -> u64 { if c < 0 { return n }; return 9 }
+  if h(8) != 8 { return 3 }
+  if one == 1 { c : [u64; 2] = [70, 71] }
+  d := 5
+  k := fn(n : u64) -> u64 { return n + d }
+  if k(10) != 15 { return 4 }
+  if one == 1 { d : [u64; 2] = [70, 71] }
+  return 42
+}
+EOF
+  held_program issue2598_capture_pointer_hidden 30 x86_64 aarch64 riscv64 <<'EOF'
+of_param := fn(c : ptr(u64), one : u64) -> u64 {
+  f := fn(n : u64) -> u64 { return n + deref(c) }
+  r := f(10)
+  if one == 1 { c : u32 = 7 }
+  return r
+}
+main := fn() -> u64 {
+  one : u64 = 1
+  v : u64 = 5
+  c := ptr(v)
+  f := fn(n : u64) -> u64 { return n + deref(c) }
+  r := f(10)
+  if one == 1 { c : u64 = 7 }
+  return r + of_param(ptr(v), 1)
+}
+EOF
+  ## A variable of a block or `loop` used as a value.
+  held_program issue2598_capture_hidden_in_value_block 37 x86_64 <<'EOF'
+P := struct { x : u64, y : u64 }
+main := fn() -> u64 {
+  one : u64 = 1
+  c := P(x = 5, y = 9)
+  f := fn(n : u64) -> u64 { return n + c.x }
+  z := if one == 1 {
+    c : u64 = 7
+    c
+  } else { 0 }
+  s : str = "hello"
+  g := fn(n : u64) -> u64 { return n + s.len }
+  w := if one == 1 {
+    s : u64 = 0
+    s
+  } else { 1 }
+  return f(10) + z + g(10) + w
+}
+EOF
+  held_program issue2598_capture_hidden_in_value_block_struct 22 x86_64 wasm <<'EOF'
+P := struct { x : u64, y : u64 }
+main := fn() -> u64 {
+  one : u64 = 1
+  c := P(x = 5, y = 9)
+  f := fn(n : u64) -> u64 { return n + c.x }
+  z := if one == 1 {
+    c : u64 = 7
+    c
+  } else { 0 }
+  return f(10) + z
+}
+EOF
+  ## A payload with the name of a captured struct is that name in its arm only.
+  held_program issue2598_capture_struct_payload_name 16 x86_64 wasm <<'EOF'
+S := struct { x : u64, y : u64 }
+O := enum { A(u64), B }
+main := fn() -> u64 {
+  s : S = S(x = 5, y = 6)
+  o : O = O.A(1)
+  f := fn(n : u64) -> u64 { return n + s.x }
+  mut r : u64 = 0
+  match o { O::A(s) => { r = s }; O::B => {} }
+  return r + f(10)
+}
+EOF
+  held_program issue2598_capture_struct_payload_struct 11 x86_64 <<'EOF'
+S := struct { x : u64, y : u64 }
+O := enum { A(S), B }
+main := fn() -> u64 {
+  s : S = S(x = 5, y = 6)
+  o : O = O.A(S(x = 1, y = 2))
+  f := fn(n : u64) -> u64 { return n * 10 + s.x - 4 }
+  match o { O::A(s) => { return f(s.x) }; O::B => { return 0 } }
+  return 0
+}
+EOF
+  ## A generic function's own type parameter, passed by name in a closure, is no capture; an alias hides nothing.
+  held_program issue2598_body_own_type_parameter 25 x86_64 aarch64 riscv64 wasm <<'EOF'
+W := u64
+pick := fn(T : type, a : u64, n : u64) -> u64 { return a + n }
+own := fn(T : type, c : T) -> u64 {
+  f := fn(n : u64) -> u64 { return pick(T = T, a = 3, n = n) }
+  return f(10)
+}
+alias := fn(c : W) -> u64 {
+  f := fn(n : u64) -> u64 { return n + c }
+  r := f(10)
+  if r == 12 { c : W = 1 }
+  return r
+}
+main := fn() -> u64 { return own(u64, 1) + alias(2) }
+EOF
+  ## A float is captured as one however its declaration shows it.
+  held_program issue2598_capture_shown_float 120 x86_64 <<'EOF'
+two := fn(a : u64, b : u64) -> u64 { return a + b }
+id := fn(T : type, x : T) -> T { return x }
+of_try := fn(o : Option(f64)) -> Option(u64) {
+  c := o?
+  f := fn(n : u64) -> u64 { return n + u64(c) }
+  return Option.Some(f(10))
+}
+main := fn() -> u64 {
+  xs : [f64; 2] = [1.0, 5.0]
+  i : usize = xs.len - 1
+  v : f64 = 5.0
+  p := ptr(v)
+  a := if i == 1 { 5.0 } else { 1.0 }
+  b := xs[i]
+  c := loop { break 5.0 }
+  d := id(f64, 5.0)
+  e := deref(p)
+  fa := fn(n : u64) -> u64 { return two(b = u64(a), a = n) }
+  fb := fn(n : u64) -> u64 { return two(b = u64(b), a = n) }
+  fc := fn(n : u64) -> u64 { return two(b = u64(c), a = n) }
+  fd := fn(n : u64) -> u64 { return two(b = u64(d), a = n) }
+  fe := fn(n : u64) -> u64 { return two(b = u64(e), a = n) }
+  ga := fn(n : u64) -> u64 { return n + u64(a) }
+  gb := fn(n : u64) -> u64 { return n + u64(b) }
+  mut r := fa(10) + fb(10) + fc(10) + fd(10) + fe(10) + ga(10) + gb(10)
+  match of_try(Option.Some(5.0)) { Option::Some(x) => { r += x }; Option::None => {} }
+  return r
+}
+EOF
+  held_program issue2598_capture_shown_float_wasm 45 x86_64 wasm <<'EOF'
+two := fn(a : u64, b : u64) -> u64 { return a + b }
+main := fn() -> u64 {
+  one : u64 = 1
+  c := if one == 1 { 5.0 } else { 1.0 }
+  f := fn(n : u64) -> u64 { return two(b = u64(c), a = n) }
+  g := fn(n : u64) -> u64 { return n + u64(c) }
+  xs := [1.0, 5.0]
+  d := xs[one]
+  h := fn(n : u64) -> u64 { return two(b = u64(d), a = n) }
+  return f(10) + g(10) + h(10)
+}
+EOF
+  ## A capture a named call alone reads was once refused as an unbound name. Where nothing shows its type it still is
+  ## refused, where a type parameter is that type too.
+  held_refusal issue2598_capture_unshown 5 "a variable whose type its declaration does not show is captured where that type is needed" <<'EOF'
+two := fn(a : u64, b : u64) -> u64 { return a + b }
+main := fn() -> u64 {
+  o : Option(f64) = Option.Some(5.0)
+  c := match o { Option::Some(v) => v; Option::None => 0.0 }
+  f := fn(n : u64) -> u64 { return two(b = u64(c), a = n) }
+  return f(10)
+}
+EOF
+  held_refusal issue2598_capture_unshown_generic 4 "a variable whose type its declaration does not show is captured where that type is needed" <<'EOF'
+two := fn(a : u64, b : u64) -> u64 { return a + b }
+g := fn(T : type, x : T) -> u64 {
+  c := x
+  f := fn(n : u64) -> u64 { return two(b = u64(c), a = n) }
+  return f(10)
+}
+main := fn() -> u64 { return g(f64, 5.0) }
+EOF
+  held_refusal issue2598_capture_named_struct_parameter 4 "capturing a non-scalar local whose type is not a directly-bound struct/enum literal is unsupported" <<'EOF'
+P := struct { x : u64, y : u64 }
+two := fn(a : u64, b : u64) -> u64 { return a + b }
+g := fn(c : P) -> u64 {
+  f := fn(n : u64) -> u64 { return two(b = c.y, a = n) }
+  return f(10)
+}
+main := fn() -> u64 { return g(P(x = 3, y = 4)) }
+EOF
+  held_refusal issue2598_capture_mixed_overload_set 5 "a variable captured for a named call of an overload set with a generic member is unsupported" <<'EOF'
+pick := fn(T : type, a : T, n : u64) -> u64 { return a + n }
+pick := fn(a : u64, m : u64) -> u64 { return a * m }
+main := fn() -> u64 {
+  c : u64 = 3
+  f := fn(n : u64) -> u64 { return pick(m = n, a = c) }
+  return f(10)
+}
+EOF
+  held_program issue2598_capture_payload_name 6 x86_64 <<'EOF'
+O := enum { A(u64), B }
+main := fn() -> u64 {
+  s : str = "ab"
+  f := fn(n : u64) -> u64 { return n + s.len }
+  o : O = O.A(4)
+  mut r : u64 = 0
+  match o { O::A(s) => { r = f(s) }; O::B => { r = 9 } }
+  return r
+}
+EOF
+  held_program issue2598_capture_param_u8 13 x86_64 aarch64 riscv64 wasm <<'EOF'
+g := fn(c : u8) -> u64 {
+  f := fn(n : u64) -> u64 { return n + u64(c) }
+  return f(10)
+}
+main := fn() -> u64 { return g(3) }
+EOF
+  held_program issue2598_capture_hidden_unread 13 x86_64 wasm <<'EOF'
+S := struct { x : u64, y : u64 }
+main := fn() -> u64 {
+  s := S(x = 1, y = 3)
+  f := fn(n : u64) -> u64 { return n + s.y }
+  one : u64 = 1
+  if one == 1 {
+    s : u64 = 5
+    return f(10)
+  }
+  return 0
+}
+EOF
+  ## A function another module has the name of too. Its own `c` hides the capture, so the closure needs a copy.
+  held_program issue2598_callee_name_in_two_modules 57 x86_64 <<'EOF'
+@@ main.al
+two := fn(a : u64, b : u64) -> u64 { return a * 10 + b }
+twice := fn(g : fn(u64) -> u64, x : u64) -> u64 {
+  c : u64 = 7
+  return g(x) + c
+}
+main := fn() -> u64 {
+  c : u64 = 2
+  if other::run() != 12 { return 1 }
+  f := fn(n : u64) -> u64 { return n * 10 + c }
+  g := fn(n : u64) -> u64 { return two(a = n, b = c) }
+  h := fn(n : u64) -> u64 { return n * 10 + c }
+  return twice(f, 1) + twice(g, 1) + twice(x = 1, g = h)
+}
+@@ other.al
+twice := fn(g : u64, x : u64) -> u64 { return g + x }
+pub run := fn() -> u64 { return twice(2, 10) }
+EOF
+  held_program issue2598_capture_result_of_two_modules 35 x86_64 <<'EOF'
+@@ main.al
+P := struct { a : u64, b : u64 }
+mk := fn() -> P { return P(a = 3, b = 4) }
+main := fn() -> u64 {
+  p := mk()
+  f := fn(n : u64) -> u64 { return n + p.b }
+  return f(10) + other::run()
+}
+@@ other.al
+Q := struct { b : u64, z : u64, a : u64 }
+mk := fn() -> Q { return Q(b = 9, z = 1, a = 21) }
+pub run := fn() -> u64 {
+  q := mk()
+  return q.a
+}
+EOF
+  ## A captured name declared again with the layout it has is no reason to refuse, nor is one that is never read.
+  held_program issue2598_capture_hidden_same_layout 74 x86_64 aarch64 riscv64 wasm <<'EOF'
+next := fn(n : u64) -> u64 { return n + 1 }
+of_value := fn(c : u64) -> u64 {
+  f := fn(n : u64) -> u64 { return n + c }
+  r := f(10)
+  if r == 11 {
+    c := r + 1
+    return c
+  }
+  return 0
+}
+of_call := fn(c : u64) -> u64 {
+  f := fn(n : u64) -> u64 { return n + c }
+  r := f(10)
+  if r == 11 {
+    c := next(r)
+    return c + 18
+  }
+  return 0
+}
+of_payload := fn(o : Option(u64)) -> u64 {
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  r := f(10)
+  mut z : u64 = 0
+  match o { Option::Some(c) => { z = r + c }; Option::None => {} }
+  return z
+}
+of_item := fn() -> u64 {
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  a : [u64; 3] = [1, 2, 3]
+  s : Slice(u64) = a[0..3]
+  mut z := f(10)
+  for c in s { z += c }
+  return z
+}
+main := fn() -> u64 {
+  o : Option(u64) = Option.Some(4)
+  return of_value(1) + of_call(1) + of_payload(o) + of_item()
+}
+EOF
+  held_program issue2598_capture_hidden_unread_scalar 46 x86_64 aarch64 riscv64 wasm <<'EOF'
+W := u64
+main := fn() -> u64 {
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  mut r := f(10)
+  if r == 11 { c : f64 = 1.5 }
+  r += f(10)
+  if r == 22 { c : char = 'a' }
+  if r == 22 { c : W = 3 }
+  return r + f(23)
+}
+EOF
+  held_program issue2598_capture_hidden_unread_brand 22 x86_64 <<'EOF'
+M := brand(u64)
+main := fn() -> u64 {
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  r := f(10)
+  if r == 11 { c : M = M(3) }
+  return r + f(10)
+}
+EOF
+  held_program issue2598_capture_hidden_pointer 4 x86_64 aarch64 riscv64 <<'EOF'
+main := fn() -> u64 {
+  c : u64 = 1
+  mut w : u64 = 4
+  f := fn(n : u64) -> u64 { return n + c }
+  r := f(10)
+  if r == 11 {
+    c := ptr(w)
+    return deref(c)
+  }
+  return r
+}
+EOF
+  ## A captured float keeps its type: a written one, an inferred one, a parameter's or an alias's.
+  held_program issue2598_capture_float 42 x86_64 wasm <<'EOF'
+W := f64
+half := fn(x : f64, n : u64) -> u64 { return u64(x * 0.5) + n }
+of_param := fn(c : f64) -> u64 {
+  f := fn(n : u64) -> u64 { return n + u64(c) }
+  return f(2)
+}
+of_alias := fn(c : W) -> u64 {
+  f := fn(n : u64) -> u64 { return n + u64(c) }
+  return f(2)
+}
+main := fn() -> u64 {
+  c := 8.0
+  d := c + 2.0
+  f := fn(n : u64) -> u64 { return n + u64(c) }
+  g := fn(n : u64) -> u64 { return half(n = n, x = d) }
+  return f(1) + g(10) + of_param(8.0) + of_alias(6.0)
+}
+EOF
+  ## In a named call of a generic function the value of a type parameter is a type, not a variable to capture.
+  held_program issue2598_body_named_type_argument 36 x86_64 aarch64 riscv64 wasm <<'EOF'
+pick := fn(T : type, a : T, n : u64) -> u64 { return u64(a) + n }
+main := fn() -> u64 {
+  c : u64 = 11
+  f := fn(n : u64) -> u64 { return pick(T = u64, a = 2, n = n) }
+  g := fn(n : u64) -> u64 { return pick(n = n, a = 2, T = u8) }
+  h := fn(n : u64) -> u64 { return pick(n = n, T = u8, a = u8(c)) }
+  return f(7) + g(7) + h(7)
+}
+EOF
+  held_program issue2598_body_named_type_argument_array 15 x86_64 <<'EOF'
+sz := fn(T : type, n : u64) -> u64 { return n + size(T) }
+main := fn() -> u64 {
+  g := fn(n : u64) -> u64 { return sz(n = n, T = [u8; 8]) }
+  return g(7)
+}
+EOF
+  ## The type of a captured variable that another one hides is the one of its own declaration, not the lambda's result
+  ## and not the one of the other variable.
+  held_program issue2598_capture_own_sign 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+minus := fn(one : u64) -> u64 {
+  c := -3
+  f := fn(n : u64) -> u64 { if c < 0 { return n + 3 }; return 0 }
+  if one == 1 { c : bool = true }
+  return f(10)
+}
+beside_array := fn(one : u64) -> u64 {
+  c := -3
+  f := fn(n : u64) -> u64 { if c < 0 { return n + 3 }; return 0 }
+  if one == 1 { c : [u64; 2] = [9, 9] }
+  return f(10)
+}
+half := fn(one : u64) -> u64 {
+  c := 0 - 6
+  f := fn(n : u64) -> u64 { if c / 2 == -3 { return n + 3 }; return 0 }
+  if one == 1 { c : bool = true }
+  return f(10)
+}
+main := fn() -> u64 {
+  if minus(1) != 13 { return 1 }
+  if beside_array(1) != 13 { return 2 }
+  if half(1) != 13 { return 3 }
+  return 42
+}
+EOF
+  held_program issue2598_capture_literal_compared 42 x86_64 <<'EOF'
+is_more := fn(one : u64) -> u64 {
+  if one == 1 { c : [u64; 2] = [9, 9] }
+  c := 3
+  f := fn(n : u64) -> bool { return c > 2 }
+  if f(1) { return 13 }
+  return 0
+}
+beside_text := fn(one : u64) -> u64 {
+  if one == 1 { c : str = "zz" }
+  c := 3
+  f := fn(n : u64) -> u64 { if c > 2 { return n + 3 }; return 0 }
+  return f(10)
+}
+sum := fn(one : u64) -> u64 {
+  if one == 1 { c : str = "zz" }
+  c := 2 + 2
+  f := fn(n : u64) -> bool { return n > c and n + c == 14 }
+  if f(10) { return 13 }
+  return 0
+}
+main := fn() -> u64 {
+  if is_more(1) != 13 { return 1 }
+  if beside_text(1) != 13 { return 2 }
+  if sum(1) != 13 { return 3 }
+  return 42
+}
+EOF
+  held_program issue2598_capture_parts_inferred 42 x86_64 <<'EOF'
+S := struct { x : u64, y : u64 }
+text := fn(one : u64) -> u64 {
+  c := "abc"
+  f := fn(n : u64) -> u64 { return n + c.len }
+  r := f(10)
+  if one == 1 { c : str = "zz" }
+  return r
+}
+slice := fn(one : u64) -> u64 {
+  xs : [u64; 4] = [1, 2, 3, 4]
+  c := xs[0..3]
+  f := fn(n : u64) -> u64 { return n + c[2] + c.len }
+  r := f(10)
+  if one == 1 { c : str = "zz" }
+  return r
+}
+array := fn(one : u64) -> u64 {
+  c := [1, 2, 3]
+  f := fn(n : u64) -> u64 { return n + c[2] }
+  r := f(10)
+  if one == 1 { c : S = S(x = 1, y = 2) }
+  return r
+}
+tuple := fn(one : u64) -> u64 {
+  if one == 1 { c : (u64, u64) = (8, 9) }
+  c := (1, 3)
+  f := fn(n : u64) -> bool { return n + c[1] == 13 }
+  if f(10) { return 13 }
+  return 0
+}
+main := fn() -> u64 {
+  if text(1) != 13 { return 1 }
+  if slice(1) != 16 { return 2 }
+  if array(1) != 13 { return 3 }
+  if tuple(1) != 13 { return 4 }
+  return 42
+}
+EOF
+  ## What a `mut` one holds is in the copy made where the closure is built, a tuple by its elements. That copy passed one
+  ## word for a tuple. The values assigned decide whether a captured number may be below zero.
+  held_program issue2598_capture_mut_hidden 42 x86_64 <<'EOF'
+S := struct { x : u64, y : u64 }
+number := fn(one : u64) -> u64 {
+  if one == 1 { c : S = S(x = 8, y = 9) }
+  mut c := 3
+  c += 1
+  f := fn(n : u64) -> u64 { if n > c { return n + 3 }; return 0 }
+  c = 50
+  return f(10)
+}
+array := fn(one : u64) -> u64 {
+  if one == 1 { c : S = S(x = 8, y = 9) }
+  mut c := [1, 3]
+  f := fn(n : u64) -> u64 { if n > c[1] { return n + c[1] }; return 0 }
+  c[1] = 40
+  return f(10)
+}
+tuple := fn(one : u64) -> u64 {
+  if one == 1 { c : S = S(x = 8, y = 9) }
+  mut c := (1, 3)
+  f := fn(n : u64) -> u64 { if n > c[1] { return n + c[1] }; return 0 }
+  c[1] = 40
+  return f(10)
+}
+written_tuple := fn(one : u64) -> u64 {
+  mut c : (bool, u64, u64) = (true, one, 3)
+  f := fn(n : u64) -> u64 { if c[0] { return n + c[2] }; return 0 }
+  c[2] = 40
+  return f(10)
+}
+main := fn() -> u64 {
+  if number(1) != 13 { return 1 }
+  if array(1) != 13 { return 2 }
+  if tuple(1) != 13 { return 3 }
+  if written_tuple(1) != 13 { return 4 }
+  return 42
+}
+EOF
+  ## A slice whose elements are no words keeps its name and is passed as it always was, so the later `c` still gives it
+  ## its type here. The length was 0.
+  held_refusal issue2598_capture_narrow_slice_inferred 5 "type mismatch" <<'EOF'
+main := fn() -> u64 {
+  one : u64 = 1
+  xs : [u8; 4] = [1, 2, 3, 4]
+  c := xs[0..3]
+  f := fn(n : u64) -> u64 { return n + c.len }
+  if one == 1 { c : bool = true }
+  return f(10)
+}
+EOF
+  ## A captured variable is as immutable as before it got a name of its own, and what is refused of it has its line.
+  held_refusal issue2598_capture_immutable_address 6 "immutable binding" <<'EOF'
+main := fn() -> u64 {
+  one : u64 = 1
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  if one == 1 { c : u64 = 9 }
+  p := ptr(mut c)
+  deref(p) = 7
+  return f(10) + c
+}
+EOF
+  held_refusal issue2598_capture_immutable_assigned 6 "immutable binding" <<'EOF'
+main := fn() -> u64 {
+  one : u64 = 1
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  if one == 1 { c : u64 = 9 }
+  c = 5
+  return f(10)
+}
+EOF
+  held_refusal issue2598_capture_immutable_element 6 "immutable binding" <<'EOF'
+main := fn() -> u64 {
+  one : u64 = 1
+  c : [u64; 3] = [1, 2, 3]
+  f := fn(n : u64) -> u64 { return n + c[2] }
+  if one == 1 { c : bool = true }
+  c[0] = 4
+  return f(10)
+}
+EOF
+  held_refusal issue2598_capture_immutable_argument 7 "immutable binding" <<'EOF'
+inc := fn(in out a : u64) { a = a + 1 }
+main := fn() -> u64 {
+  one : u64 = 1
+  c : u64 = 1
+  f := fn(n : u64) -> u64 { return n + c }
+  if one == 1 { c : u64 = 9 }
+  inc(c)
+  return f(10)
+}
+EOF
+  held_refusal issue2598_capture_below_zero_mixed 4 "implicit signed/unsigned conversion" <<'EOF'
+main := fn() -> u64 {
+  one : u64 = 1
+  c := -3
+  f := fn(n : u64) -> bool { return c < n }
+  if one == 1 { c : bool = true }
+  if f(10) { return 13 }
+  return 1
+}
+EOF
+  held_refusal issue2598_capture_below_zero_assigned 5 "implicit signed/unsigned conversion" <<'EOF'
+main := fn() -> u64 {
+  one : u64 = 1
+  mut c := 3
+  c -= 5
+  f := fn(n : u64) -> bool { return c < n }
+  if one == 1 { c : bool = true }
+  if f(10) { return 13 }
+  return 1
+}
+EOF
+  ## A capture whose elements are no words, or whose type only another variable shows, keeps its name and is passed
+  ## as before: its own element type cannot be stated as a parameter. These read 0 for the element, or trapped.
+  held_program issue2598_capture_kept 42 x86_64 <<'EOF'
+P := struct { x : u64, y : u64 }
+array := fn(one : u64) -> u64 {
+  if one == 1 { c := P(x = 9, y = 9) }
+  x : u8 = 3
+  c := [x, 3]
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+tuple := fn(one : u64) -> u64 {
+  if one == 1 { c := P(x = 9, y = 9) }
+  x : u8 = 3
+  c := (x, 3)
+  f := fn(n : u64) -> u64 { return n + c.1 }
+  return f(10)
+}
+slice := fn(one : u64) -> u64 {
+  if one == 1 { c : str = "zz" }
+  xs : [u8; 3] = [1, 2, 3]
+  c := xs[0..3]
+  f := fn(n : u64) -> u64 { return n + c.len }
+  return f(10)
+}
+main := fn() -> u64 {
+  if array(1) != 13 { return 1 }
+  if tuple(1) != 13 { return 2 }
+  if slice(1) != 13 { return 3 }
+  return 42
+}
+EOF
+  ## A changed tuple with an element wider than a word is no word per element, and neither is an array that came from
+  ## another variable a literal of its own. Both are refused as before; they read another element, or crashed.
+  held_refusal issue2598_capture_wide_tuple_struct - "indexing a SCALAR local/param" <<'EOF'
+P := struct { x : u64, y : u64 }
+main := fn() -> u64 {
+  mut c : (P, u64) = (P(x = 1, y = 3), 3)
+  f := fn(n : u64) -> u64 { return n + c.1 }
+  return f(10)
+}
+EOF
+  held_refusal issue2598_capture_wide_tuple_last_struct - "mixed-kind tuple PARAM field access" <<'EOF'
+P := struct { x : u64, y : u64 }
+main := fn() -> u64 {
+  mut c : (u64, P) = (3, P(x = 1, y = 3))
+  f := fn(n : u64) -> u64 { return n + c.1.y }
+  return f(10)
+}
+EOF
+  held_refusal issue2598_capture_wide_tuple_option - "indexing a SCALAR local/param" <<'EOF'
+P := struct { x : u64, y : u64 }
+main := fn() -> u64 {
+  mut c : (Option(u64), u64) = (Option(u64).Some(4), 3)
+  f := fn(n : u64) -> u64 { return n + c.1 }
+  return f(10)
+}
+EOF
+  held_refusal issue2598_capture_wide_tuple_slice - "indexing a SCALAR local/param" <<'EOF'
+P := struct { x : u64, y : u64 }
+main := fn() -> u64 {
+  xs : [u64; 3] = [1, 2, 3]
+  mut c : (Slice(u64), u64) = (xs[0..2], 3)
+  f := fn(n : u64) -> u64 { return n + c.1 }
+  return f(10)
+}
+EOF
+  held_refusal issue2598_capture_copied_array - "indexing a SCALAR local/param" <<'EOF'
+main := fn() -> u64 {
+  one : u64 = 1
+  a : [u64; 2] = [1, 3]
+  c := a
+  f := fn(n : u64) -> u64 { return n + c[1] }
+  if one == 1 { c : u64 = 9 }
+  return f(10)
+}
+EOF
+  ## The value came through a variable that is below zero by then. It compared as unsigned.
+  held_refusal issue2598_capture_below_zero_copied 6 "implicit signed/unsigned conversion" <<'EOF'
+main := fn() -> u64 {
+  one : u64 = 1
+  mut a := 3
+  a = 0 - 5
+  c := a
+  f := fn(n : u64) -> bool { return c < n }
+  if one == 1 { c : u64 = 9 }
+  if f(10) { return 13 }
+  return 1
+}
+EOF
+  ## A write made before the closure is in the value the closure is made with: through a pointer only dereferenced
+  ## there, through a pointer handed to a function that only dereferences it, and as an `in out` argument, also
+  ## inside an `if` or a loop; a call whose value is used counts the same. Right on main.
+  held_program issue2598_capture_written_before 89 x86_64 <<'EOF'
+put := fn(p : ptr(mut u8)) { deref(p) = 3 }
+read := fn(p : ptr(mut u8)) -> u8 { return deref(p) }
+second := fn(a : [u8; 2]) -> u8 { return a[1] }
+set := fn(in out a : [u8; 2]) { a[1] = 3 }
+pointer := fn() -> u64 {
+  mut c : [u8; 2] = [1, 2]
+  p := ptr(mut c[1])
+  deref(p) = 3
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+handed := fn() -> u64 {
+  mut c : [u8; 2] = [1, 2]
+  put(ptr(mut c[1]))
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+passed := fn() -> u64 {
+  mut c : [u8; 2] = [1, 2]
+  set(c)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+in_branch := fn(one : u64) -> u64 {
+  mut c : [u8; 2] = [1, 2]
+  if one == 1 { put(ptr(mut c[1])) }
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+in_loop := fn() -> u64 {
+  mut c : [u8; 2] = [1, 2]
+  mut i : u64 = 0
+  while i < 2 {
+    set(c)
+    i = i + 1
+  }
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+looked := fn() -> u64 {
+  mut c : [u8; 2] = [1, 2]
+  r := read(ptr(mut c[1]))
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+copied := fn() -> u64 {
+  mut c : [u8; 2] = [1, 2]
+  r := second(c)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+main := fn() -> u64 {
+  return pointer() + handed() + passed() + in_branch(1) + in_loop() + looked() + copied()
+}
+EOF
+  ## Reading a variable, or assigning to it or to a part of it, before the closure keeps no address of it, wherever
+  ## in an expression the read stands; behind the closure a read changes nothing. Right on main.
+  held_program issue2598_capture_only_read 117 x86_64 <<'EOF'
+P := struct { x : u64, y : u64 }
+second := fn(a : [u8; 2]) -> u64 { return u64(a[1]) }
+converted := fn() -> u64 {
+  c : [u8; 2] = [1, 3]
+  z := u64(c[0])
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+in_call := fn() -> u64 {
+  c : [u8; 2] = [1, 3]
+  z := 1 + second(c) * 2
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+in_condition := fn() -> u64 {
+  c : [u8; 2] = [1, 3]
+  mut z : u64 = 0
+  if second(c) == 3 and c[0] == 1 { z = 1 }
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(9 + z)
+}
+added := fn() -> u64 {
+  mut c : [u8; 2] = [1, 1]
+  c[1] += 2
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+constructed := fn() -> u64 {
+  c : [u8; 2] = [1, 3]
+  p := P(x = u64(c[0]), y = 2)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(9 + p.x)
+}
+field := fn() -> u64 {
+  mut c : [P; 2] = [P(x = 1, y = 2), P(x = 1, y = 2)]
+  c[1].y = 3
+  f := fn(n : u64) -> u64 { return n + c[1].y }
+  return f(10)
+}
+behind := fn() -> u64 {
+  c : [u8; 2] = [1, 3]
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  z := u64(c[0]) + second(c)
+  return f(6 + z)
+}
+behind_condition := fn() -> u64 {
+  c : [u8; 2] = [1, 3]
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  if c[0] == 1 and second(c) == 3 { return f(10) }
+  return 1
+}
+behind_constructed := fn() -> u64 {
+  c : [u8; 2] = [1, 3]
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  p := P(x = u64(c[0]), y = second(c))
+  return f(6 + p.x + p.y)
+}
+main := fn() -> u64 {
+  return converted() + in_call() + in_condition() + added() + constructed() + field() + behind() + behind_condition() + behind_constructed()
+}
+EOF
+  ## A by-value argument is a read whatever function the call runs, found as the call itself finds it: a function
+  ## value by its type, an overload by its argument types, also with a pointer or `in out` parameter in another
+  ## member of the set. Right on main.
+  held_program issue2598_capture_read_callee 91 x86_64 <<'EOF'
+total := fn(q : [u8; 2]) -> u64 { return u64(q[0]) + u64(q[1]) }
+one := fn(q : u8) -> u64 { return u64(q) }
+pick := fn(q : u8) -> u64 { return u64(q) }
+pick := fn(p : ptr(u64)) -> u64 { return deref(p) }
+typed := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  g : fn([u8; 2]) -> u64 = total
+  z := g(c)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+typed_behind := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  g : fn([u8; 2]) -> u64 = total
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  z := g(c)
+  return f(10)
+}
+changeable := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  mut g : fn([u8; 2]) -> u64 = total
+  z := g(c)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+item := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  g : fn(u8) -> u64 = one
+  z := g(c[0])
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+chosen := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  g := if c[0] == 1 { total } else { total }
+  z := g(c)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+overload := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  z := pick(c[0])
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+overload_behind := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  z := pick(c[0])
+  return f(10)
+}
+main := fn() -> u64 {
+  return typed() + typed_behind() + changeable() + item() + chosen() + overload() + overload_behind()
+}
+EOF
+  ## The same where another module has a function of the name that takes a place.
+  held_program issue2598_capture_read_other_module 52 x86_64 <<'EOF'
+@@ main.al
+total := fn(q : [u8; 2]) -> u64 { return u64(q[0]) + u64(q[1]) }
+first := fn(in out p : u64) -> u64 { p = 1 ; return 1 }
+own := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  z := total(c)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+own_behind := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  z := total(c)
+  return f(10)
+}
+theirs := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  z := oth::first(c)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+theirs_behind := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  z := oth::first(c)
+  return f(10)
+}
+main := fn() -> u64 { return own() + own_behind() + theirs() + theirs_behind() }
+@@ oth.al
+P := struct { x : u64, y : u64 }
+total := fn(in out p : P) -> u64 { p.x = 1 ; return p.x }
+pub first := fn(q : [u8; 2]) -> u64 { return u64(q[0]) }
+EOF
+  ## And where the library has one: a program with a `Vec` in it has functions `len`, `get` and `set` of its own.
+  held_program issue2598_capture_read_library_name 39 x86_64 <<'EOF'
+vec := alloc::vec
+len := fn(q : [u8; 2]) -> u64 { return 2 }
+get := fn(q : [u8; 2]) -> u64 { return u64(q[1]) }
+set := fn(q : u8) -> u64 { return u64(q) }
+used := fn() -> usize { mut v : vec::Vec(u64) = vec::new(u64); return vec::len(u64, v) }
+length := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  z := len(c)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+got := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  z := get(c)
+  return f(10)
+}
+put_in := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  z := set(c[0])
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+main := fn() -> u64 { return length() + got() + put_in() }
+EOF
+  ## A write that is over before the closure is in the value it is made with, whatever way its function is called: by
+  ## another name of it, with a default left out, a generic one, one of a set, one that calls itself. Right on main.
+  held_program issue2598_capture_written_callee 76 x86_64 <<'EOF'
+put := fn(p : ptr(mut u8)) { deref(p) = 9 }
+set := fn(in out q : [u8; 2]) { q[1] = 9 }
+also := set
+left := fn(in out q : [u8; 2], v : u8 = 9) { q[1] = v }
+left_at := fn(p : ptr(mut u8), v : u8 = 9) { deref(p) = v }
+any := fn(T : type, p : ptr(mut T), v : T) { deref(p) = v }
+P := struct { x : u64, y : u64 }
+one_of := fn(p : ptr(mut u8)) { deref(p) = 9 }
+one_of := fn(p : P) -> u64 { return p.x }
+again := fn(in out q : [u8; 2], n : u64) { if n > 0 { again(q, n - 1) } else { q[1] = 9 } }
+again_at := fn(p : ptr(mut u8), n : u64) { if n > 0 { again_at(p, n - 1) } else { deref(p) = 9 } }
+named := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  also(c)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+named_here := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  st := set
+  st(c)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+defaulted := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  left(c)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+defaulted_at := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  left_at(ptr(mut c[1]))
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+generic := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  any(u8, ptr(mut c[1]), 9)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+of_a_set := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  one_of(ptr(mut c[1]))
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+recursive := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  again(c, 2)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+recursive_at := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  again_at(ptr(mut c[1]), 2)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+main := fn() -> u64 {
+  if named() + named_here() + defaulted() + defaulted_at() != 76 { return 1 }
+  return generic() + of_a_set() + recursive() + recursive_at()
+}
+EOF
+  ## The same for a function of another module, and for one whose name another module has too.
+  held_program issue2598_capture_written_other_module 95 x86_64 <<'EOF'
+@@ main.al
+put := fn(p : ptr(mut u8)) { deref(p) = 9 }
+theirs := oth::set
+own := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  put(ptr(mut c[1]))
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+there := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  oth::set(c)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+there_at := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  oth::write(ptr(mut c[1]))
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+by_name := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  theirs(c)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+through := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  oth::on(ptr(mut c[1]))
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+main := fn() -> u64 { return own() + there() + there_at() + by_name() + through() }
+@@ oth.al
+P := struct { mut x : u64, y : u64 }
+put := fn(in out p : P) { p.x = 1 }
+pub set := fn(in out q : [u8; 2]) { q[1] = 9 }
+pub write := fn(p : ptr(mut u8)) { deref(p) = 9 }
+pub on := fn(p : ptr(mut u8)) { write(p) }
+EOF
+  ## A function with a pointer to an array of narrow elements for a parameter: which function a call runs is read from
+  ## the whole pointee. Right on main.
+  held_program issue2598_capture_array_pointer 65 x86_64 <<'EOF'
+P := struct { x : u64, y : u64 }
+whole := fn(p : ptr([u8; 2])) -> u64 {
+  q := deref(p)
+  return u64(q[0])
+}
+wide := fn(p : ptr(mut [u32; 2])) -> u64 { return 1 }
+recs := fn(p : ptr([P; 2])) -> u64 { return 1 }
+beside := fn(p : ptr([u8; 4]), q : u8) -> u64 { return u64(q) }
+by_pointer := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  z := whole(ptr(c))
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(9 + z)
+}
+by_place := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  z := whole(c)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(9 + z)
+}
+of_words := fn() -> u64 {
+  mut c : [u32; 2] = [1, 3]
+  z := wide(ptr(mut c))
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(9 + z)
+}
+of_structs := fn() -> u64 {
+  mut c : [P; 2] = [P(x = 1, y = 3), P(x = 1, y = 3)]
+  z := recs(ptr(c))
+  f := fn(n : u64) -> u64 { return n + c[1].y }
+  return f(9 + z)
+}
+of_another := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  d : [u8; 4] = [1, 1, 1, 1]
+  z := beside(ptr(d), c[0])
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(9 + z)
+}
+main := fn() -> u64 {
+  return by_pointer() + by_place() + of_words() + of_structs() + of_another()
+}
+EOF
+  ## Each function an address goes to is asked once, however many calls lead there: 40 functions that each call the next
+  ## one twice, and 8 that all call each other.
+  { for i in $(seq 0 38); do echo "l$i := fn(p : ptr(mut u8), n : u64) { if n == 0 { l$((i + 1))(p, 1) } else { l$((i + 1))(p, 0) } }"; done
+    echo 'l39 := fn(p : ptr(mut u8), n : u64) { deref(p) = 9 }'
+    for i in $(seq 0 7); do
+      echo "m$i := fn(p : ptr(mut u8), n : u64) {"
+      echo '  if n == 0 { deref(p) = 9 ; return }'
+      for j in $(seq 0 7); do echo "  if n == $((j + 1)) { m$j(p, n - 1) }"; done
+      echo '}'
+    done
+    cat <<'EOF'
+chain := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  l0(ptr(mut c[1]), 0)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+round := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  m0(ptr(mut c[1]), 8)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+main := fn() -> u64 { return chain() + round() }
+EOF
+  } > "$d/deep.al"
+  held_program issue2598_capture_written_deep 38 x86_64 < "$d/deep.al"
+  ## A callee that gives the address back keeps it alive: the write behind the closure would be lost.
+  held_refusal issue2598_capture_address_handed_on 5 "capturing a non-scalar local whose type is not a directly-bound" <<'EOF'
+same := fn(p : ptr(mut u8)) -> ptr(mut u8) { return p }
+main := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  p := same(ptr(mut c[1]))
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  deref(p) = 9
+  return f(10)
+}
+EOF
+  ## So does one called by another name, one that calls itself, and one known only by a function type.
+  held_refusal issue2598_capture_kept_by_alias 6 "capturing a non-scalar local whose type is not a directly-bound" <<'EOF'
+same := fn(p : ptr(mut u8)) -> ptr(mut u8) { return p }
+also := same
+main := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  p := also(ptr(mut c[1]))
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  deref(p) = 9
+  return f(10)
+}
+EOF
+  held_refusal issue2598_capture_kept_recursive 5 "capturing a non-scalar local whose type is not a directly-bound" <<'EOF'
+same := fn(p : ptr(mut u8), n : u64) -> ptr(mut u8) { if n > 0 { return same(p, n - 1) }; return p }
+main := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  p := same(ptr(mut c[1]), 2)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  deref(p) = 9
+  return f(10)
+}
+EOF
+  held_refusal issue2598_capture_kept_by_type 6 "capturing a non-scalar local whose type is not a directly-bound" <<'EOF'
+at := fn(in out q : [u8; 2]) -> ptr(mut u8) { return ptr(mut q[1]) }
+main := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  g : fn(in out [u8; 2]) -> ptr(mut u8) = at
+  p := g(c)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  deref(p) = 9
+  return f(10)
+}
+EOF
+  ## One of several functions that call each other keeps it, and not the one that is called.
+  held_refusal issue2598_capture_kept_in_a_round 9 "capturing a non-scalar local whose type is not a directly-bound" <<'EOF'
+S := struct { mut p : ptr(mut u8), n : u64 }
+one := fn(in out s : S, p : ptr(mut u8), n : u64) { if n > 0 { two(s, p, n - 1) } else { deref(p) = 4 } }
+two := fn(in out s : S, p : ptr(mut u8), n : u64) { if n > 0 { one(s, p, n - 1) ; last(s, p, n - 1) } }
+last := fn(in out s : S, p : ptr(mut u8), n : u64) { if n > 0 { one(s, p, n - 1) } ; s.p = p }
+main := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  mut s := S(p = ptr(mut c[0]), n = 1)
+  one(s, ptr(mut c[1]), 3)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  deref(s.p) = 9
+  return f(10)
+}
+EOF
+  ## The same pointer written behind the closure: the value would be the older one.
+  held_refusal issue2598_capture_written_through_pointer_behind 4 "capturing a non-scalar local whose type is not a directly-bound" <<'EOF'
+main := fn() -> u64 {
+  mut c : [u8; 2] = [1, 2]
+  p := ptr(mut c[1])
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  deref(p) = 3
+  return f(10)
+}
+EOF
+  ## A hidden literal below zero is the `i64` it was declared as, so comparing it with a `u64` stays the mixed
+  ## comparison it is when nothing hides it, whatever the inner variable is.
+  held_refusal issue2598_capture_hidden_below_zero_word 4 "implicit signed/unsigned conversion" <<'EOF'
+main := fn() -> u64 {
+  one : u64 = 1
+  c := -3
+  f := fn(n : u64) -> bool { return c < n }
+  if one == 1 { c := 9 }
+  if f(10) { return 13 }
+  return 7
+}
+EOF
+  held_refusal issue2598_capture_hidden_below_zero_bool 4 "implicit signed/unsigned conversion" <<'EOF'
+main := fn() -> u64 {
+  one : u64 = 1
+  c := -3
+  f := fn(n : u64) -> bool { return c < n }
+  if one == 1 { c := true }
+  if f(10) { return 13 }
+  return 7
+}
+EOF
+  held_refusal issue2598_capture_hidden_below_zero_computed 5 "implicit signed/unsigned conversion" <<'EOF'
+hi := fn(k : i64) -> i64 { return k }
+main := fn() -> u64 {
+  one : u64 = 1
+  c := hi(0 - 3)
+  f := fn(n : u64) -> bool { return c < n }
+  if one == 1 { c := 9 }
+  if f(10) { return 13 }
+  return 7
+}
+EOF
+  ## A hidden variable of a narrower signed type has its own type too, however its declaration shows it.
+  held_refusal issue2598_capture_hidden_below_zero_i32 4 "implicit signed/unsigned conversion" <<'EOF'
+main := fn() -> u64 {
+  one : u64 = 1
+  c := i32(0 - 3)
+  f := fn(n : u64) -> bool { return c < n }
+  if one == 1 { c := 9 }
+  if f(10) { return 13 }
+  return 7
+}
+EOF
+  held_refusal issue2598_capture_hidden_below_zero_i8_call 5 "implicit signed/unsigned conversion" <<'EOF'
+low := fn(k : i8) -> i8 { return k }
+main := fn() -> u64 {
+  one : u64 = 1
+  c := low(0 - 3)
+  f := fn(n : u64) -> bool { return n > c }
+  if one == 1 { c := 9 }
+  if f(10) { return 13 }
+  return 7
+}
+EOF
+  held_refusal issue2598_capture_hidden_below_zero_i16_field 6 "implicit signed/unsigned conversion" <<'EOF'
+S := struct { x : i16 }
+main := fn() -> u64 {
+  one : u64 = 1
+  s := S(x = 0 - 3)
+  c := s.x
+  f := fn(n : u64) -> bool { return c < n }
+  if one == 1 { c := true }
+  if f(10) { return 13 }
+  return 7
+}
+EOF
+  held_refusal issue2598_capture_hidden_below_zero_i32_copied 5 "implicit signed/unsigned conversion" <<'EOF'
+main := fn() -> u64 {
+  one : u64 = 1
+  a : i32 = 0 - 3
+  c := a
+  f := fn(n : u64) -> bool { return c < n }
+  if one == 1 { c := 9 }
+  if f(10) { return 13 }
+  return 7
+}
+EOF
+  ## A `u64` value with a literal below zero added is a mixed operand like the literal alone.
+  held_refusal issue2598_capture_hidden_below_zero_added 5 "implicit signed/unsigned conversion" <<'EOF'
+hu := fn(k : u64) -> u64 { return k }
+main := fn() -> u64 {
+  one : u64 = 1
+  c := -3
+  f := fn(n : u64) -> bool { return n > hu(3) + c }
+  if one == 1 { c := 9 }
+  if f(10) { return 13 }
+  return 7
+}
+EOF
+  held_program issue2598_capture_hidden_narrow_signed 39 x86_64 aarch64 riscv64 wasm <<'EOF'
+low := fn(k : i32) -> i32 { return k }
+sum := fn(one : u64) -> u64 {
+  c := low(0 - 3)
+  f := fn(n : i32) -> bool { return (c + 5) == n }
+  if one == 1 { c : u64 = 9 }
+  if f(2) { return 13 }
+  return 7
+}
+less := fn(one : u64) -> u64 {
+  c := i8(0 - 3)
+  f := fn(n : i8) -> bool { return c < n }
+  if one == 1 { c := 9 }
+  if f(2) { return 13 }
+  return 7
+}
+literal := fn(one : u64) -> u64 {
+  a : i16 = 0 - 3
+  c := a
+  f := fn(n : u64) -> bool { return n == 1 and c < 2 }
+  if one == 1 { c := true }
+  if f(1) { return 13 }
+  return 7
+}
+main := fn() -> u64 { return sum(1) + less(1) + literal(1) }
+EOF
+  ## A hidden literal stays a literal inside `+` and `-` and nested operators, so it takes the `u64` beside it.
+  held_program issue2598_capture_hidden_literal_in_arithmetic 26 x86_64 aarch64 riscv64 wasm <<'EOF'
+minus := fn(one : u64) -> u64 {
+  c := 3
+  f := fn(n : u64) -> bool { return n > c - 1 }
+  if one == 1 { c : u64 = 9 }
+  if f(11) { return 13 }
+  return 7
+}
+nested := fn(one : u64) -> u64 {
+  c := 3
+  f := fn(n : u64) -> bool { return n > 10 + c - 3 }
+  if one == 1 { c : u64 = 9 }
+  if f(11) { return 13 }
+  return 7
+}
+main := fn() -> u64 {
+  return minus(1) + nested(1)
+}
+EOF
+  ## A hidden literal below zero passed beside an inner `bool`, `char` or `f64` is still the `i64` it is.
+  held_program issue2598_capture_hidden_below_zero_other_kind 60 x86_64 aarch64 riscv64 wasm <<'EOF'
+beside_bool := fn(one : u64) -> u64 {
+  c := -2
+  f := fn() -> bool { return (c + 5) == 5 }
+  if one == 1 { c := true }
+  if f() { return 21 }
+  return 20
+}
+beside_char := fn(one : u64) -> u64 {
+  c := -2
+  f := fn() -> bool { return (c + 5) == 5 }
+  if one == 1 { c := 'x' }
+  if f() { return 21 }
+  return 20
+}
+beside_float := fn(one : u64) -> u64 {
+  c := -2
+  f := fn() -> bool { return (c + 5) == 5 }
+  if one == 1 { c := 2.5 }
+  if f() { return 21 }
+  return 20
+}
+main := fn() -> u64 {
+  return beside_bool(1) + beside_char(1) + beside_float(1)
+}
+EOF
 }
 ## #2070: which library functions a program reaches is read from its text. A string runs over newlines to its
 ## closing quote, so a `#` inside one starts no comment, and a quote written as a character opens no string.
@@ -3002,6 +5549,1200 @@ run := fn(k : u64) -> u64 {
   y
 }
 main := fn() -> u64 { run(21) }
+EOF
+}
+## #1860: a local named like a mutable global of its module, scalar or array. Only `x86-legacy` answers the
+## global's value; the default route and the twins keep the two apart.
+issue1860_local_beside_module_mut_held_test() {
+  held_program issue1860_scalar 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+mut v : u64 = 5
+rd := fn() -> u64 {
+  mut v : u64 = 0
+  v = 40
+  v + 2
+}
+main := fn() -> u64 {
+  rd() + v - 5
+}
+EOF
+  held_program issue1860_array_global 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+mut v : [u64; 2] = [7, 7]
+rd := fn() -> u64 {
+  mut v : u64 = 0
+  v = 40
+  v + 2
+}
+main := fn() -> u64 { rd() + v[0] - 7 }
+EOF
+  held_program issue1860_array_local 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+mut v : u64 = 5
+rd := fn() -> u64 {
+  mut v : [u64; 2] = [0, 0]
+  v = [40, 2]
+  v[0] + v[1]
+}
+main := fn() -> u64 { rd() + v - 5 }
+EOF
+}
+## #2382 (Modules §3, Declarations §6.1): a bare call through a brand that a listed projection, the calling
+## module or its ancestor binds, beside a function of that name elsewhere; and a call after `..`.
+issue2382_nearer_binding_held_test() {
+  held_program issue2382_projection 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+@@ geo.al
+f := fn(x : u64) -> u64 { x + 10 }
+@@ lib.al
+pub f := brand(u64)
+pub k := fn(x : u64) -> u64 { x }
+@@ geo/child.al
+(f, k) := lib
+pub run := fn(x : u64) -> u64 { u64(f(x + 41)) }
+@@ main.al
+main := fn() -> u64 { geo::child::run(1) }
+EOF
+  held_program issue2382_projection_generic 42 x86_64 <<'EOF'
+@@ geo.al
+f := fn(x : u64) -> u64 { x + 10 }
+@@ lib.al
+pub f := brand(u64)
+pub k := fn(x : u64) -> u64 { x }
+@@ geo/child.al
+(f, k) := lib
+pub run := fn(T : type, x : T) -> u64 { u64(f(41)) + 1 }
+@@ main.al
+main := fn() -> u64 { geo::child::run(u64, 1) }
+EOF
+  held_program issue2382_own_brand 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+@@ geo/child.al
+f := brand(u64)
+pub run := fn(x : u64) -> u64 { u64(f(x + 41)) }
+@@ other.al
+pub f := fn(x : u64) -> u64 { x + 100 }
+@@ main.al
+main := fn() -> u64 { geo::child::run(1) }
+EOF
+  held_program issue2382_own_struct 42 x86_64 <<'EOF'
+@@ geo/child.al
+f := struct { v : u64 }
+pub run := fn(x : u64) -> u64 { f(v = x + 41).v }
+@@ other.al
+pub f := fn(x : u64) -> u64 { x + 100 }
+@@ main.al
+main := fn() -> u64 { geo::child::run(1) }
+EOF
+  held_program issue2382_ancestor_brand 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+@@ geo.al
+f := brand(u64)
+@@ other.al
+pub f := fn(x : u64) -> u64 { x + 100 }
+@@ geo/child.al
+pub run := fn(x : u64) -> u64 { u64(f(x + 41)) }
+@@ main.al
+main := fn() -> u64 { geo::child::run(1) }
+EOF
+  held_program issue2382_after_dots 15 x86_64 aarch64 riscv64 wasm <<'EOF'
+@@ geo.al
+f := fn(x : u64) -> u64 { x + 10 }
+@@ lib.al
+pub h := fn(x : u64) -> u64 { x + 5 }
+@@ geo/child.al
+f := lib::h
+pub run := fn(x : u64) -> u64 { mut s : u64 = 0
+  for i in 0..f(x) { s += 1 }
+  s }
+@@ main.al
+main := fn() -> u64 { geo::child::run(10) }
+EOF
+  held_program issue2382_after_dots_method 15 x86_64 aarch64 riscv64 wasm <<'EOF'
+@@ geo.al
+f := fn(x : u64) -> u64 { x + 10 }
+@@ lib.al
+pub h := fn(x : u64) -> u64 { x + 5 }
+@@ geo/child.al
+f := lib::h
+pub run := fn(x : u64) -> u64 { mut s : u64 = 0
+  s = x.f()
+  s }
+@@ main.al
+main := fn() -> u64 { geo::child::run(10) }
+EOF
+  held_program issue2382_after_dots_slice 15 x86_64 <<'EOF'
+@@ geo.al
+f := fn(x : u64) -> u64 { x + 10 }
+@@ lib.al
+pub h := fn(x : u64) -> u64 { x + 5 }
+@@ geo/child.al
+f := lib::h
+pub run := fn(x : u64) -> u64 { a : [u64; 20] = [1; 20]
+  s := a[0..f(x)]
+  s.len }
+@@ main.al
+main := fn() -> u64 { geo::child::run(10) }
+EOF
+  held_program issue2382_after_dots_slice_twins 133 aarch64 riscv64 <<'EOF'
+@@ geo.al
+f := fn(x : u64) -> u64 { x + 10 }
+@@ lib.al
+pub h := fn(x : u64) -> u64 { x + 5 }
+@@ geo/child.al
+f := lib::h
+pub run := fn(x : u64) -> u64 { a : [u64; 20] = [1; 20]
+  s := a[0..f(x)]
+  s.len }
+@@ main.al
+main := fn() -> u64 { geo::child::run(10) }
+EOF
+  held_program issue2382_after_dots_slice_wasm 134 wasm <<'EOF'
+@@ geo.al
+f := fn(x : u64) -> u64 { x + 10 }
+@@ lib.al
+pub h := fn(x : u64) -> u64 { x + 5 }
+@@ geo/child.al
+f := lib::h
+pub run := fn(x : u64) -> u64 { a : [u64; 20] = [1; 20]
+  s := a[0..f(x)]
+  s.len }
+@@ main.al
+main := fn() -> u64 { geo::child::run(10) }
+EOF
+  held_program issue2382_float_function 42 x86_64 <<'EOF'
+@@ geo.al
+f := fn(x : u64) -> u64 { x + 10 }
+@@ lib.al
+pub f := brand(u64)
+pub k := fn(x : u64) -> u64 { x }
+@@ geo/child.al
+(f, k) := lib
+pub run := fn(x : u64) -> u64 { h : f64 = 1.5
+  y := h + 1.0
+  if y > 2.0 { return u64(f(x + 41)) }
+  0 }
+@@ main.al
+main := fn() -> u64 { geo::child::run(1) }
+EOF
+  held_program issue2382_float_function_twins 133 aarch64 riscv64 <<'EOF'
+@@ geo.al
+f := fn(x : u64) -> u64 { x + 10 }
+@@ lib.al
+pub f := brand(u64)
+pub k := fn(x : u64) -> u64 { x }
+@@ geo/child.al
+(f, k) := lib
+pub run := fn(x : u64) -> u64 { h : f64 = 1.5
+  y := h + 1.0
+  if y > 2.0 { return u64(f(x + 41)) }
+  0 }
+@@ main.al
+main := fn() -> u64 { geo::child::run(1) }
+EOF
+  held_program issue2382_float_function_wasm 134 wasm <<'EOF'
+@@ geo.al
+f := fn(x : u64) -> u64 { x + 10 }
+@@ lib.al
+pub f := brand(u64)
+pub k := fn(x : u64) -> u64 { x }
+@@ geo/child.al
+(f, k) := lib
+pub run := fn(x : u64) -> u64 { h : f64 = 1.5
+  y := h + 1.0
+  if y > 2.0 { return u64(f(x + 41)) }
+  0 }
+@@ main.al
+main := fn() -> u64 { geo::child::run(1) }
+EOF
+  held_program issue2382_outer_alias 15 x86_64 aarch64 riscv64 wasm <<'EOF'
+@@ h.al
+pub h7 := fn(x : u64) -> u64 { x + 5 }
+@@ geo.al
+f := h::h7
+@@ other.al
+pub f := fn(x : u64) -> u64 { x + 100 }
+@@ geo/child.al
+pub run := fn(x : u64) -> u64 { f(x) }
+@@ main.al
+main := fn() -> u64 { geo::child::run(10) }
+EOF
+  held_program issue2382_outer_alias_slice 15 x86_64 <<'EOF'
+@@ h.al
+pub h7 := fn(x : u64) -> u64 { x + 5 }
+@@ geo.al
+f := h::h7
+@@ other.al
+pub f := fn(x : u64) -> u64 { x + 100 }
+@@ geo/child.al
+pub run := fn(x : u64) -> u64 { a : [u64; 200] = [1; 200]
+  s := a[0..f(x)]
+  s.len }
+@@ main.al
+main := fn() -> u64 { geo::child::run(10) }
+EOF
+  held_program issue2382_outer_alias_slice_twins 133 aarch64 riscv64 <<'EOF'
+@@ h.al
+pub h7 := fn(x : u64) -> u64 { x + 5 }
+@@ geo.al
+f := h::h7
+@@ other.al
+pub f := fn(x : u64) -> u64 { x + 100 }
+@@ geo/child.al
+pub run := fn(x : u64) -> u64 { a : [u64; 200] = [1; 200]
+  s := a[0..f(x)]
+  s.len }
+@@ main.al
+main := fn() -> u64 { geo::child::run(10) }
+EOF
+  held_program issue2382_outer_alias_slice_wasm 134 wasm <<'EOF'
+@@ h.al
+pub h7 := fn(x : u64) -> u64 { x + 5 }
+@@ geo.al
+f := h::h7
+@@ other.al
+pub f := fn(x : u64) -> u64 { x + 100 }
+@@ geo/child.al
+pub run := fn(x : u64) -> u64 { a : [u64; 200] = [1; 200]
+  s := a[0..f(x)]
+  s.len }
+@@ main.al
+main := fn() -> u64 { geo::child::run(10) }
+EOF
+  held_program issue2382_outer_alias_in_literal 15 x86_64 <<'EOF'
+@@ h.al
+pub h7 := fn(x : u64) -> u64 { x + 5 }
+@@ geo.al
+f := h::h7
+@@ other.al
+pub f := fn(x : u64) -> u64 { x + 100 }
+@@ geo/child.al
+S := struct { a : u64 }
+pub run := fn(x : u64) -> u64 { s := S(a = f(x))
+  s.a }
+@@ main.al
+main := fn() -> u64 { geo::child::run(10) }
+EOF
+  held_program issue2382_outer_alias_in_literal_twins 133 aarch64 riscv64 <<'EOF'
+@@ h.al
+pub h7 := fn(x : u64) -> u64 { x + 5 }
+@@ geo.al
+f := h::h7
+@@ other.al
+pub f := fn(x : u64) -> u64 { x + 100 }
+@@ geo/child.al
+S := struct { a : u64 }
+pub run := fn(x : u64) -> u64 { s := S(a = f(x))
+  s.a }
+@@ main.al
+main := fn() -> u64 { geo::child::run(10) }
+EOF
+  held_program issue2382_outer_alias_in_literal_wasm 134 wasm <<'EOF'
+@@ h.al
+pub h7 := fn(x : u64) -> u64 { x + 5 }
+@@ geo.al
+f := h::h7
+@@ other.al
+pub f := fn(x : u64) -> u64 { x + 100 }
+@@ geo/child.al
+S := struct { a : u64 }
+pub run := fn(x : u64) -> u64 { s := S(a = f(x))
+  s.a }
+@@ main.al
+main := fn() -> u64 { geo::child::run(10) }
+EOF
+  held_program issue2382_outer_alias_reexport 110 x86_64 aarch64 riscv64 wasm <<'EOF'
+@@ h.al
+pub h7 := other::f
+@@ geo.al
+f := h::h7
+@@ other.al
+pub f := fn(x : u64) -> u64 { x + 100 }
+@@ geo/child.al
+pub run := fn(x : u64) -> u64 { h : f64 = 2.0
+  if h == 3.0 { return 99 }
+  f(x) }
+@@ main.al
+main := fn() -> u64 { geo::child::run(10) }
+EOF
+}
+## #2297 (Declarations §6.1): an inner declaration hides the outer name inside its own scope only. In a function
+## the shared IR does not build for them (it holds a float), the twins trap at the inner declaration (133, wasm
+## 134) where one place for the two gives a wrong value: the hidden local is read again with the inner value in
+## it, or either is read as the other's type. The rows that answer 42 everywhere hide one harmlessly.
+issue2297_inner_local_of_other_type_held_test() {
+  held_program issue2297_if 42 x86_64 <<'EOF'
+main := fn() -> u64 {
+  k : f64 = 2.0
+  mut x : u64 = 0
+  if x == 0 { k : u64 = 40
+ x = k }
+  if k == 2.0 { x + 2 } else { 1 }
+}
+EOF
+  held_program issue2297_if_twins 133 aarch64 riscv64 <<'EOF'
+main := fn() -> u64 {
+  k : f64 = 2.0
+  mut x : u64 = 0
+  if x == 0 { k : u64 = 40
+ x = k }
+  if k == 2.0 { x + 2 } else { 1 }
+}
+EOF
+  held_program issue2297_if_wasm 134 wasm <<'EOF'
+main := fn() -> u64 {
+  k : f64 = 2.0
+  mut x : u64 = 0
+  if x == 0 { k : u64 = 40
+ x = k }
+  if k == 2.0 { x + 2 } else { 1 }
+}
+EOF
+  held_program issue2297_loop 42 x86_64 <<'EOF'
+main := fn() -> u64 {
+  k : f64 = 2.0
+  mut x : u64 = 0
+  loop { k : u64 = 40
+ x = k
+ break }
+  if k == 2.0 { x + 2 } else { 1 }
+}
+EOF
+  held_program issue2297_loop_twins 133 aarch64 riscv64 <<'EOF'
+main := fn() -> u64 {
+  k : f64 = 2.0
+  mut x : u64 = 0
+  loop { k : u64 = 40
+ x = k
+ break }
+  if k == 2.0 { x + 2 } else { 1 }
+}
+EOF
+  held_program issue2297_loop_wasm 134 wasm <<'EOF'
+main := fn() -> u64 {
+  k : f64 = 2.0
+  mut x : u64 = 0
+  loop { k : u64 = 40
+ x = k
+ break }
+  if k == 2.0 { x + 2 } else { 1 }
+}
+EOF
+  held_program issue2297_while 42 x86_64 <<'EOF'
+main := fn() -> u64 {
+  k : f64 = 2.0
+  mut x : u64 = 0
+  while x == 0 { k : u64 = 40
+ x = k }
+  if k == 2.0 { x + 2 } else { 1 }
+}
+EOF
+  held_program issue2297_while_twins 133 aarch64 riscv64 <<'EOF'
+main := fn() -> u64 {
+  k : f64 = 2.0
+  mut x : u64 = 0
+  while x == 0 { k : u64 = 40
+ x = k }
+  if k == 2.0 { x + 2 } else { 1 }
+}
+EOF
+  held_program issue2297_while_wasm 134 wasm <<'EOF'
+main := fn() -> u64 {
+  k : f64 = 2.0
+  mut x : u64 = 0
+  while x == 0 { k : u64 = 40
+ x = k }
+  if k == 2.0 { x + 2 } else { 1 }
+}
+EOF
+  held_program issue2297_match 42 x86_64 <<'EOF'
+main := fn() -> u64 {
+  k : f64 = 2.0
+  mut x : u64 = 0
+  e : Option(u64) = Option.Some(3)
+ match e { Some(v) => { k : u64 = 40
+ x = k }
+ None => {} }
+  if k == 2.0 { x + 2 } else { 1 }
+}
+EOF
+  held_program issue2297_match_twins 133 aarch64 riscv64 <<'EOF'
+main := fn() -> u64 {
+  k : f64 = 2.0
+  mut x : u64 = 0
+  e : Option(u64) = Option.Some(3)
+ match e { Some(v) => { k : u64 = 40
+ x = k }
+ None => {} }
+  if k == 2.0 { x + 2 } else { 1 }
+}
+EOF
+  held_program issue2297_match_wasm 134 wasm <<'EOF'
+main := fn() -> u64 {
+  k : f64 = 2.0
+  mut x : u64 = 0
+  e : Option(u64) = Option.Some(3)
+ match e { Some(v) => { k : u64 = 40
+ x = k }
+ None => {} }
+  if k == 2.0 { x + 2 } else { 1 }
+}
+EOF
+  held_program issue2297_value_if 42 x86_64 <<'EOF'
+main := fn() -> u64 {
+  k : f64 = 2.0
+  mut z : u64 = 0
+  x : u64 = if z == 0 { k : u64 = 40
+    k } else { 0 }
+  if k == 2.0 { x + 2 } else { 1 }
+}
+EOF
+  held_program issue2297_value_if_wasm 134 wasm <<'EOF'
+main := fn() -> u64 {
+  k : f64 = 2.0
+  mut z : u64 = 0
+  x : u64 = if z == 0 { k : u64 = 40
+    k } else { 0 }
+  if k == 2.0 { x + 2 } else { 1 }
+}
+EOF
+  held_program issue2297_for_variable 42 x86_64 <<'EOF'
+main := fn() -> u64 {
+  k : f64 = 2.0
+  mut x : u64 = 36
+  for k in 1..3 { x += u64(k) }
+  if k == 2.0 { x + 3 } else { 1 }
+}
+EOF
+  held_program issue2297_for_variable_twins 133 aarch64 riscv64 <<'EOF'
+main := fn() -> u64 {
+  k : f64 = 2.0
+  mut x : u64 = 36
+  for k in 1..3 { x += u64(k) }
+  if k == 2.0 { x + 3 } else { 1 }
+}
+EOF
+  held_program issue2297_for_variable_wasm 134 wasm <<'EOF'
+main := fn() -> u64 {
+  k : f64 = 2.0
+  mut x : u64 = 36
+  for k in 1..3 { x += u64(k) }
+  if k == 2.0 { x + 3 } else { 1 }
+}
+EOF
+  held_program issue2297_read_in_loop 42 x86_64 <<'EOF'
+main := fn() -> u64 {
+  f : f64 = 2.0
+  k : u64 = 2
+  mut x : u64 = 0
+  mut i : u64 = 0
+  while i < 2 { x += k
+   if i == 0 { k : u64 = 38
+     x += k }
+   i += 1 }
+  if f == 2.0 { x } else { 1 }
+}
+EOF
+  held_program issue2297_read_in_loop_twins 133 aarch64 riscv64 <<'EOF'
+main := fn() -> u64 {
+  f : f64 = 2.0
+  k : u64 = 2
+  mut x : u64 = 0
+  mut i : u64 = 0
+  while i < 2 { x += k
+   if i == 0 { k : u64 = 38
+     x += k }
+   i += 1 }
+  if f == 2.0 { x } else { 1 }
+}
+EOF
+  held_program issue2297_read_in_loop_wasm 134 wasm <<'EOF'
+main := fn() -> u64 {
+  f : f64 = 2.0
+  k : u64 = 2
+  mut x : u64 = 0
+  mut i : u64 = 0
+  while i < 2 { x += k
+   if i == 0 { k : u64 = 38
+     x += k }
+   i += 1 }
+  if f == 2.0 { x } else { 1 }
+}
+EOF
+  held_program issue2297_same_type 42 x86_64 <<'EOF'
+main := fn() -> u64 {
+  f : f64 = 2.0
+  k : u64 = 2
+  mut x : u64 = 0
+  if x == 0 { k : u64 = 40
+   x = k }
+  if f == 2.0 { x + k } else { 1 }
+}
+EOF
+  held_program issue2297_same_type_twins 133 aarch64 riscv64 <<'EOF'
+main := fn() -> u64 {
+  f : f64 = 2.0
+  k : u64 = 2
+  mut x : u64 = 0
+  if x == 0 { k : u64 = 40
+   x = k }
+  if f == 2.0 { x + k } else { 1 }
+}
+EOF
+  held_program issue2297_same_type_wasm 134 wasm <<'EOF'
+main := fn() -> u64 {
+  f : f64 = 2.0
+  k : u64 = 2
+  mut x : u64 = 0
+  if x == 0 { k : u64 = 40
+   x = k }
+  if f == 2.0 { x + k } else { 1 }
+}
+EOF
+  held_program issue2297_parameter 42 x86_64 wasm <<'EOF'
+f := fn(k : f64) -> u64 {
+  mut x : u64 = 0
+  if x == 0 { k : u64 = 40
+   x = k }
+  if k == 2.0 { x + 2 } else { 1 }
+}
+main := fn() -> u64 { f(2.0) }
+EOF
+  held_program issue2297_parameter_twins 133 aarch64 riscv64 <<'EOF'
+f := fn(k : f64) -> u64 {
+  mut x : u64 = 0
+  if x == 0 { k : u64 = 40
+   x = k }
+  if k == 2.0 { x + 2 } else { 1 }
+}
+main := fn() -> u64 { f(2.0) }
+EOF
+  held_program issue2297_siblings 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+main := fn() -> u64 {
+  f : f64 = 2.0
+  mut x : u64 = 0
+  if x == 0 { k : u64 = 40
+   x = k }
+  if x == 40 { k : u64 = 2
+   x += k }
+  if f == 2.0 { x } else { 1 }
+}
+EOF
+  held_program issue2297_not_read_again 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+main := fn() -> u64 {
+  f : f64 = 2.0
+  k : u64 = 2
+  mut x : u64 = k
+  if x == 2 { k : u64 = 40
+   x += k }
+  if f == 2.0 { x } else { 1 }
+}
+EOF
+  held_program issue2297_parameter_not_read_again 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+f := fn(k : u64, g : f64) -> u64 {
+  mut x : u64 = k
+  if x == 2 { k : u64 = 40
+   x += k }
+  if g == 2.0 { x } else { 1 }
+}
+main := fn() -> u64 { f(2, 2.0) }
+EOF
+  held_program issue2297_item_over_parameter 42 x86_64 <<'EOF'
+run := fn(k : u64) -> u64 {
+  f : f64 = 2.0
+  if f == 3.0 { return 99 }
+  mut x : u64 = 0
+  xs : [u64; 2] = [40, 2]
+  for k in xs { x += k }
+  x
+}
+main := fn() -> u64 { run(7) }
+EOF
+  held_program issue2297_item_over_parameter_twins 133 aarch64 riscv64 <<'EOF'
+run := fn(k : u64) -> u64 {
+  f : f64 = 2.0
+  if f == 3.0 { return 99 }
+  mut x : u64 = 0
+  xs : [u64; 2] = [40, 2]
+  for k in xs { x += k }
+  x
+}
+main := fn() -> u64 { run(7) }
+EOF
+  held_program issue2297_item_over_parameter_wasm 134 wasm <<'EOF'
+run := fn(k : u64) -> u64 {
+  f : f64 = 2.0
+  if f == 3.0 { return 99 }
+  mut x : u64 = 0
+  xs : [u64; 2] = [40, 2]
+  for k in xs { x += k }
+  x
+}
+main := fn() -> u64 { run(7) }
+EOF
+  held_program issue2297_bool_item_over_parameter 42 x86_64 <<'EOF'
+run := fn(k : u64) -> u64 {
+  f : f64 = 2.0
+  if f == 3.0 { return 99 }
+  mut x : u64 = 0
+  xs : [bool; 2] = [false, true]
+  for k in xs { if k { x += 40 } else { x += 2 } }
+  x
+}
+main := fn() -> u64 { run(7) }
+EOF
+  held_program issue2297_bool_item_over_parameter_twins 133 aarch64 riscv64 <<'EOF'
+run := fn(k : u64) -> u64 {
+  f : f64 = 2.0
+  if f == 3.0 { return 99 }
+  mut x : u64 = 0
+  xs : [bool; 2] = [false, true]
+  for k in xs { if k { x += 40 } else { x += 2 } }
+  x
+}
+main := fn() -> u64 { run(7) }
+EOF
+  held_program issue2297_bool_item_over_parameter_wasm 134 wasm <<'EOF'
+run := fn(k : u64) -> u64 {
+  f : f64 = 2.0
+  if f == 3.0 { return 99 }
+  mut x : u64 = 0
+  xs : [bool; 2] = [false, true]
+  for k in xs { if k { x += 40 } else { x += 2 } }
+  x
+}
+main := fn() -> u64 { run(7) }
+EOF
+  held_program issue2297_struct_item_over_parameter 42 x86_64 aarch64 riscv64 <<'EOF'
+S := struct { a : u64, b : u64 }
+run := fn(k : u64) -> u64 {
+  f : f64 = 2.0
+  if f == 3.0 { return 99 }
+  mut x : u64 = 0
+  xs : [S; 2] = [S(a = 30, b = 2), S(a = 9, b = 1)]
+  for k in xs { x += k.a + k.b }
+  x
+}
+main := fn() -> u64 { run(7) }
+EOF
+  held_program issue2297_struct_item_over_parameter_wasm 134 wasm <<'EOF'
+S := struct { a : u64, b : u64 }
+run := fn(k : u64) -> u64 {
+  f : f64 = 2.0
+  if f == 3.0 { return 99 }
+  mut x : u64 = 0
+  xs : [S; 2] = [S(a = 30, b = 2), S(a = 9, b = 1)]
+  for k in xs { x += k.a + k.b }
+  x
+}
+main := fn() -> u64 { run(7) }
+EOF
+  held_program issue2297_struct_item_over_struct_parameter 42 x86_64 <<'EOF'
+S := struct { a : u64, b : u64 }
+run := fn(k : S) -> u64 {
+  f : f64 = 2.0
+  if f == 3.0 { return 99 }
+  mut x : u64 = k.a + k.b
+  xs : [S; 2] = [S(a = 20, b = 2), S(a = 9, b = 1)]
+  for k in xs { x += k.a + k.b }
+  x
+}
+main := fn() -> u64 { run(S(a = 7, b = 3)) }
+EOF
+  held_program issue2297_struct_item_over_struct_parameter_twins 133 aarch64 riscv64 <<'EOF'
+S := struct { a : u64, b : u64 }
+run := fn(k : S) -> u64 {
+  f : f64 = 2.0
+  if f == 3.0 { return 99 }
+  mut x : u64 = k.a + k.b
+  xs : [S; 2] = [S(a = 20, b = 2), S(a = 9, b = 1)]
+  for k in xs { x += k.a + k.b }
+  x
+}
+main := fn() -> u64 { run(S(a = 7, b = 3)) }
+EOF
+  held_program issue2297_struct_item_over_struct_parameter_wasm 134 wasm <<'EOF'
+S := struct { a : u64, b : u64 }
+run := fn(k : S) -> u64 {
+  f : f64 = 2.0
+  if f == 3.0 { return 99 }
+  mut x : u64 = k.a + k.b
+  xs : [S; 2] = [S(a = 20, b = 2), S(a = 9, b = 1)]
+  for k in xs { x += k.a + k.b }
+  x
+}
+main := fn() -> u64 { run(S(a = 7, b = 3)) }
+EOF
+  held_program issue2297_enum_item_over_enum_parameter 42 x86_64 <<'EOF'
+E := enum { P(u64, u64), Q }
+sum := fn(e : E) -> u64 { match e { P(x, y) => { x + y }; Q => { 2 } } }
+run := fn(k : E) -> u64 {
+  f : f64 = 2.0
+  if f == 3.0 { return 99 }
+  mut x : u64 = sum(k)
+  xs : [E; 2] = [E.P(20, 10), E.Q]
+  for k in xs { x += sum(k) }
+  x
+}
+main := fn() -> u64 { run(E.P(7, 3)) }
+EOF
+  held_program issue2297_enum_item_over_enum_parameter_twins 133 aarch64 riscv64 <<'EOF'
+E := enum { P(u64, u64), Q }
+sum := fn(e : E) -> u64 { match e { P(x, y) => { x + y }; Q => { 2 } } }
+run := fn(k : E) -> u64 {
+  f : f64 = 2.0
+  if f == 3.0 { return 99 }
+  mut x : u64 = sum(k)
+  xs : [E; 2] = [E.P(20, 10), E.Q]
+  for k in xs { x += sum(k) }
+  x
+}
+main := fn() -> u64 { run(E.P(7, 3)) }
+EOF
+  held_program issue2297_enum_item_over_enum_parameter_wasm 134 wasm <<'EOF'
+E := enum { P(u64, u64), Q }
+sum := fn(e : E) -> u64 { match e { P(x, y) => { x + y }; Q => { 2 } } }
+run := fn(k : E) -> u64 {
+  f : f64 = 2.0
+  if f == 3.0 { return 99 }
+  mut x : u64 = sum(k)
+  xs : [E; 2] = [E.P(20, 10), E.Q]
+  for k in xs { x += sum(k) }
+  x
+}
+main := fn() -> u64 { run(E.P(7, 3)) }
+EOF
+  held_program issue2297_struct_over_wider_parameter 42 x86_64 <<'EOF'
+S := struct { a : u64, b : u64 }
+W := struct { a : u64, b : u64, c : u64 }
+run := fn(k : W, on : bool) -> u64 {
+  f : f64 = 2.0
+  if f == 3.0 { return 99 }
+  mut x : u64 = k.a + k.c
+  if on {
+    k : S = S(a = 20, b = 9)
+    x += k.a + k.b
+  }
+  x
+}
+main := fn() -> u64 { run(W(a = 7, b = 1, c = 6), true) }
+EOF
+  held_program issue2297_struct_over_wider_parameter_twins 133 aarch64 riscv64 <<'EOF'
+S := struct { a : u64, b : u64 }
+W := struct { a : u64, b : u64, c : u64 }
+run := fn(k : W, on : bool) -> u64 {
+  f : f64 = 2.0
+  if f == 3.0 { return 99 }
+  mut x : u64 = k.a + k.c
+  if on {
+    k : S = S(a = 20, b = 9)
+    x += k.a + k.b
+  }
+  x
+}
+main := fn() -> u64 { run(W(a = 7, b = 1, c = 6), true) }
+EOF
+  held_program issue2297_struct_over_wider_parameter_wasm 134 wasm <<'EOF'
+S := struct { a : u64, b : u64 }
+W := struct { a : u64, b : u64, c : u64 }
+run := fn(k : W, on : bool) -> u64 {
+  f : f64 = 2.0
+  if f == 3.0 { return 99 }
+  mut x : u64 = k.a + k.c
+  if on {
+    k : S = S(a = 20, b = 9)
+    x += k.a + k.b
+  }
+  x
+}
+main := fn() -> u64 { run(W(a = 7, b = 1, c = 6), true) }
+EOF
+  held_program issue2297_struct_item_over_float_struct 42 x86_64 <<'EOF'
+S := struct { a : u64, b : u64 }
+F := struct { a : f64, b : u64 }
+main := fn() -> u64 {
+  k : F = F(a = 2.0, b = 10)
+  mut x : u64 = k.b
+  xs : [S; 2] = [S(a = 20, b = 2), S(a = 9, b = 1)]
+  for k in xs { x += k.a + k.b }
+  if k.a == 2.0 { x } else { 1 }
+}
+EOF
+  held_program issue2297_struct_item_over_float_struct_twins 133 aarch64 riscv64 <<'EOF'
+S := struct { a : u64, b : u64 }
+F := struct { a : f64, b : u64 }
+main := fn() -> u64 {
+  k : F = F(a = 2.0, b = 10)
+  mut x : u64 = k.b
+  xs : [S; 2] = [S(a = 20, b = 2), S(a = 9, b = 1)]
+  for k in xs { x += k.a + k.b }
+  if k.a == 2.0 { x } else { 1 }
+}
+EOF
+  held_program issue2297_struct_item_over_float_struct_wasm 134 wasm <<'EOF'
+S := struct { a : u64, b : u64 }
+F := struct { a : f64, b : u64 }
+main := fn() -> u64 {
+  k : F = F(a = 2.0, b = 10)
+  mut x : u64 = k.b
+  xs : [S; 2] = [S(a = 20, b = 2), S(a = 9, b = 1)]
+  for k in xs { x += k.a + k.b }
+  if k.a == 2.0 { x } else { 1 }
+}
+EOF
+  held_program issue2297_index_over_parameter 42 x86_64 <<'EOF'
+run := fn(k : bool) -> u64 {
+  f : f64 = 2.0
+  if f == 3.0 { return 99 }
+  mut x : u64 = 0
+  for k in 0..4 { x += u64(k) * 7 }
+  x
+}
+main := fn() -> u64 { run(false) }
+EOF
+  held_program issue2297_index_over_parameter_twins 133 aarch64 riscv64 <<'EOF'
+run := fn(k : bool) -> u64 {
+  f : f64 = 2.0
+  if f == 3.0 { return 99 }
+  mut x : u64 = 0
+  for k in 0..4 { x += u64(k) * 7 }
+  x
+}
+main := fn() -> u64 { run(false) }
+EOF
+  held_program issue2297_index_over_parameter_wasm 134 wasm <<'EOF'
+run := fn(k : bool) -> u64 {
+  f : f64 = 2.0
+  if f == 3.0 { return 99 }
+  mut x : u64 = 0
+  for k in 0..4 { x += u64(k) * 7 }
+  x
+}
+main := fn() -> u64 { run(false) }
+EOF
+  held_program issue2297_index_over_float 42 x86_64 <<'EOF'
+main := fn() -> u64 {
+  k : f64 = 2.0
+  mut x : u64 = 0
+  if k == 2.0 { for k in 0..4 { x += u64(k) * 7 } }
+  x
+}
+EOF
+  held_program issue2297_index_over_float_twins 133 aarch64 riscv64 <<'EOF'
+main := fn() -> u64 {
+  k : f64 = 2.0
+  mut x : u64 = 0
+  if k == 2.0 { for k in 0..4 { x += u64(k) * 7 } }
+  x
+}
+EOF
+  held_program issue2297_index_over_float_wasm 134 wasm <<'EOF'
+main := fn() -> u64 {
+  k : f64 = 2.0
+  mut x : u64 = 0
+  if k == 2.0 { for k in 0..4 { x += u64(k) * 7 } }
+  x
+}
+EOF
+  held_program issue2297_narrow_over_float 42 x86_64 <<'EOF'
+main := fn() -> u64 {
+  k : f64 = 2.0
+  mut x : u64 = 0
+  if k == 2.0 { k : i32 = -42
+   x = u64(0 - k) }
+  x
+}
+EOF
+  held_program issue2297_narrow_over_float_twins 133 aarch64 riscv64 <<'EOF'
+main := fn() -> u64 {
+  k : f64 = 2.0
+  mut x : u64 = 0
+  if k == 2.0 { k : i32 = -42
+   x = u64(0 - k) }
+  x
+}
+EOF
+  held_program issue2297_narrow_over_float_wasm 134 wasm <<'EOF'
+main := fn() -> u64 {
+  k : f64 = 2.0
+  mut x : u64 = 0
+  if k == 2.0 { k : i32 = -42
+   x = u64(0 - k) }
+  x
+}
+EOF
+  held_program issue2297_written_before_read 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+main := fn() -> u64 {
+  f : f64 = 2.0
+  mut k : u64 = 2
+  mut x : u64 = k
+  if f == 2.0 { k : u64 = 30
+   x += k }
+  k = 10
+  x + k
+}
+EOF
+  held_program issue2297_returns_from_the_block 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+run := fn(c : u64) -> u64 {
+  f : f64 = 2.0
+  k : u64 = 2
+  if c == 1 { k : u64 = 40
+   return k }
+  if f == 2.0 { k } else { 1 }
+}
+main := fn() -> u64 { run(1) + run(0) }
+EOF
+  held_program issue2297_item_nested 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+main := fn() -> u64 {
+  f : f64 = 2.0
+  if f == 3.0 { return 99 }
+  xs : [u64; 3] = [3, 7, 2]
+  mut x : u64 = 0
+  for k in xs {
+    x += k
+    for k in 1..5 { x += u64(k) }
+  }
+  x
+}
+EOF
+  held_program issue2297_payload_address 34 x86_64 aarch64 riscv64 <<'EOF'
+main := fn() -> u64 {
+  f : f64 = 2.0
+  if f == 3.0 { return 99 }
+  mut x : u64 = 0
+  po : Option(u64) = Option(u64).Some(7)
+  match po {
+    Some(k) => {
+      x += k
+      if x < 90 {
+        k : u64 = 20
+        q := ptr(k)
+        x += deref(q)
+      }
+      x += k
+    }
+    None => {}
+  }
+  x
+}
+EOF
+  held_program issue2297_payload_address_wasm 134 wasm <<'EOF'
+main := fn() -> u64 {
+  f : f64 = 2.0
+  if f == 3.0 { return 99 }
+  mut x : u64 = 0
+  po : Option(u64) = Option(u64).Some(7)
+  match po {
+    Some(k) => {
+      x += k
+      if x < 90 {
+        k : u64 = 20
+        q := ptr(k)
+        x += deref(q)
+      }
+      x += k
+    }
+    None => {}
+  }
+  x
+}
+EOF
+  held_program issue2297_bound_in_the_loop 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+main := fn() -> u64 {
+  f : f64 = 2.0
+  xs : [u64; 3] = [3, 7, 2]
+  mut x : u64 = 0
+  for v in xs {
+    k : u64 = v + 1
+    x += k
+    if f == 2.0 { k : u64 = 9
+     x += k }
+  }
+  x
+}
+EOF
+  held_program issue2297_index_block_leaves_the_loop 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+run := fn(n : u64) -> u64 {
+  f : f64 = 2.0
+  mut x : u64 = 0
+  for k in 0..5 {
+    if u64(k) == n { k : u64 = 20
+     return k + x }
+    if x == 1 { k : u64 = 21
+     x = k
+     break }
+    x += u64(k)
+  }
+  if f == 2.0 { x } else { 0 }
+}
+main := fn() -> u64 { run(1) + run(4) + 1 }
+EOF
+  held_program issue2297_narrow_over_float_item 42 x86_64 aarch64 riscv64 wasm <<'EOF'
+main := fn() -> u64 {
+  f : f64 = 2.0
+  if f == 3.0 { return 99 }
+  mut x : u64 = 0
+  xs : [f64; 3] = [3.0, 8.0, 9.0]
+  for k in xs { if k > 2.5 { x += 8 }
+   if x < 90 { k : u8 = 6
+   x += u64(k) } }
+  x
+}
+EOF
+  held_program issue2297_larger_than_the_item 42 x86_64 wasm <<'EOF'
+S := struct { a : u64, b : u64 }
+main := fn() -> u64 {
+  f : f64 = 2.0
+  xs : [u64; 3] = [3, 7, 2]
+  mut x : u64 = 0
+  for k in xs {
+    x += k
+    if f == 2.0 { k : S = S(a = 4, b = 1)
+     x += 10 }
+  }
+  x
+}
+EOF
+  held_program issue2297_larger_than_the_item_twins 133 aarch64 riscv64 <<'EOF'
+S := struct { a : u64, b : u64 }
+main := fn() -> u64 {
+  f : f64 = 2.0
+  xs : [u64; 3] = [3, 7, 2]
+  mut x : u64 = 0
+  for k in xs {
+    x += k
+    if f == 2.0 { k : S = S(a = 4, b = 1)
+     x += 10 }
+  }
+  x
+}
+EOF
+  held_program issue2297_range_index 42 x86_64 <<'EOF'
+main := fn() -> u64 {
+  f : f64 = 2.0
+  mut x : u64 = 0
+  for k in 0..3 {
+    x += u64(k)
+    if f == 2.0 { k : u64 = 13
+     x += k }
+  }
+  x
+}
+EOF
+  held_program issue2297_range_index_twins 133 aarch64 riscv64 <<'EOF'
+main := fn() -> u64 {
+  f : f64 = 2.0
+  mut x : u64 = 0
+  for k in 0..3 {
+    x += u64(k)
+    if f == 2.0 { k : u64 = 13
+     x += k }
+  }
+  x
+}
+EOF
+  held_program issue2297_range_index_wasm 134 wasm <<'EOF'
+main := fn() -> u64 {
+  f : f64 = 2.0
+  mut x : u64 = 0
+  for k in 0..3 {
+    x += u64(k)
+    if f == 2.0 { k : u64 = 13
+     x += k }
+  }
+  x
+}
+EOF
+  held_program issue2297_item_and_parameter 42 x86_64 <<'EOF'
+m := fn(x : u64, v : u64) -> u64 { (x * 31 + v) % 65521 }
+run := fn(k : i32) -> u64 {
+  f : f64 = 2.0
+  mut x : u64 = 7
+  outer : [u64; 2] = [1, 81]
+  inner : [u64; 2] = [78, 73]
+  x = m(x, u64(k))
+  for k in outer {
+    if f == 2.0 { for k in inner { x = m(x, k) } }
+  }
+  m(x, u64(k))
+}
+main := fn() -> u64 { if run(47) == 37786 { 42 } else { 1 } }
+EOF
+  held_program issue2297_item_and_parameter_twins 133 aarch64 riscv64 <<'EOF'
+m := fn(x : u64, v : u64) -> u64 { (x * 31 + v) % 65521 }
+run := fn(k : i32) -> u64 {
+  f : f64 = 2.0
+  mut x : u64 = 7
+  outer : [u64; 2] = [1, 81]
+  inner : [u64; 2] = [78, 73]
+  x = m(x, u64(k))
+  for k in outer {
+    if f == 2.0 { for k in inner { x = m(x, k) } }
+  }
+  m(x, u64(k))
+}
+main := fn() -> u64 { if run(47) == 37786 { 42 } else { 1 } }
+EOF
+  held_program issue2297_item_and_parameter_wasm 134 wasm <<'EOF'
+m := fn(x : u64, v : u64) -> u64 { (x * 31 + v) % 65521 }
+run := fn(k : i32) -> u64 {
+  f : f64 = 2.0
+  mut x : u64 = 7
+  outer : [u64; 2] = [1, 81]
+  inner : [u64; 2] = [78, 73]
+  x = m(x, u64(k))
+  for k in outer {
+    if f == 2.0 { for k in inner { x = m(x, k) } }
+  }
+  m(x, u64(k))
+}
+main := fn() -> u64 { if run(47) == 37786 { 42 } else { 1 } }
+EOF
+  held_program issue2297_item_passed_to_a_call 42 x86_64 wasm <<'EOF'
+m := fn(x : u64, v : u64) -> u64 { (x * 31 + v) % 65521 }
+run := fn(v : u64) -> u64 {
+  f : f64 = 2.0
+  mut x : u64 = 7
+  k : Option(u64) = Option(u64).Some(v)
+  words : [u64; 2] = [5, 9]
+  if f == 2.0 { for k in words { x = m(x, k) } }
+  x
+}
+main := fn() -> u64 { if run(3) == 6891 { 42 } else { 1 } }
+EOF
+  held_program issue2297_item_passed_to_a_call_twins 133 aarch64 riscv64 <<'EOF'
+m := fn(x : u64, v : u64) -> u64 { (x * 31 + v) % 65521 }
+run := fn(v : u64) -> u64 {
+  f : f64 = 2.0
+  mut x : u64 = 7
+  k : Option(u64) = Option(u64).Some(v)
+  words : [u64; 2] = [5, 9]
+  if f == 2.0 { for k in words { x = m(x, k) } }
+  x
+}
+main := fn() -> u64 { if run(3) == 6891 { 42 } else { 1 } }
+EOF
+  held_program issue2297_index_and_parameter 42 x86_64 aarch64 riscv64 <<'EOF'
+m := fn(x : u64, v : u64) -> u64 { (x * 31 + v) % 65521 }
+run := fn(k : i32) -> u64 {
+  f : f64 = 2.0
+  mut x : u64 = 7
+  for k in 1..4 {
+    k : u64 = 31
+    x = m(x, k)
+    if f == 3.0 { x = 0 }
+  }
+  x
+}
+main := fn() -> u64 { if run(47) == 42757 { 42 } else { 1 } }
+EOF
+  held_program issue2297_index_and_parameter_wasm 134 wasm <<'EOF'
+m := fn(x : u64, v : u64) -> u64 { (x * 31 + v) % 65521 }
+run := fn(k : i32) -> u64 {
+  f : f64 = 2.0
+  mut x : u64 = 7
+  for k in 1..4 {
+    k : u64 = 31
+    x = m(x, k)
+    if f == 3.0 { x = 0 }
+  }
+  x
+}
+main := fn() -> u64 { if run(47) == 42757 { 42 } else { 1 } }
 EOF
 }
 ## The message as a literal, and as a `str` known only at run time, whose pointer and length are loaded.
@@ -9830,26 +13571,6 @@ rd := fn(in out s : Slice(P)) -> u64 { s[1].b }
 via := fn(in out s : Slice(P)) -> u64 { mut z : Slice(P) = s; q := ptr(mut z); rd(deref(q)) }
 main := fn() -> u64 { mut a : [P; 2] = [P(a = 1, b = 2), P(a = 3, b = 42)]; mut t : Slice(P) = a[0..2]; via(t) }"
   ## The callee's parameter is a view through a type parameter or an alias.
-  _vps deref_type_param both "cut := fn(T : type, in out s : T) { s.len = 1 }
-via := fn(in out s : Slice(u64)) { q := ptr(mut s); cut(Slice(u64), deref(q)) }
-main := fn() -> u64 { mut a : [u64; 4] = [10, 20, 30, 40]; mut t := a[0..4]; via(t); if t.len == 1 and a[1] == 20 { 42 } else { 7 } }"
-  _vps deref_type_param_nested both "cut := fn(T : type, in out s : T) { s.len = 1 }
-via := fn(U : type, in out s : U) { q := ptr(mut s); cut(U, deref(q)) }
-main := fn() -> u64 { mut a : [u64; 4] = [10, 20, 30, 40]; mut t := a[0..4]; via(Slice(u64), t); if t.len == 1 and a[1] == 20 { 42 } else { 7 } }"
-  _vps deref_type_param_str both "cut := fn(T : type, in out s : T) { s.len = 1 }
-via := fn(in out s : str) { q := ptr(mut s); cut(str, deref(q)) }
-main := fn() -> u64 { mut t := \"abc\"; via(t); if t.len == 1 { 42 } else { 7 } }"
-  _vps deref_alias both "V := Slice(u64)
-cut := fn(in out s : V) { s.len = 1 }
-via := fn(in out s : Slice(u64)) { q := ptr(mut s); cut(deref(q)) }
-main := fn() -> u64 { mut a : [u64; 4] = [10, 20, 30, 40]; mut t := a[0..4]; via(t); if t.len == 1 and a[1] == 20 { 42 } else { 7 } }"
-  _vps type_param_slice both 'via := fn(U : type, in out s : U) { s.len = 1 }
-main := fn() -> u64 { mut a : [u64; 4] = [10, 42, 30, 40]; mut t := a[0..4]; via(Slice(u64), t); if t.len == 1 and a[1] == 42 { 42 } else { 7 } }'
-  _vps type_param_slice_deref both 'cut := fn(in out s : Slice(u64)) { s.len = 1 }
-via := fn(U : type, in out s : U) { q := ptr(mut s); cut(deref(q)) }
-main := fn() -> u64 { mut a : [u64; 4] = [10, 42, 30, 40]; mut t := a[0..4]; via(Slice(u64), t); if t.len == 1 and a[1] == 42 { 42 } else { 7 } }'
-  _vps type_param_slice_read both 'via := fn(U : type, in out s : U) -> u64 { s[1] }
-main := fn() -> u64 { mut a : [u64; 4] = [10, 42, 30, 40]; mut t := a[0..4]; via(Slice(u64), t) }'
   _vps type_param_str both 'via := fn(U : type, in out s : U) { s.len = 1 }
 main := fn() -> u64 { mut t := "hello"; via(str, t); if t.len == 1 { 42 } else { 7 } }'
   ## A `str` global is written at its label, not in the first parameter's slot.
@@ -9907,12 +13628,6 @@ $ta_main(V, t) }"
   _vps targ_ptr_alias_bracket both "$ta_al
 $ta_ptr
 $ta_main(W, t) }"
-  _vps targ_for_alias both "$ta_al
-f := fn(U : type, in out s : U) -> u64 { for i in 0..4 { s[i] = 10 }; mut n : u64 = 2; for x in s { n = n + x }; n }
-$ta_main(V, t) }"
-  _vps targ_len_alias both "$ta_al
-f := fn(U : type, in out s : U) { s.len = 1 }
-$ta_main(V, t); u64(t.len) + a[1] }"
   _vps targ_second both "f := fn(W : type, U : type, in out s : U, k : W) -> u64 { s[1] = s[1] + k; s[1] }
 ${ta_main}(u64, [u64], t, 1) }"
   _vps targ_third both "f := fn(W : type, X : type, U : type, in out s : U, k : W, m : X) -> u64 { s[1] = s[1] + k; s[1] }
@@ -10028,44 +13743,12 @@ main := fn() -> u64 { mut b : Bx(P) = Bx(P)(v = P(a = 1, b = 2), z = 3); put(ptr
 $bxp
 put := fn(p : ptr(mut BB), v : P) { deref(p) = BB(v = v, z = 17) }
 main := fn() -> u64 { mut b : Bx(P) = Bx(P)(v = P(a = 1, b = 2), z = 3); put(ptr(mut b), P(a = 5, b = 20)); b.v.a + b.v.b + b.z }"
-  ## A view of structs named by a type argument (`Slice(P)`, an alias) or by an alias as the parameter's type is the
-  ## caller's pair: a store to its `len` reaches the caller. Its elements are refused below.
-  local pa='mut a : [P; 2] = [P(a = 1, b = 2), P(a = 10, b = 17)]; mut t := a[0..2]' form sig arg
-  for form in named alias direct; do
-    case $form in
-      named) sig='U : type, in out s : U' arg="Slice(P), t" ;;
-      alias) sig='U : type, in out s : U' arg="V, t" ;;
-      direct) sig='in out s : V' arg="t" ;;
-    esac
-    _vps "view_${form}_len" both "$st
-V := Slice(P)
-f := fn($sig) { s.len = 1 }
-main := fn() -> u64 { $pa; f($arg); t.len + 41 }"
-    printf '%s\n' "$st
-V := Slice(P)
-f := fn($sig) { s[1] = P(a = 20, b = 22) }
-main := fn() -> u64 { $pa; f($arg); a[1].a + a[1].b }" > "$d/view_${form}_store.al"
-    printf '%s\n' "$st
-V := Slice(P)
-f := fn($sig) -> u64 { mut k : u64 = 0; for e in s { k += e.a }; k + 31 }
-main := fn() -> u64 { $pa; f($arg) }" > "$d/view_${form}_for.al"
-    printf '%s\n' "$st
-V := Slice(P)
-g := fn(s : Slice(P)) -> u64 { s[0].a + s[0].b + 15 }
-f := fn($sig) -> u64 { g(s[1..2]) }
-main := fn() -> u64 { $pa; f($arg) }" > "$d/view_${form}_range.al"
-    printf '%s\n' "V := Slice(str)
-f := fn($sig) { s[1] = \"abcd\" }
-main := fn() -> u64 { mut a : [str; 2] = [\"x\", \"y\"]; mut t := a[0..2]; f(${arg/Slice(P)/Slice(str)}); u64(a[1].len) + 38 }" > "$d/view_${form}_str.al"
-    printf '%s\n' "P := struct { x : u8, y : u8 }
-V := Slice(P)
-f := fn($sig) -> u64 { x := s[1]; u64(x.x) }
-main := fn() -> u64 { mut a : [P; 2] = [P(x = 1, y = 2), P(x = 42, y = 2)]; mut t := a[0..2]; f($arg) }" > "$d/view_${form}_read.al"
-    printf '%s\n' "V := Slice(u32)
-f := fn($sig) -> u64 { u64(s[1]) + 1 }
-main := fn() -> u64 { mut a : [u32; 2] = [u32(7), u32(41)]; mut t := a[0..2]; f(${arg/Slice(P)/Slice(u32)}) }" > "$d/view_${form}_narrow.al"
-  done
-  ## So is an element of a wider view, whose caller the shared IR builds: `s[1].len` read a word of the pointer's array.
+  ## A view of structs given as a type argument, whose function the shared IR builds: a store to its `len` reaches the
+  ## caller.
+  _vps view_named_len default "$st
+f := fn(U : type, in out s : U) { s.len = 1 }
+main := fn() -> u64 { mut a : [P; 2] = [P(a = 1, b = 2), P(a = 10, b = 17)]; mut t := a[0..2]; f(Slice(P), t); t.len + 41 }"
+  ## A wider view given as a type argument is refused as the written one is: `s[1].len` read a word of the pointers' array.
   printf '%s\n' "f := fn(U : type, s : U) -> u64 { u64(s[1].len) + 39 }
 main := fn() -> u64 { mut i : [u64; 2] = [1, 2]; mut k : [u64; 3] = [4, 42, 6]; mut a : [Slice(u64); 2] = [i[0..2], k[0..3]]; mut t := a[0..2]; f(Slice(Slice(u64)), t) }" > "$d/view_named_wide.al"
   ## A struct of the program's own named `Slice` is no view.
@@ -10128,7 +13811,7 @@ main := fn() -> u64 { mut k : u64 = 3; mut t := Slice(u64)(ptr = ptr(k), n = 40)
   _vps own_slice_ptr_store both "Slice := fn(T : type) -> type { struct { ptr : ptr(T), n : u64 } }
 f := fn(in out s : Slice(u64)) { s.n = 42 }
 main := fn() -> u64 { mut k : u64 = 3; mut t := Slice(u64)(ptr = ptr(k), n = 40); f(t); t.n }"
-  ## An element of one word in a named view, or in a written one of an instance, is copied and stored whole.
+  ## An element of one word is copied and stored whole.
   _vps word_elem_folded_copy both "f := fn(in out s : Slice(Option(ptr(u64)))) { s[0] = s[1] }
 main := fn() -> u64 { mut a : u64 = 7; mut b : u64 = 42; mut r : [Option(ptr(u64)); 2] = [Option(ptr(u64)).Some(ptr(a)), Option(ptr(u64)).Some(ptr(b))]; mut t := r[0..2]; f(t); match r[0] { Some(q) => { deref(q) }; None => { 9 } } }"
   _vps word_elem_folded_none both "f := fn(in out s : Slice(Option(ptr(u64)))) { s[0] = Option(ptr(u64)).None }
@@ -10136,25 +13819,20 @@ main := fn() -> u64 { mut a : u64 = 7; mut b : u64 = 42; mut r : [Option(ptr(u64
   _vps word_elem_instance both "Q1 := fn(T : type) -> type { struct { v : T } }
 f := fn(in out s : Slice(Q1(u64))) { x := s[1]; s[0] = x }
 main := fn() -> u64 { mut r : [Q1(u64); 2] = [Q1(u64)(v = 3), Q1(u64)(v = 42)]; mut t := r[0..2]; f(t); r[0].v }"
-  _vps word_elem_enum_alias both "CE := enum { X, Y, W }
-V := Slice(CE)
-f := fn(in out s : V) { s[1] = CE.W }
-main := fn() -> u64 { mut r : [CE; 2] = [CE.X, CE.Y]; mut t := r[0..2]; f(t); match r[1] { X => { 1 }; Y => { 2 }; W => { 42 } } }"
-  _vps word_elem_enum_named both "CE := enum { X, Y, W }
+  _vps word_elem_enum_named default "CE := enum { X, Y, W }
 f := fn(U : type, in out s : U) { s[1] = CE.W }
 main := fn() -> u64 { mut r : [CE; 2] = [CE.X, CE.Y]; mut t := r[0..2]; f(Slice(CE), t); match r[1] { X => { 1 }; Y => { 2 }; W => { 42 } } }"
   _vps word_elem_enum_field both "CE := enum { X, Y, W }
 H := struct { s : Slice(CE) }
 main := fn() -> u64 { mut r : [CE; 2] = [CE.X, CE.Y]; w := H(s = r[0..2]); mut s := w.s; s[1] = CE.W; match r[1] { X => { 1 }; Y => { 2 }; W => { 42 } } }"
-  _vps word_elem_struct_copy both "W1 := struct { v : u64 }
+  _vps word_elem_struct_copy default "W1 := struct { v : u64 }
 f := fn(U : type, in out s : U) { s[1] = s[0] }
 main := fn() -> u64 { mut r : [W1; 2] = [W1(v = 42), W1(v = 2)]; mut t := r[0..2]; f(Slice(W1), t); r[1].v }"
   _vps annotated_copy_char both "V := Slice(char)
 main := fn() -> u64 { mut a : [char; 2] = ['a', 'b']; mut s : V = a[0..2]; mut z : Slice(char) = s; z[1] = '*'; if a[1] == '*' { 42 } else { 9 } }"
   _vps annotated_copy_narrow both "V := Slice(u32)
 main := fn() -> u64 { mut a : [u32; 2] = [1, 2]; mut s : V = a[0..2]; mut z : Slice(u32) = s; z[1] = 42; u64(a[1]) }"
-  ## The review of a070e943. A struct of the program's own named `Slice` is a view only with exactly `ptr` and `len`;
-  ## a one-word element of a named view is passed and returned, and a narrow struct element is copied at its stride.
+  ## The review of a070e943. A struct of the program's own named `Slice` is a view only with exactly `ptr` and `len`.
   _vps own_slice_len_first both "P := struct { a : u64, b : u64 }
 Slice := fn(T : type) -> type { struct { len : u64, items : ptr(T) } }
 f := fn(s : Slice(P)) -> u64 { u64(s.len) }
@@ -10178,95 +13856,10 @@ main := fn() -> u64 { mut k := P(a = 1, b = 5); mut t := Slice(P)(len = 42); f(t
 Slice := fn(T : type) -> type { struct { ptr : ptr(T), len : usize, cap : u64 } }
 f := fn(s : Slice(P)) -> Slice(P) { s }
 main := fn() -> u64 { mut k := P(a = 1, b = 5); mut t := Slice(P)(ptr = ptr(k), len = 3, cap = 42); z := f(t); u64(z.cap) }"
-  _vps word_elem_arg both "W1 := struct { v : u64 }
-V := Slice(W1)
-h := fn(e : W1) -> u64 { e.v }
-f := fn(in out s : V) -> u64 { h(s[1]) }
-main := fn() -> u64 { mut a : [W1; 3] = [W1(v = 3), W1(v = 42), W1(v = 3)]; mut t := a[0..3]; x := f(t); x }"
-  _vps word_elem_arg_second both "CE := enum { X, Y, W }
-V := Slice(CE)
-h := fn(n : u64, e : CE) -> u64 { match e { X => { 1 }; Y => { 2 }; W => { 42 } } }
-f := fn(in out s : V) -> u64 { h(1, s[1]) }
-main := fn() -> u64 { mut a : [CE; 3] = [CE.X, CE.W, CE.X]; mut t := a[0..3]; x := f(t); x }"
-  _vps word_elem_arg_folded both "h := fn(e : Option(ptr(u64))) -> u64 { match e { Some(q) => { deref(q) }; None => { 1 } } }
-f := fn(in out s : Slice(Option(ptr(u64)))) -> u64 { h(s[1]) }
-main := fn() -> u64 { mut k : u64 = 42; mut a : [Option(ptr(u64)); 3] = [Option(ptr(u64)).None, Option(ptr(u64)).Some(ptr(k)), Option(ptr(u64)).None]; mut t := a[0..3]; x := f(t); x }"
-  _vps word_elem_arg_targ both "Q1 := fn(T : type) -> type { struct { v : T } }
-h := fn(e : Q1(u64)) -> u64 { e.v }
-f := fn(U : type, in out s : U) -> u64 { h(s[1]) }
-main := fn() -> u64 { mut a : [Q1(u64); 3] = [Q1(u64)(v = 3), Q1(u64)(v = 42), Q1(u64)(v = 3)]; mut t := a[0..3]; x := f(Slice(Q1(u64)), t); x }"
-  _vps word_elem_arg_nested both "W0 := struct { q : u64 }
-S := struct { a : W0 }
-V := Slice(S)
-h := fn(e : S) -> u64 { e.a.q }
-f := fn(in out s : V) -> u64 { h(s[1]) }
-main := fn() -> u64 { mut a : [S; 3] = [S(a = W0(q = 3)), S(a = W0(q = 42)), S(a = W0(q = 3))]; mut t := a[0..3]; x := f(t); x }"
-  _vps word_elem_tail both "W1 := struct { v : u64 }
-V := Slice(W1)
-k9 := fn(in out s : V) -> W1 { s[1] }
-f := fn(in out s : V) -> u64 { e := k9(s); e.v }
-main := fn() -> u64 { mut a : [W1; 3] = [W1(v = 3), W1(v = 42), W1(v = 3)]; mut t := a[0..3]; x := f(t); x }"
-  _vps word_elem_return both "CE := enum { X, Y, W }
-V := Slice(CE)
-k9 := fn(in out s : V) -> CE { return s[1] }
-f := fn(in out s : V) -> u64 { e := k9(s); match e { X => { 1 }; Y => { 2 }; W => { 42 } } }
-main := fn() -> u64 { mut a : [CE; 3] = [CE.X, CE.W, CE.X]; mut t := a[0..3]; x := f(t); x }"
-  ## A guard, right before that fix as well.
-  _vps word_elem_return_if both "V := Slice(Option(ptr(u64)))
-k9 := fn(in out s : V) -> Option(ptr(u64)) { if s.len == 9 { s[0] } else { s[1] } }
-f := fn(in out s : V) -> u64 { e := k9(s); match e { Some(q) => { deref(q) }; None => { 1 } } }
-main := fn() -> u64 { mut k : u64 = 42; mut a : [Option(ptr(u64)); 3] = [Option(ptr(u64)).None, Option(ptr(u64)).Some(ptr(k)), Option(ptr(u64)).None]; mut t := a[0..3]; x := f(t); x }"
-  _vps narrow_elem_copy both "N3 := struct { v : u8, z : u32, y : u8 }
-V := Slice(N3)
-f := fn(in out s : V) -> u64 { e := s[1]; u64(e.v) + u64(e.z) + u64(e.y) }
-main := fn() -> u64 { mut a : [N3; 3] = [N3(v = 1, z = 2, y = 3), N3(v = 30, z = 10, y = 2), N3(v = 1, z = 2, y = 3)]; mut t := a[0..3]; x := f(t); x }"
-  ## A guard, right before that fix as well.
+  ## A guard: a narrow struct element is copied at its stride, as on main.
   _vps narrow_elem_copy_written both "N3 := struct { v : u8, z : u32, y : u8 }
 f := fn(in out s : Slice(N3)) -> u64 { e := s[1]; u64(e.v) + u64(e.z) + u64(e.y) }
 main := fn() -> u64 { mut a : [N3; 3] = [N3(v = 1, z = 2, y = 3), N3(v = 30, z = 10, y = 2), N3(v = 1, z = 2, y = 3)]; mut t := a[0..3]; x := f(t); x }"
-  _vps narrow_elem_annotated both "N3 := struct { v : u8, z : u32, y : u8 }
-V := Slice(N3)
-f := fn(in out s : V) -> u64 { e : N3 = s[1]; u64(e.v) + u64(e.z) + u64(e.y) }
-main := fn() -> u64 { mut a : [N3; 3] = [N3(v = 1, z = 2, y = 3), N3(v = 30, z = 10, y = 2), N3(v = 1, z = 2, y = 3)]; mut t := a[0..3]; x := f(t); x }"
-  ## The review of f428aaf1. An element that is one word is bound as its struct or enum, whatever its fields.
-  _vps word_elem_field both "W1 := struct { v : u64 }
-f := fn(U : type, in out s : U) -> u64 { mut r : u64 = 0; x := s[1]; r = u64(x.v)
- r }
-main := fn() -> u64 { mut a : [W1; 2] = [W1(v = 3), W1(v = 42)]; mut t := a[0..2]; n := f(Slice(W1), t); n }"
-  _vps word_elem_nested_field both "W0 := struct { q : u64 }
-S := struct { a : W0 }
-V := Slice(S)
-f := fn(in out s : V) -> u64 { x := s[1]; x.a.q }
-main := fn() -> u64 { mut a : [S; 2] = [S(a = W0(q = 3)), S(a = W0(q = 42))]; mut t := a[0..2]; f(t) }"
-  _vps word_elem_enum_local both "C := enum { R, G, B }
-V := Slice(C)
-f := fn(in out s : V) -> u64 { e := s[1]; match e { R => { 1 }; G => { 2 }; B => { 42 } } }
-main := fn() -> u64 { mut a : [C; 2] = [C.R, C.B]; mut t := a[0..2]; f(t) }"
-  _vps word_elem_two_fields both "N := struct { a : u32, b : u32 }
-V := Slice(N)
-f := fn(in out s : V) -> u64 { e := s[1]; u64(e.a) + u64(e.b) }
-main := fn() -> u64 { mut a : [N; 2] = [N(a = 1, b = 2), N(a = 40, b = 2)]; mut t := a[0..2]; f(t) }"
-  _vps word_elem_two_fields_annotated both "N := struct { a : u32, b : u8 }
-V := Slice(N)
-f := fn(U : type, in out s : U) -> u64 { e : N = s[1]; u64(e.a) + u64(e.b) }
-main := fn() -> u64 { mut a : [N; 2] = [N(a = 1, b = 2), N(a = 40, b = 2)]; mut t := a[0..2]; f(V, t) }"
-  ## An element given to an `in out` or `out` parameter is the caller's own, at the element's step.
-  _vps elem_in_out both "P := struct { a : u64, b : u64 }
-V := Slice(P)
-h := fn(in out e : P) { e.b = 9 }
-f := fn(in out s : V) { h(s[1]) }
-main := fn() -> u64 { mut a : [P; 3] = [P(a = 1, b = 2), P(a = 33, b = 4), P(a = 5, b = 6)]; mut t := a[0..3]; f(t); a[1].a + a[1].b }"
-  ## `x86-legacy` refuses the whole-value store of an `out` struct (#1637).
-  _vps elem_out default "P := struct { a : u64, b : u64 }
-V := Slice(P)
-h := fn(out e : P) { e = P(a = 33, b = 9) }
-f := fn(in out s : V) { h(s[1]) }
-main := fn() -> u64 { mut a : [P; 3] = [P(a = 1, b = 2), P(a = 1, b = 4), P(a = 5, b = 6)]; mut t := a[0..3]; f(t); a[1].a + a[1].b }"
-  _vps elem_in_out_targ both "P := struct { a : u64, b : u64 }
-V := Slice(P)
-h := fn(in out e : P) { e.a = 33; e.b = 9 }
-f := fn(U : type, in out s : U) { h(s[1]) }
-main := fn() -> u64 { mut a : [P; 3] = [P(a = 1, b = 2), P(a = 1, b = 4), P(a = 5, b = 6)]; mut t := a[0..3]; f(V, t); a[1].a + a[1].b }"
   ## An element of a view of a generic instance is returned whole, in the callee and off a copy.
   _vps elem_return_instance both "Q := fn(T : type) -> type { struct { v : T, w : u8 } }
 g := fn(s : Slice(Q(u32))) -> Q(u32) { s[1] }
@@ -10274,7 +13867,7 @@ main := fn() -> u64 { mut a : [Q(u32); 3] = [Q(u32)(v = 1, w = 1), Q(u32)(v = 40
   _vps elem_return_instance_words both "R := fn(T : type) -> type { struct { v : T, w : T } }
 g := fn(s : Slice(R(u64))) -> R(u64) { s[1] }
 main := fn() -> u64 { mut a : [R(u64); 2] = [R(u64)(v = 40, w = 2), R(u64)(v = 40, w = 2)]; mut t := a[0..2]; e := g(t); e.v + e.w }"
-  ## A view of pointers is the pair for every parameter and copy. `ptr_view_plain` guards main's answer.
+  ## Guards: views of pointers named by an alias that main answers right.
   _vps ptr_view both "P := struct { a : u64, b : u64 }
 V := Slice(ptr(P))
 f := fn(in out s : V) -> u64 { e : ptr(P) = s[1]; e.a + e.b }
@@ -10288,82 +13881,58 @@ V := Slice(ptr(P))
 h := fn(in out s : V) -> u64 { e : ptr(P) = s[1]; e.a + e.b }
 f := fn(in out s : V) -> u64 { h(s) }
 main := fn() -> u64 { mut k := P(a = 40, b = 2); mut j := P(a = 1, b = 2); mut a : [ptr(P); 2] = [ptr(j), ptr(k)]; mut t := a[0..2]; f(t) }"
-  _vps ptr_view_len both "P := struct { a : u64, b : u64 }
-V := Slice(ptr(P))
-f := fn(in out s : V) -> u64 { u64(s.len) + 40 }
-main := fn() -> u64 { mut k := P(a = 40, b = 2); mut j := P(a = 1, b = 2); mut a : [ptr(P); 2] = [ptr(j), ptr(k)]; mut t := a[0..2]; f(t) }"
-  _vps ptr_view_written both "P := struct { a : u64, b : u64 }
-V := Slice(ptr(P))
-f := fn(in out s : Slice(ptr(P))) -> u64 { e : ptr(P) = s[1]; e.a + e.b }
-main := fn() -> u64 { mut k := P(a = 40, b = 2); mut j := P(a = 1, b = 2); mut a : [ptr(P); 2] = [ptr(j), ptr(k)]; mut t := a[0..2]; f(t) }"
-  _vps ptr_view_rebound both "P := struct { a : u64, b : u64 }
-f := fn(in out s : Slice(ptr(P))) -> u64 { { e : ptr(P) = s[1]; e.a + e.b } }
-main := fn() -> u64 { mut k := P(a = 40, b = 2); mut j := P(a = 1, b = 1); mut a : [ptr(P); 2] = [ptr(j), ptr(k)]; mut t := a[0..2]; mut z := t; f(z) }"
   _vps ptr_view_plain both "P := struct { a : u64, b : u64 }
 V := Slice(ptr(P))
 h := fn(s : V) -> u64 { e : ptr(P) = s[1]; e.a + e.b }
 g := fn(in out s : V) -> u64 { h(s) }
-main := fn() -> u64 { mut k := P(a = 40, b = 2); mut j := P(a = 1, b = 1); mut a : [ptr(P); 2] = [ptr(j), ptr(k)]; mut t := a[0..2]; g(t) }"
-  _vps ptr_view_plain_written both "P := struct { a : u64, b : u64 }
-V := Slice(ptr(P))
-h := fn(s : Slice(ptr(P))) -> u64 { e : ptr(P) = s[1]; e.a + e.b }
-g := fn(s : V) -> u64 { h(s) }
 main := fn() -> u64 { mut k := P(a = 40, b = 2); mut j := P(a = 1, b = 1); mut a : [ptr(P); 2] = [ptr(j), ptr(k)]; mut t := a[0..2]; g(t) }"
   _vps ptr_view_plain_copy both "P := struct { a : u64, b : u64 }
 V := Slice(ptr(P))
 h := fn(in out s : V) -> u64 { e : ptr(P) = s[1]; e.a + e.b }
 g := fn(s : V) -> u64 { mut z := s; h(z) }
 main := fn() -> u64 { mut k := P(a = 40, b = 2); mut j := P(a = 1, b = 1); mut a : [ptr(P); 2] = [ptr(j), ptr(k)]; mut t := a[0..2]; g(t) }"
-  _vps ptr_view_plain_len both "P := struct { a : u64, b : u64 }
-V := Slice(ptr(P))
-g := fn(s : V) -> u64 { u64(s.len) + 40 }
-main := fn() -> u64 { mut k := P(a = 40, b = 2); mut j := P(a = 1, b = 1); mut a : [ptr(P); 2] = [ptr(j), ptr(k)]; mut t := a[0..2]; g(t) }"
-  _vps ptr_view_plain_store both "P := struct { a : u64, b : u64 }
-V := Slice(ptr(P))
-g := fn(s : V) -> u64 { mut z := s; q : ptr(P) = z[1]; z[0] = q; e : ptr(P) = s[0]; e.a + e.b }
-main := fn() -> u64 { mut k := P(a = 40, b = 2); mut j := P(a = 1, b = 1); mut a : [ptr(P); 2] = [ptr(j), ptr(k)]; mut t := a[0..2]; g(t) }"
-  _vps ptr_view_plain_range both "P := struct { a : u64, b : u64 }
-V := Slice(ptr(P))
-g := fn(s : V) -> u64 { e : ptr(P) = s[1]; e.a + e.b }
-main := fn() -> u64 { mut k := P(a = 40, b = 2); mut j := P(a = 1, b = 1); mut a : [ptr(P); 2] = [ptr(j), ptr(k)]; mut t := a[0..2]; g(a[0..2]) }"
-  _vps ptr_view_assign both "P := struct { a : u64, b : u64 }
-V := Slice(ptr(P))
-
-main := fn() -> u64 { mut k := P(a = 40, b = 2); mut j := P(a = 1, b = 1); mut a : [ptr(P); 2] = [ptr(j), ptr(k)]; mut t := a[0..2]; mut z := a[0..1]; z = t; { e : ptr(P) = z[1]; e.a + e.b } }"
+  ## `in out e : ptr(P)`: the callee's slot holds the pointer itself, so the caller loads it from the place.
+  _vps ptr_param_element both "P := struct { a : u64, b : u64 }
+h := fn(in out e : ptr(P)) -> u64 { e.a + e.b }
+main := fn() -> u64 { mut j := P(a = 1, b = 1); mut k := P(a = 40, b = 2); mut a : [ptr(P); 3] = [ptr(j), ptr(k), ptr(j)]; mut t := a[0..3]; h(a[1]) }"
+  _vps ptr_param_view_element both "P := struct { a : u64, b : u64 }
+h := fn(in out e : ptr(P)) -> u64 { e.a + e.b }
+main := fn() -> u64 { mut j := P(a = 1, b = 1); mut k := P(a = 40, b = 2); mut a : [ptr(P); 3] = [ptr(j), ptr(k), ptr(j)]; mut t := a[0..3]; h(t[1]) }"
+  ## An element of a view given as a type argument, by its place: an `in out` argument, and `ptr(mut s[1])`.
+  _vps targ_elem_in_out default "P := struct { a : u64, b : u64 }
+h := fn(in out e : P) { e.b = 9 }
+f := fn(U : type, in out s : U) { h(s[1]) }
+main := fn() -> u64 { mut a : [P; 3] = [P(a = 1, b = 2), P(a = 33, b = 4), P(a = 5, b = 6)]; mut t := a[0..3]; f(Slice(P), t); if a[0].a + a[0].b == 3 and a[2].a + a[2].b == 11 { a[1].a + a[1].b } else { 4 } }"
+  _vps targ_elem_ptr_store default "P := struct { a : u64, b : u64 }
+mk := fn() -> P { P(a = 33, b = 9) }
+f := fn(U : type, in out s : U) { p := ptr(mut s[1]); deref(p) = mk() }
+main := fn() -> u64 { mut a : [P; 3] = [P(a = 1, b = 2), P(a = 33, b = 4), P(a = 5, b = 6)]; mut t := a[0..3]; f(Slice(P), t); if a[0].a + a[0].b == 3 and a[2].a + a[2].b == 11 { a[1].a + a[1].b } else { 4 } }"
+  _vps targ_elem_ptr_field default "P := struct { a : u64, b : u64 }
+f := fn(U : type, in out s : U) { p := ptr(mut s[1]); p.b = 9 }
+main := fn() -> u64 { mut a : [P; 3] = [P(a = 1, b = 2), P(a = 33, b = 4), P(a = 5, b = 6)]; mut t := a[0..3]; f(Slice(P), t); if a[0].a + a[0].b == 3 and a[2].a + a[2].b == 11 { a[1].a + a[1].b } else { 4 } }"
+  _vps targ_elem_ptr_in both "P := struct { a : u64, b : u64 }
+mk := fn() -> P { P(a = 33, b = 9) }
+f := fn(U : type, s : U) { p : ptr(mut P) = ptr(mut s[1]); deref(p) = mk() }
+main := fn() -> u64 { mut a : [P; 3] = [P(a = 1, b = 2), P(a = 33, b = 4), P(a = 5, b = 6)]; mut t := a[0..3]; f(Slice(P), t); if a[0].a + a[0].b == 3 and a[2].a + a[2].b == 11 { a[1].a + a[1].b } else { 4 } }"
+  ## A copy of a view of pointers is the pair, and a field of its element, an array's or a tuple's is read
+  ## through the pointer.
+  _vps ptr_view_copy both "P := struct { a : u64, b : u64 }
+main := fn() -> u64 { mut j := P(a = 1, b = 1); mut k := P(a = 40, b = 2); mut a : [ptr(P); 3] = [ptr(j), ptr(k), ptr(j)]; mut t := a[0..3]; z := t; deref(z[1]).a + deref(z[1]).b }"
+  _vps ptr_view_copy_param default "P := struct { a : u64, b : u64 }
+f := fn(s : Slice(ptr(P))) -> u64 { z : Slice(ptr(P)) = s; deref(z[1]).a + deref(z[1]).b }
+main := fn() -> u64 { mut j := P(a = 1, b = 1); mut k := P(a = 40, b = 2); mut a : [ptr(P); 3] = [ptr(j), ptr(k), ptr(j)]; mut t := a[0..3]; f(t) }"
+  _vps ptr_elem_field both "P := struct { a : u64, b : u64 }
+main := fn() -> u64 { mut j := P(a = 1, b = 1); mut k := P(a = 40, b = 2); mut a : [ptr(P); 3] = [ptr(j), ptr(k), ptr(j)]; mut t := a[0..3]; t[1].a + t[1].b }"
+  _vps ptr_elem_field_array both "P := struct { a : u64, b : u64 }
+main := fn() -> u64 { mut j := P(a = 1, b = 1); mut k := P(a = 40, b = 2); mut a : [ptr(P); 3] = [ptr(j), ptr(k), ptr(j)]; mut t := a[0..3]; a[1].a + a[1].b }"
+  _vps ptr_elem_field_tuple both "P := struct { a : u64, b : u64 }
+main := fn() -> u64 { mut k := P(a = 40, b = 2); t := (ptr(k), u64(5)); t.0.a + t.0.b }"
   if [ "$bad" = 0 ]; then echo "ok   view place store: $n programs answer 42"; else fail=1; fi
-  ## A literal has no word value to store, `for` does not type its variable, and a field of an element bound with no
-  ## type has no place: 0 or a crash.
-  printf '%s\n' "W1 := struct { v : u64 }
-f := fn(U : type, s : U) { s[1] = W1(v = 42) }
-main := fn() -> u64 { mut r : [W1; 2] = [W1(v = 42), W1(v = 2)]; mut t := r[0..2]; f(Slice(W1), t); r[1].v }" > "$d/view_word_literal.al"
-  printf '%s\n' "W1 := struct { v : u64 }
-f := fn(U : type, in out s : U) { s[1] = W1(v = 42) }
-main := fn() -> u64 { mut r : [W1; 2] = [W1(v = 42), W1(v = 2)]; mut t := r[0..2]; f(Slice(W1), t); r[1].v }" > "$d/view_word_literal_out.al"
-  printf '%s\n' "W1 := struct { v : u64 }
-f := fn(U : type, s : U) -> u64 { mut n : u64 = 0; for e in s { n = n + e.v }
- n }
-main := fn() -> u64 { mut r : [W1; 2] = [W1(v = 40), W1(v = 2)]; mut t := r[0..2]; f(Slice(W1), t) }" > "$d/view_word_for.al"
-  printf '%s\n' "W1 := struct { v : u64 }
-f := fn(U : type, in out s : U) -> u64 { mut n : u64 = 0; for e in s { n = n + e.v }
- n }
-main := fn() -> u64 { mut r : [W1; 2] = [W1(v = 40), W1(v = 2)]; mut t := r[0..2]; f(Slice(W1), t) }" > "$d/view_word_for_out.al"
-  printf '%s\n' "P := struct { a : u64, b : u64 }
-V := Slice(P)
-k9 := fn(in out s : V) -> P { return s[1] }
-f := fn(in out s : V) -> u64 { e := k9(s); e.a + e.b }
-main := fn() -> u64 { mut a : [P; 3] = [P(a = 1, b = 2), P(a = 40, b = 2), P(a = 1, b = 2)]; mut t := a[0..3]; x := f(t); x }" > "$d/view_wide_return.al"
-  ## A whole array is no pair: the callee read its elements as one.
+  ## A field of an element the emitter holds as one plain word has no place: it read the slot beside the local.
   printf '%s\n' "N := struct { a : u64 }
 V := Slice(N)
 f := fn(in out s : V) -> u64 { e := if s.len == 2 { s[1] } else { s[0] }; e.a }
 main := fn() -> u64 { mut a : [N; 2] = [N(a = 1), N(a = 42)]; mut t := a[0..2]; f(t) }" > "$d/view_word_if_field.al"
-  printf '%s\n' "V := Slice(u64)
-f := fn(in out s : V) -> u64 { s[1] }
-main := fn() -> u64 { mut a : [u64; 2] = [1, 42]; f(a) }" > "$d/view_whole_array.al"
-  printf '%s\n' "P := struct { a : u64, b : u64 }
-V := Slice(ptr(P))
-g := fn(s : V) -> u64 { e : ptr(P) = s[1]; e.a + e.b }
-main := fn() -> u64 { mut k := P(a = 40, b = 2); mut j := P(a = 1, b = 1); mut a : [ptr(P); 2] = [ptr(j), ptr(k)]; mut t := a[0..2]; g(a) }" > "$d/view_whole_array_plain.al"
   ## Places the emitter cannot write yet are refused, located: the first stored beside the pair, the second crashed.
   printf '%s\n' "cut := fn(p : ptr(mut str)) { p.len = 1 }
 main := fn() -> u64 { mut t := \"abc\"; cut(ptr(mut t)); if t.len == 1 { 42 } else { 7 } }" > "$d/view_store_through_name.al"
@@ -10381,27 +13950,717 @@ main := fn() -> u64 { x : E = E.C(42); match x { A(n, y) => { y.a + y.b + n }; B
 main := fn() -> u64 { mut a : [u64; 4] = [10, 42, 30, 40]; mut g : u64 = 5; mut t := a[0..4]; f([u64], t); if g != 5 { 9 } else { 42 } }" > "$d/view_store_bracket_targ.al"
   ## An annotated view local of `str` refuses a value the emitter cannot deliver as a pair, as an array does: the store
   ## kept the element's old length.
+  ## The reviews of #2498: a view held as the address of its elements stays the argument it is on main, in a program that
+  ## names a view by an alias too. All but `ptr_view_field` answer 42 on main; an earlier draft lost them.
+  _vps alias_param_copy both "V := Slice(u64)
+g := fn(in out s : V) -> u64 { s[2] }
+main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut h : V = t; g(h) }"
+  _vps alias_param_deref both "V := Slice(u64)
+g := fn(in out s : V) -> u64 { s[2] }
+f := fn(in out s : Slice(u64)) -> u64 { q := ptr(mut s); g(deref(q)) }
+main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; f(t) }"
+  _vps alias_param_field_store both "V := Slice(u64)
+H := struct { n : u64, s : Slice(u64) }
+g := fn(U : type, in out s : U) { s[1] = 42 }
+main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut h := H(n = 1, s = t); g(V, h.s); a[1] }"
+  _vps alias_param_len both "V := Slice(u64)
+g := fn(s : V) -> u64 { u64(s.len) + 38 }
+main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; g(t) }"
+  _vps alias_param_narrow_loop both "V := Slice(u16)
+f := fn(s : V) -> u64 { mut r : u64 = 0; for x in s { r = r + u64(x) }; r }
+main := fn() -> u64 { mut a : [u16; 4] = [3, 5, 34, 7]; mut t := a[0..3]; f(t) }"
+  _vps alias_param_nested_field both "V := Slice(u64)
+H := struct { n : u64, s : Slice(u64) }
+g := fn(s : V) -> u64 { s[2] }
+main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut h : [H; 2] = [H(n = 1, s = t), H(n = 1, s = t)]; g(h[1].s) }"
+  _vps arg_fnval_scalar both "V := Slice(u64)
+g := fn(s : V) -> u64 { if s.len == 4 { s[2] } else { 9 } }
+gg := fn(T : type, s : T) -> u64 { if s.len == 4 { u64(s[2]) } else { 9 } }
+H := struct { q : ptr(V) }
+HF := struct { f : fn(V) -> u64 }
+S := struct { x : u64, y : u64 }
+g1 := fn(n : u64) -> u64 { n + 2 }
+id := fn(p : ptr(V)) -> ptr(V) { p }
+mk := fn(s : V) -> V { s }
+mh := fn(p : ptr(V)) -> H { H(q = p) }
+hp := fn(h : fn(V) -> u64, t : V, w : V) -> u64 { h(if t.len == 4 { t } else { w }) }
+main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; w := a[0..1]; mut n : u64 = 42; k : u64 = 1; f := g1; x := 40; f(x) }"
+  _vps copy_a1 both "V := Slice(u64)
+H := struct { v : V, n : u64 }
+rv := fn(s : V) -> u64 { s[1] }
+main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; hs := [H(v = t, n = 1)]; rv(if t.len == 2 { hs[0].v } else { t }) }"
+  _vps copy_a2 both "V := Slice(u64)
+H := struct { v : V, n : u64 }
+rv := fn(s : V) -> u64 { s[1] }
+main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; hs := [H(v = t, n = 1)]; hv := hs[0..1]; z := if t.len == 2 { hv[0].v } else { t }; rv(z) }"
+  _vps copy_a3 both "V := Slice(u64)
+H := struct { v : V, n : u64 }
+rv := fn(s : V) -> u64 { s[1] }
+main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; hs := [H(v = t, n = 1)]; rv(match t.len { 2 => { hs[0].v }; _ => { t } }) }"
+  _vps copy_a5 both "V := Slice(u64)
+H := struct { v : V, n : u64 }
+rv := fn(s : V) -> u64 { s[1] }
+pickv := fn() -> fn(V) -> u64 { rv }
+main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; hs := [H(v = t, n = 1)]; f := pickv(); f(if t.len == 2 { hs[0].v } else { t }) }"
+  _vps copy_b1 both "V := Slice(u64)
+rg := fn(T : type, s : T) -> u64 { s[1] }
+f := fn(U : type, in out s : U) -> u64 { if s[0] == 10 { z := s; rg([u64], z) } else { 0 } }
+main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; f(V, t) }"
+  _vps copy_b1f both "V := Slice(u64)
+rg := fn(T : type, s : T) -> u64 { s[1] }
+f := fn(U : type, in out s : U) -> u64 { mut r : u64 = 0; for i in 0..1 { z := s; r = rg([u64], z) }; r }
+main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; f(V, t) }"
+  _vps copy_b1m both "V := Slice(u64)
+rg := fn(T : type, s : T) -> u64 { s[1] }
+f := fn(U : type, in out s : U) -> u64 { match s[0] { 10 => { z := s; rg([u64], z) }; _ => { 0 } } }
+main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; f(V, t) }"
+  _vps copy_b2 both "V := Slice(u64)
+rg := fn(T : type, s : T) -> u64 { s[1] }
+f := fn(U : type, in out s : U) -> u64 { q := ptr(s); y := deref(q); rg([u64], y) }
+main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; f(V, t) }"
+  _vps copy_b4t both "V := Slice(u64)
+rg := fn(T : type, s : T) -> u64 { s[1] }
+f := fn(U : type, in out s : U, v : V) -> u64 { mut z := v; z = s; rg([u64], z) }
+main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; f(V, t, t) }"
+  _vps copy_b6 both "rs := fn(s : Slice(u64)) -> u64 { if s.len == 2 { s[1] } else { 9 } }
+f := fn(U : type, s : U, k : u64) -> u64 { if k == 1 { z := s; rs(z) } else { 0 } }
+main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; f([u64], t, 1) }"
+  _vps copy_d1 both "V := Slice(u64)
+g := fn(s : V) -> u64 { s[0] }
+h := fn(e : (u64, u64)) -> u64 { e.0 + e.1 }
+pick := fn() -> fn((u64, u64)) -> u64 { h }
+main := fn() -> u64 { xs : [(u64, u64); 2] = [(1, 2), (40, 2)]; f := pick(); f(xs[1]) }"
+  _vps copy_d1i both "V := Slice(u64)
+g := fn(s : V) -> u64 { s[0] }
+h := fn(e : (u64, u64)) -> u64 { e.0 + e.1 }
+pick := fn() -> fn((u64, u64)) -> u64 { h }
+main := fn() -> u64 { c := true; f := pick(); f(if c { (40, 2) } else { (1, 2) }) }"
+  _vps copy_d2 both "V := Slice(u64)
+g := fn(s : V) -> u64 { s[0] }
+h := fn(e : bool) -> u64 { if e { 42 } else { 1 } }
+pick := fn() -> fn(bool) -> u64 { h }
+main := fn() -> u64 { xs := [false, true]; mut r : u64 = 0; f := pick(); for v in xs { r = f(v) }; r }"
+  _vps copy_d2q both "V := Slice(u64)
+g := fn(s : V) -> u64 { s[0] }
+h := fn(e : bool) -> u64 { if e { 42 } else { 1 } }
+pick := fn() -> fn(bool) -> u64 { h }
+main := fn() -> u64 { x := false; y := true; qs := [ptr(x), ptr(y)]; f := pick(); f(deref(qs[1])) }"
+  _vps copy_d3 both "V := Slice(u64)
+h := fn(e : u64) -> u64 { e }
+pick := fn() -> fn(u64) -> u64 { h }
+sel := fn(s : V) -> u64 { f := pick(); mut r : u64 = 0; for x in s { r = f(x) }; r }
+main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; sel(t) }"
+  _vps fn_value_byte_view both "Names := Slice(str)
+sum := fn(s : Slice(u8)) -> u64 { u64(s[0]) + u64(s[1]) }
+each := fn(in out s : Slice(u8), g : fn(Slice(u8)) -> u64) -> u64 { g(s) }
+main := fn() -> u64 { mut a : [u8; 2] = [40, 2]; mut t := a[0..2]; each(t, sum) }"
+  _vps fnval_float_deref both "V := Slice(u64)
+P := struct { a : u64, b : u64 }
+vfirst := fn(s : V) -> u64 { s[0] }
+h1 := fn(e : u64) -> u64 { e }
+h2 := fn(e : u64) -> u64 { 0 }
+s1 := fn(e : P) -> u64 { e.a }
+s2 := fn(e : P) -> u64 { 0 }
+c1 := fn(e : fn(u64) -> u64) -> u64 { e(41) }
+c2 := fn(e : fn(u64) -> u64) -> u64 { 0 }
+min := fn(p : ptr(u64)) -> u64 { deref(p) }
+main := fn() -> u64 { k : u64 = 1; n : u64 = 42; fs := [k1, k1]; f := fs[1]; x := 1.5; q := ptr(x); f(deref(q)) }
+k1 := fn(e : f64) -> u64 { if e > 1.0 { 42 } else { 0 } }"
+  _vps fnval_function_if both "V := Slice(u64)
+P := struct { a : u64, b : u64 }
+vfirst := fn(s : V) -> u64 { s[0] }
+h1 := fn(e : u64) -> u64 { e }
+h2 := fn(e : u64) -> u64 { 0 }
+s1 := fn(e : P) -> u64 { e.a }
+s2 := fn(e : P) -> u64 { 0 }
+c1 := fn(e : fn(u64) -> u64) -> u64 { e(41) }
+c2 := fn(e : fn(u64) -> u64) -> u64 { 0 }
+min := fn(p : ptr(u64)) -> u64 { deref(p) }
+main := fn() -> u64 { k : u64 = 1; n : u64 = 42; fs := [c1, c1]; f := fs[1]; f(if k == 1 { i1 } else { i2 }) }
+i1 := fn(y : u64) -> u64 { y + 1 }
+i2 := fn(y : u64) -> u64 { y }"
+  _vps fnval_function_local both "V := Slice(u64)
+P := struct { a : u64, b : u64 }
+vfirst := fn(s : V) -> u64 { s[0] }
+h1 := fn(e : u64) -> u64 { e }
+h2 := fn(e : u64) -> u64 { 0 }
+s1 := fn(e : P) -> u64 { e.a }
+s2 := fn(e : P) -> u64 { 0 }
+c1 := fn(e : fn(u64) -> u64) -> u64 { e(41) }
+c2 := fn(e : fn(u64) -> u64) -> u64 { 0 }
+min := fn(p : ptr(u64)) -> u64 { deref(p) }
+main := fn() -> u64 { k : u64 = 1; n : u64 = 42; f := if k == 1 { c1 } else { c2 }; inc := fn(y : u64) -> u64 { y + 1 }; z := inc; f(z) }"
+  _vps fnval_function_loop both "V := Slice(u64)
+P := struct { a : u64, b : u64 }
+vfirst := fn(s : V) -> u64 { s[0] }
+h1 := fn(e : u64) -> u64 { e }
+h2 := fn(e : u64) -> u64 { 0 }
+s1 := fn(e : P) -> u64 { e.a }
+s2 := fn(e : P) -> u64 { 0 }
+c1 := fn(e : fn(u64) -> u64) -> u64 { e(41) }
+c2 := fn(e : fn(u64) -> u64) -> u64 { 0 }
+min := fn(p : ptr(u64)) -> u64 { deref(p) }
+main := fn() -> u64 { k : u64 = 1; n : u64 = 42; fs := [c1, c1]; f := fs[1]; f(loop { break i1 }) }
+i1 := fn(y : u64) -> u64 { y + 1 }"
+  _vps fnval_library_name both "V := Slice(u64)
+P := struct { a : u64, b : u64 }
+vfirst := fn(s : V) -> u64 { s[0] }
+h1 := fn(e : u64) -> u64 { e }
+h2 := fn(e : u64) -> u64 { 0 }
+s1 := fn(e : P) -> u64 { e.a }
+s2 := fn(e : P) -> u64 { 0 }
+c1 := fn(e : fn(u64) -> u64) -> u64 { e(41) }
+c2 := fn(e : fn(u64) -> u64) -> u64 { 0 }
+min := fn(p : ptr(u64)) -> u64 { deref(p) }
+main := fn() -> u64 { k : u64 = 1; n : u64 = 42; f := min; p := ptr(n); f(p) }"
+  _vps fnval_scalar_deref both "V := Slice(u64)
+P := struct { a : u64, b : u64 }
+vfirst := fn(s : V) -> u64 { s[0] }
+h1 := fn(e : u64) -> u64 { e }
+h2 := fn(e : u64) -> u64 { 0 }
+s1 := fn(e : P) -> u64 { e.a }
+s2 := fn(e : P) -> u64 { 0 }
+c1 := fn(e : fn(u64) -> u64) -> u64 { e(41) }
+c2 := fn(e : fn(u64) -> u64) -> u64 { 0 }
+min := fn(p : ptr(u64)) -> u64 { deref(p) }
+main := fn() -> u64 { k : u64 = 1; n : u64 = 42; f := loop { break h1 }; q := ptr(n); f(deref(q)) }"
+  _vps fnval_scalar_loop_var both "V := Slice(u64)
+P := struct { a : u64, b : u64 }
+vfirst := fn(s : V) -> u64 { s[0] }
+h1 := fn(e : u64) -> u64 { e }
+h2 := fn(e : u64) -> u64 { 0 }
+s1 := fn(e : P) -> u64 { e.a }
+s2 := fn(e : P) -> u64 { 0 }
+c1 := fn(e : fn(u64) -> u64) -> u64 { e(41) }
+c2 := fn(e : fn(u64) -> u64) -> u64 { 0 }
+min := fn(p : ptr(u64)) -> u64 { deref(p) }
+main := fn() -> u64 { k : u64 = 1; n : u64 = 42; f := if k == 1 { h1 } else { h2 }; mut r : u64 = 0; for i in 0..7 { r += f(i) * 2 }; r }"
+  _vps fnval_scalar_match both "V := Slice(u64)
+P := struct { a : u64, b : u64 }
+vfirst := fn(s : V) -> u64 { s[0] }
+h1 := fn(e : u64) -> u64 { e }
+h2 := fn(e : u64) -> u64 { 0 }
+s1 := fn(e : P) -> u64 { e.a }
+s2 := fn(e : P) -> u64 { 0 }
+c1 := fn(e : fn(u64) -> u64) -> u64 { e(41) }
+c2 := fn(e : fn(u64) -> u64) -> u64 { 0 }
+min := fn(p : ptr(u64)) -> u64 { deref(p) }
+main := fn() -> u64 { k : u64 = 1; n : u64 = 42; f := match k { 1 => { h1 }; _ => { h2 } }; z := match k { 1 => { u64(42) }; _ => { u64(1) } }; f(z) }"
+  _vps fnval_struct_elem both "V := Slice(u64)
+P := struct { a : u64, b : u64 }
+vfirst := fn(s : V) -> u64 { s[0] }
+h1 := fn(e : u64) -> u64 { e }
+h2 := fn(e : u64) -> u64 { 0 }
+s1 := fn(e : P) -> u64 { e.a }
+s2 := fn(e : P) -> u64 { 0 }
+c1 := fn(e : fn(u64) -> u64) -> u64 { e(41) }
+c2 := fn(e : fn(u64) -> u64) -> u64 { 0 }
+min := fn(p : ptr(u64)) -> u64 { deref(p) }
+main := fn() -> u64 { k : u64 = 1; n : u64 = 42; f := if k == 1 { s1 } else { s2 }; ps : [P; 2] = [P(a = 1, b = 2), P(a = 42, b = 2)]; f(ps[1]) }"
+  _vps held_a1_v both "V := Slice(u64)
+rg := fn(T : type, s : T) -> u64 { s[1] }
+f := fn(U : type, in out s : U, v : V) -> u64 { z1 := s; z2 := z1; z3 := z2; z4 := z3; z5 := z4; z6 := z5; rg([u64], z6) }
+main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; f(V, t, t) }"
+  _vps held_c1_v both "V := Slice(u64)
+H := struct { v : V, n : u64 }
+f := fn(U : type, in out s : U, v : V) -> u64 { h := H(v = s, n = 1); h.v[1] }
+main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; f(V, t, t) }"
+  _vps held_d1_v both "V := Slice(u64)
+mk := fn(s : V) -> V { s }
+f := fn(U : type, in out s : U, v : V) -> u64 { mut z := mk(v); z = s; z[1] }
+main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; f(V, t, t) }"
+  _vps own_slice_alias both "Slice := fn(T : type) -> type { struct { a : T, b : T, c : T } }
+V := Slice(u64)
+kv := fn(s : V) -> u64 { s.b }
+f := fn(in out s : Slice(u64)) -> u64 { kv(s) }
+main := fn() -> u64 { mut t := Slice(u64)(a = 1, b = 42, c = 3); f(t) }"
+  _vps own_slice_ptr_field both "P := struct { x : u64, y : u64 }
+Slice := fn(T : type) -> type { struct { ptr : T, n : u64, m : u64 } }
+V := Slice(ptr(P))
+H := struct { n : u64, s : Slice(ptr(P)) }
+g := fn(s : V) -> u64 { s.m }
+main := fn() -> u64 { mut p := P(x = 1, y = 2); mut h := H(n = 1, s = Slice(ptr(P))(ptr = ptr(p), n = 3, m = 42)); g(h.s) }"
+  _vps targ_alias_first both "V := Slice(u64)
+f := fn(U : type, in out s : U) -> u64 { s[1] = s[1] + 1; s[1] }
+main := fn() -> u64 { mut a : [u64; 4] = [10, 40, 30, 40]; mut t := a[0..4]; x := f(V, t); y := f(Slice(u64), t); y }"
+  _vps targ_fn_value both "W := struct { v : u64 }
+V := Slice(W)
+kv := fn(s : V) -> W { x := s[2]; x }
+kg := fn(X : type, s : X) -> W { x := s[2]; x }
+
+f := fn(U : type, in out s : U) -> u64 { k := kv; y := k(s); y.v }
+main := fn() -> u64 { mut a : [W; 3] = [W(v = 3), W(v = 5), W(v = 42)]; mut t := a[0..3]; f(Slice(W), t) }"
+  _vps targ_forward_alias both "W := struct { v : u64 }
+V := Slice(W)
+kv := fn(s : V) -> W { x := s[2]; x }
+kg := fn(X : type, s : X) -> W { x := s[2]; x }
+
+f := fn(U : type, in out s : U) -> u64 { y := kv(s); y.v }
+main := fn() -> u64 { mut a : [W; 3] = [W(v = 3), W(v = 5), W(v = 42)]; mut t := a[0..3]; f(Slice(W), t) }"
+  _vps targ_forward_alias_targ both "W := struct { v : u64 }
+V := Slice(W)
+kv := fn(s : V) -> W { x := s[2]; x }
+kg := fn(X : type, s : X) -> W { x := s[2]; x }
+
+f := fn(U : type, in out s : U) -> u64 { y := kg(V, s); y.v }
+main := fn() -> u64 { mut a : [W; 3] = [W(v = 3), W(v = 5), W(v = 42)]; mut t := a[0..3]; f(Slice(W), t) }"
+  _vps targ_forward_array both "V := Slice(u64)
+f := fn(U : type, in out s : U) -> u64 { s[1] }
+ha := fn(a : [u64; 2]) -> u64 { mut t := a[0..2]; x := f(V, t); x }
+main := fn() -> u64 { mut a : [u64; 2] = [1, 42]; x := ha(a); x }"
+  _vps targ_forward_value_len both "W := struct { v : u64 }
+V := Slice(W)
+kv := fn(s : V) -> W { x := s[2]; x }
+kg := fn(X : type, s : X) -> W { x := s[2]; x }
+
+kl := fn(s : V) -> u64 { u64(s.len) + 39 }
+f := fn(U : type, s : U) -> u64 { kl(s) }
+main := fn() -> u64 { mut a : [W; 3] = [W(v = 3), W(v = 5), W(v = 42)]; mut t := a[0..3]; f(Slice(W), t) }"
+  _vps targ_generic_to_alias both "V := Slice(u64)
+f := fn(U : type, in out s : U) -> u64 { s[1] = s[1] + 1; s[1] }
+g := fn(U : type, in out s : U) -> u64 { f(U, s) }
+main := fn() -> u64 { mut a : [u64; 4] = [10, 40, 30, 40]; mut t := a[0..4]; x := f(V, t); y := g(Slice(u64), t); y }"
+  _vps targ_on_bracket_bracket both "V := Slice(u64)
+W := [u64]
+id := fn(p : ptr(V)) -> ptr(V) { p }
+rv := fn(s : V) -> u64 { s[1] }
+rg := fn(T : type, s : T) -> u64 { s[1] }
+rh := fn(T : type, in out s : T) -> u64 { s[1] }
+main := fn() -> u64 { mut a : [u64; 4] = [10, 42, 30, 40]; mut t := a[0..4]; w := a[0..1]; f([u64], t) }
+f := fn(U : type, in out s : U) -> u64 { rg([u64], s) }"
+  _vps targ_on_bracket_pair both "V := Slice(u64)
+W := [u64]
+id := fn(p : ptr(V)) -> ptr(V) { p }
+rv := fn(s : V) -> u64 { s[1] }
+rg := fn(T : type, s : T) -> u64 { s[1] }
+rh := fn(T : type, in out s : T) -> u64 { s[1] }
+main := fn() -> u64 { mut a : [u64; 4] = [10, 42, 30, 40]; mut t := a[0..4]; w := a[0..1]; f(V, t) }
+f := fn(U : type, in out s : U) -> u64 { rg([u64], s) }"
+  _vps targ_on_deref_call both "V := Slice(u64)
+W := [u64]
+id := fn(p : ptr(V)) -> ptr(V) { p }
+rv := fn(s : V) -> u64 { s[1] }
+rg := fn(T : type, s : T) -> u64 { s[1] }
+rh := fn(T : type, in out s : T) -> u64 { s[1] }
+main := fn() -> u64 { mut a : [u64; 4] = [10, 42, 30, 40]; mut t := a[0..4]; w := a[0..1]; f(V, t) }
+f := fn(U : type, s : U) -> u64 { rv(deref(id(ptr(s)))) }"
+  _vps targ_on_payload both "V := Slice(u64)
+W := [u64]
+id := fn(p : ptr(V)) -> ptr(V) { p }
+rv := fn(s : V) -> u64 { s[1] }
+rg := fn(T : type, s : T) -> u64 { s[1] }
+rh := fn(T : type, in out s : T) -> u64 { s[1] }
+main := fn() -> u64 { mut a : [u64; 4] = [10, 42, 30, 40]; mut t := a[0..4]; w := a[0..1]; f(V, t) }
+f := fn(U : type, s : U) -> u64 { o := Option(ptr(V)).Some(ptr(s)); match o { Some(q) => { rv(deref(id(q))) }; None => { 0 } } }"
+  _vps targ_on_place_bracket both "V := Slice(u64)
+W := [u64]
+id := fn(p : ptr(V)) -> ptr(V) { p }
+rv := fn(s : V) -> u64 { s[1] }
+rg := fn(T : type, s : T) -> u64 { s[1] }
+rh := fn(T : type, in out s : T) -> u64 { s[1] }
+main := fn() -> u64 { mut a : [u64; 4] = [10, 42, 30, 40]; mut t := a[0..4]; w := a[0..1]; f([u64], t) }
+f := fn(U : type, in out s : U) -> u64 { rh([u64], s) }"
+  _vps targ_on_place_copy both "V := Slice(u64)
+W := [u64]
+id := fn(p : ptr(V)) -> ptr(V) { p }
+rv := fn(s : V) -> u64 { s[1] }
+rg := fn(T : type, s : T) -> u64 { s[1] }
+rh := fn(T : type, in out s : T) -> u64 { s[1] }
+main := fn() -> u64 { mut a : [u64; 4] = [10, 42, 30, 40]; mut t := a[0..4]; w := a[0..1]; f(V, t) }
+f := fn(U : type, in out s : U) -> u64 { z := s; rg([u64], z) }"
+  _vps targ_on_place_copy_out both "V := Slice(u64)
+W := [u64]
+id := fn(p : ptr(V)) -> ptr(V) { p }
+rv := fn(s : V) -> u64 { s[1] }
+rg := fn(T : type, s : T) -> u64 { s[1] }
+rh := fn(T : type, in out s : T) -> u64 { s[1] }
+main := fn() -> u64 { mut a : [u64; 4] = [10, 42, 30, 40]; mut t := a[0..4]; w := a[0..1]; f(Slice(u64), t) }
+f := fn(U : type, in out s : U) -> u64 { mut z := s; rh([u64], z) }"
+  _vps targ_on_place_copy_ptr both "V := Slice(u64)
+W := [u64]
+id := fn(p : ptr(V)) -> ptr(V) { p }
+rv := fn(s : V) -> u64 { s[1] }
+rg := fn(T : type, s : T) -> u64 { s[1] }
+rh := fn(T : type, in out s : T) -> u64 { s[1] }
+main := fn() -> u64 { mut a : [u64; 4] = [10, 42, 30, 40]; mut t := a[0..4]; w := a[0..1]; f(V, t) }
+f := fn(U : type, in out s : U) -> u64 { z := s; q := ptr(z); rg([u64], deref(q)) }"
+  _vps targ_on_place_ptr both "V := Slice(u64)
+W := [u64]
+id := fn(p : ptr(V)) -> ptr(V) { p }
+rv := fn(s : V) -> u64 { s[1] }
+rg := fn(T : type, s : T) -> u64 { s[1] }
+rh := fn(T : type, in out s : T) -> u64 { s[1] }
+main := fn() -> u64 { mut a : [u64; 4] = [10, 42, 30, 40]; mut t := a[0..4]; w := a[0..1]; f(V, t) }
+f := fn(U : type, in out s : U) -> u64 { q := ptr(s); rg([u64], deref(q)) }"
+  _vps targ_out_deref both "V := Slice(u64)
+W := [u64]
+id := fn(p : ptr(V)) -> ptr(V) { p }
+rv := fn(s : V) -> u64 { s[1] }
+rg := fn(T : type, s : T) -> u64 { s[1] }
+rh := fn(T : type, in out s : T) -> u64 { s[1] }
+main := fn() -> u64 { mut a : [u64; 4] = [10, 42, 30, 40]; mut t := a[0..4]; w := a[0..1]; q := ptr(t); rh([u64], deref(q)) }"
+  _vps targ_out_deref_unchecked both "V := Slice(u64)
+W := [u64]
+id := fn(p : ptr(V)) -> ptr(V) { p }
+rv := fn(s : V) -> u64 { s[1] }
+rg := fn(T : type, s : T) -> u64 { s[1] }
+rh := fn(T : type, in out s : T) -> u64 { s[1] }
+main := fn() -> u64 { mut a : [u64; 4] = [10, 42, 30, 40]; mut t := a[0..4]; w := a[0..1]; q := ptr(t); rh([u64], unchecked deref(q)) }"
+  _vps targ_out_field both "V := Slice(u64)
+W := [u64]
+id := fn(p : ptr(V)) -> ptr(V) { p }
+rv := fn(s : V) -> u64 { s[1] }
+rg := fn(T : type, s : T) -> u64 { s[1] }
+rh := fn(T : type, in out s : T) -> u64 { s[1] }
+main := fn() -> u64 { mut a : [u64; 4] = [10, 42, 30, 40]; mut t := a[0..4]; w := a[0..1]; h := H(v = t, n = 1); rh([u64], h.v) }
+H := struct { v : V, n : u64 }"
+  _vps targ_out_field_elem both "V := Slice(u64)
+W := [u64]
+id := fn(p : ptr(V)) -> ptr(V) { p }
+rv := fn(s : V) -> u64 { s[1] }
+rg := fn(T : type, s : T) -> u64 { s[1] }
+rh := fn(T : type, in out s : T) -> u64 { s[1] }
+main := fn() -> u64 { mut a : [u64; 4] = [10, 42, 30, 40]; mut t := a[0..4]; w := a[0..1]; h := H(v = t, n = 1); hs : [H; 2] = [H(v = t, n = 1), H(v = t, n = 1)]; rh([u64], hs[1].v) }
+H := struct { v : V, n : u64 }"
+  _vps targ_out_field_ptr both "V := Slice(u64)
+W := [u64]
+id := fn(p : ptr(V)) -> ptr(V) { p }
+rv := fn(s : V) -> u64 { s[1] }
+rg := fn(T : type, s : T) -> u64 { s[1] }
+rh := fn(T : type, in out s : T) -> u64 { s[1] }
+main := fn() -> u64 { mut a : [u64; 4] = [10, 42, 30, 40]; mut t := a[0..4]; w := a[0..1]; h := H(v = t, n = 1); p := ptr(h); rh([u64], p.v) }
+H := struct { v : V, n : u64 }"
+  _vps targ_out_unchecked both "V := Slice(u64)
+W := [u64]
+id := fn(p : ptr(V)) -> ptr(V) { p }
+rv := fn(s : V) -> u64 { s[1] }
+rg := fn(T : type, s : T) -> u64 { s[1] }
+rh := fn(T : type, in out s : T) -> u64 { s[1] }
+main := fn() -> u64 { mut a : [u64; 4] = [10, 42, 30, 40]; mut t := a[0..4]; w := a[0..1]; rh([u64], unchecked t) }"
+  _vps targ_pair_or_call both "V := Slice(u64)
+W := [u64]
+id := fn(p : ptr(V)) -> ptr(V) { p }
+rv := fn(s : V) -> u64 { s[1] }
+rg := fn(T : type, s : T) -> u64 { s[1] }
+rh := fn(T : type, in out s : T) -> u64 { s[1] }
+main := fn() -> u64 { mut a : [u64; 4] = [10, 42, 30, 40]; mut t := a[0..4]; w := a[0..1]; rg([u64], if a[0] == 10 { t } else { rm(t) }) }
+rm := fn(s : V) -> V { s }"
+  _vps targ_pair_or_call_taken both "V := Slice(u64)
+W := [u64]
+id := fn(p : ptr(V)) -> ptr(V) { p }
+rv := fn(s : V) -> u64 { s[1] }
+rg := fn(T : type, s : T) -> u64 { s[1] }
+rh := fn(T : type, in out s : T) -> u64 { s[1] }
+main := fn() -> u64 { mut a : [u64; 4] = [10, 42, 30, 40]; mut t := a[0..4]; w := a[0..1]; rg([u64], if a[0] == 11 { t } else { rm(t) }) }
+rm := fn(s : V) -> V { s }"
+  _vps targ_param_to_alias_len both "V := Slice(u64)
+f := fn(U : type, in out s : U) -> u64 { u64(s.len) + 38 }
+g := fn(in out s : Slice(u64)) -> u64 { f(V, s) }
+main := fn() -> u64 { mut a : [u64; 4] = [10, 40, 30, 40]; mut t := a[0..4]; g(t) }"
+  _vps targ_word_copy both "V := Slice(u64)
+W := [u64]
+id := fn(p : ptr(V)) -> ptr(V) { p }
+rv := fn(s : V) -> u64 { s[1] }
+rg := fn(T : type, s : T) -> u64 { s[1] }
+rh := fn(T : type, in out s : T) -> u64 { s[1] }
+main := fn() -> u64 { mut a : [u64; 4] = [10, 42, 30, 40]; mut t := a[0..4]; w := a[0..1]; f(W, t) }
+rl := fn(s : Slice(u64)) -> u64 { if s.len == 4 { s[1] } else { 9 } }
+f := fn(U : type, s : U) -> u64 { z := s; rl(z) }"
+  _vps targ_word_copy_bracket both "V := Slice(u64)
+W := [u64]
+id := fn(p : ptr(V)) -> ptr(V) { p }
+rv := fn(s : V) -> u64 { s[1] }
+rg := fn(T : type, s : T) -> u64 { s[1] }
+rh := fn(T : type, in out s : T) -> u64 { s[1] }
+main := fn() -> u64 { mut a : [u64; 4] = [10, 42, 30, 40]; mut t := a[0..4]; w := a[0..1]; f([u64], t) }
+rl := fn(in out s : Slice(u64)) -> u64 { if s.len == 4 { s[1] } else { 9 } }
+f := fn(U : type, s : U) -> u64 { mut z := s; q := ptr(z); rl(deref(q)) }"
+  _vps targ_word_ptr_out both "V := Slice(u64)
+W := [u64]
+id := fn(p : ptr(V)) -> ptr(V) { p }
+rv := fn(s : V) -> u64 { s[1] }
+rg := fn(T : type, s : T) -> u64 { s[1] }
+rh := fn(T : type, in out s : T) -> u64 { s[1] }
+main := fn() -> u64 { mut a : [u64; 4] = [10, 42, 30, 40]; mut t := a[0..4]; w := a[0..1]; f(W, t) }
+rl := fn(in out s : Slice(u64)) -> u64 { if s.len == 4 { s[1] } else { 9 } }
+f := fn(U : type, s : U) -> u64 { q := ptr(s); rl(deref(q)) }"
+  _vps turn_s2 both "V := Slice(u64)
+rg := fn(T : type, s : T) -> u64 { s[1] }
+rv := fn(s : V) -> u64 { s[1] }
+f := fn(U : type, in out s : U, v : V) -> u64 { mut r : u64 = 0; if v.len == 2 { z := s; r = rg([u64], z) }; if v.len == 3 { z := v; r = rv(z) }; r }
+main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; mut b : [u64; 2] = [11, 42]; mut t2 := b[0..2]; f(V, t, t2) }"
+  _vps turn_t10 both "V := Slice(u64)
+rv := fn(s : V) -> u64 { s[1] }
+f := fn(U : type, in out s : U, v : V) -> u64 { mut z := v; if v.len == 2 { z = s }; rv(z) }
+main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; mut b : [u64; 2] = [11, 42]; mut t2 := b[0..2]; f(V, t, t2) }"
+  _vps turn_t9 both "V := Slice(u64)
+f := fn(U : type, in out s : U, v : V) -> u64 { mut z := v; if v.len == 2 { z = s }; z[1] }
+main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; mut b : [u64; 2] = [11, 42]; mut t2 := b[0..2]; f(V, t, t2) }"
+  _vps twice_n4 both "ru := fn(e : u64) -> u64 { e }
+main := fn() -> u64 { a : [u64; 2] = [10, 42]; t := a[0..2]; f := loop { break ru }; mut s : u64 = 0; if t.len == 1 { i := 3; s = f(i) }; for i in 0..3 { s += f(i) }; s + 39 }"
+  _vps view_wrap_pcallin both "V := Slice(u64)
+mk := fn(t : ptr(V)) -> ptr(V) { t }
+g := fn(s : V) -> u64 { s[2] }
+main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; g(deref(mk(ptr(t)))) }"
+  _vps alias_kept_a1a both "V := Slice(u64)
+g := fn(in out s : V) -> u64 { s[2] }
+main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut h : V = t; r := g(h); r }"
+  _vps alias_kept_a1b both "V := Slice(u64)
+g := fn(in out s : V) -> u64 { s[2] }
+f := fn(in out s : Slice(u64)) -> u64 { q := ptr(mut s); g(deref(q)) }
+main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; f(t) }"
+  _vps alias_kept_a1c both "V := Slice(u64)
+H := struct { n : u64, s : Slice(u64) }
+g := fn(U : type, in out s : U) { s[1] = 42 }
+main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut h := H(n = 1, s = t); g(V, h.s); a[1] }"
+  _vps alias_kept_a1d both "V := Slice(u64)
+H := struct { n : u64, s : Slice(u64) }
+g := fn(s : V) -> u64 { s[2] }
+main := fn() -> u64 { mut a : [u64; 4] = [1, 2, 42, 4]; mut t := a[0..4]; mut h : [H; 2] = [H(n = 1, s = t), H(n = 1, s = t)]; r := g(h[1].s); r }"
+  _vps alias_kept_a2a both "Slice := fn(T : type) -> type { struct { a : T, b : T, c : T } }
+V := Slice(u64)
+kv := fn(s : V) -> u64 { s.b }
+f := fn(in out s : Slice(u64)) -> u64 { kv(s) }
+main := fn() -> i32 { mut t := Slice(u64)(a = 1, b = 42, c = 3); r := f(t); i32(r) }"
+  _vps alias_kept_a2b both "P := struct { x : u64, y : u64 }
+Slice := fn(T : type) -> type { struct { ptr : T, n : u64, m : u64 } }
+V := Slice(ptr(P))
+H := struct { n : u64, s : Slice(ptr(P)) }
+g := fn(s : V) -> u64 { s.m }
+main := fn() -> i32 { mut p := P(x = 1, y = 2); mut h := H(n = 1, s = Slice(ptr(P))(ptr = ptr(p), n = 3, m = 42)); r := g(h.s); i32(r) }"
+  _vps alias_kept_a3 both "Names := Slice(str)
+sum := fn(s : Slice(u8)) -> u64 { u64(s[0]) + u64(s[1]) }
+each := fn(in out s : Slice(u8), g : fn(Slice(u8)) -> u64) -> u64 { g(s) }
+main := fn() -> u64 { mut a : [u8; 2] = [40, 2]; mut t := a[0..2]; r := each(t, sum); r }"
+  _vps alias_kept_p02 both "V := Slice(u64)
+H := struct { v : V, n : u64 }
+ru := fn(e : u64) -> u64 { e }
+main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut b : [u64; 2] = [7, 8]; mut t := a[0..2]; mut u := b[0..2]; hs := [H(v = u, n = 1), H(v = t, n = 1)]; k := t.len; mut r : u64 = 0; x := hs[1].v; if k == 2 { x := 42; r = ru(x) }; r }"
+  _vps alias_kept_p03 both "V := Slice(u64)
+H := struct { v : V, n : u64 }
+rg := fn(T : type, s : T) -> u64 { s[1] }
+main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut b : [u64; 2] = [7, 8]; mut t := a[0..2]; mut u := b[0..2]; hs := [H(v = u, n = 1), H(v = t, n = 1)]; z := hs[1].v; rg([u64], z) }"
+  _vps alias_kept_p09 both "V := Slice(u64)
+H := struct { v : V, n : u64 }
+rg := fn(T : type, s : T) -> u64 { s[1] }
+f := fn(in out s : V, hs : Slice(H)) -> u64 { rg([u64], hs[1].v) }
+main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut b : [u64; 2] = [7, 8]; mut t := a[0..2]; mut u := b[0..2]; hs := [H(v = u, n = 1), H(v = t, n = 1)]; f(u, hs[0..2]) }"
+  _vps alias_kept_p10 both "V := Slice(u64)
+H := struct { v : V, n : u64 }
+rio := fn(T : type, in out s : T) -> u64 { s[1] }
+f := fn(in out s : V, v : V) -> u64 { mut h := H(v = v, n = 1); rio([u64], h.v) }
+main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut b : [u64; 2] = [7, 8]; mut t := a[0..2]; mut u := b[0..2]; f(u, t) }"
+  ## A view passed on, copied, held and read back: the callee reads the elements, never the pair's address.
+  _vps view_whole_passed_on both 'rg := fn(T : type, q : T) -> u64 { q[1] }
+f := fn(U : type, in out s : U) -> u64 { rg([u64], s) }
+main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; f(Slice(u64), t) }'
+  _vps view_whole_copied_alias both 'V := Slice(u64)
+g := fn(q : V) -> u64 { q[1] }
+f := fn(U : type, in out s : U) -> u64 { z := s; g(z) }
+main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; f(Slice(u64), t) }'
+  _vps view_whole_copied_generic both 'V := Slice(u64)
+rg := fn(T : type, q : T) -> u64 { q[1] }
+f := fn(U : type, in out s : U) -> u64 { z := s; rg([u64], z) }
+main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; f(Slice(u64), t) }'
+  _vps view_whole_if_of_two both 'V := Slice(u64)
+rg := fn(T : type, q : T) -> u64 { q[1] }
+f := fn(v : V, w : V, k : u64) -> u64 { z := if k == 1 { v } else { w }; rg([u64], z) }
+main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; mut b : [u64; 2] = [7, 8]; f(t, b[0..2], 1) }'
+  _vps view_whole_nested_field_copy both 'V := Slice(u64)
+H := struct { v : V }
+HH := struct { h : H }
+rv := fn(s : V) -> u64 { s[1] }
+main := fn() -> u64 { mut a : [u64; 4] = [10, 42, 30, 40]; mut t := a[0..4]; c := HH(h = H(v = t)); z := c.h.v; rv(z) }'
+  _vps view_whole_field_in_out both 'V := Slice(u64)
+W := [u64]
+H := struct { v : V }
+rgi := fn(T : type, in out s : T) -> u64 { s[1] }
+main := fn() -> u64 { mut a : [u64; 3] = [10, 42, 30]; mut t := a[0..3]; mut h := H(v = t); rgi(W, h.v) }'
+  _vps view_whole_option_payload both 'V := Slice(u64)
+rg := fn(T : type, q : T) -> u64 { q[1] }
+f := fn(U : type, in out s : U) -> u64 { b := Option(U).Some(s); match b { Some(y) => { rg([u64], y) }; None => { 0 } } }
+main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; f(Slice(u64), t) }'
+  _vps view_whole_tuple_part_len both 'V := Slice(u64)
+f := fn(in out s : V, v : V) -> u64 { x := (v, 1); mut z := s; z = x.0; u64(z.len) + 39 }
+main := fn() -> u64 { mut a : [u64; 3] = [10, 42, 30]; mut t := a[0..3]; f(t, t) }'
+  _vps view_whole_unchecked_in_out both 'W := [u64]
+rgi := fn(T : type, in out s : T) -> u64 { s[1] }
+main := fn() -> u64 { mut a : [u64; 2] = [10, 42]; mut t := a[0..2]; rgi(W, unchecked t) }'
+  _vps view_whole_field_alias_targ both 'V := Slice(u64)
+H := struct { v : V }
+rgi := fn(T : type, in out s : T) -> u64 { s[1] }
+main := fn() -> u64 { mut a : [u64; 3] = [10, 42, 30]; mut t := a[0..3]; mut h := H(v = t); rgi(V, h.v) }'
+  _vps view_whole_field_written_slice both 'W := [u64]
+H := struct { v : Slice(u64) }
+rgi := fn(T : type, in out s : T) -> u64 { s[1] }
+main := fn() -> u64 { mut a : [u64; 3] = [10, 42, 30]; mut t := a[0..3]; mut h := H(v = t); rgi(W, h.v) }'
+  _vps view_whole_field_second both 'V := Slice(u64)
+W := [u64]
+H := struct { k : u64, v : V }
+rgi := fn(T : type, in out s : T) -> u64 { s[1] }
+main := fn() -> u64 { mut a : [u64; 3] = [10, 42, 30]; mut t := a[0..3]; mut h := H(k = 1, v = t); rgi(W, h.v) }'
+  _vps view_whole_deref_in_out both 'V := Slice(u64)
+W := [u64]
+rgi := fn(T : type, in out s : T) -> u64 { s[1] }
+main := fn() -> u64 { mut a : [u64; 3] = [10, 42, 30]; mut t := a[0..3]; mut q := ptr(t); rgi(W, deref(q)) }'
+  _vps view_whole_field_store_through both 'V := Slice(u64)
+W := [u64]
+H := struct { v : V }
+rgi := fn(T : type, in out s : T) -> u64 { s[1] = 42; 0 }
+main := fn() -> u64 { mut a : [u64; 3] = [10, 2, 30]; mut t := a[0..3]; mut h := H(v = t); x := rgi(W, h.v); a[1] + x }'
+  _vps view_whole_field_nested both 'V := Slice(u64)
+W := [u64]
+H := struct { v : V }
+G := struct { h : H }
+rgi := fn(T : type, in out s : T) -> u64 { s[1] }
+main := fn() -> u64 { mut a : [u64; 3] = [10, 42, 30]; mut t := a[0..3]; mut g := G(h = H(v = t)); rgi(W, g.h.v) }'
+  ## A view reached another way than by its own name, given to `in out s : T`, and a view handed on to `[T]`.
+  _vps view_deref_of_address both 'ri := fn(T : type, in out s : T) -> u64 { s[1] }
+main := fn() -> u64 { mut a : [u64; 4] = [7, 42, 7, 7]; mut t := a[0..4]; ri([u64], deref(ptr(t))) }'
+  _vps view_deref_pointer_copy both 'ri := fn(T : type, in out s : T) -> u64 { s[1] }
+main := fn() -> u64 { mut a : [u64; 4] = [7, 42, 7, 7]; mut t := a[0..4]; q := ptr(t); q2 := q; ri([u64], deref(q2)) }'
+  _vps view_deref_pointer_element both 'ri := fn(T : type, in out s : T) -> u64 { s[1] }
+main := fn() -> u64 { mut a : [u64; 4] = [7, 42, 7, 7]; mut t := a[0..4]; qs := [ptr(t), ptr(t)]; ri([u64], deref(qs[1])) }'
+  _vps view_deref_copy_store both 'V := Slice(u64)
+sg := fn(T : type, in out s : T) { s[1] = 9 }
+main := fn() -> u64 { mut a : [u64; 4] = [7, 42, 7, 7]; mut t := a[0..4]; q := ptr(t); q2 := q; sg(V, deref(q2)); a[1] + 33 }'
+  _vps view_unchecked_param both 'ri := fn(T : type, in out s : T) -> u64 { s[1] }
+f := fn(U : type, in out s : U) -> u64 { ri([u64], unchecked s) }
+main := fn() -> u64 { mut a : [u64; 4] = [7, 42, 7, 7]; mut t := a[0..4]; f([u64], t) }'
+  _vps view_unchecked_param_by_value both 'rg := fn(T : type, s : T) -> u64 { s[1] }
+f := fn(U : type, in out s : U) -> u64 { rg(U, unchecked s) }
+main := fn() -> u64 { mut a : [u64; 4] = [7, 42, 7, 7]; mut t := a[0..4]; f([u64], t) }'
+  _vps view_tuple_part_assigned both 'g := fn(s : Slice(u64)) -> u64 { s.len + 38 }
+f := fn(U : type, in out s : U, w : U) -> u64 { x := (s, 1); mut z := w; z = x.0; g(z) }
+main := fn() -> u64 { mut a : [u64; 4] = [7, 42, 7, 7]; mut t := a[0..4]; f(Slice(u64), t, t) }'
+  _vps view_structs_to_bracket both 'P := struct { a : u64, b : u64 }
+rp := fn(T : type, s : T) -> u64 { s[1].b }
+f := fn(U : type, in out s : U) -> u64 { rp([P], s) }
+main := fn() -> u64 { mut a : [P; 2] = [P(a = 1, b = 2), P(a = 3, b = 42)]; mut t := a[0..2]; f(Slice(P), t) }'
+  _vps view_unused_alias_deref default 'X := Slice(u16)
+P := struct { a : u64, b : u64 }
+g := fn(in out s : Slice(P)) -> u64 { s[1].b }
+f := fn(s : Slice(P)) -> u64 { q := ptr(s); mut z := deref(q); g(z) }
+main := fn() -> u64 { mut a : [P; 2] = [P(a = 1, b = 2), P(a = 3, b = 42)]; mut t := a[0..2]; f(t) }'
+  _vps view_unused_alias_if default 'X := Slice(u16)
+P := struct { a : u64, b : u64 }
+g := fn(in out s : Slice(P)) -> u64 { s[1].b }
+f := fn(s : Slice(P), w : Slice(P), k : u64) -> u64 { e := s; mut z := if k == 1 { e } else { w }; g(z) }
+main := fn() -> u64 { mut a : [P; 2] = [P(a = 1, b = 2), P(a = 3, b = 42)]; mut t := a[0..2]; f(t, t, 1) }'
+  _vps view_if_of_params_generic default 'P := struct { a : u64, b : u64 }
+g := fn(T : type, in out s : T) -> u64 { x := s[1]; x.a + x.b }
+f := fn(s : Slice(P), w : Slice(P), k : u64) -> u64 { mut z := if k == 1 { s } else { w }; g(Slice(P), z) }
+main := fn() -> u64 { mut a : [P; 2] = [P(a = 1, b = 10), P(a = 40, b = 2)]; mut t := a[0..2]; mut u := t; f(t, u, 1) }'
+  _vps view_unchecked_copy_str default 'g := fn(T : type, in out s : T) -> u64 { s.len + 39 }
+f := fn(U : type, s : U) -> u64 { mut z := unchecked s; g(Slice(str), z) }
+main := fn() -> u64 { mut a : [str; 3] = ["q", "abcd", "q"]; mut t := a[0..3]; f(Slice(str), t) }'
+  _vps view_if_len default 'P := struct { a : u64, b : u64 }
+g := fn(T : type, in out s : T) -> u64 { s.len + 39 }
+f := fn(s : Slice(P), w : Slice(P), k : u64) -> u64 { mut z := if k == 1 { s } else { w }; g(Slice(P), z) }
+main := fn() -> u64 { mut a : [P; 3] = [P(a = 1, b = 9), P(a = 40, b = 2), P(a = 1, b = 9)]; mut c : [P; 3] = [P(a = 1, b = 9), P(a = 1, b = 9), P(a = 1, b = 9)]; mut t := a[0..3]; mut u := c[0..3]; f(t, u, 1) }'
+  _vps view_if_read default 'P := struct { a : u64, b : u64 }
+g := fn(T : type, in out s : T) -> u64 { x := s[1]; x.a + x.b }
+f := fn(s : Slice(P), w : Slice(P), k : u64) -> u64 { mut z := if k == 1 { s } else { w }; g(Slice(P), z) }
+main := fn() -> u64 { mut a : [P; 3] = [P(a = 1, b = 9), P(a = 40, b = 2), P(a = 1, b = 9)]; mut c : [P; 3] = [P(a = 1, b = 9), P(a = 1, b = 9), P(a = 1, b = 9)]; mut t := a[0..3]; mut u := c[0..3]; f(t, u, 1) }'
+  ## An annotated copy of a view, given by value to a parameter that takes the elements.
+  _vps view_annotated_copy_bracket both 'rg := fn(T : type, s : T) -> u64 { x := s[1]; x }
+main := fn() -> u64 { k : u64 = 1; mut a : [u64; 4] = [7, 42, 7, 7]; mut c : [u64; 4] = [7, 7, 7, 7]; mut t := a[0..3]; mut w := c[0..3]; z : Slice(u64) = t; rg([u64], z) }'
+  _vps view_annotated_bracket_copy both 'rg := fn(T : type, s : T) -> u64 { x := s[1]; x }
+main := fn() -> u64 { k : u64 = 1; mut a : [u64; 4] = [7, 42, 7, 7]; mut c : [u64; 4] = [7, 7, 7, 7]; mut t := a[0..3]; mut w := c[0..3]; z : [u64] = t; rg([u64], z) }'
+  _vps view_annotated_copy_alias both 'V := Slice(u64)
+H := struct { v : Slice(u64), n : u64 }
+mk := fn(s : Slice(u64)) -> Slice(u64) { s }
+g := fn(s : V) -> u64 { x := s[1]; x }
+main := fn() -> u64 { k : u64 = 1; mut a : [u64; 4] = [7, 42, 7, 7]; mut c : [u64; 4] = [7, 7, 7, 7]; mut t := a[0..3]; mut w := c[0..3]; z : Slice(u64) = t; g(z) }'
+  _vps view_annotated_copy_alias_targ both 'V := Slice(u64)
+H := struct { v : Slice(u64), n : u64 }
+mk := fn(s : Slice(u64)) -> Slice(u64) { s }
+g := fn(T : type, s : T) -> u64 { x := s[1]; x }
+main := fn() -> u64 { k : u64 = 1; mut a : [u64; 4] = [7, 42, 7, 7]; mut c : [u64; 4] = [7, 7, 7, 7]; mut t := a[0..3]; mut w := c[0..3]; z : Slice(u64) = t; g(V, z) }'
+  _vps view_annotated_copy_structs both 'P := struct { a : u64, b : u64 }
+rp := fn(T : type, s : T) -> u64 { x := s[1]; x.a + x.b }
+main := fn() -> u64 { k : u64 = 1; mut a : [P; 4] = [P(a = 1, b = 9), P(a = 40, b = 2), P(a = 1, b = 9), P(a = 1, b = 9)]; mut c : [P; 4] = [P(a = 1, b = 9), P(a = 1, b = 9), P(a = 1, b = 9), P(a = 1, b = 9)]; mut t := a[0..3]; mut w := c[0..3]; z : Slice(P) = t; rp([P], z) }'
+  _vps view_annotated_payload_structs both 'P := struct { a : u64, b : u64 }
+rp := fn(T : type, s : T) -> u64 { x := s[1]; x.a + x.b }
+EV := enum { A(Slice(P)), B }
+main := fn() -> u64 { k : u64 = 1; mut a : [P; 4] = [P(a = 1, b = 9), P(a = 40, b = 2), P(a = 1, b = 9), P(a = 1, b = 9)]; mut c : [P; 4] = [P(a = 1, b = 9), P(a = 1, b = 9), P(a = 1, b = 9), P(a = 1, b = 9)]; mut t := a[0..3]; mut w := c[0..3]; o := EV.A(t); match o { A(y) => { mut z : Slice(P) = y; rp([P], z) }; B => { 0 } } }'
+  _vps view_annotated_payload_len both 'H := struct { v : Slice(u64), n : u64 }
+mk := fn(s : Slice(u64)) -> Slice(u64) { s }
+g := fn(T : type, s : T) -> u64 { u64(s.len) + 39 }
+main := fn() -> u64 { k : u64 = 1; mut a : [u64; 4] = [7, 42, 7, 7]; mut c : [u64; 4] = [7, 7, 7, 7]; mut t := a[0..3]; mut w := c[0..3]; o := Option(Slice(u64)).Some(t); match o { Some(y) => { z : Slice(u64) = y; g([u64], z) }; None => { 0 } } }'
+  ## A copy of a parameter written as a view keeps its length for a callee that takes the elements.
+  _vps view_param_annotated_copy_for both 'V := Slice(u64)
+sum := fn(s : V) -> u64 { mut r : u64 = 0; for x in s { r = r + x }; r }
+f := fn(s : Slice(u64)) -> u64 { z : Slice(u64) = s; sum(z) }
+main := fn() -> u64 { mut a : [u64; 4] = [7, 20, 8, 7]; mut t := a[0..4]; f(t) }'
+  _vps view_param_annotated_copy_again_for both 'V := Slice(u64)
+sum := fn(s : V) -> u64 { mut r : u64 = 0; for x in s { r = r + x }; r }
+f := fn(s : Slice(u64)) -> u64 { y : Slice(u64) = s; z := y; sum(z) }
+main := fn() -> u64 { mut a : [u64; 4] = [7, 20, 8, 7]; mut t := a[0..4]; f(t) }'
+  _vps view_param_annotated_copy_twice both 'V := Slice(u64)
+sum := fn(s : V) -> u64 { mut r : u64 = 0; for x in s { r = r + x }; r }
+f := fn(s : Slice(u64)) -> u64 { y : Slice(u64) = s; z : Slice(u64) = y; sum(z) }
+main := fn() -> u64 { mut a : [u64; 4] = [7, 20, 8, 7]; mut t := a[0..4]; f(t) }'
+  _vps view_param_annotated_copy_plain_between both 'V := Slice(u64)
+sum := fn(s : V) -> u64 { mut r : u64 = 0; for x in s { r = r + x }; r }
+f := fn(s : Slice(u64)) -> u64 { y : Slice(u64) = s; x := y; z : Slice(u64) = x; sum(z) }
+main := fn() -> u64 { mut a : [u64; 4] = [7, 20, 8, 7]; mut t := a[0..4]; f(t) }'
+  _vps view_param_annotated_copy_len both 'rl := fn(T : type, s : T) -> u64 { s.len + 38 }
+f := fn(in out s : Slice(u64)) -> u64 { z : Slice(u64) = s; rl([u64], z) }
+main := fn() -> u64 { mut a : [u64; 4] = [7, 20, 8, 7]; mut t := a[0..4]; f(t) }'
+  ## The kind of an annotated copy is what its declaration binds, not how the source is laid out.
+  _vps view_annotated_param_copy both 'rg := fn(T : type, s : T) -> u64 { s[1] }
+f := fn(U : type, in out s : U) -> u64 { z : Slice(u64) = s; rg([u64], z) }
+main := fn() -> u64 { mut a : [u64; 4] = [7, 42, 7, 7]; mut t := a[0..4]; f([u64], t) }'
+  _vps view_annotated_param_copy_alias both 'V := Slice(u64)
+rv := fn(s : V) -> u64 { s[1] }
+f := fn(U : type, in out s : U) -> u64 { z : [u64] = s; rv(z) }
+main := fn() -> u64 { mut a : [u64; 4] = [7, 42, 7, 7]; mut t := a[0..4]; f(V, t) }'
+  _vps view_annotated_param_copy_structs both 'P := struct { a : u64, b : u64 }
+rp := fn(T : type, s : T) -> u64 { s[1].b }
+f := fn(U : type, in out s : U) -> u64 { z : Slice(P) = s; rp([P], z) }
+main := fn() -> u64 { mut a : [P; 2] = [P(a = 1, b = 2), P(a = 3, b = 42)]; mut t := a[0..2]; f([P], t) }'
+  _vps view_param_copy_reassigned default 'P := struct { a : u64, b : u64 }
+rv := fn(s : Slice(P)) -> u64 { x := s[1]; x.b }
+f := fn(U : type, in out s : U, v : Slice(P)) -> u64 { mut z := s; z = v; rv(z) }
+main := fn() -> u64 { mut a : [P; 2] = [P(a = 1, b = 2), P(a = 3, b = 42)]; mut t := a[0..2]; f(Slice(P), t, t) }'
+  _vps view_param_copy_reassigned_unchecked default 'X := Slice(u16)
+P := struct { a : u64, b : u64 }
+rv := fn(s : Slice(P)) -> u64 { x := s[1]; x.b }
+f := fn(U : type, in out s : U, v : Slice(P)) -> u64 { mut z := s; z = unchecked v; rv(z) }
+main := fn() -> u64 { mut a : [P; 2] = [P(a = 1, b = 2), P(a = 3, b = 42)]; mut t := a[0..2]; f(Slice(P), t, t) }'
+  _vps view_annotated_copy_comment both 'rg := fn(T : type, s : T) -> u64 { s[1] }
+main := fn() -> u64 {
+  mut a : [u64; 4] = [7, 42, 7, 7]; mut t := a[0..4]
+  z : Slice(u64) = t ## the copy
+  rg([u64], z)
+  }'
+  _vps view_annotated_copy_next_line both 'rg := fn(T : type, s : T) -> u64 { s[1] }
+main := fn() -> u64 {
+  mut a : [u64; 4] = [7, 42, 7, 7]; mut t := a[0..4]
+  z : Slice(u64) =
+    t
+  rg([u64], z)
+  }'
+  _vps view_annotated_copy_paren both 'V := Slice(u64)
+rv := fn(s : V) -> u64 { s[1] }
+main := fn() -> u64 { mut a : [u64; 4] = [7, 42, 7, 7]; mut t := a[0..4]; z : Slice(u64) = (t); rv(z) }'
+  _vps view_annotated_copy_again both 'rg := fn(T : type, s : T) -> u64 { s[1] }
+main := fn() -> u64 { mut a : [u64; 4] = [7, 42, 7, 7]; mut t := a[0..4]; y : Slice(u64) = t; z := y; rg([u64], z) }'
+  _vps view_handed_on_by_written_slice both 'P := struct { a : u64, b : u64 }
+rp := fn(T : type, s : T) -> u64 { s[1].b }
+g1 := fn(in out s : Slice(P)) -> u64 { rp([P], s) }
+f := fn(U : type, in out s : U) -> u64 { g1(s) }
+main := fn() -> u64 { mut a : [P; 2] = [P(a = 1, b = 2), P(a = 3, b = 42)]; mut t := a[0..2]; f(Slice(P), t) }'
   printf '%s\n' "mut G := \"abcdef\"
 f := fn(in out s : Slice(str)) { mut z : Slice(str) = s; z[1] = G }
 main := fn() -> u64 { mut a : [str; 2] = [\"x\", \"y\"]; mut t := a[0..2]; f(t); u64(a[1].len) + 36 }" > "$d/view_local_str_global.al"
+  ## A store into a `str` element of a view given as a type argument wrote the pointer and left the old length.
+  printf '%s\n' "f := fn(U : type, in out s : U) { s[1] = \"abc\" }
+main := fn() -> u64 { mut a : [str; 2] = [\"x\", \"y\"]; mut t := a[0..2]; f(Slice(str), t); u64(a[1].len) + 39 }" > "$d/view_held_store.al"
   local E2E_TEST="$d"
-  for form in named alias direct; do
-    build_reject_has "view_${form}_store" "a store into an element of a view whose type is an alias or a type argument"
-    build_reject_has "view_${form}_str" "a store into an element of a view whose type is an alias or a type argument"
-    build_reject_has "view_${form}_for" "\`for\` over a view whose type is an alias or a type argument"
-    ## The shared IR builds the range of a `Slice(P)` argument, and answers right.
-    [ "$form" = named ] || build_reject_has "view_${form}_range" "a range of a view whose type is an alias or a type argument"
-    build_reject_has "view_${form}_read" "an element of a view whose type is an alias or a type argument"
-    build_reject_has "view_${form}_narrow" "an \`in out\` view whose type is an alias or a type argument"
-  done
-  build_reject_has view_word_literal "a store into an element of a view whose type is an alias or a type argument"
-  build_reject_has view_word_literal_out "a store into an element of a view whose type is an alias or a type argument"
-  build_reject_has view_word_for "\`for\` over a view whose type is an alias or a type argument"
-  build_reject_has view_word_for_out "\`for\` over a view whose type is an alias or a type argument"
   build_reject_has view_word_if_field "is off a local the x86_64 emitter holds as one plain word"
-  build_reject_has view_whole_array "this parameter takes a view, and its argument (the source line above) is a whole array"
-  build_reject_has view_whole_array_plain "this parameter takes a view, and its argument (the source line above) is a whole array"
-  build_reject_has view_wide_return "an element of a view whose type is an alias or a type argument"
+  build_reject_has view_held_store "a store into an element of a view whose type is a type argument"
   build_reject_has view_named_wide "element of type Slice(T) is supported on x86_64 only for Slice(u8)"
   build_reject_has view_local_str_global "element is supported for a str literal, a range slice or a view local"
   build_reject_has view_store_bracket_targ "a write to \`len\` or \`ptr\` of a parameter whose type argument is written \`[T]\`"
@@ -18351,6 +22610,51 @@ check_accept issue1914_named_alloc
 ## the twins trap on its `alloc::with` statement (#2154) and wasm on `sys_mmap` (#1186): deviation rows
 run issue1914_named_alloc 42
 ## the three refusals (test/reject_issue1914_named_*.al) state name and line in `## expect: reject`
+## #2584 / Functions §5.4: named arguments run in the order written, on every target. The twins trap on the string
+## argument of the second (#1184) and do not assemble an overload set (#1206): deviation rows. The packages of the
+## same name (test/package/issue2584_*) and the refusals state their results in `## expect:`
+check_accept issue2584_named_arg_order
+run issue2584_named_arg_order 42
+run_a64 issue2584_named_arg_order 42
+run_rv64 issue2584_named_arg_order 42
+run_wat issue2584_named_arg_order 42
+check_accept issue2584_named_arg_text
+run issue2584_named_arg_text 42
+check_accept issue2584_named_arg_overload
+run issue2584_named_arg_overload 42
+check_accept issue2584_named_arg_quiet
+run issue2584_named_arg_quiet 42
+run_a64 issue2584_named_arg_quiet 42
+run_rv64 issue2584_named_arg_quiet 42
+run_wat issue2584_named_arg_quiet 42
+check_accept issue2584_named_arg_operators
+run issue2584_named_arg_operators 42
+run_a64 issue2584_named_arg_operators 42
+run_rv64 issue2584_named_arg_operators 42
+run_wat issue2584_named_arg_operators 42
+check_accept issue2584_named_arg_inside
+run issue2584_named_arg_inside 42
+run_a64 issue2584_named_arg_inside 42
+run_rv64 issue2584_named_arg_inside 42
+run_wat issue2584_named_arg_inside 42
+## the twins trap on an array argument beside a named call (#1194) and on text (#1184): deviation rows
+check_accept issue2584_named_arg_in_array
+run issue2584_named_arg_in_array 42
+check_accept issue2584_named_arg_parts
+run issue2584_named_arg_parts 42
+check_accept issue2584_named_arg_nested
+run issue2584_named_arg_nested 42
+## a conversion the program declares is an effect; a conversion or a place that may fail traps where it is written
+check_accept issue2584_named_arg_convert
+run issue2584_named_arg_convert 42
+run issue2584_named_arg_range_trap 132
+run issue2584_named_arg_place_trap 132
+run issue2584_named_arg_index_trap 132
+## the twins trap on a call of a function parameter (#1196) and on `t.len` (#1187): deviation rows
+check_accept issue2584_named_arg_names
+run issue2584_named_arg_names 42
+check_accept issue2584_named_arg_typed_index
+run issue2584_named_arg_typed_index 42
 ## #1913 — FN-16 decides elision from both readings: dk(), g(35), h() and step 2 elide; x86 only,
 ## the twins trap `alloc::with` (#2154) and wasm traps sys_mmap (#1186), rows in known-deviations.tsv;
 ## the ambiguous dk(ptr(mut other)) refusal is judged by its `## expect: reject`
@@ -22532,6 +26836,10 @@ run lambda_capture_call_result 42
 check_accept lambda_capture_call_result
 run lambda_capture_enum 42
 check_accept lambda_capture_enum
+## #2598 / Memory §6.1: the legacy capture programs are held above; unassigned capture is refused where the
+## closure is built, where Memory §6.1 reads it, rather than at a later call.
+issue2598_capture_held_test
+check_build_located issue2598_capture_unassigned 5 "unbound name"
 run struct_array_param 42
 check_accept struct_array_param
 run lambda_capture_via_apply 42
@@ -25099,6 +29407,28 @@ ir_a64_instances_held_test
 run_a64_ir ir_a64_own_start 42
 ## a short function with a float, after a longer one was selected
 check_a64_ir_refusal short_float 'the aarch64 selector does not select it' 'half := fn(x : f64) -> f64 { return x / 2.0 }\ng := fn() -> u64 { x := half(4.0)\n  7 }\nmain := fn() -> u64 {\n  mut s : u64 = g()\n  s = s * 2 + 1\n  s = s * 2 + 1\n  s\n}\n'
+## calls by argument names, rewritten before the instances are collected
+run_a64_ir ir_a64_named_calls 42
+## arguments run in the order written, and a namesake in another module lends neither its parameters nor its defaults
+run_a64_ir issue2584_named_arg_order 42
+run_a64_ir package/issue2584_named_callee_module/package 42
+ir_a64_call_module_held_test
+## a default whose names the calling function may read otherwise (#2422): beside a named call, an omitted allocator, and
+## a positional call that shares the default with a named one; and a default that names a parameter
+check_a64_ir_refusal default_named 'this call takes a default .*(#2422).*' 'K : u64 = 2\nf := fn(a : u64, b : u64 = K) -> u64 { a * 10 + b }\nmain := fn() -> u64 {\n  K : u64 = 9\n  if K != 9 { return 1 }\n  f(a = 4)\n}\n'
+check_a64_ir_refusal default_allocator 'this call takes a default .*(#2422).*' 'K : u64 = 2\ntake := fn(ar : ptr(mut Arena), x : u64, y : u64 = K) -> u64 { x + y }\nouter := fn(ar : ptr(mut Arena), K : u64) -> u64 { take(40) + K - K }\nmain := fn() -> u64 {\n  mut ar := Arena(base = unchecked bitcast(ptr(mut bits8), usize(4096)), cap = 0, off = 0)\n  outer(ptr(mut ar), 7)\n}\n'
+check_a64_ir_refusal default_shared 'this call takes a default .*(#2422).*' 'K : u64 = 2\nf := fn(a : u64, b : u64 = K) -> u64 { a * 10 + b }\ng := fn() -> u64 { f(a = 1) }\nmain := fn() -> u64 {\n  K : u64 = 9\n  if K != 9 or g() != 12 { return 1 }\n  f(4)\n}\n'
+check_a64_ir_refusal default_param 'this call takes a default .*(#2422).*' 'f := fn(a : u64, b : u64 = a + 1) -> u64 { a * 10 + b }\nmain := fn() -> u64 { a : u64 = 9\n  if a != 9 { return 1 }\n  f(a = 4) }\n'
+## a call that may omit its allocator, where the function it means cannot be told before the types are known
+check_a64_ir_refusal method_same 'this call may leave out arguments, and more than one function may be the one it calls (Functions §1.4).* pass every argument' 'A := struct { v : u64 }\nB := struct { v : u64 }\nput := fn(self : A, ar : ptr(mut Arena)) -> u64 { self.v }\nput := fn(self : A, k : u64, ar : ptr(mut Arena)) -> u64 { self.v + k }\ng := fn(ar : ptr(mut Arena)) -> u64 {\n  x := A(v = 40)\n  x.put(2)\n}\nmain := fn() -> u64 {\n  mut ar := Arena(base = unchecked bitcast(ptr(mut bits8), usize(4096)), cap = 0, off = 0)\n  g(ptr(mut ar))\n}\n'
+check_a64_ir_refusal method_branch 'this call may leave out arguments, and more than one function may be the one it calls (Functions §1.4).* pass every argument' 'A := struct { v : u64 }\nB := struct { v : u64 }\nput := fn(self : A, ar : ptr(mut Arena), y : u64 = 2) -> u64 { self.v + y }\nput := fn(self : B, ar : ptr(mut Arena), y : u64 = 9) -> u64 { self.v + y }\ng := fn(ar : ptr(mut Arena)) -> u64 {\n  x := if true { A(v = 40) } else { A(v = 1) }\n  x.put()\n}\nmain := fn() -> u64 {\n  mut ar := Arena(base = unchecked bitcast(ptr(mut bits8), usize(4096)), cap = 0, off = 0)\n  g(ptr(mut ar))\n}\n'
+check_a64_ir_refusal method_generic 'this call may leave out arguments, and more than one function may be the one it calls (Functions §1.4).* pass every argument' 'A := struct { v : u64 }\nB := struct { v : u64 }\nput := fn(self : A, ar : ptr(mut Arena), y : u64 = 2) -> u64 { self.v + y }\nput := fn(self : B, ar : ptr(mut Arena), y : u64 = 9) -> u64 { self.v + y }\nh := fn(T : type, x : T, ar : ptr(mut Arena)) -> u64 { x.put() }\ng := fn(ar : ptr(mut Arena)) -> u64 {\n  x := A(v = 40)\n  h(A, x, ar)\n}\nmain := fn() -> u64 {\n  mut ar := Arena(base = unchecked bitcast(ptr(mut bits8), usize(4096)), cap = 0, off = 0)\n  g(ptr(mut ar))\n}\n'
+check_a64_ir_refusal method_shared 'more than one function may be the one this call means, and a local that has the name of a module-level value .*(#432); .* pass every argument' 'A := struct { v : u64 }\nB := struct { v : u64 }\nx : u64 = 5\nput := fn(self : A, ar : ptr(mut Arena), y : u64 = 2) -> u64 { self.v + y }\nput := fn(self : B, ar : ptr(mut Arena), y : u64 = 9) -> u64 { self.v + y }\ng := fn(ar : ptr(mut Arena), o : Option(A)) -> u64 { match o { Some(x) => { x.put() }; None => { 1 } } }\nmain := fn() -> u64 {\n  mut ar := Arena(base = unchecked bitcast(ptr(mut bits8), usize(4096)), cap = 0, off = 0)\n  g(ptr(mut ar), Option(A).Some(A(v = 40)))\n}\n'
+check_a64_ir_refusal method_free 'this call may leave out arguments, and more than one function may be the one it calls (Functions §1.4).* pass every argument' 'A := struct { v : u64 }\nB := struct { v : u64 }\nf := fn(ar : ptr(mut Arena), a : u64, b : u64 = 2) -> u64 { a + b }\nf := fn(a : str) -> u64 { 1 }\ng := fn(ar : ptr(mut Arena)) -> u64 { f(40) }\nmain := fn() -> u64 {\n  mut ar := Arena(base = unchecked bitcast(ptr(mut bits8), usize(4096)), cap = 0, off = 0)\n  g(ptr(mut ar))\n}\n'
+## an operator that a rewrite made a call is refused where it stands in the source
+check_a64_ir_refusal default_at 'this call takes a default .*(#2422).* by its name, with every argument' 'K : u64 = 2\nA := struct { x : u64 }\nat := fn(self : A, i : usize, k : u64 = K) -> u64 { self.x + u64(i) * k }\nmain := fn() -> u64 {\n  K : u64 = 9\n  if K != 9 { return 1 }\n  a := A(x = 40)\n  a[1]\n}\n'
+check_a64_ir_refusal default_index_set 'this call takes a default .*(#2422).* by its name, with every argument' 'K : u64 = 2\nA := struct { x : u64 }\nindex_set := fn(in out self : A, i : usize, v : u64, k : u64 = K) { self.x = v + k }\nmain := fn() -> u64 {\n  K : u64 = 9\n  if K != 9 { return 1 }\n  mut a := A(x = 1)\n  a[1] = 40\n  a.x\n}\n'
+check_a64_ir_refusal default_index_range 'this call takes a default .*(#2422).* by its name, with every argument' 'A := struct { x : u64 }\nK : u64 = 2\nindex_range := fn(self : A, lo : usize, hi : usize, k : u64 = K) -> u64 { self.x + k }\nmain := fn() -> u64 {\n  K : u64 = 9\n  if K != 9 { return 1 }\n  a := A(x = 40)\n  a[0..1]\n}\n'
 check_a64_ir_refusal label 'another symbol of the program has the same name' 'pick := fn(T : type, v : T) -> T { v }\npick__u64 := fn(v : u64) -> u64 { v + 1 }\nmain := fn() -> u64 { pick(u64, 20) + pick__u64(21) }\n'
 ## #2194 — a result of more than eight words is written through x8.
 run_a64_ir ir_a64_wide_result 42
@@ -26119,6 +30449,9 @@ issue993_qualified_print_body_held_test
 issue1756_alias_argument_type_held_test
 issue2347_alias_beside_same_name_held_test
 issue2490_string_in_value_loop_held_test
+issue1860_local_beside_module_mut_held_test
+issue2382_nearer_binding_held_test
+issue2297_inner_local_of_other_type_held_test
 
 ## #2027 / Declarations §5, §6.1 — a call through a local that holds a value is refused wherever the local is
 ## bound: a block, a `for`, a value `loop`, a lambda, a `comptime if` or `comptime for`. Once its block has
