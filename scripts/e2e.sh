@@ -2643,7 +2643,7 @@ held_program() { # label, want, target...  (sources on stdin)
   for t in "$@"; do
     case "$t" in
       x86_64)
-        ( cd "$d" && "$CC" -o prog "$in" ) >/dev/null 2>&1 || { echo "FAIL $label($t): compile/link"; fail=1; continue; }
+        ( cd "$d" && timeout 120 "$CC" -o prog "$in" ) >/dev/null 2>&1 || { echo "FAIL $label($t): compile/link"; fail=1; continue; }
         _e2e_exec "$d/prog" >/dev/null 2>&1; got=$? ;;
       aarch64|riscv64)
         tri="$t-unknown-linux-gnu"
@@ -4463,6 +4463,79 @@ pub set := fn(in out q : [u8; 2]) { q[1] = 9 }
 pub write := fn(p : ptr(mut u8)) { deref(p) = 9 }
 pub on := fn(p : ptr(mut u8)) { write(p) }
 EOF
+  ## A function with a pointer to an array of narrow elements for a parameter: which function a call runs is read from
+  ## the whole pointee. Right on main.
+  held_program issue2598_capture_array_pointer 65 x86_64 <<'EOF'
+P := struct { x : u64, y : u64 }
+whole := fn(p : ptr([u8; 2])) -> u64 {
+  q := deref(p)
+  return u64(q[0])
+}
+wide := fn(p : ptr(mut [u32; 2])) -> u64 { return 1 }
+recs := fn(p : ptr([P; 2])) -> u64 { return 1 }
+beside := fn(p : ptr([u8; 4]), q : u8) -> u64 { return u64(q) }
+by_pointer := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  z := whole(ptr(c))
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(9 + z)
+}
+by_place := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  z := whole(c)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(9 + z)
+}
+of_words := fn() -> u64 {
+  mut c : [u32; 2] = [1, 3]
+  z := wide(ptr(mut c))
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(9 + z)
+}
+of_structs := fn() -> u64 {
+  mut c : [P; 2] = [P(x = 1, y = 3), P(x = 1, y = 3)]
+  z := recs(ptr(c))
+  f := fn(n : u64) -> u64 { return n + c[1].y }
+  return f(9 + z)
+}
+of_another := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  d : [u8; 4] = [1, 1, 1, 1]
+  z := beside(ptr(d), c[0])
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(9 + z)
+}
+main := fn() -> u64 {
+  return by_pointer() + by_place() + of_words() + of_structs() + of_another()
+}
+EOF
+  ## Each function an address goes to is asked once, however many calls lead there: 40 functions that each call the next
+  ## one twice, and 8 that all call each other.
+  { for i in $(seq 0 38); do echo "l$i := fn(p : ptr(mut u8), n : u64) { if n == 0 { l$((i + 1))(p, 1) } else { l$((i + 1))(p, 0) } }"; done
+    echo 'l39 := fn(p : ptr(mut u8), n : u64) { deref(p) = 9 }'
+    for i in $(seq 0 7); do
+      echo "m$i := fn(p : ptr(mut u8), n : u64) {"
+      echo '  if n == 0 { deref(p) = 9 ; return }'
+      for j in $(seq 0 7); do echo "  if n == $((j + 1)) { m$j(p, n - 1) }"; done
+      echo '}'
+    done
+    cat <<'EOF'
+chain := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  l0(ptr(mut c[1]), 0)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+round := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  m0(ptr(mut c[1]), 8)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  return f(10)
+}
+main := fn() -> u64 { return chain() + round() }
+EOF
+  } > "$d/deep.al"
+  held_program issue2598_capture_written_deep 38 x86_64 < "$d/deep.al"
   ## A callee that gives the address back keeps it alive: the write behind the closure would be lost.
   held_refusal issue2598_capture_address_handed_on 5 "capturing a non-scalar local whose type is not a directly-bound" <<'EOF'
 same := fn(p : ptr(mut u8)) -> ptr(mut u8) { return p }
@@ -4504,6 +4577,21 @@ main := fn() -> u64 {
   p := g(c)
   f := fn(n : u64) -> u64 { return n + u64(c[1]) }
   deref(p) = 9
+  return f(10)
+}
+EOF
+  ## One of several functions that call each other keeps it, and not the one that is called.
+  held_refusal issue2598_capture_kept_in_a_round 9 "capturing a non-scalar local whose type is not a directly-bound" <<'EOF'
+S := struct { mut p : ptr(mut u8), n : u64 }
+one := fn(in out s : S, p : ptr(mut u8), n : u64) { if n > 0 { two(s, p, n - 1) } else { deref(p) = 4 } }
+two := fn(in out s : S, p : ptr(mut u8), n : u64) { if n > 0 { one(s, p, n - 1) ; last(s, p, n - 1) } }
+last := fn(in out s : S, p : ptr(mut u8), n : u64) { if n > 0 { one(s, p, n - 1) } ; s.p = p }
+main := fn() -> u64 {
+  mut c : [u8; 2] = [1, 3]
+  mut s := S(p = ptr(mut c[0]), n = 1)
+  one(s, ptr(mut c[1]), 3)
+  f := fn(n : u64) -> u64 { return n + u64(c[1]) }
+  deref(s.p) = 9
   return f(10)
 }
 EOF

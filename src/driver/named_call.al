@@ -248,6 +248,8 @@ pub nc_names_value := fn(decls : rt::Vec, cs : usize, cl : usize, src : ptr(u8))
 }
 ## The declaration the driver is reading.
 pub nc_here_decl := fn(decls : rt::Vec) -> Decl { deref(decl_at(Decl, rt::vec_get(decls, NC_AT))) }
+## The index of the declaration the driver is reading.
+pub nc_at := fn() -> usize { NC_AT }
 ## Make the declaration `at` the one the driver is reading and give back the one it was.
 pub nc_go := fn(decls : rt::Vec, at : usize) -> usize {
   was := NC_AT
@@ -1237,23 +1239,30 @@ nc_pointee_shown := fn(p : ptr(Expr), at : Names, depth : usize) -> Shown {
       | Expr::If | Expr::Unchecked | Expr::Bitcast | Expr::Field | Expr::Deref | Expr::Index | Expr::Slice | Expr::StructLit
       | Expr::EnumLit | Expr::ArrayLit | Expr::Call | Expr::Match | Expr::Try | Expr::Loop => {}
   }
-  mut t := sh_span(nc_shown(p, at, depth))
-  if t.n < 3 or str_at((at.src + t.s), 3) != "ptr" { return sh_none() }
+  t := nc_points_to(sh_span(nc_shown(p, at, depth)), at)
+  if t.n == 0 { return sh_none() }
+  sh_type(t, at)
+}
+## What the pointer type written `ty` points to, 0/0 for another type.
+pub nc_points_to := fn(ty : CSpan, at : Names) -> CSpan {
+  none := CSpan(s = 0, n = 0)
+  mut t := ty
+  if t.n < 3 or str_at((at.src + t.s), 3) != "ptr" { return none }
   ## a pointer parameter is recorded without what it points to
   if t.n == 3 {
     e := t.s + t.n
-    if ast::span_is_synthetic(t.s) or str_at((at.src + e), 1) != "(" { return sh_none() }
+    if ast::span_is_synthetic(t.s) or str_at((at.src + e), 1) != "(" { return none }
     c := nc_closing(at.src, e)
-    if c == 0 { return sh_none() }
+    if c == 0 { return none }
     t = CSpan(s = t.s, n = c - t.s)
   }
-  if str_at((at.src + t.s + 3), 1) != "(" { return sh_none() }
+  if str_at((at.src + t.s + 3), 1) != "(" { return none }
   a := lower_layout::typearg_at(at.src, t.s, 3, 0)
   if a.n > 4 and str_at((at.src + a.s), 4) == "mut " {
     m := lower_layout::targ_trim(at.src, a.s + 4, a.n - 4)
-    return sh_type(CSpan(s = m.s, n = m.n), at)
+    return CSpan(s = m.s, n = m.n)
   }
-  sh_type(CSpan(s = a.s, n = a.n), at)
+  CSpan(s = a.s, n = a.n)
 }
 ## The result of the call `e` of the generic function `[cs, cs+cl)` with the arguments `ah`, where that is one of its
 ## type parameters: the type passed for it, or, when the call leaves the types out, the type of the first argument
