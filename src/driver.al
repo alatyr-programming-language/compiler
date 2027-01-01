@@ -7850,7 +7850,7 @@ d_qual_stmts := fn(head : Option(ptr(mut Stmt)), ms : usize, ml : usize, decls :
           Stmt::Break(bv, bd, nx) => { if inner and ir::expr_present(bv) { d_qual_expr(bv, ms, ml, decls, na, src) } }
           Stmt::CompIf(c, th, el, nx) => { if inner { d_qual_expr(c, ms, ml, decls, na, src); d_qual_stmts(th, ms, ml, decls, na, src); d_qual_stmts(el, ms, ml, decls, na, src) } }
           Stmt::CompFor(vs, vl, iv, b, nx) => { if inner { d_qual_stmts(b, ms, ml, decls, na, src) } }
-          Stmt::CompForRange(vs, vl, lo, hi, b, nx) => { if inner { d_qual_expr(lo, ms, ml, decls, na, src); d_qual_expr(hi, ms, ml, decls, na, src); d_qual_stmts(b, ms, ml, decls, na, src) } }
+          Stmt::CompForRange(vs, vl, lo, hi, b, nx) => { if inner { d_qual_expr(lo, ms, ml, decls, na, src); if ir::expr_present(hi) { d_qual_expr(hi, ms, ml, decls, na, src) }; d_qual_stmts(b, ms, ml, decls, na, src) } }
           Stmt::CompMatch(sc, ah, nx) => { if inner { d_qual_arms(ah, ms, ml, decls, na, src) } }
           Stmt::Continue => {}
         }
