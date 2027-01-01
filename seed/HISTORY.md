@@ -3044,6 +3044,34 @@ The original reading note, verbatim:
 #
 # VERSION 0.8.30 -> 0.9.0, MINOR: a verb appears, `alatyr aarch64-ir` (#2188 to #2210), with the corrections listed in CHANGELOG.md.
 # The specification pin (spec 1.15.0 (a target revision, not conformance; known deviations: https://github.com/alatyr-programming-language/compiler/blob/main/scripts/known-deviations.issues.tsv)) did not move.
+
+# ---------------------------------------------------------------------------------------------
+# 0.9.0 -> 0.10.0   promoted 2027-01-01   seed/alatyr := Stage2
+#
+# WHY: emission. The shared IR builds the layout of a type, a store into a place, a view parameter and a
+# struct with fields narrower than a word (#2526, #2498; #2456 to #2459).
+#
+# THE DELTA (normalized .L<N> / .Lra<N>_<k> / .Lxir<N>_<k> / .Lxir<N>_s<k>): 22946 hunks, 180661 added, 118102 removed. One sentence:
+# Read by function: 29 functions of the compiler come from the shared IR instead of the legacy emitter,
+# 17 that already did hold no result slot for an `if` written as a statement (same calls and operations,
+# a smaller frame), `ir::build::ib_lit_step` folds the constant `IB_I64_MIN`, and the global
+# `parser::P_MANIFEST_VALUE` has the byte layout of its struct.
+#
+# CONVERGENCE (bump first; scripts/promote.sh on native x86_64):
+# Stage1 == Stage2 == Stage3 GAS byte-identical (normalized) at 3440567 lines.
+# GAS SHA-256 (Stage2): 6f4966cb76d9e6d6d06edbcf188454704f64f8ad11a2243222a8dfdbaadc4753.
+# Stage2 == Stage3 BINARY SHA-256:
+# 45f5160740cedc5b666d28f0dd9582b78f919905e6b00f41c34f24e7da603678 (17565344 B).
+# All three answer `alatyr 0.10.0, spec 1.15.0 (a target revision, not conformance; known deviations: https://github.com/alatyr-programming-language/compiler/blob/main/scripts/known-deviations.issues.tsv)`. smoke = 42.
+# Superseded seed (0.9.0) SHA-256:
+# 3c91c60a4c9d2c529ebd63e500d5c7dad2e8aa0c389d9064fb992105205dc67b.
+#
+# scripts/fixpoint.sh was re-run on the promoted tree: *** TOOL-1 FIXPOINT: seed == Stage1 == Stage2 (3440567 lines); self-built compiler builds standalone ***
+# The full gate is `scripts/promote.sh gate` on the committed promotion; its run is named in the PR.
+#
+# VERSION 0.9.0 -> 0.10.0, MINOR: programs that were refused now build (arrays of functions called by index, array results,
+# tuples in tuples, `match` over `str`), with the corrections and the new refusals listed in CHANGELOG.md.
+# The specification pin (spec 1.15.0 (a target revision, not conformance; known deviations: https://github.com/alatyr-programming-language/compiler/blob/main/scripts/known-deviations.issues.tsv)) did not move.
 ```
 
 # ---------------------------------------------------------------------------------------------
