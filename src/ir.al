@@ -1586,22 +1586,25 @@ v8_args_are_vregs := fn(f : ptr(mut IrFn), ip : ptr(mut IrInst)) -> bool {
   }
   true
 }
-## The most arguments of a `call_c`: every target passes them in registers, or refuses the call.
+## The most arguments of a `call_c` on a target without a legacy emitter (`ib_callc_sig_ok`).
 pub call_c_max := fn() -> usize { 8 }
-## Whether a value of type `t` may cross a `call_c`: one integer-class word.
+## Whether a value of type `t` crosses a `call_c` as one integer-class word.
 pub call_c_ty_ok := fn(t : Kty) -> bool { kty_is_int(t) or kty_is_bool(t) or kty_is_ptr(t) }
 ## A `call_c` names a symbol, never an IR function (which has this compiler's convention, not C's), and its
-## argument and result vregs carry the declaration's own types, so a selector reads each width from them.
+## argument and result vregs carry the declaration's own types, so a selector reads each width from them. An
+## aggregate argument is the address of the caller's copy; an aggregate result is received in a frame object.
 v8_call_c := fn(f : ptr(mut IrFn), ip : ptr(mut IrInst)) -> bool {
-  if not opndk_is_sym(i_ak(ip)) or i_n(ip) > call_c_max() { return false }
+  if not opndk_is_sym(i_ak(ip)) { return false }
   mut j : usize = 0
   while j < i_n(ip) {
-    if not call_c_ty_ok(vreg_ty(f, call_arg(f, ip, j))) { return false }
+    if not call_c_scalar(vreg_ty(f, call_arg(f, ip, j))) { return false }
     j = j + 1
   }
   if no_dst(ip) { return true }
-  opndk_is_vreg(i_dk(ip)) and vreg_in(f, i_dv(ip)) and call_c_ty_ok(vreg_ty(f, usize(i_dv(ip))))
+  if opndk_is_frame(i_dk(ip)) { return i_dv(ip) >= 0 and usize(i_dv(ip)) < fn_nframes(f) }
+  opndk_is_vreg(i_dk(ip)) and vreg_in(f, i_dv(ip)) and call_c_scalar(vreg_ty(f, usize(i_dv(ip))))
 }
+call_c_scalar := fn(t : Kty) -> bool { call_c_ty_ok(t) or kty_is_float(t) }
 v8_call := fn(p : IrProg, f : ptr(mut IrFn), ip : ptr(mut IrInst)) -> bool {
   if not v8_args_are_vregs(f, ip) { return false }
   if op_is_call_c(i_op(ip)) { return v8_call_c(f, ip) }
@@ -3837,19 +3840,11 @@ st_plant := fn(p : IrProg, in out a : rt::Arena, which : usize) -> VRule {
     cc.n = 2
     k2 := emit(f, a, cc)
   } else if which == 15 {
-    ## V8 — a `call_c` with a float argument, which the integer registers do not carry.
-    fv := new_vreg(f, a, Kty.KF64, Sgn.SgNone)
-    ox61 := o_none()
-    mut fc := inst0(Op.OpFConst)
-    fc.ty = Kty.KF64
-    set_dst(fc, fv)
-    k1 := emit(f, a, fc)
+    ## V8 — a `call_c` that receives its result in a frame object the function does not have.
     mut cf := inst0(Op.OpCallC)
-    set_dst(cf, r)
+    set_dst_frame(cf, FrameId(9))
     ox62 := o_sym(SymId(0))
     set_a(cf, ox62)
-    cf.pool = pool_push(f, a, usize(fv))
-    cf.n = 1
     k2 := emit(f, a, cf)
   } else {
     ## V10 — a `wrap` op outside any `unchecked` region, not proven.

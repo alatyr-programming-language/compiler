@@ -1,8 +1,7 @@
 ## expect: run 42
 ## #1992: an `@abi(c)` function takes and returns a float in the SSE registers (System V AMD64, FN-9), and so
-## does its caller. The IR selector places no float there, so the definition and the call both stay with the
-## legacy emitter: were one of them selected, `three` would leave its result in %rax for a caller that reads
-## %xmm0. `Wide` lies in the caller's stack area, its float among its words.
+## does its caller. The IR selector and the legacy emitter place it alike, so either may emit each side.
+## `Wide` lies in the caller's stack area, its float among its words.
 Wide := struct { a : usize, b : f64, c : usize }
 
 half := @abi(c) fn(x : f64) -> f64 { x / 2.0 }

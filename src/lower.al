@@ -100,7 +100,9 @@ ecallee_is := ast::ecallee_is
 ## BARE NAME. It is the C-ABI half of the audit's `abi` band; the rest stays here because `lower::fnval`
 ## already names `emit_call_args`/`nstack_args`/`align_pad`/the float classifiers, and a child-to-child
 ## call is a SIBLING reach Modules §3 gives no legal spelling.
-(callee_is_abi_c, callee_decl_is_abi_c, abi_c_param_words, abi_c_param_tyspan, abi_c_eightbyte_is_sse, abi_c_param_is_agg, abi_c_has_narrow_place, abi_c_has_alien_place, abi_c_refuse_alien_place, abi_c_ret_mem_call, abi_c_arg_disp, emit_abi_c_call_args, emit_abi_c_ret_agg, emit_abi_c_ret_agg_def) := abi_c
+(callee_is_abi_c, callee_decl_is_abi_c, abi_c_param_words, abi_c_param_tyspan, abi_c_eightbyte_is_sse, abi_c_param_is_agg, abi_c_has_narrow_place, abi_c_has_alien_place, abi_c_part_is_c, abi_c_struct_crosses, abi_c_has_spread, abi_c_parts_placed, abi_c_param_is_float, abi_c_ret_is_float, abi_c_enum_is_int, abi_c_refuse_alien_place, abi_c_ret_mem_call, abi_c_arg_disp, emit_abi_c_call_args, emit_abi_c_ret_agg, emit_abi_c_ret_agg_def, emit_abi_c_canon) := abi_c
+## Which functions the program uses as values (`src/lower/fnuse.al`), which `abi_c` asks.
+fu_read := fnuse::fu_read
 ## AGGREGATE PLACE RESOLUTION + ADDRESSING (`src/lower/place.al`) — a CHILD module under MOD-12,
 ## imported by BARE NAME so the ~120 call sites are unchanged and the boundary stays
 ## `@inline`-transparent. The seam was picked by CO-CHANGE: these are the functions the four
@@ -26995,9 +26997,11 @@ emit_gas_raw := fn(e : ptr(Expr), in out sb : strbuf::StrBuf, cx : ptr(LCtx), a 
           push_int(sb, i64(c_area * 8))
           push_str(sb, ", %rsp\n")
         }
-        if callee_returns_float(cx.decls, cx.src, cidx2) {
+        cd : Decl = deref(lower_ctx::decl_at(Decl, rt::vec_get(deref(cx.decls), usize(cidx2))))
+        if abi_c_ret_is_float(cx.decls, cx.src, a, cd) {
           push_str(sb, "  movq %xmm0, %rax\n  pushq %rax\n")
         } else {
+          emit_abi_c_canon(cx.decls, cx.src, cd.ret_ts, cd.ret_tl, sb)
           push_str(sb, "  pushq %rax\n")
         }
         return
@@ -36203,7 +36207,7 @@ emit_fn_pool := fn(d : Decl, di : usize, in out sb : strbuf::StrBuf, p : ptr(PCt
           mut ei : usize = 0
           while ei < w {
             push_str(sb, "  movq ")
-            if abi_c_eightbyte_is_sse(p.decls, p.src, deref(p.mar), ts.s, ts.n, ei) {
+            if abi_c_eightbyte_is_sse(p.decls, p.src, deref(p.mar), d, ts.s, ts.n, ei) {
               emit_xmmreg(sb, dj.sbase + scnt)
               scnt += 1
             } else {
@@ -36239,20 +36243,15 @@ emit_fn_pool := fn(d : Decl, di : usize, in out sb : strbuf::StrBuf, p : ptr(PCt
         }
       } else {
         ## integer/pointer scalar: read %rdi.. (the ibase-th integer register) — or an overflow stack
-        ## word (16 + swoff*8(%rbp)) — into the frame slot.
-        if dj.on_stack {
-          push_str(sb, "  movq ")
-          push_int(sb, i64(16 + dj.swoff * 8))
-          push_str(sb, "(%rbp), %rax\n  movq %rax, -")
-          push_int(sb, i64((j + 1) * 8))
-          push_str(sb, "(%rbp)\n")
-        } else {
-          push_str(sb, "  movq ")
-          emit_argreg(sb, dj.ibase)
-          push_str(sb, ", -")
-          push_int(sb, i64((j + 1) * 8))
-          push_str(sb, "(%rbp)\n")
-        }
+        ## word (16 + swoff*8(%rbp)) — into the frame slot, a narrow one extended (`emit_abi_c_canon`).
+        push_str(sb, "  movq ")
+        if dj.on_stack { push_int(sb, i64(16 + dj.swoff * 8)); push_str(sb, "(%rbp)") } else { emit_argreg(sb, dj.ibase) }
+        push_str(sb, ", %rax\n")
+        jt := abi_c_param_tyspan(p.decls, p.src, i64(di), j)
+        emit_abi_c_canon(p.decls, p.src, jt.s, jt.n, sb)
+        push_str(sb, "  movq %rax, -")
+        push_int(sb, i64((j + 1) * 8))
+        push_str(sb, "(%rbp)\n")
       }
     }
   } else {
@@ -36465,7 +36464,7 @@ emit_fn_pool := fn(d : Decl, di : usize, in out sb : strbuf::StrBuf, p : ptr(PCt
   ## struct emits only no-op self-moves → byte-identical; a scalar/float return is untouched. Gated on
   ## `fn_abi_c` → dormant for the self-host build (fixpoint-neutral; the split `:\n` string concatenates
   ## to the same bytes as the old `:\n  movq %rbp…`).
-  if fn_abi_c and rstruct { emit_abi_c_ret_agg_def(p.decls, p.src, deref(p.mar), ers, erl, sb) }
+  if fn_abi_c and rstruct { emit_abi_c_ret_agg_def(p.decls, p.src, deref(p.mar), d, ers, erl, sb) }
   emit_csreg_moves(sb, cs_save_base, false)
   push_str(sb, "  movq %rbp, %rsp\n  popq %rbp\n  ret\n")
   sf := 0
@@ -39268,7 +39267,7 @@ x86_plain_label := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool {
 ## #1992: whether the x86 IR selector may DEFINE `d` under the label `emit_fn` gives it (the mangled name,
 ## and `emit_overload_def_suffix` for a member of an overload set): an ordinary named non-generic
 ## function with a body, not `@abi(naked)` (no convention). An `@abi(c)` one takes the System V places of
-## its parameters and result (`sx_c_params`). A call asks `x86_call_label`.
+## its parameters and result (`sxc_params`). A call asks `x86_call_label`.
 x86_def_label := fn(src : ptr(u8), d : Decl) -> bool {
   if not d.is_fn or d.is_generic or d.kind != lower_layout::DECL_KIND_FN or d.name_len == 0 { return false }
   if extern_symbol(src, d.name_start, d.name_len).n != 0 { return false }
@@ -39771,6 +39770,7 @@ pub emit_program := fn(decls : ptr(rt::Vec), in out sb : strbuf::StrBuf, src : p
   ## declaration the naming module may not see. Expression-position references are checked by the
   ## reachability walk below, whose `_mark_ms`/`_mark_ml` is the same exact attribution.
   vis_check_program(decls, src)
+  fu_read(decls, src, mar)
   rb := rt::bump(deref(mar), cnt * 8)
   for i in 0..cnt { rb_set(rb, i, 0) }
   ## `compile_files_mode` prepends this exact marker only for the TOOL-5 runner. Keep @test roots
