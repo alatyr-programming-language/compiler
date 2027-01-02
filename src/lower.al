@@ -924,7 +924,7 @@ callee_decl_idx_qual := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl :
   bi
 }
 ## The first function named `[cs, cs+cl)` that the module `[ms, ms+ml)` itself declares, else -1.
-callee_in_module := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, ms : usize, ml : usize) -> i64 {
+pub callee_in_module := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, ms : usize, ml : usize) -> i64 {
   cnt := rt::vec_len(deref(decls))
   th := name_hash(src, cs, cl)
   mut j := dni_lo(cnt, th)
@@ -1134,7 +1134,7 @@ pub outer_alias_callee := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl
 ## Whether a module on the chain nearer than rank `at` binds `[cs, cl)` to anything but a function. That
 ## binding shadows a function bound at rank `at` (Declarations §6.1). A listed projection has no name of its
 ## own and sits in the empty name's bucket (#2382).
-callee_name_shadowed := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, ms : usize, ml : usize, at : i64) -> bool {
+pub callee_name_shadowed := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, ms : usize, ml : usize, at : i64) -> bool {
   cnt := rt::vec_len(deref(decls))
   th := name_hash(src, cs, cl)
   mut j := dni_lo(cnt, th)
@@ -1315,8 +1315,8 @@ shadowing_binding_in := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl :
 ## yet the bare generic call `node_ptr(Expr, …)` was emitting `call wat__node_ptr__Expr` — nine modules
 ## declare `node_ptr`, none of them `lower` or an ancestor, so the resolver fell to LAST-declared and
 ## the projection the program had written was never consulted.
-BindHead := struct { s : usize, n : usize, ts : usize, tn : usize }
-binding_head_span := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : usize, cs : usize, cl : usize) -> BindHead {
+pub BindHead := struct { s : usize, n : usize, ts : usize, tn : usize }
+pub binding_head_span := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : usize, cs : usize, cl : usize) -> BindHead {
   z := BindHead(s = 0, n = 0, ts = 0, tn = 0)
   if nl == 0 { return z }
   if cl == 0 { return z }

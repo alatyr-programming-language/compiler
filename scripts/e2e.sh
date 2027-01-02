@@ -23411,6 +23411,30 @@ mut g : u64 = 40
 pub negq := fn(a : u64) { g = g + a }
 pub get := fn() -> u64 { g }
 EOF
+  # An import that ends at `x86_64` names the instruction itself (Assembly §6), whatever a module that is not
+  # imported calls its own function.
+  held_program raw_name_bound_arch 42 x86_64 <<'EOF'
+@@ main.al
+syscall := x86_64::syscall
+main := fn() -> u64 {
+  unchecked { movq(rdi, 42); movq(rax, 60); syscall() }
+  1
+}
+@@ o.al
+pub syscall := fn() { }
+EOF
+  held_program raw_name_bound_arch_reexported 42 x86_64 <<'EOF'
+@@ main.al
+(syscall) := p
+main := fn() -> u64 {
+  unchecked { movq(rdi, 42); movq(rax, 60); syscall() }
+  1
+}
+@@ p.al
+pub syscall := x86_64::syscall
+@@ o.al
+pub syscall := fn() { }
+EOF
 }
 ## A field or an element of function type is called whatever its name. Such a call is not built yet where the name is
 ## an instruction's: the build fails. What must not happen is a program without the call (40). The call stands last
