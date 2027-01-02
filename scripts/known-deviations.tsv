@@ -492,7 +492,6 @@ aarch64	test/package/ir1994_same_name_b/package.al	run/133	#1190
 aarch64	test/package/ir38_deref_foreign_amb/package.al	run/133	#1797
 aarch64	test/package/ir38_deref_foreign_same/package.al	run/133	#1727
 aarch64	test/package/ir40_generic_cross_module/package.al	run/133	#41
-aarch64	test/package/issue1673_root_const_vs_sibling/package.al	run/2	#1673
 aarch64	test/package/issue1673_root_const_vs_sibling/src/main.al	run/2	#1673
 aarch64	test/package/issue1734_alias_callee_agg_result/src/main.al	run/133	#1741
 aarch64	test/package/issue1734_alias_callee_agg_result_check/src/main.al	run/133	#1741
@@ -530,7 +529,6 @@ aarch64	test/package/issue2292_ancestor_callee_ir/package.al	run/133	#41
 aarch64	test/package/issue2584_closure_callee_module/package.al	run/133	#1195
 aarch64	test/package/issue2584_elided_callee_module/package.al	run/133	#41
 aarch64	test/package/issue2584_named_callee_module/package.al	run/133	#41
-aarch64	test/package/issue703_global_module_scope/package.al	run/133	#1187
 aarch64	test/package/issue703_global_module_scope_qualified/package.al	compile/1	#1336
 aarch64	test/package/issue972_stem_dir_reject/src/my-lib/inner.al	assemble/1	#972
 aarch64	test/package/issue972_stem_file_reject/src/a-b.al	assemble/1	#972
@@ -1175,7 +1173,6 @@ riscv64	test/package/ir1994_same_name_b/package.al	run/133	#1190
 riscv64	test/package/ir38_deref_foreign_amb/package.al	run/133	#1797
 riscv64	test/package/ir38_deref_foreign_same/package.al	run/133	#1727
 riscv64	test/package/ir40_generic_cross_module/package.al	run/133	#41
-riscv64	test/package/issue1673_root_const_vs_sibling/package.al	run/2	#1673
 riscv64	test/package/issue1673_root_const_vs_sibling/src/main.al	run/2	#1673
 riscv64	test/package/issue1734_alias_callee_agg_result/src/main.al	run/133	#1741
 riscv64	test/package/issue1734_alias_callee_agg_result_check/src/main.al	run/133	#1741
@@ -1213,7 +1210,6 @@ riscv64	test/package/issue2292_ancestor_callee_ir/package.al	run/133	#41
 riscv64	test/package/issue2584_closure_callee_module/package.al	run/133	#1195
 riscv64	test/package/issue2584_elided_callee_module/package.al	run/133	#41
 riscv64	test/package/issue2584_named_callee_module/package.al	run/133	#41
-riscv64	test/package/issue703_global_module_scope/package.al	run/133	#1187
 riscv64	test/package/issue703_global_module_scope_qualified/package.al	compile/1	#1336
 riscv64	test/package/issue987_user_module_alloc__vec_not_completed/package.al	run/133	#1193
 riscv64	test/package/tool17_target_kind/object/package.al	link/1	#3
@@ -1856,7 +1852,6 @@ wasm	test/package/ir1994_same_name_a/package.al	run/134	#1190
 wasm	test/package/ir1994_same_name_b/package.al	run/134	#1190
 wasm	test/package/ir38_deref_foreign_amb/package.al	run/134	#1797
 wasm	test/package/ir40_generic_cross_module/package.al	run/134	#41
-wasm	test/package/issue1673_root_const_vs_sibling/package.al	run/2	#1673
 wasm	test/package/issue1673_root_const_vs_sibling/src/main.al	run/2	#1673
 wasm	test/package/issue1700_same_named_struct/package.al	run/134	#1188
 wasm	test/package/issue1734_alias_callee_agg_result/src/main.al	run/134	#1741
@@ -1898,7 +1893,6 @@ wasm	test/package/issue2292_ancestor_callee_ir/package.al	run/134	#41
 wasm	test/package/issue2584_closure_callee_module/package.al	run/134	#1195
 wasm	test/package/issue2584_elided_callee_module/package.al	assemble/1	#41
 wasm	test/package/issue2584_named_callee_module/package.al	run/134	#41
-wasm	test/package/issue703_global_module_scope/package.al	run/134	#1187
 wasm	test/package/issue703_global_module_scope_qualified/package.al	compile/1	#1336
 wasm	test/package/issue987_user_module_alloc__vec_not_completed/package.al	run/134	#1193
 wasm	test/package/tool17_target_kind/object/package.al	assemble/1	#3
