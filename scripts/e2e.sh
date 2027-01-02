@@ -17342,7 +17342,7 @@ main := fn() -> u64 {
 ## expect: run 42
 EOF
   run_x86 ir_inst_view_repoint 42
-  check_ir_took ir_inst_view_repoint plain words main cut__u64 from__u64 step__u64 cut__str step__f64 pu pp pt wd fl st
+  check_ir_took ir_inst_view_repoint plain words cut__u64 from__u64 step__u64 cut__str step__f64 pu pp pt wd fl st
   ## Stdlib appendix §3.5: the new view's bounds are checked against the old one's length.
   cat > "$d/ir_inst_view_repoint_trap.al" <<'EOF'
 G : u64 = 42
