@@ -25792,6 +25792,44 @@ f := @extern @abi(c) fn(s : S) -> i64
 main := fn() -> u64 {
   if f(S(a = 7, b = 9, c = 11, d = 15)) == 42 { 42 } else { 1 }
 }' 'typedef struct { long a, b; unsigned c, d; } S; long f(S s) { return s.a + s.b + s.c + s.d; }' 'selfhost: @abi(c) aggregate with a' $m
+  ## C can take the address of an exported function by its symbol and hand it back, so the program names no value.
+  ## Where it calls through a function value of as many parameters, the exported one keeps the older rule too.
+  check_abi_c_place handed_back_result 'In := struct { u : f64 }
+S := struct { a : In, b : i64 }
+T := struct { h : fn(i64) -> S }
+@export("al_f") f := @abi(c) fn(p : i64) -> S { S(a = In(u = 27.5), b = p + 1) }
+none := fn(p : i64) -> S { S(a = In(u = 0.0), b = 0) }
+fill := @extern @abi(c) fn(t : ptr(mut T)) -> i64
+main := fn() -> u64 {
+  mut t := T(h = none)
+  fill(ptr(t))
+  k : fn(i64) -> S = t.h
+  x : S = k(88)
+  if x.a.u == 27.5 and x.b == 89 { 42 } else { 1 }
+}' 'typedef struct { double u; } In; typedef struct { In a; long b; } S; typedef S (*F)(long); typedef struct { F h; } T; extern S al_f(long); long fill(T *t) { t->h = al_f; return 0; }' 42 $m
+  check_abi_c_place handed_back_u16_pair 'S := struct { a : u16, b : u16 }
+T := struct { h : fn(S) -> u64 }
+@export("al_f") f := @abi(c) fn(s : S) -> u64 { u64(s.a) * 2 + u64(s.b) }
+none := fn(s : S) -> u64 { 0 }
+fill := @extern @abi(c) fn(t : ptr(mut T)) -> i64
+main := fn() -> u64 {
+  mut t := T(h = none)
+  fill(ptr(t))
+  t.h(S(a = 20, b = 2))
+}' 'typedef struct { unsigned short a, b; } S; typedef unsigned long (*F)(S); typedef struct { F h; } T; extern unsigned long al_f(S); long fill(T *t) { t->h = al_f; return 0; }' 'where the program also uses the function as a value' $m
+  ## Without such a call, and beside one of another number of arguments, C's placement stays.
+  check_abi_c_place exported_u16_pair 'S := struct { a : u16, b : u16 }
+@export("al_f") f := @abi(c) fn(s : S) -> u64 { u64(s.a) * 2 + u64(s.b) }
+drive := @extern @abi(c) fn() -> i64
+main := fn() -> u64 { u64(drive()) }' 'typedef struct { unsigned short a, b; } S; extern unsigned long al_f(S); long drive(void) { S s = {20, 2}; return al_f(s); }' 42 $m
+  check_abi_c_place exported_beside_other_arity 'S := struct { a : u16, b : u16 }
+@export("al_f") f := @abi(c) fn(s : S) -> u64 { u64(s.a) * 2 + u64(s.b) }
+drive := @extern @abi(c) fn() -> i64
+sum := fn(a : i64, b : i64) -> i64 { a + b }
+main := fn() -> u64 {
+  h : fn(i64, i64) -> i64 = sum
+  u64(h(drive(), 0))
+}' 'typedef struct { unsigned short a, b; } S; extern unsigned long al_f(S); long drive(void) { S s = {20, 2}; return al_f(s); }' 42 $m
 done
 check_abi_c_place slice_u32 'f := @extern @abi(c) fn(k : i64, s : Slice(u32), z : i64) -> i64
 main := fn() -> u64 {
