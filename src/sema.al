@@ -10842,12 +10842,14 @@ ordering_unknown := fn(ah : Option(ptr(mut Arg)), i : usize, src : ptr(u8), a : 
 }
 ## Whether the program declares an `Ordering` of its own. A literal `Ordering.x` may then be of that type, in a call
 ## of the program's own `fence` or `atomic::swap`, and its name is judged against that type.
+## It looks for a type, which nothing calls: the name does not belong in `ir::ap_synth_name`.
 ordering_declared := fn(decls : ptr(rt::Vec), src : ptr(u8)) -> bool {
   cnt := rt::vec_len(deref(decls))
   mut i : usize = 0
   while i < cnt {
     d := deref(decl_get(decls, i))
-    if str_at((src + d.name_start), d.name_len) == "Ordering" and not sema_module_is_lib(src, d.mod_start, d.mod_len) { return true }
+    nm := str_at((src + d.name_start), d.name_len)
+    if nm == "Ordering" and not sema_module_is_lib(src, d.mod_start, d.mod_len) { return true }
     i += 1
   }
   false
