@@ -19,4 +19,5 @@
 - **x86_64: an `@abi(c)` function that the program also uses as a value keeps the earlier placement (#1992).** A
   call through a function value does not know the convention, so such a function takes and returns a struct as
   before, in calls by name too, and a struct with two fields in one word, as `{ u16, u16 }`, stays refused. Handing
-  the function to C as a callback counts as such a use.
+  the function to C as a callback counts as such a use. So does exporting it, where the program calls through a function value with
+  as many arguments as it has parameters: C can take the address by the exported symbol and hand it back.

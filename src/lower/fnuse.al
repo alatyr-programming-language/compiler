@@ -12,6 +12,12 @@
 ## read once before any function is emitted, reachable or not; a name is resolved as the emitters resolve it, in
 ## its scope.
 ##
+## C can also take the address of an `@export` function by its symbol and hand it back, and then the program
+## names no value. So an `@export` function counts as used wherever the program calls through a function value
+## with as many arguments as it has parameters. A call is taken for one when its name is a local, a module
+## value that is not another name of a function, or a field (`t.h(x)` is read as `h(t, x)`), and when argument 0
+## is the callee itself (`fs[i](x)`). Only the number is compared, which no alias, brand or instance changes.
+##
 ## A CHILD module under MOD-12: a name it does not import is `lower.al`'s own, through the ancestor chain.
 (Arg, Arm, Bind, Decl, Expr, Param, Stmt) := ast
 arg_p := ast::arg_p
@@ -23,7 +29,9 @@ stmt_p := ast::stmt_p
 ## walk is, two words each. None in a program without an `@abi(c)` function, where nothing is asked.
 mut FU_USED : Option(ptr(mut ir::WBuf)) = Option(ptr(mut ir::WBuf)).None
 mut FU_SCOPE : Option(ptr(mut ir::WBuf)) = Option(ptr(mut ir::WBuf)).None
-## The arena both grow in.
+## The numbers of arguments the program passes through a function value.
+mut FU_ARITY : Option(ptr(mut ir::WBuf)) = Option(ptr(mut ir::WBuf)).None
+## The arena they grow in.
 mut FU_AR : Option(ptr(mut rt::Arena)) = Option(ptr(mut rt::Arena)).None
 
 fu_add := fn(w : ptr(mut ir::WBuf), x : usize) {
@@ -37,6 +45,7 @@ FuAt := struct { decls : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : usize }
 pub fu_read := fn(decls : ptr(rt::Vec), src : ptr(u8), ar : ptr(mut rt::Arena)) {
   FU_USED = Option(ptr(mut ir::WBuf)).None
   FU_SCOPE = Option(ptr(mut ir::WBuf)).None
+  FU_ARITY = Option(ptr(mut ir::WBuf)).None
   cnt := rt::vec_len(deref(decls))
   mut any := false
   for i in 0..cnt {
@@ -47,6 +56,7 @@ pub fu_read := fn(decls : ptr(rt::Vec), src : ptr(u8), ar : ptr(mut rt::Arena)) 
   FU_AR = Option(ptr(mut rt::Arena)).Some(ar)
   FU_USED = Option(ptr(mut ir::WBuf)).Some(ir::wb_new(deref(ar), 8))
   FU_SCOPE = Option(ptr(mut ir::WBuf)).Some(ir::wb_new(deref(ar), 64))
+  FU_ARITY = Option(ptr(mut ir::WBuf)).Some(ir::wb_new(deref(ar), 16))
   for i in 0..cnt {
     d : Decl = deref(lower_ctx::decl_get(decls, i))
     w := FuAt(decls = decls, src = src, ms = d.mod_start, ml = d.mod_len)
@@ -57,6 +67,11 @@ pub fu_read := fn(decls : ptr(rt::Vec), src : ptr(u8), ar : ptr(mut rt::Arena)) 
       fu_expr(w, d.value)
       fu_leave(0)
     }
+  }
+  for i in 0..cnt {
+    d : Decl = deref(lower_ctx::decl_get(decls, i))
+    exported := d.is_fn and export_name(src, d.name_start, d.name_len).n != 0
+    if exported and callee_is_abi_c(src, d.name_start, d.name_len) and fu_arity_called(fu_params(d)) { fu_mark(FuAt(decls = decls, src = src, ms = d.mod_start, ml = d.mod_len), i) }
   }
 }
 ## Whether `d` is `g := f`, one more name of what `f` names.
@@ -76,12 +91,16 @@ fu_expr := fn(w : FuAt, e : ptr(Expr)) {
     Expr::Bin(op, l, r) => { fu_expr(w, l); fu_expr(w, r) }
     Expr::If(c, t, f) => { fu_expr(w, c); fu_expr(w, t); fu_expr(w, f) }
     Expr::Match(sc, ah) => { fu_expr(w, sc); fu_arms(w, ah) }
-    ## the callee is called by its name here
-    Expr::Call(cs, cl, na, ah) => { fu_args(w, ah) }
+    ## the callee is no value here, called by its name or through one
+    Expr::Call(cs, cl, na, ah) => { fu_call(w, cs, cl, na); fu_args(w, ah) }
     Expr::StructLit(cs, cl, nf, fh) => { fu_args(w, fh) }
     Expr::Field(b, fs, fl) => { fu_expr(w, b) }
     ## `f.apply(x)` is written so too, and passes `f`
-    Expr::EnumLit(es, el, vs, vl, np, ph) => { fu_value(w, es, el); fu_args(w, ph) }
+    Expr::EnumLit(es, el, vs, vl, np, ph) => {
+      if fu_is_field(w, vs, vl) { fu_arity_add(np) }
+      fu_value(w, es, el)
+      fu_args(w, ph)
+    }
     Expr::AddrOf(x) => { fu_expr(w, x) }
     Expr::Deref(x) => { fu_expr(w, x) }
     Expr::ArrayLit(nel, eh) => { fu_args(w, eh) }
@@ -212,6 +231,91 @@ fu_is_local := fn(src : ptr(u8), s : usize, n : usize) -> bool {
   }
 }
 
+## The call of `[s, s + n)` with `na` arguments: every way it can be a call through a function value counts.
+fu_call := fn(w : FuAt, s : usize, n : usize, na : usize) {
+  ## the name of a callee expression is borrowed from its root; argument 0 is the callee
+  if ast::ecallee_is(s) {
+    if na > 0 { fu_arity_add(na - 1) }
+    return
+  }
+  g := gref_split(w.src, s, n)
+  ## a field of a function type erases its receiver
+  if na > 0 and fu_is_field(w, g.ns, g.nl) { fu_arity_add(na - 1) }
+  if not g.qual and fu_is_local(w.src, s, n) {
+    fu_arity_add(na)
+    return
+  }
+  ## whatever function has that name too, for the two may stand in different modules
+  if fu_names_value(w, g) { fu_arity_add(na) }
+}
+## Whether some module value is called `g`, other than one more name of a function.
+fu_names_value := fn(w : FuAt, g : GRefSpan) -> bool {
+  for i in 0..rt::vec_len(deref(w.decls)) {
+    d : Decl = deref(lower_ctx::decl_get(w.decls, i))
+    value := not d.is_fn and d.kind == lower_layout::DECL_KIND_VALUE
+    if value and lower_ctx::streq(w.src, d.name_start, d.name_len, g.ns, g.nl) and not fu_ends_in_fn(w, d, 0) { return true }
+  }
+  false
+}
+## Whether the names that `d` is another name of end in a function.
+fu_ends_in_fn := fn(w : FuAt, d : Decl, depth : usize) -> bool {
+  if depth > 8 or not fu_is_alias(w.src, d) { return false }
+  mut s := d.ret_ts
+  mut n := d.ret_tl
+  if n == 0 {
+    v := fu_name(d.value)
+    s = v.s
+    n = v.n
+  }
+  di := resolve_callee_idx(w.decls, w.src, s, n, d.mod_start, d.mod_len)
+  if di < 0 { return false }
+  t : Decl = deref(lower_ctx::decl_get(w.decls, usize(di)))
+  t.is_fn or fu_ends_in_fn(w, t, depth + 1)
+}
+## Whether a type declares a member called `[s, s + n)`.
+fu_is_field := fn(w : FuAt, s : usize, n : usize) -> bool {
+  for i in 0..rt::vec_len(deref(w.decls)) {
+    mut f := (deref(lower_ctx::decl_get(w.decls, i))).fields_head
+    loop {
+      match f {
+        Some(fq) => {
+          fd := deref(ast::fld_p(fq))
+          if lower_ctx::streq(w.src, fd.ns, fd.nl, s, n) { return true }
+          f = fd.next
+        }
+        None => { break }
+      }
+    }
+  }
+  false
+}
+fu_arity_add := fn(k : usize) {
+  if fu_arity_called(k) { return }
+  match FU_ARITY { Some(a) => { fu_add(a, k) }; None => {} }
+}
+## Whether the program passes `k` arguments through a function value.
+fu_arity_called := fn(k : usize) -> bool {
+  match FU_ARITY {
+    Some(a) => {
+      for i in 0..ir::wb_len(a) { if ir::wb_get(a, i) == k { return true } }
+      false
+    }
+    None => { false }
+  }
+}
+## How many parameters `d` has.
+fu_params := fn(d : Decl) -> usize {
+  mut p := d.params_head
+  mut k : usize = 0
+  loop {
+    match p {
+      Some(pq) => { k += 1; p = (deref(param_p(pq))).next }
+      None => { break }
+    }
+  }
+  k
+}
+
 ## The name `[s, s + n)` stands as a value.
 fu_value := fn(w : FuAt, s : usize, n : usize) {
   if n == 0 { return }
@@ -267,7 +371,7 @@ fu_symbol := fn(src : ptr(u8), d : Decl) -> CSpan {
   if x.n != 0 { return x }
   export_name(src, d.name_start, d.name_len)
 }
-## Whether the program uses the function `d` as a value.
+## Whether the program uses the function `d` as a value, or may call it through one that C handed back.
 pub fu_used := fn(d : Decl) -> bool {
   match FU_USED {
     Some(u) => {

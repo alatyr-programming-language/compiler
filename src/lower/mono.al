@@ -446,7 +446,7 @@ pub recv_full_in := fn(e : ptr(Expr), head : Option(ptr(mut Stmt)), params : Opt
     if pt.n != 0 { ts = pt.s; tl = pt.n }
   }
   if tl == 0 { return CSpan(s = 0, n = 0) }
-  CSpan(s = ts, n = tl)
+  lower_ctx::inst_type(src, ts, tl)
 }
 pub collect_insts_expr := fn(e : ptr(Expr), in out insts : IVec, decls : ptr(rt::Vec), src : ptr(u8), a : rt::Arena, penv : Option(ptr(mut Param))) {
   match deref(e) {

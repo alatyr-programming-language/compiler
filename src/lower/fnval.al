@@ -565,7 +565,7 @@ ecallee_fnty_pos := fn(ce : ptr(Expr), cx : ptr(LCtx), a : rt::Arena) -> usize {
 ## type / the parameter list never closes). Counts the depth-1 commas of the `(…)` group; an empty (or
 ## whitespace-only) group is 0 parameters. This is what makes an expression-callee call ARITY-CHECKED —
 ## the shape used to accept `(add1)(41, 99, 7)` without a word.
-ecallee_param_count := fn(src : ptr(u8), p0 : usize) -> i64 {
+pub ecallee_param_count := fn(src : ptr(u8), p0 : usize) -> i64 {
   lim := p0 + 4096
   if str_at((src + p0), 2) != "fn" { return 0 - 1 }
   mut p := fnty_skip_ws(src, p0 + 2, lim)
