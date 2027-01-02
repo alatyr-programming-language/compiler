@@ -1457,7 +1457,11 @@ sx_inst := fn(in out sb : rt::StrBuf, x : SxX, in out a : rt::Arena, i : usize, 
         match ir::i_ak(ip) {
           OkVReg => {
             rv := sx_slot(usize(ir::i_av(ip)))
-            if fn_returns_float(d, x.src) { sx_fout(sb, x, rv, SxF.FxArg(0)) } else {
+            if fn_returns_float(d, x.src) {
+              sx_fout(sb, x, rv, SxF.FxArg(0))
+              ## A call through a function value takes the result from %rax, as `emit_fn` leaves it (`lower::fnuse`).
+              if sxc_is_c(x.src, d) and fnuse::fu_used(d) { sx_iout(sb, x, rv, SxR.XrAx) }
+            } else {
               ## Under `@abi(c)` C reads a brand or an alias of `f64` in %xmm0, this program's callers in %rax.
               if sxc_is_c(x.src, d) and ir::kty_eq(ir::vreg_ty(x.f, usize(rv)), ir::Kty.KF64) { sx_fout(sb, x, rv, SxF.FxArg(0)) }
               sx_iout(sb, x, rv, SxR.XrAx)

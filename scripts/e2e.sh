@@ -25817,6 +25817,40 @@ main := fn() -> u64 {
   fill(ptr(t))
   t.h(S(a = 20, b = 2))
 }' 'typedef struct { unsigned short a, b; } S; typedef unsigned long (*F)(S); typedef struct { F h; } T; extern unsigned long al_f(S); long fill(T *t) { t->h = al_f; return 0; }' 'where the program also uses the function as a value' $m
+  ## A call through a function value takes an `f64` result from %rax, whichever emitter holds the callee.
+  check_abi_c_place valued_f64_result 'f := @abi(c) fn(p : i64) -> f64 {
+  mut r : f64 = 76.5
+  if not (p == 3) { r = 48.5 }
+  r
+}
+fill := @extern @abi(c) fn() -> i64
+main := fn() -> u64 {
+  fill()
+  q : fn(i64) -> f64 = f
+  o : Option(fn(i64) -> f64) = Option(fn(i64) -> f64).Some(q)
+  match o {
+    Some(m) => { x : f64 = m(3); if x == 76.5 { return 42 }; 1 }
+    None => { 2 }
+  }
+}' 'long fill(void) { return 0; }' 42 $m
+  check_abi_c_place handed_back_f64_result 'T := struct { h : fn(i64) -> f64 }
+@export("al_f") f := @abi(c) fn(p : i64) -> f64 {
+  mut r : f64 = 76.5
+  if not (p == 3) { r = 48.5 }
+  r
+}
+none := fn(p : i64) -> f64 { 0.0 }
+fill := @extern @abi(c) fn(t : ptr(mut T)) -> i64
+main := fn() -> u64 {
+  mut t := T(h = none)
+  fill(ptr(t))
+  q : fn(i64) -> f64 = t.h
+  o : Option(fn(i64) -> f64) = Option(fn(i64) -> f64).Some(q)
+  match o {
+    Some(m) => { x : f64 = m(3); if x == 76.5 { return 42 }; 1 }
+    None => { 2 }
+  }
+}' 'typedef double (*F)(long); typedef struct { F h; } T; extern double al_f(long); long fill(T *t) { t->h = al_f; return 0; }' 42 $m
   ## Without such a call, and beside one of another number of arguments, C's placement stays.
   check_abi_c_place exported_u16_pair 'S := struct { a : u16, b : u16 }
 @export("al_f") f := @abi(c) fn(s : S) -> u64 { u64(s.a) * 2 + u64(s.b) }
