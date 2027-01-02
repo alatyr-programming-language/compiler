@@ -1864,6 +1864,17 @@ pub is_view_struct := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usi
 ## The declarations of the program being lowered, for a question asked where only the source is at hand.
 mut LAYOUT_DECLS : Option(ptr(rt::Vec)) = Option.None
 pub layout_decls_publish := fn(decls : ptr(rt::Vec)) { LAYOUT_DECLS = Option(ptr(rt::Vec)).Some(decls) }
+## The same for a while: `layout_decls_back` publishes again what was published before.
+mut LAYOUT_DECLS_WAS : Option(ptr(rt::Vec)) = Option.None
+pub layout_decls_lend := fn(decls : ptr(rt::Vec)) {
+  now := LAYOUT_DECLS
+  LAYOUT_DECLS_WAS = now
+  layout_decls_publish(decls)
+}
+pub layout_decls_back := fn() {
+  was := LAYOUT_DECLS_WAS
+  LAYOUT_DECLS = was
+}
 ## Whether the `Slice` spelled at `s` is a struct the program declares itself, not the prelude's view.
 pub own_slice_struct := fn(src : ptr(u8), s : usize) -> bool {
   match LAYOUT_DECLS {
@@ -7506,7 +7517,7 @@ qm_rest := fn(p : LSpan, g : LSpan) -> LSpan {
 }
 
 ## Whether `[s, s+n)` is a path of identifiers (`z`, `zz::a`), the only right-hand side that can name a module.
-qm_path_shaped := fn(src : ptr(u8), s : usize, n : usize) -> bool {
+pub qm_path_shaped := fn(src : ptr(u8), s : usize, n : usize) -> bool {
   if n == 0 { return false }
   mut i : usize = 0
   while i < n {
@@ -7939,6 +7950,235 @@ tn_bound := fn(decls : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : usize, s : 
     cl = p.l
   }
   TypeBound.No
+}
+
+## The declaration that the bare name `[s, s+n)` written in the module `[ms, ms+ml)` is bound to there, no
+## alias followed: the module's own, a listed projection's, or an enclosing module's (Declarations §6.1).
+## A value, a type or an alias; a function is not looked for.
+pub name_bound_in := fn(decls : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : usize, s : usize, n : usize) -> Option(usize) {
+  b := tn_bound(decls, src, ms, ml, s, n)
+  match b {
+    TypeBound::At(i) => { Option(usize).Some(i) }
+    TypeBound::Lost => { Option(usize).None }
+    TypeBound::No => { Option(usize).None }
+  }
+}
+
+## The declaration whose type the spelled type `[s, s+n)` names, with pointers and type arguments left out
+## (`ptr(mut b::Box(u64))` is `b`'s `Box`), aliases and listed projections followed, read from the module whose
+## text spells it (#2379). A span that starts at the last name of a path takes the path before it. None for a
+## builtin type, a type parameter and a text no module spells.
+pub type_head_decl := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> Option(usize) {
+  none := Option(usize).None
+  t := type_behind_ptrs(src, s, n)
+  if t.n == 0 or not spelled_in_file(src, t.s) { return none }
+  b := base_type_name(src, t.s, t.n)
+  h := type_path_whole(src, b.s, b.n)
+  match spelling_module_at(src, h.s) {
+    Some(m) => {
+      w := type_name_walk(decls, src, m.s, m.l, h.s, h.n, false)
+      match w {
+        TypeName::Decl(i) => { return Option(usize).Some(i) }
+        TypeName::Path(ps, pn) => { return none }
+        TypeName::Free => { return none }
+      }
+    }
+    None => { return none }
+  }
+}
+## Do the spelled types `[s, s+n)` and `[t, t+m)` name two different declarations (`b::Box(u64)`, `z::Box(u64)`)?
+## False when either is not read.
+pub type_heads_differ := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, t : usize, m : usize) -> bool {
+  s != t and type_heads_known(decls, src, s, n, t, m, false)
+}
+## Do the types `[s, s+n)` and `[t, t+m)` resolve to one declaration each, and the same one?
+pub type_heads_same := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, t : usize, m : usize) -> bool {
+  type_heads_known(decls, src, s, n, t, m, true)
+}
+type_heads_known := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize, t : usize, m : usize, same : bool) -> bool {
+  match type_head_known(decls, src, s, n) {
+    Some(x) => {
+      match type_head_known(decls, src, t, m) {
+        Some(y) => { (x == y) == same }
+        None => { false }
+      }
+    }
+    None => { false }
+  }
+}
+## `type_head_decl`, for a type text the compiler built too (`targ_decl`).
+type_head_known := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> Option(usize) {
+  if spelled_in_file(src, s) { return type_head_decl(decls, src, s, n) }
+  t := type_behind_ptrs(src, s, n)
+  b := base_type_name(src, t.s, t.n)
+  h := type_path_whole(src, b.s, b.n)
+  i := targ_decl(decls, src, h.s, h.n)
+  if i < 0 { Option(usize).None } else { Option(usize).Some(usize(i)) }
+}
+## The whole path whose LAST name is `[s, s+n)`: the parser keeps only that one of a parameter's `b::Box`.
+pub type_path_whole := fn(src : ptr(u8), s : usize, n : usize) -> LSpan {
+  mut b := s
+  while b > 2 and str_at((src + b - 2), 2) == "::" and ll_ident_byte(src, b - 3) {
+    b = b - 3
+    while b > 0 and ll_ident_byte(src, b - 1) { b = b - 1 }
+  }
+  LSpan(s = b, n = s + n - b)
+}
+
+## The text of the default that the parameter whose type ends at `e` is declared with (Functions §5.1): what
+## follows its `=`, up to the `,` or `)` that ends the parameter. 0/0 when no `=` follows the type.
+pub default_text := fn(src : ptr(u8), e : usize) -> LSpan {
+  mut p := e
+  ## the type arguments of `Option(u64)`, or the parameters of a function type: the parser keeps the head alone
+  if str_at((src + p), 1) == "(" {
+    mut open : usize = 0
+    loop {
+      c := str_at((src + p), 1)
+      if c == "(" { open = open + 1 }
+      if c == ")" { open = open - 1 }
+      p = p + 1
+      if open == 0 { break }
+    }
+  }
+  while ll_blank(src, p) { p = p + 1 }
+  ## the result of a function type: the parser keeps its `fn` alone
+  if str_at((src + p), 2) == "->" {
+    end := default_text_end(src, p)
+    mut depth : usize = 0
+    while p < end and (depth != 0 or str_at((src + p), 1) != "=") {
+      c := str_at((src + p), 1)
+      if c == "(" or c == "[" { depth = depth + 1 }
+      if c == ")" or c == "]" { depth = depth - 1 }
+      p = p + 1
+    }
+  }
+  if str_at((src + p), 1) != "=" { return LSpan(s = 0, n = 0) }
+  p = p + 1
+  LSpan(s = p, n = default_text_end(src, p) - p)
+}
+ll_blank := fn(src : ptr(u8), p : usize) -> bool {
+  c := str_at((src + p), 1)
+  c == " " or c == "\n" or c == "\t" or c == "\r"
+}
+## Where the string or the comment that starts at `p` ends, or `p` when neither starts there.
+default_text_skip := fn(src : ptr(u8), p : usize) -> usize {
+  mut q := p
+  if str_at((src + p), 1) == "\"" {
+    q = q + 1
+    while str_at((src + q), 1) != "\"" {
+      if str_at((src + q), 1) == "\\" { q = q + 1 }
+      q = q + 1
+    }
+    return q + 1
+  }
+  if str_at((src + p), 1) == "#" { while str_at((src + q), 1) != "\n" { q = q + 1 } }
+  q
+}
+## The first `,`, or the first `)` with no `(` for it, at or after `p`.
+default_text_end := fn(src : ptr(u8), p0 : usize) -> usize {
+  mut p := p0
+  mut depth : usize = 0
+  loop {
+    q := default_text_skip(src, p)
+    if q != p { p = q }
+    else {
+      c := str_at((src + p), 1)
+      if c == ")" and depth == 0 { break }
+      if c == "," and depth == 0 { break }
+      if c == "(" or c == "[" or c == "{" { depth = depth + 1 }
+      if c == ")" or c == "]" or c == "}" { depth = depth - 1 }
+      p = p + 1
+    }
+  }
+  p
+}
+## The first name that the text `[p, e)` of a default reads, a whole `a::b` path as one name; 0/0 when there is
+## none. The name after a `.` and the one before a single `=` (a field, a named argument) are left out: the
+## value's type says what they are, not the scope.
+pub default_next_name := fn(src : ptr(u8), p0 : usize, e : usize) -> LSpan {
+  mut p := p0
+  while p < e {
+    q := default_text_skip(src, p)
+    if q != p { p = q }
+    else if not ll_ident_byte(src, p) { p = p + 1 }
+    else {
+      s := p
+      while p < e and ll_ident_byte(src, p) { p = p + 1 }
+      while p + 2 < e and str_at((src + p), 2) == "::" and ll_ident_byte(src, p + 2) {
+        p = p + 2
+        while p < e and ll_ident_byte(src, p) { p = p + 1 }
+      }
+      b := bytes(str_at((src + s), 1))[0]
+      mut a := p
+      while a < e and ll_blank(src, a) { a = a + 1 }
+      set := a < e and str_at((src + a), 1) == "=" and str_at((src + a), 2) != "=="
+      after_dot := str_at((src + s - 1), 1) == "." and str_at((src + s - 2), 2) != ".."
+      if not (b >= 48 and b <= 57) and not set and not after_dot { return LSpan(s = s, n = p - s) }
+    }
+  }
+  LSpan(s = 0, n = 0)
+}
+## The type that the module-level value `d` is declared with, or 0/0 when its declaration writes none.
+pub value_type_written := fn(src : ptr(u8), d : Decl) -> LSpan {
+  mut p := d.name_start + d.name_len
+  while ll_blank(src, p) { p = p + 1 }
+  if str_at((src + p), 1) != ":" or str_at((src + p), 2) == ":=" { return LSpan(s = 0, n = 0) }
+  p = p + 1
+  while ll_blank(src, p) { p = p + 1 }
+  s := p
+  while str_at((src + p), 1) != "=" and str_at((src + p), 1) != "\n" { p = p + 1 }
+  while p > s and ll_blank(src, p - 1) { p = p - 1 }
+  LSpan(s = s, n = p - s)
+}
+## The builtin integer type that the type name `[s, s+n)` written in the module `[ms, ms+ml)` stands for, aliases
+## followed, or 0/0 for another type. A brand over an integer is a type of its own.
+pub int_type_behind := fn(decls : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : usize, s : usize, n : usize) -> LSpan {
+  none := LSpan(s = 0, n = 0)
+  t := type_name_walk(decls, src, ms, ml, s, n, false)
+  match t {
+    TypeName::Decl(_i) => { none }
+    TypeName::Path(ps, pn) => { if scalar_name_is_int_conv(str_at((src + ps), pn)) { LSpan(s = ps, n = pn) } else { none } }
+    TypeName::Free => { if scalar_name_is_int_conv(str_at((src + s), n)) { LSpan(s = s, n = n) } else { none } }
+  }
+}
+pub builtin_value_name := fn(t : str) -> bool {
+  scalar_name_is_int_conv(t) or t == "bool" or t == "char" or t == "f32" or t == "f64" or t == "str"
+}
+## The same for any builtin scalar type or `str`.
+pub builtin_behind := fn(decls : ptr(rt::Vec), src : ptr(u8), ms : usize, ml : usize, s : usize, n : usize) -> LSpan {
+  none := LSpan(s = 0, n = 0)
+  t := type_name_walk(decls, src, ms, ml, s, n, false)
+  match t {
+    TypeName::Decl(_i) => { none }
+    TypeName::Path(ps, pn) => { if builtin_value_name(str_at((src + ps), pn)) { LSpan(s = ps, n = pn) } else { none } }
+    TypeName::Free => { if builtin_value_name(str_at((src + s), n)) { LSpan(s = s, n = n) } else { none } }
+  }
+}
+## The type name at the head of the literal or conversion `e`, else 0/0.
+pub literal_head := fn(e : ptr(Expr)) -> LSpan {
+  match deref(e) {
+    Expr::StructLit(s, n, nf, fh) => { LSpan(s = s, n = n) }
+    Expr::EnumLit(es, en, vs, vn, n, ph) => { LSpan(s = es, n = en) }
+    Expr::Call(cs, cl, n, ah) => { LSpan(s = cs, n = cl) }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::Field | Expr::AddrOf
+      | Expr::Deref | Expr::StrLit | Expr::ArrayLit | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice
+      | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => { LSpan(s = 0, n = 0) }
+  }
+}
+## Is the type `[s, s+n)` one a single register holds, or a `str`: a builtin scalar, or a brand over one?
+pub type_is_scalar_or_str := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
+  mut cs := s
+  mut cn := n
+  mut hops : usize = 0
+  while cn != 0 and hops < 8 {
+    t := str_at((src + cs), cn)
+    if scalar_name_is_int_conv(t) or t == "bool" or t == "f32" or t == "f64" or t == "str" { return true }
+    u := brand_underlying(decls, src, cs, cn)
+    cs = u.s
+    cn = u.n
+    hops = hops + 1
+  }
+  false
 }
 
 ## Whether the bare name `[s, s+n)` written in the module `[ms, ms+ml)` means a type, a brand or a value of
