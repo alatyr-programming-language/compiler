@@ -6538,6 +6538,31 @@ main := fn() -> u64 {
   a[1] + K - 9
 }
 EOF
+  ## wasm builds the function of an operator from its tree, where a struct local lies over the module's `K` (#432)
+  held_program issue2422_default_of_an_operator_beside_a_struct 42 x86_64 aarch64 riscv64 aarch64-ir <<'EOF'
+@@ m.al
+K : u64 = 1
+pub A := struct { x : u64 }
+pub at := fn(self : A, i : usize, k : u64 = K + 1) -> u64 { self.x + k }
+@@ main.al
+m := import("m")
+Z := struct { p : u64, q : u64 }
+main := fn() -> u64 { K := Z(p = 9, q = 1)
+  a := m::A(x = 40)
+  a[1] + K.p - 9 }
+EOF
+  held_refused issue2422_default_of_an_operator_beside_a_struct_wasm 'this default reads a name that means something else here' wasm <<'EOF'
+@@ m.al
+K : u64 = 1
+pub A := struct { x : u64 }
+pub at := fn(self : A, i : usize, k : u64 = K + 1) -> u64 { self.x + k }
+@@ main.al
+m := import("m")
+Z := struct { p : u64, q : u64 }
+main := fn() -> u64 { K := Z(p = 9, q = 1)
+  a := m::A(x = 40)
+  a[1] + K.p - 9 }
+EOF
 }
 ## #2379 (Functions §1.4 FN-7, Modules §4.1): one generic type name and one method name in two modules. The
 ## receiver's type, or the written path, decides which function runs. The twins trap on the package.

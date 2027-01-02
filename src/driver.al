@@ -6568,6 +6568,15 @@ pub d_ovl_struct_before := fn(decls : ptr(rt::Vec), vs : usize, vl : usize, befo
   D_BC_STRUCTS = Option(ptr(rt::Vec)).None
   held
 }
+## Does the function being walked bind a struct local with the name of a value of some module?
+pub d_ovl_struct_over_value := fn(decls : ptr(rt::Vec), src : ptr(u8)) -> bool {
+  for i in 0..rt::vec_len(deref(decls)) {
+    d := deref(lower_ctx::decl_get(decls, i))
+    ## kind-literal-ok: `ast::Decl.kind` is still an integer with no named forms; 0 is a value
+    if d.kind == 0 and d.name_len != 0 and d_ovl_struct_before(decls, d.name_start, d.name_len, 4611686018427387904, src) { return true }
+  }
+  false
+}
 ## Does it bind one there, or a parameter, that a bare read of the name may answer in code made of the tree? The
 ## index of a loop over a range does not, nor, without `enums`, an `Option` or another enum value.
 pub d_ovl_value_before := fn(vs : usize, vl : usize, before : usize, enums : bool, src : ptr(u8)) -> bool {
@@ -8456,6 +8465,7 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
   d_lift_defaults(decls, ptr(na), ptr(tar), srcb)
   D_TWIN = false
   D_TWIN_A64 = false
+  D_TWIN_WASM = false
   if not D_A64_IR {
     mut early : usize = 0
     while early < rt::vec_len(decls) {
@@ -8465,6 +8475,7 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
     }
     D_TWIN = backend == 0 or backend == 1 or backend == 2
     D_TWIN_A64 = backend == 1
+    D_TWIN_WASM = backend == 0
   }
   ## The IR-only emission has no private list: it emits mono's instances, each built in the record context
   ## sema's per-instance walk fills, so it collects the set and hands it over. It runs the desugars first,
@@ -8501,6 +8512,7 @@ d_compile_file_multi := fn(path : str, backend : usize) -> strbuf::StrBuf {
   lower::fill_program(ptr(decls), srcb, ptr(na))
   D_TWIN = false
   D_TWIN_A64 = false
+  D_TWIN_WASM = false
   ## #683 — user conversions (`T(v)` through a `@convert fn(U) -> T`) are renamed to the @convert's
   ## own callee here, BEFORE the prune below walks callees by name, so the three twins emit them as
   ## ordinary calls. See `d_desugar_convert`.
@@ -8707,11 +8719,13 @@ pub compile_files_twin := fn(paths : str, in out a : Arena, backend : usize) -> 
 ## `a64_ir_refused` before it writes the output. `macho`: Mach-O text, for `Machine.Macos` (#2206).
 mut D_A64_IR : bool = false
 pub a64_ir_only := fn() -> bool { D_A64_IR }
-## #2422 — are the calls being completed for an emitter that builds a function from its tree, and is it aarch64?
+## #2422 — are the calls being completed for an emitter that builds a function from its tree, and which?
 mut D_TWIN : bool = false
 mut D_TWIN_A64 : bool = false
+mut D_TWIN_WASM : bool = false
 pub twin_fills := fn() -> bool { D_TWIN }
 pub twin_fills_a64 := fn() -> bool { D_TWIN_A64 }
+pub twin_fills_wasm := fn() -> bool { D_TWIN_WASM }
 mut D_A64_MACHO : bool = false
 pub compile_aarch64_ir := fn(paths : str, in out a : Arena, pkg : bool, macho : bool) -> strbuf::StrBuf {
   D_A64_MACHO = macho

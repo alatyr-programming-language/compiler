@@ -38131,6 +38131,19 @@ default_value_named := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : 
   own : Option(usize) = lower_layout::name_bound_in(decls, src, at.ds, at.dl, ns, nl)
   match own { Some(i) => { not deref(lower_ctx::decl_get(decls, i)).is_fn }; None => { false } }
 }
+## Is `cs` a call written for an operator that wasm passes wrong beside a local? It has no record, so wasm builds its
+## function from the tree, where a struct local is written over a module's value of its name (#432), and what the
+## default calls may read that value.
+operator_beside_value := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize) -> bool {
+  driver::twin_fills_wasm() and ast::span_is_synthetic(cs) and driver::d_ovl_struct_over_value(decls, src)
+}
+## Does the default `e` read a name of a module other than `[ms, ms+ml)`?
+default_is_far := fn(e : ptr(Expr), src : ptr(u8), ms : usize, ml : usize) -> bool {
+  match ast::default_at(e) {
+    Some(i) => { row := ast::default_row(i); not lower_ctx::streq(src, ms, ml, row.ds, row.dl) }
+    None => { false }
+  }
+}
 ## What the emitters that build a function from its tree do with the function made of a default: call it, or read the
 ## default as it stands, or neither is right. `written`: the driver writes the default into a named call or one that
 ## omits its allocator, after the types were recorded.
@@ -38140,6 +38153,7 @@ twin_pick := fn(row : ast::DefaultRow, ce : ptr(Expr), decls : ptr(rt::Vec), src
   pm := deref(param_p(row.pm))
   ## aarch64 passes a struct or enum that a call gives to a function with type parameters wrong
   lost := driver::twin_fills_a64() and row.generic and call_parts(ce).is_call and not lower_layout::type_is_scalar_or_str(decls, src, pm.ts, pm.tl) and str_at((src + pm.ts), pm.tl) != "fn"
+  if not written and operator_beside_value(decls, src, cs) { return TwinPick.Neither }
   if not lost and not written { return TwinPick.Call }
   near := lower_ctx::streq(src, ms, ml, row.ds, row.dl)
   at := DefaultAt(ms = ms, ml = ml, ds = row.ds, dl = row.dl)
@@ -38184,7 +38198,7 @@ default_for := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), cs : usize
     return e
   }
   match pick {
-    DefaultPick::Itself => { return e }
+    DefaultPick::Itself => { if written or not default_is_far(e, src, ms, ml) or not operator_beside_value(decls, src, cs) { return e } }
     DefaultPick::Made(ce) => {
       match ast::default_at(e) {
         Some(i) => {
