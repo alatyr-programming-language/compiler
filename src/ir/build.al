@@ -15264,6 +15264,7 @@ ib_build_body := fn(bp : ptr(mut IbB), in out a : rt::Arena, p : IrProg, f : ptr
   }
   ## A body of type `Never` that the builder sees coming back: refused, never given an exit of its own.
   if decl_never(ib_b_decls(bp), ib_b_src(bp), d) and fn_returns(f) { ib_refuse(bp, Construct.SReturn, NyWhy.NwOutside, Option(u64).None) }
+  if rawins::raw_beside_fn(f) { ib_refuse(bp, Construct.ECallBuiltin, NyWhy.NwOutside, Option(u64).None) }
   fb : IbB = deref(bp)
   if fb.failed { why.c = fb.fail_c; why.w = fb.fail_w; why.span = fb.fail_s; return BuildOut.Refused }
   fid := prog_add(p, a, f)

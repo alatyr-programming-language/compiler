@@ -297,7 +297,9 @@ part that needs no control flow of its own (#1992):
 - **A naked function** (Functions §6.4) is an IR function of `raw` ops alone, without parameters, a result or
   `ret`: its own instructions leave it, and the selector writes them after the label with no frame. A naked body
   with any other statement than instructions and `unchecked` blocks of them is refused.
-
+- **No function's address beside it.** A body may bind an instruction to a local (`syscall := x86_64::syscall`), and
+  the builder takes a function's name for the one function of that name wherever it is. A function with a `raw` op
+  that also takes the address of a function keeps its target's raw path (`rawins::raw_beside_fn`).
 - **Callee-saved registers.** An instruction may name any register, so a framed function with a `raw` op saves the
   registers its convention makes it preserve at entry and restores them at its return (ABI appendix §4.1). A naked
   function saves none: its body is what is emitted.
