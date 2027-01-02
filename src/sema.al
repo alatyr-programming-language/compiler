@@ -10840,49 +10840,33 @@ ordering_unknown := fn(ah : Option(ptr(mut Arg)), i : usize, src : ptr(u8), a : 
   o := ordering_arg_name(ah, i, src, a)
   o != "" and ordering_rank(o) < 0
 }
-## Whether the callee `[cs, cs+cl)`, spelled like an atomic built-in, reaches a function of the program (Declarations
-## §6.1, Modules §4.1), which then judges what its argument `Ordering.x` names. A bare `fence` is a local, a function,
-## or an alias or listed import of one. The `atomic` of `atomic::load` is a module, or a type whose module holds its
-## functions, and only one that declares the called function counts: a local or another value is no head of a path.
+## Whether the callee `[cs, cs+cl)`, spelled like an atomic built-in, may be the program's own (Declarations §6.1,
+## Modules §4.1): its first segment, `fence` or the `atomic` of `atomic::load`, is a local, is bound by the program
+## where the call is, or names a module, one opened by a `module` line too. A name after `Ordering.` that is no
+## ordering then belongs to a value or type of the program.
 atomic_callee_own := fn(cs : usize, cl : usize, decls : ptr(rt::Vec), src : ptr(u8), locals : ptr(LVec), nloc : usize) -> bool {
   g := sema_gref_split(src, cs, cl)
-  if not g.qual {
-    if nloc != 0 and local_in(locals, nloc, src, cs, cl) { return true }
-    return lower_layout::callee_is_program_fn(decls, src, cs, cl) or lower_layout::callee_is_listed_fn(decls, src, cs, cl)
-  }
+  mut hs := cs
+  mut hl := cl
+  if g.qual { hs = g.ms; hl = g.ml }
+  if nloc != 0 and local_in(locals, nloc, src, hs, hl) { return true }
+  if lower_layout::scope_binds(decls, src, hs, hl) { return true }
+  if not g.qual { return false }
   hm : Option(VSpan) = sema_qual_type_head(decls, src, cs, cl)
-  match hm {
-    Some(m) => { return sema_fn_in(decls, src, g.ns, g.nl, m.s, m.n) }
-    None => {}
-  }
-  mut ti := lower_layout::struct_decl_of(decls, src, g.ms, g.ml)
-  if ti < 0 { ti = lower_layout::enum_decl_of(decls, src, g.ms, g.ml) }
-  if ti < 0 { return false }
-  d := deref(decl_get(decls, usize(ti)))
-  sema_fn_in(decls, src, g.ns, g.nl, d.mod_start, d.mod_len)
-}
-## Does the module `[ms, ms+ml)` declare a function `[ts, ts+tl)`?
-sema_fn_in := fn(decls : ptr(rt::Vec), src : ptr(u8), ts : usize, tl : usize, ms : usize, ml : usize) -> bool {
-  cnt := rt::vec_len(deref(decls))
-  mut i := sni_first(decls, src, ts, tl)
-  while i < cnt {
-    d := deref(decl_get(decls, i))
-    if d.is_fn and streq(src, d.name_start, d.name_len, ts, tl) and sema_mod_seg_eq(src, d.mod_start, d.mod_len, ms, ml) { return true }
-    i = sni_next(decls, i)
-  }
-  false
+  match hm { Some(_m) => { true }; None => { false } }
 }
 ## True if the atomic call `[cs,cl)(…)` uses an ILLEGAL ordering for its operation (spec ch.110 §2/§3,
 ## same constraints as C11): `atomic::load` ∈ {relaxed,acquire,seq_cst}; `atomic::store` ∈
 ## {relaxed,release,seq_cst}; `fence` ∈ {acquire,release,acq_rel,seq_cst} (relaxed illegal); a CAS
 ## FAILURE ordering ∈ {relaxed,acquire,seq_cst} and MUST NOT be stronger than success; RMW = any. A literal
-## that names no ordering (`Ordering.bogus`) is rejected; an ordering that is no literal is left
-## unchecked, and so is a call of the program's own function of that name.
+## that names no ordering (`Ordering.bogus`) is rejected too, unless the callee may be the program's own; an
+## ordering that is no literal is left unchecked.
 atomic_ordering_bad := fn(cs : usize, cl : usize, ah : Option(ptr(mut Arg)), decls : ptr(rt::Vec), src : ptr(u8), a : ptr(mut rt::Arena), locals : ptr(LVec), nloc : usize) -> bool {
   nm := str_at((src + cs), cl)
   of := atomic_ordering_at(nm)
-  if of < 0 or atomic_callee_own(cs, cl, decls, src, locals, nloc) { return false }
-  if ordering_unknown(ah, usize(of), src, a) or ordering_unknown(ah, usize(of) + 1, src, a) { return true }
+  if of < 0 { return false }
+  bogus := ordering_unknown(ah, usize(of), src, a) or ordering_unknown(ah, usize(of) + 1, src, a)
+  if bogus and not atomic_callee_own(cs, cl, decls, src, locals, nloc) { return true }
   if nm == "atomic::load" {
     o := ordering_arg_name(ah, 1, src, a)
     return o == "release" or o == "acq_rel"
@@ -14451,9 +14435,18 @@ sema_spell_word := fn(sp : ir::TySpell, src : ptr(u8)) -> bool {
 }
 ## Does the module the path `[hs, hs+hl)` names, one of the program's own, declare a function `[ts, ts+tl)`?
 sema_module_has_fn := fn(decls : ptr(rt::Vec), src : ptr(u8), hs : usize, hl : usize, ts : usize, tl : usize) -> bool {
-  mo : Option(VSpan) = sema_head_module(decls, src, hs, hl)
+  mo : Option(lower_layout::ModSpan) = lower_layout::head_module_at(decls, src, hs, hl)
   match mo {
-    Some(m) => { sema_fn_in(decls, src, ts, tl, m.s, m.n) }
+    Some(m) => {
+      cnt := rt::vec_len(deref(decls))
+      mut i := sni_first(decls, src, ts, tl)
+      while i < cnt {
+        d := deref(decl_get(decls, i))
+        if d.is_fn and streq(src, d.name_start, d.name_len, ts, tl) and streq(src, d.mod_start, d.mod_len, m.s, m.l) { return true }
+        i = sni_next(decls, i)
+      }
+      false
+    }
     None => { false }
   }
 }
