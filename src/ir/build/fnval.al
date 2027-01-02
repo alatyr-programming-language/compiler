@@ -327,8 +327,6 @@ pub ib_bs_fn_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stm
   ann := ib_spells_fn(src, lts.s, lts.n)
   if lts.n != 0 and not ann { return false }
   if ib_is_taken(bp, ns, nl) or ib_is_place_taken(bp, ns, nl) { return false }
-  ## `asm := x86_64::asm` binds the instruction; a function of that name elsewhere is not it.
-  if raw::raw_inst_value(bp, v) { ib_refuse_call(bp, v, NyWhy.NwOutside, Construct.ECallBuiltin); return true }
   fo : Option(IbFnV) = ib_fn_value(bp, a, v)
   match fo {
     Some(x) => {

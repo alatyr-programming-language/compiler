@@ -23538,6 +23538,53 @@ main := fn() -> u64 {
 @@ o.al
 pub syscall := fn() { }
 EOF
+  # By whatever path the body reaches it.
+  held_program raw_name_bound_arch_alias 42 x86_64 <<'EOF'
+@@ main.al
+b := p::b
+main := fn() -> u64 {
+  syscall := b::syscall
+  unchecked { movq(rdi, 42); movq(rax, 60); syscall() }
+  1
+}
+@@ p.al
+pub b := x86_64
+@@ o.al
+pub syscall := fn() { }
+EOF
+  held_program raw_name_bound_arch_path 42 x86_64 <<'EOF'
+@@ main.al
+main := fn() -> u64 {
+  syscall := p::a::syscall
+  unchecked { movq(rdi, 42); movq(rax, 60); syscall() }
+  1
+}
+@@ p.al
+pub a := x86_64
+@@ o.al
+pub syscall := fn() { }
+EOF
+  held_program raw_name_bound_arch_blanks 42 x86_64 <<'EOF'
+@@ main.al
+main := fn() -> u64 {
+  syscall := x86_64 :: syscall
+  unchecked { movq(rdi, 42); movq(rax, 60); syscall() }
+  1
+}
+@@ o.al
+pub syscall := fn() { }
+EOF
+  held_program raw_name_bound_arch_own 42 x86_64 <<'EOF'
+@@ main.al
+syscall := x86_64::syscall
+main := fn() -> u64 {
+  syscall := syscall
+  unchecked { movq(rdi, 42); movq(rax, 60); syscall() }
+  1
+}
+@@ o.al
+pub syscall := fn() { }
+EOF
   # However many modules hand an import on, it is followed to its end.
   held_program raw_name_reexported_far 42 x86_64 <<'EOF'
 @@ main.al

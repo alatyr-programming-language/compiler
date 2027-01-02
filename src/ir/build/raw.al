@@ -78,31 +78,6 @@ raw_import_end := fn(bp : ptr(mut IbB), cs : usize, cl : usize, ms : usize, mn :
   }
   RawName.RnUntold
 }
-raw_path_char := fn(c : str) -> bool { c == ":" or lower::fnval::ecallee_ident_char(c) }
-## Whether the path `m::f` of the value `v` ends at an instruction of `x86_64`, which has no address (Assembly §6).
-pub raw_inst_value := fn(bp : ptr(mut IbB), v : ptr(Expr)) -> bool {
-  bv : IbB = deref(bp)
-  ts := lower_layout::ex_var_ns(v)
-  tn := lower_layout::ex_var_nl(v)
-  if tn == 0 or ts < 3 or str_at((bv.src + ts - 2), 2) != "::" { return false }
-  ## The parser keeps the last segment of a path; the head stands before it.
-  he := ts - 2
-  mut s := he
-  while s > 0 and raw_path_char(str_at((bv.src + s - 1), 1)) { s = s - 1 }
-  cut := he - s
-  if cut == 0 { return false }
-  mut h := lower::plain_module_alias(bv.decls, bv.src, s, cut, bv.mod_s, bv.mod_n)
-  if h.n == 0 { h = lower_ctx::CSpan(s = s, n = cut) }
-  hm : Option(lower_layout::ModSpan) = lower_layout::head_module_at(bv.decls, bv.src, h.s, h.n)
-  match hm {
-    Some(m) => {
-      if lower::callee_in_module(bv.decls, bv.src, ts, tn, m.s, m.l) >= 0 { return false }
-      w : RawName = raw_import_end(bp, ts, tn, m.s, m.l)
-      match w { RnInst => { true }; RnOwn | RnUntold => { false } }
-    }
-    None => { str_at((bv.src + h.s), h.n) == "x86_64" }
-  }
-}
 ## Build the statement `e` when it is an instruction; false leaves it to the caller. One apart from the run of
 ## the others is refused (`ir::rawins`), and so is a name whose import does not tell what it is.
 pub raw_stmt := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs : usize, cl : usize) -> bool {

@@ -88,6 +88,26 @@ pub raw_place_ok := fn(f : ptr(mut IrFn), at : usize) -> bool {
   }
   true
 }
+op_is_fn_addr := fn(o : Op) -> bool {
+  match o {
+    OpFnAddr => { true }
+    ## wildcard-ok: asks for ONE op among all of `Op`
+    _ => { false }
+  }
+}
+## Whether `f` holds a `raw` op and takes the address of a function too. A body may bind an instruction to a local
+## (`syscall := x86_64::syscall`), and the builder takes a function's name for the one function of that name
+## wherever it is, so what such a local holds is not known here. The function stays with the older emitter.
+pub raw_beside_fn := fn(f : ptr(mut IrFn)) -> bool {
+  mut raws := false
+  mut fns := false
+  for i in 0..fn_ninst(f) {
+    o := i_op(fn_inst(f, i))
+    if op_is_raw(o) { raws = true }
+    if op_is_fn_addr(o) { fns = true }
+  }
+  raws and fns
+}
 names_node := fn(k : OpndK) -> bool {
   match k { OkImm => { true }; OkNone | OkVReg | OkFrame | OkSym | OkFn | OkLabel | OkLit => { false } }
 }
