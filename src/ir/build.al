@@ -26,6 +26,8 @@ param_p := ast::param_p
 streq := lower_ctx::streq
 (co_call_held, ib_callee_of) := callee
 (xc_on, xc_sysv) := externc
+## Raw machine instructions (`src/ir/build/raw.al`).
+(raw_naked_body, raw_stmt) := raw
 (lq_bytes) := layoutq
 (ta_omitted) := targs
 ## Array places below a name: fields of places, elements' fields (`src/ir/build/deep.al`).
@@ -14351,7 +14353,7 @@ ib_bs_continue := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt),
 ## An expression statement: its value, if any, is discarded; a call may have none.
 ib_bs_expr := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr)) {
   match deref(e) {
-    Expr::Call(cs, cl, na, ah) => { co : CallOut = ib_call(bp, a, e, cs, cl, na, ah) }
+    Expr::Call(cs, cl, na, ah) => { if not raw_stmt(bp, a, e, cs, cl) { co : CallOut = ib_call(bp, a, e, cs, cl, na, ah) } }
     ## #2289: in statement position the branches may be value-less (Control Flow §4): each is a statement,
     ## its value discarded. Sema may still record a type for the `if`: the one of the branch that has a
     ## value (`if c { f() } else { g() }`, `g` with a result), so the record does not decide.
@@ -15114,6 +15116,7 @@ ib_build_one := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), di : usize, 
   if d.is_generic { why.c = Construct.CGeneric; return BuildOut.Refused }
   if d.is_fn and d.kind == lower_layout::DECL_KIND_SYSCALL { return ib_build_syscall(p, decls, src, d, a, why) }
   if not d.is_fn or lower::extern_symbol(src, d.name_start, d.name_len).n != 0 { why.c = Construct.CBodyless; return BuildOut.Refused }
+  if lower_asm::fn_is_naked(src, d.name_start, d.name_len) { return ib_build_naked(p, decls, src, d, di, a, why) }
   mut has_ret := false
   mut rk := IbKS(ty = Kty.KNone, sg = Sgn.SgNone)
   ## A function that never returns has no result (`src/ir/build_never.al`).
@@ -15244,6 +15247,15 @@ ib_build_one := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), di : usize, 
   if eb.vr_seen { viewed = true }
   out
 }
+## An `@abi(naked)` function: raw instructions alone, no parameter, no result (`ir::rawins`).
+ib_build_naked := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), d : Decl, di : usize, in out a : rt::Arena, in out why : BuildWhy) -> BuildOut {
+  fnm := str_at((src + d.name_start), d.name_len)
+  f := fn_new(a, fnm.ptr, fnm.len, false, Kty.KNone, Sgn.SgNone)
+  mut bb : IbB = ib_b_new(f, p, src, decls, d, di, a)
+  if not raw_naked_body(ptr(mut bb), a, d) { why.c = Construct.ECallBuiltin; return BuildOut.Refused }
+  fid := prog_add(p, a, f)
+  BuildOut.Built(fid)
+}
 ## A fresh builder for the body of declaration `d` (index `di`) into function `f`.
 ib_b_new := fn(f : ptr(mut IrFn), p : IrProg, src : ptr(u8), decls : ptr(rt::Vec), d : Decl, di : usize, in out a : rt::Arena) -> IbB {
   IbB(f = f, p = p, src = src, decls = decls, mod_s = d.mod_start, mod_n = d.mod_len,
@@ -15281,6 +15293,7 @@ ib_build_body := fn(bp : ptr(mut IbB), in out a : rt::Arena, p : IrProg, f : ptr
   }
   ## A body of type `Never` that the builder sees coming back: refused, never given an exit of its own.
   if decl_never(ib_b_decls(bp), ib_b_src(bp), d) and fn_returns(f) { ib_refuse(bp, Construct.SReturn, NyWhy.NwOutside, Option(u64).None) }
+  if rawins::raw_beside_fn(f) { ib_refuse(bp, Construct.ECallBuiltin, NyWhy.NwOutside, Option(u64).None) }
   fb : IbB = deref(bp)
   if fb.failed { why.c = fb.fail_c; why.w = fb.fail_w; why.span = fb.fail_s; return BuildOut.Refused }
   fid := prog_add(p, a, f)

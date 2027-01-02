@@ -268,7 +268,7 @@ Arithmetic ops carry a **mode**, which is where the checked/unchecked decision l
 | float | `fadd fsub fmul fdiv`, `fneg`, `itof`·`s/u`, `ftoi`·`s/u`·mode, `fext fdemote`, `bits` (int↔float reinterpret) |
 | memory | `load T [a + off]` (width from `T`, extension from its sign), `store T [a + off], v`, `bswap T` (for `@endian(big)`), `copy dst, src, n, align`, `zero dst, n` |
 | address | `gep a, idx, stride` (no check), `bound idx, len` (`trap bounds` if `idx ≥ len`) |
-| calls | `call f(args) → rets`, `call_ind v(args) → rets`, `call_c f(args)` (foreign ABI), `syscall nr, args → ret` |
+| calls | `call f(args) → rets`, `call_ind v(args) → rets`, `call_c f(args)` (foreign ABI), `syscall nr, args → ret`, `raw` (one machine instruction of the source, §3.5) |
 | control | `block L { … }`, `loop L { … }`, `if c { … } else { … }`, `br L`, `br_if c L`, `switch v [k → L…] default L`, `ret [v]`, `trap kind`, `trap_if c kind` |
 
 `switch` is the `match` dispatch primitive: the selector may lower it to a compare chain, a jump table,
@@ -284,8 +284,28 @@ depth. Register targets lower regions to labels and jumps trivially; wasm maps t
 Nothing needs a relooper.
 
 Raw transfer (`jmp`, `@label`), `asm` and `@abi(naked)` are a **target capability** by the spec and are
-not portable — "on a structured/VM backend … they are a compile error" (same passage); the IR does not
-model them (§4, last row).
+not portable — "on a structured/VM backend … they are a compile error" (same passage). The IR carries the
+part that needs no control flow of its own (#1992):
+
+- `raw` is one instruction statement, `movq(rax, 60)` or `asm("…")`, as a reference to its source node. Which
+  registers it uses only its text says, and `as` alone checks that text (Assembly §4), so the IR says nothing of
+  them; the target's own writer turns the node into one line, one to one (Assembly §3).
+- **A run.** A register the source names keeps its value until the source changes it (Assembly §6), and a selector
+  picks registers of its own for every other op. So the `raw` ops of a function are one run, with nothing between
+  them but the bounds of `unchecked` regions, which are no code, and none stands in a loop, whose next turn would
+  come back to it. V8 checks this. A function that needs more keeps its target's raw path.
+- **A naked function** (Functions §6.4) is an IR function of `raw` ops alone, without parameters, a result or
+  `ret`: its own instructions leave it, and the selector writes them after the label with no frame. A naked body
+  with any other statement than instructions and `unchecked` blocks of them is refused.
+- **No function's address beside it.** A body may bind an instruction to a local (`syscall := x86_64::syscall`), and
+  the builder takes a function's name for the one function of that name wherever it is. A function with a `raw` op
+  that also takes the address of a function keeps its target's raw path (`rawins::raw_beside_fn`).
+- **Callee-saved registers.** An instruction may name any register, so a framed function with a `raw` op saves the
+  registers its convention makes it preserve at entry and restores them at its return (ABI appendix §4.1). A naked
+  function saves none: its body is what is emitted.
+
+x86_64 selects `raw`; the other selectors refuse it, and with it the function. `jmp` and `@label` are not
+modelled (§4, last row).
 
 ### 3.6 Traps
 
@@ -1001,7 +1021,8 @@ census says in advance whether it does.
 | `str` literal | `addr @str<k>` + length, as a two-word aggregate (§3.3); `s[i]` adds the code-point-boundary half of the bounds guard (`trap_if … bounds`, Stdlib appendix §3.6) |
 | `@abi(syscall)` call | `syscall` |
 | `extern` call | `call_c` |
-| `asm`, `jmp`, `@label`, `@abi(naked)` | **not IR.** A function containing them is emitted by its target's raw path; on wasm it is a located compile-time refusal (a target capability the backend lacks) |
+| `asm`, instruction calls on registers, `@abi(naked)` | `raw`, one for each instruction (§3.5) |
+| `jmp`, `@label` | **not IR.** A function containing them is emitted by its target's raw path; on wasm it is a located compile-time refusal (a target capability the backend lacks) |
 
 ---
 
@@ -1021,7 +1042,7 @@ lowering therefore becomes a refusal on all four targets at once instead of a wr
 | V5 definite assignment | every vreg is assigned on every path that reaches a read (a structured forward dataflow) |
 | V6 memory | `load`/`store` widths ∈ {1,2,4,8}; a frame-object access lies inside the object; `copy`/`zero` sizes are non-negative constants or vregs |
 | V7 control | every `br` targets an enclosing region; labels are unique; nothing follows a terminator in a sequence; a function with a result returns or traps on every path |
-| V8 calls | arity and types match the callee's IR signature; an sret callee receives a frame-object address; a `call_c` names a symbol, passes scalars and addresses, and receives a scalar or a frame object; how many registers its arguments fill is the selector's question |
+| V8 calls | arity and types match the callee's IR signature; an sret callee receives a frame-object address; a `call_c` names a symbol, passes scalars and addresses, and receives a scalar or a frame object; how many registers its arguments fill is the selector's question; a `raw` names its instruction and stands in the function's one run, outside every loop (§3.5) |
 | V9 traps | every `trap`/`trap_if`, and every `chk` op, carries a kind and a source span |
 | V10 checked scope | a `chk` op never appears inside a region the builder marked `unchecked`, and a `wrap`/`hw` arithmetic op on a checked type appears only inside one |
 

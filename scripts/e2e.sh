@@ -1553,9 +1553,9 @@ EOF
 check_ir_dev_verb() {
   local out="$T/ir_selftest.out" rc
   "$CC" ir --self-test > "$out" 2>&1; rc=$?
-  if [ "$rc" = 0 ] && grep -qx 'ir self-test: 49 passed, 0 failed' "$out" \
-    && [ "$(grep -c '^ok   planted #' "$out")" = 16 ]; then
-    echo "ok   ir --self-test: storage, verify, print, 16 planted violations each refused by its rule"
+  if [ "$rc" = 0 ] && grep -qx 'ir self-test: 50 passed, 0 failed' "$out" \
+    && [ "$(grep -c '^ok   planted #' "$out")" = 17 ]; then
+    echo "ok   ir --self-test: storage, verify, print, 17 planted violations each refused by its rule"
   else
     echo "FAIL ir --self-test: rc=$rc"; sed 's/^/     /' "$out" | head -30; fail=1
   fi
@@ -23529,6 +23529,211 @@ range|f := fn(h : H) -> u64 { mut s : u64 = 0 ; for i in 0..get(h) { s = i } ; s
 AL
   if [ "$bad" = 0 ]; then echo "ok   param_receiver: 7 programs answer 42 on x86_64, 5 of them on the other targets that lower them, 14 receivers refused"; else fail=1; fi
 }
+## What a name of an instruction means where a module declares a function of that name (#1992).
+raw_name_scope_test() {
+  # #1992: a function of a module that `main` does not import is not in scope there (Modules §3), so its name takes
+  # nothing from an instruction. One such module, and two.
+  held_program raw_name_of_a_stranger 42 x86_64 <<'EOF'
+@@ main.al
+main := fn() -> u64 {
+  unchecked { movq(rdi, 42); movq(rax, 60); syscall() }
+  1
+}
+@@ o.al
+pub syscall := fn() { }
+EOF
+  held_program raw_names_of_strangers 42 x86_64 <<'EOF'
+@@ main.al
+main := fn() -> u64 {
+  rdi : u64 = 7
+  rax : u64 = 7
+  unchecked { movq(rdi, 42); movq(rax, 60); asm("syscall") }
+  1
+}
+@@ o.al
+pub movq := fn(a : u64, b : u64) { }
+pub asm := fn(s : str) { }
+@@ q.al
+pub movq := fn(a : u64) { }
+EOF
+  # The name the module imports is the function's.
+  held_program raw_name_imported 42 x86_64 <<'EOF'
+@@ main.al
+(negq, got) := o
+f := fn(rax : u64) { negq(rax) }
+main := fn() -> u64 {
+  f(42)
+  got()
+}
+@@ o.al
+mut g : u64 = 0
+pub negq := fn(a : u64) { g = a }
+pub got := fn() -> u64 { g }
+EOF
+  # So it is through a module that re-exports it (Modules §4.3), and where an enclosing module imports it.
+  held_program raw_name_reexported 42 x86_64 <<'EOF'
+@@ main.al
+(asm) := p
+main := fn() -> u64 {
+  asm(2)
+  o::get()
+}
+@@ p.al
+pub asm := o::asm
+@@ o.al
+mut g : u64 = 40
+pub asm := fn(a : u64) { g = g + a }
+pub get := fn() -> u64 { g }
+EOF
+  held_program raw_name_reexported_twice 42 x86_64 <<'EOF'
+@@ main.al
+negq := p::go
+f := fn(rax : u64) { negq(rax) }
+main := fn() -> u64 {
+  f(2)
+  o::get()
+}
+@@ p.al
+pub go := q::negq
+@@ q.al
+pub (negq) := o
+@@ o.al
+mut g : u64 = 40
+pub negq := fn(a : u64) { g = g + a }
+pub get := fn() -> u64 { g }
+EOF
+  # An import that ends at `x86_64` names the instruction itself (Assembly §6), whatever a module that is not
+  # imported calls its own function.
+  held_program raw_name_bound_arch 42 x86_64 <<'EOF'
+@@ main.al
+syscall := x86_64::syscall
+main := fn() -> u64 {
+  unchecked { movq(rdi, 42); movq(rax, 60); syscall() }
+  1
+}
+@@ o.al
+pub syscall := fn() { }
+EOF
+  held_program raw_name_bound_arch_reexported 42 x86_64 <<'EOF'
+@@ main.al
+(syscall) := p
+main := fn() -> u64 {
+  unchecked { movq(rdi, 42); movq(rax, 60); syscall() }
+  1
+}
+@@ p.al
+pub syscall := x86_64::syscall
+@@ o.al
+pub syscall := fn() { }
+EOF
+  # So it does where a function body binds it.
+  held_program raw_name_bound_arch_local 42 x86_64 <<'EOF'
+@@ main.al
+main := fn() -> u64 {
+  syscall := x86_64::syscall
+  unchecked { movq(rdi, 42); movq(rax, 60); syscall() }
+  1
+}
+@@ o.al
+pub syscall := fn() { }
+EOF
+  # By whatever path the body reaches it.
+  held_program raw_name_bound_arch_alias 42 x86_64 <<'EOF'
+@@ main.al
+b := p::b
+main := fn() -> u64 {
+  syscall := b::syscall
+  unchecked { movq(rdi, 42); movq(rax, 60); syscall() }
+  1
+}
+@@ p.al
+pub b := x86_64
+@@ o.al
+pub syscall := fn() { }
+EOF
+  held_program raw_name_bound_arch_path 42 x86_64 <<'EOF'
+@@ main.al
+main := fn() -> u64 {
+  syscall := p::a::syscall
+  unchecked { movq(rdi, 42); movq(rax, 60); syscall() }
+  1
+}
+@@ p.al
+pub a := x86_64
+@@ o.al
+pub syscall := fn() { }
+EOF
+  held_program raw_name_bound_arch_blanks 42 x86_64 <<'EOF'
+@@ main.al
+main := fn() -> u64 {
+  syscall := x86_64 :: syscall
+  unchecked { movq(rdi, 42); movq(rax, 60); syscall() }
+  1
+}
+@@ o.al
+pub syscall := fn() { }
+EOF
+  held_program raw_name_bound_arch_own 42 x86_64 <<'EOF'
+@@ main.al
+syscall := x86_64::syscall
+main := fn() -> u64 {
+  syscall := syscall
+  unchecked { movq(rdi, 42); movq(rax, 60); syscall() }
+  1
+}
+@@ o.al
+pub syscall := fn() { }
+EOF
+  # However many modules hand an import on, it is followed to its end.
+  held_program raw_name_reexported_far 42 x86_64 <<'EOF'
+@@ main.al
+(asm) := c1
+main := fn() -> u64 {
+  asm(2)
+  o::get()
+}
+@@ c1.al
+pub asm := c2::asm
+@@ c2.al
+pub asm := c3::asm
+@@ c3.al
+pub asm := c4::asm
+@@ c4.al
+pub asm := c5::asm
+@@ c5.al
+pub asm := c6::asm
+@@ c6.al
+pub asm := c7::asm
+@@ c7.al
+pub asm := c8::asm
+@@ c8.al
+pub asm := c9::asm
+@@ c9.al
+pub asm := o::asm
+@@ o.al
+mut g : u64 = 40
+pub asm := fn(a : u64) { g = g + a }
+pub get := fn() -> u64 { g }
+EOF
+}
+## A field or an element of function type is called whatever its name. Such a call is not built yet where the name is
+## an instruction's: the build fails. What must not happen is a program without the call (40). The call stands last
+## in its function here: before another statement the older emitter still writes the instruction, as it always did.
+raw_field_call_test() {
+  local d="$T/raw_field_call" n got
+  mkdir -p "$d" || { echo "FAIL raw_field_call: scratch"; fail=1; return; }
+  printf 'mut g : u64 = 40\naddg := fn(a : u64) { g = g + a }\nS := struct { asm : fn(u64) }\n' | tee "$d/field.al" > "$d/ptr.al"
+  printf 'f := fn(s : S) { s.asm(2) }\nmain := fn() -> u64 {\n  f(S(asm = addg))\n  g\n}\n' >> "$d/field.al"
+  printf 'f := fn(s : ptr(S)) { s.asm(2) }\nmain := fn() -> u64 {\n  s := S(asm = addg)\n  f(ptr(s))\n  g\n}\n' >> "$d/ptr.al"
+  printf 'mut g : u64 = 40\naddg := fn(a : u64) { g = g + a }\nasm := [addg, addg]\nf := fn() { asm[1](2) }\nmain := fn() -> u64 {\n  f()\n  g\n}\n' > "$d/elem.al"
+  for n in field ptr elem; do
+    ( cd "$d" && timeout 120 "$CC" -o "$n" "$n.al" ) >/dev/null 2>&1 || continue
+    _e2e_exec "$d/$n" >/dev/null 2>&1; got=$?
+    if _e2e_runtime_failure "raw_field_call($n)" "$got"; then return; fi
+    [ "$got" = 42 ] || { echo "FAIL raw_field_call: $n answers $got, the call is lost"; fail=1; return; }
+  done
+  echo "ok   raw_field_call: a field or an element named like an instruction is never dropped"
+}
 
 _e2e_arm() {
   local f body n=0
@@ -27175,7 +27380,7 @@ run ir_abi_c_view 42
 check_ir_took ir_abi_c_view views place
 run ir_inst_enum_result 42
 check_ir_took ir_inst_enum_result pick read three seven from_legacy
-check_ir_took naked_add main
+check_ir_took naked_add add2 main
 ## #1992 (the review of #2449): a store through a scalar place of an `@abi(c)` definition is a whole word. A C
 ## caller's `unsigned *` names four bytes, so such a definition stays with `emit_fn`, which traps on the checked
 ## `v + 1` here: the selector's body answered 100, the neighbour overwritten in silence. 42 is right too.
@@ -28341,6 +28546,17 @@ run_x86 raw_asm_logic 42
 run_x86 raw_asm_shift 42
 run_x86 raw_asm_mul 42
 run_x86 raw_asm_escape 42
+# #1992: raw instructions and naked functions through the shared IR.
+run_x86 ir_raw_runs 42
+check_ir_took ir_raw_runs forty two beside leave main
+run_x86 ir_raw_callee_saved 42
+check_ir_took ir_raw_callee_saved named text early probe main
+run_x86 ir_raw_named_values 42
+check_ir_took ir_raw_named_values param sys one two esc set main
+raw_name_scope_test
+raw_field_call_test
+check_ir_took raw_asm_escape main
+check_ir_took raw_asm_shift shifty main
 run_x86 direct_jmp 42
 check_x86_gas direct_jmp
 fmt_test_has direct_jmp 42 "@label(done)"

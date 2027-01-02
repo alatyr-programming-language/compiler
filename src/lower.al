@@ -924,7 +924,7 @@ callee_decl_idx_qual := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl :
   bi
 }
 ## The first function named `[cs, cs+cl)` that the module `[ms, ms+ml)` itself declares, else -1.
-callee_in_module := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, ms : usize, ml : usize) -> i64 {
+pub callee_in_module := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, ms : usize, ml : usize) -> i64 {
   cnt := rt::vec_len(deref(decls))
   th := name_hash(src, cs, cl)
   mut j := dni_lo(cnt, th)
@@ -1134,7 +1134,7 @@ pub outer_alias_callee := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl
 ## Whether a module on the chain nearer than rank `at` binds `[cs, cl)` to anything but a function. That
 ## binding shadows a function bound at rank `at` (Declarations §6.1). A listed projection has no name of its
 ## own and sits in the empty name's bucket (#2382).
-callee_name_shadowed := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, ms : usize, ml : usize, at : i64) -> bool {
+pub callee_name_shadowed := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, ms : usize, ml : usize, at : i64) -> bool {
   cnt := rt::vec_len(deref(decls))
   th := name_hash(src, cs, cl)
   mut j := dni_lo(cnt, th)
@@ -1171,7 +1171,7 @@ callee_name_shadowed := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl :
 ## A second reader of the alias shape `sema::sema_rec_head_alias_in` reads (the review of PR #1748): #1756
 ## moves the alias reading into `lower_layout`, one reader that sema's call resolver and this lower share,
 ## and deletes this copy.
-plain_module_alias := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : usize, cs : usize, cl : usize) -> CSpan {
+pub plain_module_alias := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : usize, cs : usize, cl : usize) -> CSpan {
   z := CSpan(s = 0, n = 0)
   if nl == 0 or cl == 0 { return z }
   cnt := rt::vec_len(deref(decls))
@@ -1268,7 +1268,7 @@ callee_decl_ranked := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : u
 ## its own descendants; so a binding in the calling module, or in an ancestor nearer than the declaring
 ## one, wins, the nearest first. `None`: no such binding, and the declaration stands. The binding is
 ## resolved by `binding_callee_idx`, relative to its own module.
-shadowing_binding_mod := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, ms : usize, ml : usize, best : i64) -> Option(CSpan) {
+pub shadowing_binding_mod := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, ms : usize, ml : usize, best : i64) -> Option(CSpan) {
   ## A named alias sits in the name's own hash bucket; a listed projection has no name, so it sits in
   ## the empty name's. Neither walk visits any other declaration.
   named := shadowing_binding_in(decls, src, cs, cl, ms, ml, BindRank(rank = best, s = 0, n = 0), false)
@@ -1315,8 +1315,8 @@ shadowing_binding_in := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl :
 ## yet the bare generic call `node_ptr(Expr, …)` was emitting `call wat__node_ptr__Expr` — nine modules
 ## declare `node_ptr`, none of them `lower` or an ancestor, so the resolver fell to LAST-declared and
 ## the projection the program had written was never consulted.
-BindHead := struct { s : usize, n : usize, ts : usize, tn : usize }
-binding_head_span := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : usize, cs : usize, cl : usize) -> BindHead {
+pub BindHead := struct { s : usize, n : usize, ts : usize, tn : usize }
+pub binding_head_span := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : usize, cs : usize, cl : usize) -> BindHead {
   z := BindHead(s = 0, n = 0, ts = 0, tn = 0)
   if nl == 0 { return z }
   if cl == 0 { return z }
@@ -39266,12 +39266,11 @@ x86_plain_label := fn(decls : ptr(rt::Vec), src : ptr(u8), d : Decl) -> bool {
 }
 ## #1992: whether the x86 IR selector may DEFINE `d` under the label `emit_fn` gives it (the mangled name,
 ## and `emit_overload_def_suffix` for a member of an overload set): an ordinary named non-generic
-## function with a body, not `@abi(naked)` (no convention). An `@abi(c)` one takes the System V places of
-## its parameters and result (`sxc_params`). A call asks `x86_call_label`.
+## function with a body. An `@abi(c)` one takes the System V places of its parameters and result
+## (`sxc_params`), an `@abi(naked)` one has no convention (`sxr_naked`). A call asks `x86_call_label`.
 x86_def_label := fn(src : ptr(u8), d : Decl) -> bool {
   if not d.is_fn or d.is_generic or d.kind != lower_layout::DECL_KIND_FN or d.name_len == 0 { return false }
-  if extern_symbol(src, d.name_start, d.name_len).n != 0 { return false }
-  not fn_is_naked(src, d.name_start, d.name_len)
+  extern_symbol(src, d.name_start, d.name_len).n == 0
 }
 ## #2191: whether a CALL reaches `d` at the label its definition has, under the legacy internal convention: a
 ## function `x86_def_label` admits that is not `@abi(c)`, or a bodyless `@abi(syscall)` declaration (ABI §5). `emit_syscall_fn`
