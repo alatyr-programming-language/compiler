@@ -1235,7 +1235,7 @@ callee_decl_ranked := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : u
 ## its own descendants; so a binding in the calling module, or in an ancestor nearer than the declaring
 ## one, wins, the nearest first. `None`: no such binding, and the declaration stands. The binding is
 ## resolved by `binding_callee_idx`, relative to its own module.
-shadowing_binding_mod := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, ms : usize, ml : usize, best : i64) -> Option(CSpan) {
+pub shadowing_binding_mod := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize, ms : usize, ml : usize, best : i64) -> Option(CSpan) {
   ## A named alias sits in the name's own hash bucket; a listed projection has no name, so it sits in
   ## the empty name's. Neither walk visits any other declaration.
   named := shadowing_binding_in(decls, src, cs, cl, ms, ml, BindRank(rank = best, s = 0, n = 0), false)

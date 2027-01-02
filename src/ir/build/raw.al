@@ -5,16 +5,29 @@
 (Decl, Expr, Stmt) := ast
 (raw_inst, raw_place_ok) := rawins
 
-## Whether the call `e` of the name `[cs, cs+cl)` is an instruction of the program: written like one, and no
-## function of that name is declared. `jmp` names a code label, which the builder does not build.
+## Whether the call `e` of the name `[cs, cs+cl)` is an instruction: written like one, and the name means nothing
+## of the program's there (Declarations §6.1). A field (`s.asm(2)`), an element (`asm[1](2)`), a local, a
+## parameter, and what the calling module binds to a function or a value are called. A function of that name in a
+## module this one does not import is not in scope (Modules §3), so it takes nothing from the instruction. `jmp`
+## names a code label, which the builder does not build.
 raw_is := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs : usize, cl : usize) -> bool {
   src := ib_b_src(bp)
   if not lower_asm::is_raw_instr_call(e, src, a) or str_at((src + cs), cl) == "jmp" { return false }
-  match ib_callee(bp, a, cs, cl) {
-    CeNo(c) => { true }
-    CeFn(x) => { false }
-    CeGen(x) => { false }
-  }
+  if ast::ecallee_is(cs) or ib_after_dot(src, cs) or ib_name_local(bp, cs, cl) { return false }
+  not raw_name_bound(bp, cs, cl)
+}
+## Whether the calling module binds the bare name `[cs, cs+cl)`: to a function, an overload set, a value or a type,
+## or the front half resolved the call to a declaration already. An import binds the name whatever it leads to:
+## `bare_callee_own` follows one step of it, so its "no" about a re-export (Modules §4.3) says nothing.
+pub raw_name_bound := fn(bp : ptr(mut IbB), cs : usize, cl : usize) -> bool {
+  bv : IbB = deref(bp)
+  idc : Option(u64) = ib_decl_named_at(bv.decls, bv.src, cs, cl, true)
+  match idc { Some(x) => { return true }; None => {} }
+  if lower_layout::name_means_decl_in(bv.decls, bv.src, bv.mod_s, bv.mod_n, cs, cl) { return true }
+  im : Option(lower_ctx::CSpan) = lower::shadowing_binding_mod(bv.decls, bv.src, cs, cl, bv.mod_s, bv.mod_n, 0 - 1)
+  match im { Some(m) => { return true }; None => {} }
+  ri : i64 = lower::resolve_callee_idx(bv.decls, bv.src, cs, cl, bv.mod_s, bv.mod_n)
+  lower::bare_callee_own(bv.decls, bv.src, cs, cl, bv.mod_s, bv.mod_n, ri)
 }
 ## Build the statement `e` when it is an instruction; false leaves it to the caller. One apart from the run of
 ## the others is refused (`ir::rawins`).
