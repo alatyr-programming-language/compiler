@@ -18954,6 +18954,8 @@ from := fn(T : type, v : Slice(T)) -> T { mut q := v; q = v[1..3]; one(T, q); q[
 cast := fn(T : type, v : Slice(T)) -> T { w := unchecked bitcast(Slice(T), v); w[1] }
 pair := fn(T : type, v : Slice(T)) -> u64 { t := (v, u64(5)); w := t.0; w.len * 10 + t.1 }
 back := fn(T : type, v : Slice(T)) -> T { q := v; t := (7, q); w := t.1; w[1] }
+tail := fn(T : type, s : Slice(T)) -> Slice(T) { s[1..s.len] }
+held := fn(T : type, v : Slice(T)) -> T { mut q := tail(T, v); t := (q, u64(5)); one(T, q); w := t.0; if t.1 == 5 { w[w.len - 1] } else { q[0] } }
 main := fn() -> u64 {
   mut a : [ptr(u64); 3] = [ptr(X0), ptr(X1), ptr(X2)]
   if deref(cut(ptr(u64), a[0..3])) != 5 { return 1 }
@@ -18966,6 +18968,15 @@ main := fn() -> u64 {
   if cast(u64, d[0..3]) != 5 { return 6 }
   if pair(u64, d[0..3]) != 35 { return 7 }
   if back(u64, d[0..3]) != 5 { return 8 }
+  ## The view a generic returned, in a plain function and in an instance.
+  r := tail(u64, d[0..3])
+  s := (r, u64(5))
+  if s.0.len * 10 + s.1 != 25 or deref(s.0.ptr) != 5 { return 9 }
+  mut u := tail(ptr(u64), a[0..3])
+  one(ptr(u64), u)
+  z := unchecked bitcast(Slice(ptr(u64)), u)
+  if u.len != 1 or deref(z[0]) != 5 { return 10 }
+  if held(u64, d[0..3]) != 7 { return 11 }
   42
 }
 ## expect: run 42

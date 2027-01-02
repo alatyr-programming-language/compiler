@@ -1381,7 +1381,8 @@ the legacy path steps such an instance's view by the word (#2532). An instance t
 stays legacy too: a legacy caller reads such an element, through a local, a capture or `deref(f(..).ptr)`, as one
 word and not as the enum's address. An instance whose body does not build with its
 `Slice(T)` parameters bound as views is built once more with them bound as the library's two-word struct
-(`build_inst`), the form a `bitcast`, a tuple component and an `in out` argument take.
+(`build_inst`), the form a `bitcast`, a tuple component and an `in out` argument take. The views a generic returns to
+a body are taken as that struct in the same second build, in a plain function too (`build_one`).
 
 The remaining instances follow by measured share: a body that names a type parameter in any other place, and overload sets. The twins select instance bodies only where that does not lower their counts (epic
 #1992, criterion 4). A slice owes a seed promotion (§7.4) only when it moves one of the self-build's own
