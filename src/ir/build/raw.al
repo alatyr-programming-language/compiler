@@ -5,13 +5,16 @@
 (Decl, Expr, Stmt) := ast
 (raw_inst, raw_place_ok) := rawins
 
-## Whether the call `e` of the name `[cs, cs+cl)` is an instruction of the program: written like one, and no
-## function of that name is declared. `jmp` names a code label, which the builder does not build.
+## Whether the call `e` of the name `[cs, cs+cl)` is an instruction of the program: written like one, and the
+## name means nothing the program declares: no local or parameter (`ret()` of a function value, Declarations
+## §6.1), no function and no overload set. `jmp` names a code label, which the builder does not build.
 raw_is := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs : usize, cl : usize) -> bool {
   src := ib_b_src(bp)
   if not lower_asm::is_raw_instr_call(e, src, a) or str_at((src + cs), cl) == "jmp" { return false }
+  if ib_name_local(bp, cs, cl) { return false }
   match ib_callee(bp, a, cs, cl) {
-    CeNo(c) => { true }
+    ## wildcard-ok: every other cause is a declaration of that name, which the call path judges
+    CeNo(c) => { match c { ECallBuiltin => { true }; _ => { false } } }
     CeFn(x) => { false }
     CeGen(x) => { false }
   }

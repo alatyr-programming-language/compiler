@@ -26683,6 +26683,8 @@ run_x86 ir_raw_runs 42
 check_ir_took ir_raw_runs forty two beside leave main
 run_x86 ir_raw_callee_saved 42
 check_ir_took ir_raw_callee_saved named text early probe main
+run_x86 ir_raw_named_values 42
+check_ir_took ir_raw_named_values param sys one two esc set main
 check_ir_took raw_asm_escape main
 check_ir_took raw_asm_shift shifty main
 run_x86 direct_jmp 42
