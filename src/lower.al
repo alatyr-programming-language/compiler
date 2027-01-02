@@ -1171,7 +1171,7 @@ pub callee_name_shadowed := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, 
 ## A second reader of the alias shape `sema::sema_rec_head_alias_in` reads (the review of PR #1748): #1756
 ## moves the alias reading into `lower_layout`, one reader that sema's call resolver and this lower share,
 ## and deletes this copy.
-plain_module_alias := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : usize, cs : usize, cl : usize) -> CSpan {
+pub plain_module_alias := fn(decls : ptr(rt::Vec), src : ptr(u8), ns : usize, nl : usize, cs : usize, cl : usize) -> CSpan {
   z := CSpan(s = 0, n = 0)
   if nl == 0 or cl == 0 { return z }
   cnt := rt::vec_len(deref(decls))
