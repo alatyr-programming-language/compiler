@@ -7863,22 +7863,49 @@ pub head_module_at := fn(decls : ptr(rt::Vec), src : ptr(u8), hs : usize, hl : u
   }
 }
 
-## Whether the program binds the bare name `[s, s+n)` where it is spelled, in the module that holds the text or one
-## that encloses it (Declarations §5, §6.1): a declaration of any kind, an alias or a listed projection. `false` in
-## the text of the standard library, whose names are the prelude's own.
-pub scope_binds := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
-  sm := spelling_module_at(src, s)
+## Whether the bare callee `[cs, cs+cl)` is a function that the module holding the text, or the nearest one around it
+## that binds the name, lists in a projection `(f, …) := M` (Modules §4.1.1). Re-exports are followed (§4.3).
+pub callee_is_listed_fn := fn(decls : ptr(rt::Vec), src : ptr(u8), cs : usize, cl : usize) -> bool {
+  g := LSpan(s = cs, n = cl)
+  sm := spelling_module_at(src, cs)
   match sm {
     Some(m) => {
-      if module_is_ambient(src, m.s, m.l) { return false }
       mut c := m
       loop {
-        if module_binds(decls, src, c.s, c.l, s, n) { return true }
-        if qm_is_root(c.s, c.l) { return false }
+        lh := qm_listed_head_in(decls, src, c.s, c.l, g)
+        match lh {
+          Some(h) => { return listed_fn_end(decls, src, h, g) }
+          None => {}
+        }
+        if qm_is_root(c.s, c.l) or module_binds(decls, src, c.s, c.l, cs, cl) { return false }
         c = qm_parent(src, c.s, c.l)
       }
     }
     None => {}
+  }
+  false
+}
+## Whether the module named by the head `h` declares the function `g`, or passes one on by an alias or a projection.
+listed_fn_end := fn(decls : ptr(rt::Vec), src : ptr(u8), h : LSpan, g : LSpan) -> bool {
+  mut cur := h
+  for hop in 0..FN_ALIAS_CHAIN {
+    mo : Option(ModSpan) = head_module_at(decls, src, cur.s, cur.n)
+    match mo {
+      Some(m) => {
+        cnt := rt::vec_len(deref(decls))
+        for i in 0..cnt {
+          d := deref(decl_get(decls, i))
+          if streq(src, d.name_start, d.name_len, g.s, g.n) and qm_same_mod(src, d.mod_start, d.mod_len, m.s, m.l) {
+            if d.is_fn { return true }
+            en : Option(usize) = fn_alias_end(decls, src, i)
+            match en { Some(_e) => { return true }; None => { return false } }
+          }
+        }
+        lh := qm_listed_head_in(decls, src, m.s, m.l, g)
+        match lh { Some(n) => { cur = n }; None => { return false } }
+      }
+      None => { return false }
+    }
   }
   false
 }

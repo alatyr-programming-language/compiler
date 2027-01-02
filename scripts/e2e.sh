@@ -23394,6 +23394,18 @@ fence := fn(o : u64) -> u64 { o + 2 }
 f := fn(Ordering : St) -> u64 { fence(Ordering.full) }
 main := fn() -> u64 { f(St(full = 40)) }
 EOF
+  # The module `atomic` opened by a `module` line is the program's own as well.
+  held_program atomic_module_line 42 x86_64 <<'EOF'
+module atomic
+pub load := fn(p : ptr(u64), o : u64) -> u64 { deref(p) + o }
+module prog
+St := struct { full : u64 }
+main := fn() -> u64 {
+  Ordering := St(full = 40)
+  x : u64 = 2
+  atomic::load(ptr(x), Ordering.full)
+}
+EOF
   held_program swap_own_ordering 42 x86_64 <<'EOF'
 @@ main.al
 main := fn() -> u64 {
