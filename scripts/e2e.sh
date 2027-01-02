@@ -18865,15 +18865,14 @@ EOF
   ## argument crashed when the IR built the instance.
   cat > "$d/ir_inst_view_enum.al" <<'EOF'
 ## Memory §4.3: `deref(f(..).ptr)` is the element the returned view starts at, here an enum, in a caller the legacy emitter keeps.
-mut HELD : u64 = 0
 Ec := enum { X, Y, Z }
 ev := fn(w : Ec) -> u64 { match w { Ec::X => { 1 }; Ec::Y => { 42 }; Ec::Z => { 3 } } }
 same := fn(T : type, s : Slice(T)) -> Slice(T) { s }
 main := fn() -> u64 {
-  n := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst)
+  comptime if false { }
   mut a : [Ec; 3] = [Ec.X, Ec.Y, Ec.Z]
   v : Slice(Ec) = a[1..3]
-  ev(deref(same(Ec, v).ptr)) + n
+  ev(deref(same(Ec, v).ptr))
 }
 ## expect: run 42
 EOF
@@ -18953,7 +18952,7 @@ one := fn(T : type, in out s : Slice(T)) { s.len = 1 }
 cut := fn(T : type, v : Slice(T)) -> T { mut q := v; q = q[1..3]; one(T, q); q[q.len - 1] }
 from := fn(T : type, v : Slice(T)) -> T { mut q := v; q = v[1..3]; one(T, q); q[q.len - 1] }
 cast := fn(T : type, v : Slice(T)) -> T { w := unchecked bitcast(Slice(T), v); w[1] }
-pair := fn(T : type, v : Slice(T)) -> u64 { t := (v, 5); w := t.0; u64(w.len) * 10 + t.1 }
+pair := fn(T : type, v : Slice(T)) -> u64 { t := (v, u64(5)); w := t.0; w.len * 10 + t.1 }
 back := fn(T : type, v : Slice(T)) -> T { q := v; t := (7, q); w := t.1; w[1] }
 main := fn() -> u64 {
   mut a : [ptr(u64); 3] = [ptr(X0), ptr(X1), ptr(X2)]
