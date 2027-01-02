@@ -23382,6 +23382,18 @@ main := fn() -> u64 { fence(Ordering.full) }
 pub Ordering := enum { full, half }
 pub fence := fn(o : Ordering) -> u64 { match o { Ordering::full => { 42 }; Ordering::half => { 7 } } }
 EOF
+  # A value named `Ordering`, passed to the program's own function, is no ordering (#2608).
+  held_program fence_local_ordering 42 x86_64 <<'EOF'
+St := struct { full : u64 }
+fence := fn(o : u64) -> u64 { o + 2 }
+main := fn() -> u64 { Ordering := St(full = 40); fence(Ordering.full) }
+EOF
+  held_program fence_param_ordering 42 x86_64 <<'EOF'
+St := struct { full : u64 }
+fence := fn(o : u64) -> u64 { o + 2 }
+f := fn(Ordering : St) -> u64 { fence(Ordering.full) }
+main := fn() -> u64 { f(St(full = 40)) }
+EOF
   held_program swap_own_ordering 42 x86_64 <<'EOF'
 @@ main.al
 main := fn() -> u64 {

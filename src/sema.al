@@ -10840,30 +10840,31 @@ ordering_unknown := fn(ah : Option(ptr(mut Arg)), i : usize, src : ptr(u8), a : 
   o := ordering_arg_name(ah, i, src, a)
   o != "" and ordering_rank(o) < 0
 }
-## Whether the program declares an `Ordering` of its own. A literal `Ordering.x` may then be of that type, in a call
-## of the program's own `fence` or `atomic::swap`, and its name is judged against that type.
-## It looks for a type, which nothing calls: the name does not belong in `ir::ap_synth_name`.
-ordering_declared := fn(decls : ptr(rt::Vec), src : ptr(u8)) -> bool {
-  cnt := rt::vec_len(deref(decls))
-  mut i : usize = 0
-  while i < cnt {
-    d := deref(decl_get(decls, i))
-    nm := str_at((src + d.name_start), d.name_len)
-    if nm == "Ordering" and not sema_module_is_lib(src, d.mod_start, d.mod_len) { return true }
-    i += 1
-  }
-  false
+## Whether the callee `[cs, cs+cl)`, spelled like an atomic built-in, is the program's own (Declarations §6.1,
+## Modules §4.1): its first segment, `fence` or the `atomic` of `atomic::load`, is a local or is bound by the program
+## where the call is. What its argument `Ordering.x` names is then judged as in any other call.
+atomic_callee_own := fn(cs : usize, cl : usize, decls : ptr(rt::Vec), src : ptr(u8), locals : ptr(LVec), nloc : usize) -> bool {
+  g := sema_gref_split(src, cs, cl)
+  mut hs := cs
+  mut hl := cl
+  if g.qual { hs = g.ms; hl = g.ml }
+  if nloc != 0 and local_in(locals, nloc, src, hs, hl) { return true }
+  if lower_layout::scope_binds(decls, src, hs, hl) { return true }
+  if not g.qual { return false }
+  hm : Option(VSpan) = sema_head_module(decls, src, hs, hl)
+  match hm { Some(_m) => { true }; None => { false } }
 }
 ## True if the atomic call `[cs,cl)(…)` uses an ILLEGAL ordering for its operation (spec ch.110 §2/§3,
 ## same constraints as C11): `atomic::load` ∈ {relaxed,acquire,seq_cst}; `atomic::store` ∈
 ## {relaxed,release,seq_cst}; `fence` ∈ {acquire,release,acq_rel,seq_cst} (relaxed illegal); a CAS
 ## FAILURE ordering ∈ {relaxed,acquire,seq_cst} and MUST NOT be stronger than success; RMW = any. A literal
-## that names no ordering (`Ordering.bogus`) is rejected, unless the program declares an
-## `Ordering`; an ordering that is no literal is left unchecked.
-atomic_ordering_bad := fn(cs : usize, cl : usize, ah : Option(ptr(mut Arg)), decls : ptr(rt::Vec), src : ptr(u8), a : ptr(mut rt::Arena)) -> bool {
+## that names no ordering (`Ordering.bogus`) is rejected; an ordering that is no literal is left
+## unchecked, and so is a call of the program's own function of that name.
+atomic_ordering_bad := fn(cs : usize, cl : usize, ah : Option(ptr(mut Arg)), decls : ptr(rt::Vec), src : ptr(u8), a : ptr(mut rt::Arena), locals : ptr(LVec), nloc : usize) -> bool {
   nm := str_at((src + cs), cl)
   of := atomic_ordering_at(nm)
-  if of >= 0 and (ordering_unknown(ah, usize(of), src, a) or ordering_unknown(ah, usize(of) + 1, src, a)) and not ordering_declared(decls, src) { return true }
+  if of < 0 or atomic_callee_own(cs, cl, decls, src, locals, nloc) { return false }
+  if ordering_unknown(ah, usize(of), src, a) or ordering_unknown(ah, usize(of) + 1, src, a) { return true }
   if nm == "atomic::load" {
     o := ordering_arg_name(ah, 1, src, a)
     return o == "release" or o == "acq_rel"
@@ -10890,9 +10891,9 @@ atomic_ordering_bad := fn(cs : usize, cl : usize, ah : Option(ptr(mut Arg)), dec
 }
 ## `atomic_ordering_bad` lifted to an arbitrary expression: true iff `e` is a `Call` with an illegal
 ## atomic ordering. Lets a STATEMENT-position bare call (`atomic::store(…)`) be checked directly.
-call_atomic_ordering_bad := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a : ptr(mut rt::Arena)) -> bool {
+call_atomic_ordering_bad := fn(e : ptr(Expr), decls : ptr(rt::Vec), src : ptr(u8), a : ptr(mut rt::Arena), locals : ptr(LVec), nloc : usize) -> bool {
   match deref(e) {
-    Expr::Call(cs, cl, na, ah) => { atomic_ordering_bad(cs, cl, ah, decls, src, a) }
+    Expr::Call(cs, cl, na, ah) => { atomic_ordering_bad(cs, cl, ah, decls, src, a, locals, nloc) }
     Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::StructLit
       | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
       | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
@@ -11185,7 +11186,7 @@ expr_has_unbound := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : 
       if not callee_ok { bad = true }
       ## atomic/fence ordering-legality (spec ch.110 §2/§3): reject a load/store/fence/CAS whose
       ## ordering is illegal for that operation. Neutral — `src/` makes no `atomic`/`fence` calls.
-      if atomic_ordering_bad(cs, cl, ah, decls, src, a) { bad = true }
+      if atomic_ordering_bad(cs, cl, ah, decls, src, a, locals, nloc) { bad = true }
       ## An OVERLOAD SET (>1 same-name fn) is NOT resolved by sema (sema.al ~631), so the per-arg
       ## conformance check below cannot know WHICH overload's parameter type to compare against —
       ## `callee_param_ty` returns just one of them, and comparing a scalar arg against a sibling
@@ -15869,7 +15870,7 @@ check_expr_arms := fn(e : ptr(Expr), decls : ptr(rt::Vec), upto : usize, src : p
       mut bad_span := 0
       ## atomic/fence ordering-legality (spec ch.110 §2/§3) — covers a STATEMENT-position call
       ## (`atomic::store(…)` as a bare statement) that only reaches `check_expr`, not `expr_has_unbound`.
-      if atomic_ordering_bad(qcs, qcl, qargs_head, decls, src, a) { bad = true }
+      if atomic_ordering_bad(qcs, qcl, qargs_head, decls, src, a, locals, nloc) { bad = true }
       loop {
         match g {
           Some(gq) => {
@@ -19668,7 +19669,7 @@ check_stmts := fn(head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), upto : usi
         }
         ## a bound atomic call (`r := atomic::cas_*(…)`) with an illegal ordering (spec ch.110 §2) —
         ## poison via `mark_failed` (an early `return` mid-arm mis-lowers the arm's later logic).
-        if call_atomic_ordering_bad(v, decls, src, a) { mark_failed(locals, mismatch_err(s_of(v, a), 0)) }
+        if call_atomic_ordering_bad(v, decls, src, a, locals, cnt) { mark_failed(locals, mismatch_err(s_of(v, a), 0)) }
         if expr_has_unbound(v, decls, upto, src, a, locals, cnt) { mark_failed(locals, unbound_code(v, decls, upto, src, a, locals, cnt)) }
         ann := local_type_span(src, ns, nl)
         ## Issue #697 — an annotation naming no type is a located refusal, never an annotation that
@@ -20710,7 +20711,7 @@ check_stmts := fn(head : Option(ptr(mut Stmt)), decls : ptr(rt::Vec), upto : usi
         else {
           ## a bare atomic/fence call in statement position — check ordering legality here (it reaches
           ## only `check_expr`, and the wrapper is the reliable hook, §1/§4 / spec ch.110).
-          if call_atomic_ordering_bad(e, decls, src, a) { er := Result(usize, CheckErr).Err(mismatch_err(0, 0)); return er }
+          if call_atomic_ordering_bad(e, decls, src, a, locals, cnt) { er := Result(usize, CheckErr).Err(mismatch_err(0, 0)); return er }
           if expr_statement_has_unbound(e, decls, upto, src, a, locals, cnt) {
             return Result(usize, CheckErr).Err(unbound_code(e, decls, upto, src, a, locals, cnt))
           }
