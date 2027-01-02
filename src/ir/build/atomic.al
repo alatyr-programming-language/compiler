@@ -1,12 +1,14 @@
 ## selfhost::ir::build::atomic — the built-ins of Concurrency §2–§4: `atomic::…`, `fence`, `volatile::…` (#1992,
 ## `ir::atomics`).
 ##
-## The location's type `T` is what the pointer argument points to. The builder takes the integers of a machine
-## width and, but for `fetch_*`, the pointers it has a type for; any other `T` is refused, and so is a signed
-## narrow one that is written, as in `deref(p) = v` (`ib_ks_store_narrow`). A pointer's type gives its natural
-## alignment (Memory §4.1), so no guard is due. The arguments are evaluated in order, address first.
+## The location's type `T` is what the pointer argument points to. The builder takes the eight-byte integers and,
+## but for `fetch_*`, the pointers it has a type for; any other `T` is refused. A narrower integer is refused even
+## where it is only read: the older emitter reads and writes eight bytes there, and while it builds one function
+## of the program, an access of fewer bytes beside it leaves the two at odds over the rest. A pointer's type gives
+## its natural alignment (Memory §4.1), so no guard is due. The arguments are evaluated in order, address first.
 ## A child of `ir::build` (Modules §3): it reaches the `ib_*` helpers by bare name.
 (Arg, Expr) := ast
+(raw_name_bound) := raw
 arg_at := ast::arg_at
 arg_p := ast::arg_p
 (AtK, at_has_value, at_is_arith, at_is_fence, at_nargs) := atomics
@@ -77,11 +79,7 @@ at_loc := fn(bp : ptr(mut IbB), in out a : rt::Arena, pe : ptr(Expr)) -> Option(
 }
 at_t_ok := fn(k : IbKS, kind : AtK) -> bool {
   if kty_is_ptr(k.ty) { return not at_is_arith(kind) }
-  if not kty_is_int(k.ty) or sgn_is_none(k.sg) { return false }
-  match kind {
-    AtLoad => { true }
-    AtStore | AtSwap | AtAdd | AtSub | AtAnd | AtOr | AtXor | AtCas | AtFence | AtNone => { ib_ks_word(k) or ib_ks_store_narrow(k) }
-  }
+  kty_is_int(k.ty) and not sgn_is_none(k.sg) and ib_ks_word(k)
 }
 ## The pointer argument, evaluated.
 at_addr := fn(bp : ptr(mut IbB), in out a : rt::Arena, pe : ptr(Expr)) -> Option(VRegId) {
@@ -129,14 +127,13 @@ at_out := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), kind : AtK,
     None => { at_no(bp, e) }
   }
 }
-## `volatile::load(p)` and `volatile::store(p, v)` (Concurrency §4): one `load` or `store` of a scalar `T`.
+## `volatile::load(p)` and `volatile::store(p, v)` (Concurrency §4): one `load` or `store` of an eight-byte scalar `T`.
 at_volatile := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), st : bool, ah : Option(ptr(mut Arg))) -> CallOut {
   a0 := deref(arg_at(ah, "argument list ended early"))
   lo : Option(AtLoc) = at_loc(bp, a, a0.e)
   match lo {
     Some(l) => {
-      fits := ib_ks_cell(l.k) or (st and ib_ks_store_narrow(l.k)) or (not st and ib_ks_narrow_int(l.k))
-      if not fits { return at_no(bp, e) }
+      if not ib_ks_word(l.k) { return at_no(bp, e) }
       po : Option(VRegId) = at_addr(bp, a, a0.e)
       match po {
         Some(p) => {
@@ -152,9 +149,22 @@ at_volatile := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), st : b
     None => { at_no(bp, e) }
   }
 }
-## The call `e` of the built-in `nm`, when `nm` is one of these; `None` leaves it to the caller.
-pub at_call := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), nm : str, na : usize, ah : Option(ptr(mut Arg))) -> Option(CallOut) {
+## Whether the callee `[cs, cs+cl)` is the program's own: a path (`atomic::load`) that names a function of one of
+## its modules, or a bare `fence` the calling module imports. The names of these built-ins are compared as text,
+## which says nothing about that.
+at_own := fn(bp : ptr(mut IbB), cs : usize, cl : usize) -> bool {
+  bv : IbB = deref(bp)
+  if ib_after_dot(bv.src, cs) { return false }
+  if not ib_span_is_qualified(bv.src, cs, cl) { return raw_name_bound(bp, cs, cl) }
+  ri : i64 = lower::resolve_callee_idx(bv.decls, bv.src, cs, cl, bv.mod_s, bv.mod_n)
+  if lower::qual_callee_in_head(bv.decls, bv.src, cs, cl, bv.mod_s, bv.mod_n, ri) { return true }
+  lower::qual_callee_by_hop(bv.decls, bv.src, cs, cl, bv.mod_s, bv.mod_n) >= 0
+}
+## The call `e` of the name `[cs, cs+cl)`, which the built-in `nm` has, when `nm` is one of these; `None` leaves
+## it to the caller.
+pub at_call := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), nm : str, cs : usize, cl : usize, na : usize, ah : Option(ptr(mut Arg))) -> Option(CallOut) {
   if nm == "volatile::load" or nm == "volatile::store" {
+    if at_own(bp, cs, cl) { return Option(CallOut).None }
     st := nm == "volatile::store"
     mut want : usize = 1
     if st { want = 2 }
@@ -162,7 +172,7 @@ pub at_call := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), nm : s
     return Option(CallOut).Some(at_volatile(bp, a, e, st, ah))
   }
   kind : AtK = at_kind(nm)
-  if at_is_none(kind) { return Option(CallOut).None }
+  if at_is_none(kind) or at_own(bp, cs, cl) { return Option(CallOut).None }
   mut skip : usize = 0
   if not at_is_fence(kind) { skip = 1 + at_nargs(kind) }
   if na != skip + 1 or not at_orderings(bp, ah, skip) { return Option(CallOut).Some(at_no(bp, e)) }
@@ -196,6 +206,7 @@ pub cas_decl := fn(bp : ptr(mut IbB), in out a : rt::Arena, ns : usize, nl : usi
     Expr::Call(cs, cl, na, ah) => {
       nm := lower_layout::intrinsic_callee(ib_b_decls(bp), ib_b_src(bp), cs, cl)
       if nm != "atomic::cas_strong" and nm != "atomic::cas_weak" { return false }
+      if at_own(bp, cs, cl) { return false }
       if na != 5 or not at_orderings(bp, ah, 3) or ast::local_type_span(ib_b_src(bp), ns, nl).n != 0 or ib_is_taken(bp, ns, nl) {
         o := at_no(bp, v)
         return true

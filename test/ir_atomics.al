@@ -1,20 +1,18 @@
 ## expect(x86_64): run 42
-## The atomic operations, `fence` and `volatile::…` at each width the IR takes (Concurrency §2–§4; #1992).
+## The atomic operations, `fence` and `volatile::…` on the eight-byte types the IR takes (Concurrency §2–§4; #1992).
 mut CELL : u64 = 7
 mut COUNT := 40
 
-## Every operation returns the value it found, and leaves the bytes beside the location alone.
-narrow := fn() -> u64 {
-  mut w : u64 = 25769803775
-  q := unchecked bitcast(ptr(mut u32), ptr(w))
+## Every operation returns the value it found.
+each := fn(q : ptr(mut u64)) -> u64 {
   a := atomic::fetch_add(q, 3, Ordering.relaxed)
   b := atomic::fetch_sub(q, 4, Ordering.acq_rel)
   c := atomic::swap(q, 12, Ordering.seq_cst)
   d := atomic::fetch_xor(q, 6, Ordering.seq_cst)
   e := atomic::fetch_and(q, 3, Ordering.seq_cst)
   f := atomic::fetch_or(q, 8, Ordering.seq_cst)
-  if a != 4294967295 or b != 2 or c != 4294967294 or d != 12 or e != 10 or f != 2 { return 1 }
-  if atomic::load(q, Ordering.acquire) != 10 or w != 21474836490 { return 2 }
+  if a != 18446744073709551615 or b != 2 or c != 18446744073709551614 or d != 12 or e != 10 or f != 2 { return 1 }
+  if atomic::load(q, Ordering.acquire) != 10 { return 2 }
   0
 }
 signed := fn(p : ptr(mut i64)) -> i64 {
@@ -35,11 +33,13 @@ cas := fn(p : ptr(mut u64)) -> u64 {
   }
   n + deref(p)
 }
-cas_narrow := fn() -> u64 {
-  mut w : u64 = 12884901897
-  q := unchecked bitcast(ptr(mut u32), ptr(w))
-  r := atomic::cas_strong(q, 9, 4294967290, Ordering.seq_cst, Ordering.acquire)
-  if not r.1 or r.0 != 9 or w != 17179869178 { return 1 }
+## The location may hold a pointer.
+cas_ptr := fn() -> u64 {
+  mut u : u64 = 5
+  mut v : u64 = 6
+  mut c : ptr(mut u64) = ptr(mut u)
+  r := atomic::cas_strong(ptr(mut c), ptr(mut u), ptr(mut v), Ordering.seq_cst, Ordering.acquire)
+  if not r.1 or deref(r.0) != 5 or deref(c) != 6 { return 1 }
   0
 }
 device := fn(p : ptr(mut u64)) -> u64 {
@@ -55,11 +55,12 @@ counter := fn() -> i64 {
   atomic::load(p, Ordering.seq_cst)
 }
 main := fn() -> i32 {
-  if narrow() != 0 { return 1 }
+  mut m : u64 = 18446744073709551615
+  if each(ptr(mut m)) != 0 { return 1 }
   mut w : i64 = 0
   if signed(ptr(w)) != -53 { return 2 }
   if cas(ptr(CELL)) != 24 or CELL != 9 { return 3 }
-  if cas_narrow() != 0 { return 4 }
+  if cas_ptr() != 0 { return 4 }
   mut x : u64 = 0
   if device(ptr(x)) != 40 { return 5 }
   if counter() != 41 { return 6 }

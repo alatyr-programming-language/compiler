@@ -21942,6 +21942,95 @@ range|f := fn(h : H) -> u64 { mut s : u64 = 0 ; for i in 0..get(h) { s = i } ; s
 AL
   if [ "$bad" = 0 ]; then echo "ok   param_receiver: 7 programs answer 42 on x86_64, 5 of them on the other targets that lower them, 14 receivers refused"; else fail=1; fi
 }
+## The atomic built-ins beside names of the program's own, and the types the shared IR leaves to the older emitter
+## (#1992). Each program answers 42 on `main` too.
+atomic_bounds_test() {
+  # The name of the built-in is a path, and the program has a module and a function of that path.
+  held_program atomic_own_module 42 x86_64 <<'EOF'
+@@ main.al
+main := fn() -> u64 {
+  x : u64 = 40
+  r := atomic::cas_strong(ptr(x), 1)
+  if atomic::load(ptr(x), 2) != 42 or r != 41 { return 1 }
+  atomic::load(ptr(x), 2)
+}
+@@ atomic.al
+pub load := fn(p : ptr(u64), k : u64) -> u64 { deref(p) + k }
+pub cas_strong := fn(p : ptr(u64), k : u64) -> u64 { deref(p) + k }
+EOF
+  held_program volatile_own_module 42 x86_64 <<'EOF'
+@@ main.al
+main := fn() -> u64 {
+  mut x : u64 = 0
+  volatile::store(ptr(mut x), 38)
+  volatile::load(ptr(x))
+}
+@@ volatile.al
+pub load := fn(p : ptr(u64)) -> u64 { deref(p) + 2 }
+pub store := fn(p : ptr(mut u64), v : u64) { deref(p) = v + 2 }
+EOF
+  # An `Ordering` of the program's own has names of its own.
+  held_program fence_own_ordering 42 x86_64 <<'EOF'
+Ordering := enum { full, half }
+fence := fn(o : Ordering) -> u64 { match o { Ordering::full => { 42 }; Ordering::half => { 7 } } }
+main := fn() -> u64 { fence(Ordering.full) }
+EOF
+  held_program fence_imported 42 x86_64 <<'EOF'
+@@ main.al
+(Ordering, fence) := o
+main := fn() -> u64 { fence(Ordering.full) }
+@@ o.al
+pub Ordering := enum { full, half }
+pub fence := fn(o : Ordering) -> u64 { match o { Ordering::full => { 42 }; Ordering::half => { 7 } } }
+EOF
+  held_program swap_own_ordering 42 x86_64 <<'EOF'
+@@ main.al
+main := fn() -> u64 {
+  mut x : u64 = 1
+  atomic::swap(ptr(mut x), 41, atomic::Ordering.full)
+}
+@@ atomic.al
+pub Ordering := enum { full, half }
+pub swap := fn(p : ptr(mut u64), v : u64, o : Ordering) -> u64 { deref(p) = deref(p) + v ; deref(p) }
+EOF
+  # `main` stays with the older emitter, which reads and writes eight bytes at `x`. So must `set`.
+  held_program atomic_narrow_beside_legacy 42 x86_64 <<'EOF'
+set := fn(p : ptr(mut u32), v : u32) { atomic::store(p, v, Ordering.release) }
+vol := fn(p : ptr(mut u32), v : u32) { volatile::store(p, v) }
+main := fn() -> u64 {
+  mut x : u32 = 0
+  p := ptr(x)
+  mut r := atomic::cas_weak(p, 1, 0, Ordering.acq_rel, Ordering.relaxed)
+  r = atomic::cas_weak(p, 1, 0, Ordering.acq_rel, Ordering.relaxed)
+  o := atomic::fetch_sub(p, 1, Ordering.seq_cst)
+  set(p, 41)
+  if x != 41 { return 7 }
+  q := atomic::fetch_sub(p, 42, Ordering.seq_cst)
+  vol(p, 42)
+  if x == 42 { return 42 }
+  8
+}
+EOF
+  held_program cas_float_compare 42 x86_64 <<'EOF'
+main := fn() -> u64 {
+  mut x : f64 = 2.5
+  a := atomic::cas_strong(ptr(x), 9.0, 9.25, Ordering.seq_cst, Ordering.relaxed)
+  b := atomic::cas_strong(ptr(x), 9.0, 9.25, Ordering.seq_cst, Ordering.relaxed)
+  if a.0 == b.0 { return 42 }
+  7
+}
+EOF
+  held_program cas_narrow_element 42 x86_64 <<'EOF'
+mut G : i16 = 7
+main := fn() -> u64 {
+  mut a : [u8; 2] = [1, 137]
+  r := atomic::cas_strong(ptr(a[0]), 9, 9, Ordering.seq_cst, Ordering.seq_cst)
+  o := atomic::swap(ptr(mut G), 7, Ordering.seq_cst)
+  if (a[0] | r.0) != (unchecked (r.0 + 0)) { return 7 }
+  42
+}
+EOF
+}
 
 _e2e_arm() {
   local f body n=0
@@ -26690,7 +26779,8 @@ check_ir_took raw_asm_escape main
 check_ir_took raw_asm_shift shifty main
 # #1992: atomic operations, fences and volatile accesses through the shared IR.
 run_x86 ir_atomics 42
-check_ir_took ir_atomics narrow signed cas cas_narrow device counter main
+check_ir_took ir_atomics each signed cas cas_ptr device counter main
+atomic_bounds_test
 check_ir_took atomics_cas main
 run_x86 direct_jmp 42
 check_x86_gas direct_jmp

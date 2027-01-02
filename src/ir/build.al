@@ -1974,7 +1974,7 @@ ib_call := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs : usize
   ## done its part, and naming a variable or its field has no effect, so no instruction is left. An
   ## argument that may have an effect stays refused.
   if nm == "forget" and na == 1 and ib_arg0_pure(ah) { return CallOut.CoVoid }
-  ato : Option(CallOut) = at_call(bp, a, e, nm, na, ah)
+  ato : Option(CallOut) = at_call(bp, a, e, nm, cs, cl, na, ah)
   match ato { Some(co) => { return co }; None => {} }
   ib_call_user(bp, a, e, cs, cl, na, ah)
 }

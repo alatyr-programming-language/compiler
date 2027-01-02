@@ -279,6 +279,9 @@ or wasm's `br_table`, but its semantics (source order, first match wins, `defaul
 Its result is the value the location held before; `cas` gives that value too, and the builder compares it with the
 expected one for the `bool` of the spec's pair. `add` and `sub` wrap and never trap. The op names no ordering:
 every selector gives it `seq_cst`, which meets whatever the program wrote. A `fence` touches no location.
+The builder makes an `atomic`, and the `load` or `store` of a `volatile::…`, for the eight-byte types alone. The
+older emitter touches eight bytes at a narrow location, so an access of fewer bytes in a function beside one of
+its own would leave the two at odds.
 `volatile::load` and `volatile::store` (Concurrency §4) are ordinary `load` and `store` ops, each emitted once in
 program order; an optimisation that would drop, join or reorder memory ops has to mark them first. x86_64 selects
 `atomic`; the other selectors refuse it, and with it the function.
