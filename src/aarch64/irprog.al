@@ -335,14 +335,6 @@ ap64_fn := fn(w : Ap64Reach, decls : ptr(rt::Vec), e : usize, d : Decl, in out s
     }
     None => {}
   }
-  od : Option(usize) = driver::named_call::nc_open_default(deref(decls), ap64_decl(w, e), src)
-  match od {
-    Some(cs) => {
-      ap64_refuse_open(eb, src, d, inst, cs, "this call takes a default that names what the calling function may name otherwise, which is not supported yet (#2422)")
-      return
-    }
-    None => {}
-  }
   mut fa := a
   p := ir::prog_new(fa)
   mut why := ir::build::BuildWhy(c = ir::Construct.CEmpty, w = ir::build::NyWhy.NwOutside, span = u64(d.name_start))
