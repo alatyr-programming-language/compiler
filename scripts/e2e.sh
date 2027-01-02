@@ -18792,6 +18792,194 @@ EOF
   ir_cross ir_inst_fn 42 inc half neg odd len_of sum pos lt
   ir_cross ir_inst_fn 42 conv opt both twice own each
 }
+## #2532: a `Slice(T)` in a generic is a view of `T`. The legacy x86_64 instance reads the wrong element when `T`
+## is a struct.
+inst_view_test() {
+  local d="$T/inst_view"
+  rm -rf "$d"
+  mkdir -p "$d" || { echo "FAIL inst_view: scratch"; fail=1; return; }
+  cat > "$d/ir_inst_view.al" <<'EOF'
+## Types §7, Functions §2.4: a `Slice(T)` in a generic is a view of `T`, at every element an instance names.
+Pt := struct { a : u64, b : u64 }
+at0 := fn(T : type, s : Slice(T), i : usize) -> T { s[i] }
+last := fn(T : type, s : Slice(T)) -> Option(T) { if s.len == 0 { return Option(T).None }; v := s[s.len - 1]; Option(T).Some(v) }
+count := fn(T : type, s : Slice(T), p : fn(x : T) -> bool) -> u64 { mut n : u64 = 0; for x in s { if p(x) { n += 1 } }; n }
+same := fn(T : type, s : Slice(T)) -> Slice(T) { s }
+tail := fn(T : type, s : Slice(T)) -> Slice(T) { s[1..s.len] }
+pass := fn(T : type, s : Slice(T)) -> T { q := tail(T, s); at0(T, q, 0) }
+odd := fn(x : u64) -> bool { x % 2 == 1 }
+far := fn(p : Pt) -> bool { p.a + p.b > 12 }
+sum := fn(s : Slice(u64)) -> u64 { mut t : u64 = 0; for x in s { t += x }; t }
+words := fn(s : Slice(u64)) -> u64 { q := same(u64, s); r := tail(u64, q); q[0] * 10 + r[0] + sum(r) }
+pts := fn(s : Slice(Pt)) -> u64 { q := same(Pt, s); p := at0(Pt, q, 1); p.b + q[0].a }
+strs := fn(s : Slice(str)) -> u64 { q := tail(str, s); w := at0(str, s, 0); u64(q[0].len) * 10 + u64(w.len) }
+main := fn() -> u64 {
+  mut a : [u64; 3] = [4, 1, 7]
+  s : Slice(u64) = a[0..3]
+  if words(s) != 49 { return 1 }
+  if at0(u64, s, 2) != 7 { return 2 }
+  match last(u64, s) { Some(v) => { if v != 7 { return 3 } }; None => { return 4 } }
+  if count(u64, s, odd) != 2 { return 5 }
+  if pass(u64, s) != 1 { return 6 }
+  mut b : [Pt; 2] = [Pt(a = 5, b = 6), Pt(a = 7, b = 8)]
+  if pts(b[0..2]) != 13 { return 7 }
+  if count(Pt, b[0..2], far) != 1 { return 8 }
+  mut c : [str; 2] = ["one", "three"]
+  if strs(c[0..2]) != 53 { return 9 }
+  42
+}
+## expect: run 42
+EOF
+  local E2E_TEST="$d"
+  run_x86 ir_inst_view 42
+  check_ir_took ir_inst_view at0__u64 at0__ir_inst_view__Pt at0__str last__u64 count__u64 count__ir_inst_view__Pt same__u64 same__ir_inst_view__Pt tail__u64 tail__str pass__u64 sum words pts strs main
+  ir_cross ir_inst_view 42 odd far sum
+  ir_cross ir_inst_view 42 words strs
+  ## The fields of such a view: a function the shared IR refused for them got a wrong legacy body.
+  cat > "$d/ir_inst_view_field.al" <<'EOF'
+## Stdlib appendix: `Slice(T)` is `struct { ptr : ptr(T), len : usize }`, so a view's fields are read and stored.
+Pt := struct { a : u64, b : u64 }
+same := fn(T : type, s : Slice(T)) -> Slice(T) { s }
+fst := fn(T : type, s : Slice(T)) -> T { w := deref(s.ptr); w }
+at_str := fn(s : Slice(str)) -> u64 { q := same(str, s); w := deref(q.ptr); u64(w.len) }
+at_f64 := fn(s : Slice(f64)) -> u64 { q := same(f64, s); w := deref(q.ptr); u64(w) }
+at_pt := fn(s : Slice(Pt)) -> u64 { p := fst(Pt, s); p.a * 10 + p.b }
+cut := fn(s : Slice(str)) -> u64 { mut q := same(str, s); q.len = 1; u64(q.len) + 4 }
+main := fn() -> u64 {
+  mut a : [str; 2] = ["abcd", "xy"]
+  mut f : [f64; 2] = [7.0, 5.0]
+  mut p : [Pt; 2] = [Pt(a = 4, b = 2), Pt(a = 7, b = 8)]
+  if at_str(a[0..2]) != 4 { return 1 }
+  if at_f64(f[0..2]) != 7 { return 2 }
+  if at_pt(p[0..2]) != 42 { return 3 }
+  mut u : [u64; 2] = [9, 8]
+  if fst(u64, u[0..2]) != 9 { return 4 }
+  if cut(a[0..2]) != 5 { return 5 }
+  42
+}
+## expect: run 42
+EOF
+  run_x86 ir_inst_view_field 42
+  check_ir_took ir_inst_view_field fst__u64 fst__ir_inst_view_field__Pt same__str same__f64 at_str at_f64 at_pt cut main
+  ## An instance that returns a view of enums stays legacy: a legacy caller that reads the pointee of that call as an
+  ## argument crashed when the IR built the instance.
+  cat > "$d/ir_inst_view_enum.al" <<'EOF'
+## Memory §4.3: `deref(f(..).ptr)` is the element the returned view starts at, here an enum, in a caller the legacy emitter keeps.
+Ec := enum { X, Y, Z }
+ev := fn(w : Ec) -> u64 { match w { Ec::X => { 1 }; Ec::Y => { 42 }; Ec::Z => { 3 } } }
+same := fn(T : type, s : Slice(T)) -> Slice(T) { s }
+main := fn() -> u64 {
+  comptime if false { }
+  mut a : [Ec; 3] = [Ec.X, Ec.Y, Ec.Z]
+  v : Slice(Ec) = a[1..3]
+  ev(deref(same(Ec, v).ptr))
+}
+## expect: run 42
+EOF
+  run_x86 ir_inst_view_enum 42
+  ## A view local pointed at another view, in an instance and in a plain function, at every element: the legacy
+  ## emitter moved it by one byte an element, without the bounds check.
+  cat > "$d/ir_inst_view_repoint.al" <<'EOF'
+## Types §7: `q = q[1..3]` makes `q` the view that starts one element on, whatever the element is.
+Pt := struct { a : u64, b : u64 }
+G0 : u64 = 3
+G1 : u64 = 5
+G2 : u64 = 7
+P0 : Pt = Pt(a = 1, b = 3)
+P1 : Pt = Pt(a = 2, b = 5)
+P2 : Pt = Pt(a = 4, b = 7)
+cut := fn(T : type, s : Slice(T)) -> T { mut q := s; q = q[1..3]; q[0] }
+from := fn(T : type, s : Slice(T)) -> T { mut q := s; q = s[1..3]; q[0] }
+step := fn(T : type, s : Slice(T)) -> T { mut q := s; while q.len > 2 { q = q[1..q.len] }; q[0] }
+vp := fn(p : ptr(u64)) -> u64 { deref(p) }
+vq := fn(p : ptr(Pt)) -> u64 { deref(p).b }
+vt := fn(p : Pt) -> u64 { p.b }
+vu := fn(x : u64) -> u64 { x }
+vb := fn(x : u8) -> u64 { u64(x) }
+vf := fn(x : f64) -> u64 { u64(x) }
+vs := fn(x : str) -> u64 { u64(x.len) }
+pu := fn(s : Slice(ptr(u64))) -> u64 { vp(cut(ptr(u64), s)) * 100 + vp(from(ptr(u64), s)) * 10 + vp(step(ptr(u64), s)) }
+pp := fn(s : Slice(ptr(Pt))) -> u64 { vq(cut(ptr(Pt), s)) * 100 + vq(from(ptr(Pt), s)) * 10 + vq(step(ptr(Pt), s)) }
+pt := fn(s : Slice(Pt)) -> u64 { vt(cut(Pt, s)) * 100 + vt(from(Pt, s)) * 10 + vt(step(Pt, s)) }
+wd := fn(s : Slice(u64)) -> u64 { vu(cut(u64, s)) * 100 + vu(from(u64, s)) * 10 + vu(step(u64, s)) }
+by := fn(s : Slice(u8)) -> u64 { vb(cut(u8, s)) * 100 + vb(from(u8, s)) * 10 + vb(step(u8, s)) }
+fl := fn(s : Slice(f64)) -> u64 { vf(cut(f64, s)) * 100 + vf(from(f64, s)) * 10 + vf(step(f64, s)) }
+st := fn(s : Slice(str)) -> u64 { vs(cut(str, s)) * 100 + vs(from(str, s)) * 10 + vs(step(str, s)) }
+plain := fn(s : Slice(ptr(u64))) -> u64 { mut q := s; q = q[1..3]; deref(q[0]) }
+words := fn(s : Slice(u64)) -> u64 { mut q := s; while q.len > 2 { q = q[1..q.len] }; q[0] }
+main := fn() -> u64 {
+  mut a : [ptr(u64); 3] = [ptr(G0), ptr(G1), ptr(G2)]
+  if pu(a[0..3]) != 555 { return 1 }
+  mut b : [ptr(Pt); 3] = [ptr(P0), ptr(P1), ptr(P2)]
+  if pp(b[0..3]) != 555 { return 2 }
+  mut c : [Pt; 3] = [Pt(a = 1, b = 3), Pt(a = 2, b = 5), Pt(a = 4, b = 7)]
+  if pt(c[0..3]) != 555 { return 3 }
+  mut d : [u64; 3] = [3, 5, 7]
+  if wd(d[0..3]) != 555 { return 4 }
+  mut e : [u8; 3] = [3, 5, 7]
+  if by(e[0..3]) != 555 { return 5 }
+  mut g : [f64; 3] = [3.0, 5.0, 7.0]
+  if fl(g[0..3]) != 555 { return 7 }
+  mut h : [str; 3] = ["abc", "abcde", "abcdefg"]
+  if st(h[0..3]) != 555 { return 8 }
+  if plain(a[0..3]) != 5 { return 9 }
+  if words(d[0..3]) != 5 { return 10 }
+  42
+}
+## expect: run 42
+EOF
+  run_x86 ir_inst_view_repoint 42
+  check_ir_took ir_inst_view_repoint plain words cut__u64 from__u64 step__u64 cut__str step__f64 pu pp pt wd fl st
+  ## Stdlib appendix §3.5: the new view's bounds are checked against the old one's length.
+  cat > "$d/ir_inst_view_repoint_trap.al" <<'EOF'
+G : u64 = 42
+cut := fn(T : type, s : Slice(T), n : usize) -> T { mut q := s; q = q[1..n]; q[0] }
+main := fn() -> u64 { mut a : [ptr(u64); 3] = [ptr(G), ptr(G), ptr(G)]; deref(cut(ptr(u64), a[0..3], 4)) }
+## expect: trap
+EOF
+  run_x86 ir_inst_view_repoint_trap 132
+  ## What takes a `Slice(T)` as the library's struct, beside one pointed elsewhere: an `in out` parameter, a
+  ## `bitcast`, a tuple. The legacy emitter crashed on the first, answered wrong on the second and refused the third.
+  cat > "$d/ir_inst_view_struct.al" <<'EOF'
+## Stdlib appendix: `Slice(T)` is `struct { ptr : ptr(T), len : usize }`, and stays one where a struct is taken.
+Pt := struct { a : u64, b : u64 }
+X0 : u64 = 3
+X1 : u64 = 5
+X2 : u64 = 7
+P0 : Pt = Pt(a = 1, b = 3)
+P1 : Pt = Pt(a = 2, b = 5)
+one := fn(T : type, in out s : Slice(T)) { s.len = 1 }
+cut := fn(T : type, v : Slice(T)) -> T { mut q := v; q = q[1..3]; one(T, q); q[q.len - 1] }
+from := fn(T : type, v : Slice(T)) -> T { mut q := v; q = v[1..3]; one(T, q); q[q.len - 1] }
+cast := fn(T : type, v : Slice(T)) -> T { w := unchecked bitcast(Slice(T), v); w[1] }
+pair := fn(T : type, v : Slice(T)) -> u64 { t := (v, u64(5)); w := t.0; w.len * 10 + t.1 }
+back := fn(T : type, v : Slice(T)) -> T { q := v; t := (7, q); w := t.1; w[1] }
+tail := fn(T : type, s : Slice(T)) -> Slice(T) { s[1..s.len] }
+tupled := fn(v : Slice(u64)) -> u64 { r := tail(u64, v); t := (r, u64(5)); w := t.0; if w[0] == 5 { w.len * 10 + t.1 } else { 0 } }
+narrowed := fn(v : Slice(ptr(u64))) -> u64 { mut u := tail(ptr(u64), v[0..3]); one(ptr(u64), u); z := unchecked bitcast(Slice(ptr(u64)), u); if u.len == 1 { deref(z[0]) } else { 0 } }
+held := fn(T : type, v : Slice(T)) -> T { q := tail(T, v); t := (q, 5); w := t.0; w[w.len - 1] }
+main := fn() -> u64 {
+  mut a : [ptr(u64); 3] = [ptr(X0), ptr(X1), ptr(X2)]
+  if deref(cut(ptr(u64), a[0..3])) != 5 { return 1 }
+  if deref(from(ptr(u64), a[0..3])) != 5 { return 2 }
+  mut b : [ptr(Pt); 3] = [ptr(P0), ptr(P1), ptr(P0)]
+  if deref(cut(ptr(Pt), b[0..3])).b != 5 { return 3 }
+  mut c : [Option(u64); 3] = [Option(u64).None, Option(u64).Some(42), Option(u64).Some(7)]
+  match cast(Option(u64), c[0..3]) { Some(x) => { if x != 42 { return 4 } }; None => { return 5 } }
+  mut d : [u64; 3] = [3, 5, 7]
+  if cast(u64, d[0..3]) != 5 { return 6 }
+  if pair(u64, d[0..3]) != 35 { return 7 }
+  if back(u64, d[0..3]) != 5 { return 8 }
+  ## The view a generic returned, in a plain function and in an instance.
+  if tupled(d[0..3]) != 25 { return 9 }
+  if narrowed(a[0..3]) != 5 { return 10 }
+  if held(u64, d[0..3]) != 7 { return 11 }
+  42
+}
+## expect: run 42
+EOF
+  run_x86 ir_inst_view_struct 42
+}
 ## #2531: one program of `inst_fn_struct_test`, read from stdin after the declarations they share. A generic calls its
 ## function parameter, which answers a struct. The program does not link, or it answers `want`: an answer that is
 ## wrong, and a crash, are what this row holds.
@@ -27106,6 +27294,7 @@ for_value_scans_held_test
 lib_overload_omitted_held_test
 ptr_type_argument_held_test
 inst_fn_param_test
+inst_view_test
 inst_fn_struct_test
 run ir_verify_checked 42
 check_ir_took ir_verify_checked guarded open_coded early main

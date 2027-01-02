@@ -56,6 +56,17 @@ pub ib_el_word_image := fn(bp : ptr(mut IbB), in out a : rt::Arena, st : IbSt) -
   co : Option(Construct) = ib_agg_child_why(bp, a, st.s, st.n, false, w)
   match co { Some(cc) => { false }; None => { w != 0 and w * 8 == st.size } }
 }
+## The element layout of the view `[ts, ts+tn)` a generic's INSTANCE returns; `None` also when the elements are
+## enums, whose instance stays on the legacy path: a legacy caller reads such an element through a local, a
+## capture or `deref(f(..).ptr)` as one word, not as the enum's address.
+pub ib_inst_ret_view_el := fn(bp : ptr(mut IbB), in out a : rt::Arena, ts : usize, tn : usize) -> Option(IbVEl) {
+  eo : Option(IbVEl) = ib_view_ty_el(bp, a, ts, tn)
+  match eo {
+    Some(el) => { if not ib_ek_eq(el.ek, IbEK.EkAgg) or not ib_st_is_enum(bp, IbSt(di = el.di, s = el.es, n = el.en, size = el.stride, align = 8)) { return eo } }
+    None => {}
+  }
+  Option(IbVEl).None
+}
 ## The element layout of the view TYPE `[ts, ts+tn)`, any element the builder takes a view of.
 pub ib_view_ty_el := fn(bp : ptr(mut IbB), in out a : rt::Arena, ts : usize, tn : usize) -> Option(IbVEl) {
   eo : Option(IbVEl) = ib_view_type_elem(ib_b_decls(bp), ib_b_src(bp), a, ts, tn)

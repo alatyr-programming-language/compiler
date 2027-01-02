@@ -216,6 +216,9 @@ IbB := struct {
   ## How many `@inline` instances this body is substituted inside (`ib_inline_inst`); 0 for the function
   ## itself. A substituted body does not own the function's `ret`.
   inl : usize,
+  ## Slice 26: the view a generic's instance returns is taken as the library's two-word struct, not as a view;
+  ## and whether one was taken as a view (`build_one`, `build_inst`).
+  vr_struct : bool, vr_seen : bool,
 }
 
 ## Record reads, copy-then-read (#792: an enum or bool field read straight through `deref(p)` is wrong
@@ -229,6 +232,7 @@ ib_b_unch := fn(bp : ptr(mut IbB)) -> bool { bv : IbB = deref(bp); bv.unch }
 ib_b_di := fn(bp : ptr(mut IbB)) -> usize { bv : IbB = deref(bp); bv.di }
 ib_b_term := fn(bp : ptr(mut IbB)) -> bool { bv : IbB = deref(bp); bv.term }
 ib_b_set_unch := fn(bp : ptr(mut IbB), u : bool) { mut bv : IbB = deref(bp); bv.unch = u; deref(bp) = bv }
+ib_b_saw_vr := fn(bp : ptr(mut IbB)) { mut bv : IbB = deref(bp); bv.vr_seen = true; deref(bp) = bv }
 ib_b_set_term := fn(bp : ptr(mut IbB), t : bool) { mut bv : IbB = deref(bp); bv.term = t; deref(bp) = bv }
 
 ## Refuse the function at construct `c` for reason `w` (spanned `s`, else the function's name). The
@@ -3442,6 +3446,7 @@ ib_inline_inst := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), di 
   mut cb : IbB = ib_b_new(bv.f, bv.p, src, decls, d, di, a)
   cb.gen = Option(ptr(IbGenSub)).Some(ptr(g))
   cb.inl = bv.inl + 1
+  cb.vr_struct = bv.vr_struct
   cp := ptr(mut cb)
   was_on := lower_layout::type_ref_mod_on()
   was_s := lower_layout::type_ref_mod_s()
@@ -3454,6 +3459,7 @@ ib_inline_inst := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), di 
   rec_leave()
   if was_on { lower_layout::set_type_ref_module(was_s, was_l, lower::root_mod_s(), lower::root_mod_l()) } else { lower_layout::clear_type_ref_module() }
   fb : IbB = deref(cp)
+  if fb.vr_seen { ib_b_saw_vr(bp) }
   if fb.failed { ib_refuse(bp, fb.fail_c, fb.fail_w, Option(u64).Some(fb.fail_s)); return CallOut.CoRefused }
   match out { CoRefused => { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallGeneric) }; CoValue(v) => {}; CoVoid => {}; CoAgg(fr) => {} }
   if bv.unch and ib_has_checked_op(bv.f, i0) { ib_refuse_call(bp, e, NyWhy.NwOutside, Construct.ECallGeneric); return CallOut.CoRefused }
@@ -3653,6 +3659,8 @@ ib_gen_agg_ret := fn(bp : ptr(mut IbB), in out a : rt::Arena, d : Decl, g : IbGe
   match rao {
     Some(ra) => {
       if ib_targ_str(decls, src, ra.s, ra.n) { return Option(IbSt).Some(ib_view_st()) }
+      vro : Option(IbVEl) = ib_gen_ret_view(bp, a, ra)
+      match vro { Some(vr) => { ib_mark_view(bp, vr); return Option(IbSt).Some(ib_view_st()) }; None => {} }
       mut rfc := false
       aro : IbAggRet = ib_agg_ret(decls, src, ra.s, ra.n, a, rfc)
       ib_note_folded(bp, rfc)
@@ -10199,7 +10207,7 @@ ib_bind_view_el := fn(bp : ptr(mut IbB), in out a : rt::Arena, ns : usize, nl : 
 }
 
 ## The element layout of the view the call `[cs, cs+cl)(ah)` returns, when the builder builds that result: a
-## plain callee's declared one, or, since slice 20, the `str` a generic's instance returns.
+## plain callee's declared one, or the `str` or view a generic's instance returns (slices 20 and 26).
 ib_call_view_el := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : usize, na : usize, ah : Option(ptr(mut Arg))) -> Option(IbVEl) {
   ce : IbCallee = ib_callee_of(bp, a, cs, cl, na, ah)
   match ce {
@@ -10211,17 +10219,27 @@ ib_call_view_el := fn(bp : ptr(mut IbB), in out a : rt::Arena, cs : usize, cl : 
     CeNo(c) => {}
   }
   fo : Option(IbFull) = ib_omitted(bp, a, cs, cl, na, ah)
-  match fo { Some(fc) => { return ib_gen_str_el(bp, a, fc.di, fc.na, Option(ptr(mut Arg)).Some(fc.ah)) }; None => {} }
-  match ce { CeGen(g2) => { return ib_gen_str_el(bp, a, usize(g2), na, ah) }; CeFn(d2) => {}; CeNo(c2) => {} }
+  match fo { Some(fc) => { return ib_gen_view_el(bp, a, fc.di, fc.na, Option(ptr(mut Arg)).Some(fc.ah)) }; None => {} }
+  match ce { CeGen(g2) => { return ib_gen_view_el(bp, a, usize(g2), na, ah) }; CeFn(d2) => {}; CeNo(c2) => {} }
   Option(IbVEl).None
 }
-## A `str`'s element layout when the call of generic `di` returns one; asking emits nothing.
-ib_gen_str_el := fn(bp : ptr(mut IbB), in out a : rt::Arena, di : usize, na : usize, ah : Option(ptr(mut Arg))) -> Option(IbVEl) {
+## The element layout of the view `ra` a generic's instance returns to this body, which takes it as a view unless it
+## is being built with such results as the library's struct (`vr_struct`).
+ib_gen_ret_view := fn(bp : ptr(mut IbB), in out a : rt::Arena, ra : IbSpan) -> Option(IbVEl) {
+  bv : IbB = deref(bp)
+  if bv.vr_struct { return Option(IbVEl).None }
+  eo : Option(IbVEl) = ib_inst_ret_view_el(bp, a, ra.s, ra.n)
+  match eo { Some(e) => { ib_b_saw_vr(bp) }; None => {} }
+  eo
+}
+## The element layout of the `str` or view the call of generic `di` returns, if it returns one; asking emits
+## nothing.
+ib_gen_view_el := fn(bp : ptr(mut IbB), in out a : rt::Arena, di : usize, na : usize, ah : Option(ptr(mut Arg))) -> Option(IbVEl) {
   d : Decl = deref(ib_decl_ptr(ib_b_decls(bp), di))
   if d.ret_tl == 0 or na != d.arity { return Option(IbVEl).None }
   g : IbGenSub = ib_call_inst(bp, a, di, ah)
   rao : Option(IbSpan) = ib_inst_ret_arg(ib_b_decls(bp), ib_b_src(bp), g, d, a)
-  match rao { Some(ra) => { if ib_targ_str(ib_b_decls(bp), ib_b_src(bp), ra.s, ra.n) { return Option(IbVEl).Some(ib_str_el()) } }; None => {} }
+  match rao { Some(ra) => { if ib_targ_str(ib_b_decls(bp), ib_b_src(bp), ra.s, ra.n) { return Option(IbVEl).Some(ib_str_el()) }; return ib_gen_ret_view(bp, a, ra) }; None => {} }
   Option(IbVEl).None
 }
 ## Is `deref(pe)`, the expression `e`, a `str`? Asking emits nothing.
@@ -14430,17 +14448,16 @@ ib_bs_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), n
     ## Re-assigning an unannotated array local is not built yet (#1622 builds it at its declaration).
     BdArrI(xf, xn, xes, xen) => { ib_refuse_assign(bp, h, Construct.SAssignArrInf) }
     BdRef(rv, rsd, rts, rtn) => { ib_bs_ref_assign(bp, a, h, rv, rsd, rts, rtn, v) }
-    ## Re-pointing a view local is not built yet (#1576 step 1 builds a view only at its declaration), but for the
-    ## elements whose view is passed as the library's struct, which such a local was before views took them.
+    ## Re-pointing a view local, whatever its element: the new value is built first, at the local's element
+    ## layout, then its `{ptr, len}` is copied into the local's own object, so `q = q[1..3]` reads the old pair.
+    ## A legacy emitter must not be left this statement in a generic instance: it ranges `q` at a byte's stride.
     BdView(wf, wes, wen) => {
+      elo : Option(IbVEl) = if wen == 0 { Option(IbVEl).Some(ib_bytes_el()) } else { ib_view_elem(bp, a, wes, wen) }
       mut done := false
-      elo : Option(IbVEl) = if wen == 0 { Option(IbVEl).None } else { ib_view_elem(bp, a, wes, wen) }
       match elo {
         Some(el) => {
-          if ib_vel_by_ref(src, el) {
-            wo : Option(IbVObj) = ib_view_value(bp, a, v, elo)
-            match wo { Some(w) => { ib_copy_obj(bp, a, wf, w.fr, 16); done = true }; None => {} }
-          }
+          wo : Option(IbVObj) = ib_view_value(bp, a, v, elo)
+          match wo { Some(w) => { ib_copy_obj(bp, a, wf, w.fr, 16); done = true }; None => {} }
         }
         None => {}
       }
@@ -15074,11 +15091,19 @@ pub build_one := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), di : usize,
   was_s := lower_layout::type_ref_mod_s()
   was_l := lower_layout::type_ref_mod_l()
   lower_layout::set_type_ref_module(d.mod_start, d.mod_len, lower::root_mod_s(), lower::root_mod_l())
-  out : BuildOut = ib_build_one(p, decls, src, di, a, why)
+  ## A body that needs the view a generic returned as the library's struct is built with it taken as one (`build_inst`).
+  mut viewed := false
+  mut out : BuildOut = ib_build_one(p, decls, src, di, false, viewed, a, why)
+  match out {
+    Refused => { if viewed { out = ib_build_one(p, decls, src, di, true, viewed, a, why) } }
+    Built(f) => {}
+  }
   if was_on { lower_layout::set_type_ref_module(was_s, was_l, lower::root_mod_s(), lower::root_mod_l()) } else { lower_layout::clear_type_ref_module() }
   out
 }
-ib_build_one := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), di : usize, in out a : rt::Arena, in out why : BuildWhy) -> BuildOut {
+## The function, the view a generic returns to it taken as the library's struct when `as_struct`, else as a view;
+## `viewed` answers whether one was taken as a view.
+ib_build_one := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), di : usize, as_struct : bool, in out viewed : bool, in out a : rt::Arena, in out why : BuildWhy) -> BuildOut {
   dp := ib_decl_ptr(decls, di)
   d : Decl = deref(dp)
   why.span = u64(d.name_start)
@@ -15120,6 +15145,7 @@ ib_build_one := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), di : usize, 
   if rwords > 0 { if ib_run_words(decls, src, d.ret_ts, d.ret_tl) != 0 { fn_set_agg_field(f) } }
   mut bb : IbB = ib_b_new(f, p, src, decls, d, di, a)
   if rwords > 0 { bb.rs = d.ret_ts; bb.rn = d.ret_tl }
+  bb.vr_struct = as_struct
   bp := ptr(mut bb)
   if view_ret {
     vto : Option(IbVEl) = ib_view_ty_el(bp, a, d.ret_ts, d.ret_tl)
@@ -15216,7 +15242,10 @@ ib_build_one := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), di : usize, 
       None => { break }
     }
   }
-  ib_build_body(bp, a, p, f, d, has_ret, why)
+  out : BuildOut = ib_build_body(bp, a, p, f, d, has_ret, why)
+  eb : IbB = deref(bp)
+  if eb.vr_seen { viewed = true }
+  out
 }
 ## An `@abi(naked)` function: raw instructions alone, no parameter, no result (`ir::rawins`).
 ib_build_naked := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), d : Decl, di : usize, in out a : rt::Arena, in out why : BuildWhy) -> BuildOut {
@@ -15237,7 +15266,7 @@ ib_b_new := fn(f : ptr(mut IrFn), p : IrProg, src : ptr(u8), decls : ptr(rt::Vec
       lkind = wb_new(a, 8), lres = wb_new(a, 8), lsd = wb_new(a, 8), lts = wb_new(a, 8), ltn = wb_new(a, 8),
       unch = false, term = false, failed = false, fail_c = Construct.CEmpty, fail_w = NyWhy.NwOutside,
       fail_s = u64(d.name_start), span0 = u64(d.name_start), rs = 0, rn = 0, di = di,
-      gen = Option(ptr(IbGenSub)).None, syn = wb_new(a, 8), ct = wb_new(a, 8), ctl = wb_new(a, 8), inl = 0)
+      gen = Option(ptr(IbGenSub)).None, syn = wb_new(a, 8), ct = wb_new(a, 8), ctl = wb_new(a, 8), inl = 0, vr_struct = false, vr_seen = false)
 }
 ## The body of `d` into `f`, its parameters already bound in `bp`: the statements, the tail and the
 ## return, then `f` joins `p`. Shared by a plain function (`ib_build_one`) and a generic instance
@@ -15303,12 +15332,22 @@ pub build_inst := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), gi : usize
   was_l := lower_layout::type_ref_mod_l()
   lower_layout::set_type_ref_module(d.mod_start, d.mod_len, lower::root_mod_s(), lower::root_mod_l())
   rec_enter_inst(InstId(ii))
-  out : BuildOut = ib_build_inst(p, decls, src, gi, t, a, why)
+  ## A `Slice(T)` parameter, and the view another generic returns, is a view (slice 26); a body that needs one as
+  ## the library's struct, its two words, is built with both taken as that struct, so no form the struct takes is
+  ## left to the legacy emitter.
+  mut viewed := false
+  mut out : BuildOut = ib_build_inst(p, decls, src, gi, t, false, viewed, a, why)
+  match out {
+    Refused => { if viewed { out = ib_build_inst(p, decls, src, gi, t, true, viewed, a, why) } }
+    Built(f) => {}
+  }
   rec_leave()
   if was_on { lower_layout::set_type_ref_module(was_s, was_l, lower::root_mod_s(), lower::root_mod_l()) } else { lower_layout::clear_type_ref_module() }
   out
 }
-ib_build_inst := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), gi : usize, t : IrTArgs, in out a : rt::Arena, in out why : BuildWhy) -> BuildOut {
+## The instance, its `Slice(T)` parameters and the views it receives from generics taken as the library's struct when
+## `as_struct`, else as views; `viewed` answers whether one was taken as a view.
+ib_build_inst := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), gi : usize, t : IrTArgs, as_struct : bool, in out viewed : bool, in out a : rt::Arena, in out why : BuildWhy) -> BuildOut {
   d : Decl = deref(ib_decl_ptr(decls, gi))
   why.span = u64(d.name_start)
   why.w = NyWhy.NwOutside
@@ -15335,6 +15374,7 @@ ib_build_inst := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), gi : usize,
   ## returned in the result registers, as a plain function's aggregate result (`ib_build_one`).
   mut rwords : usize = 0
   mut rsp := IbSpan(s = 0, n = 0)
+  mut view_ret := false
   mut sig_fc := false
   if d.ret_tl != 0 and not decl_never(decls, src, d) {
     rso : Option(IbInstTy) = ib_inst_ty(decls, src, g, d.ret_ts, d.ret_tl)
@@ -15349,7 +15389,8 @@ ib_build_inst := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), gi : usize,
         } else { match rao {
           Some(ra) => {
             rr : IbAggRet = ib_agg_ret(decls, src, ra.s, ra.n, a, sig_fc)
-            match rr { ArWords(w) => { rwords = w }; ArNo(c) => { return BuildOut.Refused } }
+            ## Slice 26: a view whose elements are structs or views is its pair too (`ib_build_one`).
+            match rr { ArWords(w) => { rwords = w }; ArNo(c) => { view_ret = ib_spells_view(src, ra.s, ra.n); if not view_ret { return BuildOut.Refused }; rwords = 2 } }
             rsp = ra
             has_ret = true
             rk = IbKS(ty = Kty.KPtr, sg = Sgn.SgNone)
@@ -15365,8 +15406,13 @@ ib_build_inst := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), gi : usize,
   if sig_fc { fn_set_folded_comp(f) }
   mut bb : IbB = ib_b_new(f, p, src, decls, d, gi, a)
   if rwords > 0 { bb.rs = rsp.s; bb.rn = rsp.n }
+  bb.vr_struct = as_struct
   bb.gen = Option(ptr(IbGenSub)).Some(ptr(g))
   bp := ptr(mut bb)
+  if view_ret {
+    vto : Option(IbVEl) = ib_inst_ret_view_el(bp, a, rsp.s, rsp.n)
+    match vto { Some(vt) => { ib_mark_view(bp, vt) }; None => { return BuildOut.Refused } }
+  }
   ib_scan_stmts(bp, a, d.body_stmts)
   ib_scan_opt(bp, a, d.value)
   mut pp := d.params_head
@@ -15418,9 +15464,16 @@ ib_build_inst := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), gi : usize,
                   mut ps : Param = pm
                   ps.ts = pa.s
                   ps.tl = pa.n
-                  ## Slice 20: at `str` it is the view a plain function's `str` parameter is.
+                  ## Slice 20: at `str` it is the view a plain function's `str` parameter is, and slice 26: so is
+                  ## a `Slice(T)`. One whose address is taken, or the caller's own place, stays the pair's struct.
+                  mut pvo : Option(IbVEl) = Option(IbVEl).None
+                  if ib_targ_str(decls, src, pa.s, pa.n) { pvo = Option(IbVEl).Some(ib_str_el()) }
+                  else if pm.pmode == 0 and not as_struct and not ib_is_taken(bp, pm.ns, pm.nl) {
+                    pvo = ib_view_ty_el(bp, a, pa.s, pa.n)
+                    match pvo { Some(vel) => { viewed = true }; None => {} }
+                  }
                   mut pco : Option(Construct) = Option(Construct).None
-                  if ib_targ_str(decls, src, pa.s, pa.n) { pco = ib_view_param(bp, a, ps, ib_str_el()) } else { pco = ib_agg_param(bp, a, ps) }
+                  match pvo { Some(pel) => { pco = ib_view_param(bp, a, ps, pel) }; None => { pco = ib_agg_param(bp, a, ps) } }
                   match pco { Some(pc) => { why.c = pc; return BuildOut.Refused }; None => {} }
                 }
                 None => {
@@ -15447,7 +15500,10 @@ ib_build_inst := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), gi : usize,
       None => { break }
     }
   }
-  ib_build_body(bp, a, p, f, d, has_ret, why)
+  out : BuildOut = ib_build_body(bp, a, p, f, d, has_ret, why)
+  eb : IbB = deref(bp)
+  if eb.vr_seen { viewed = true }
+  out
 }
 ## Whether the type spelling `[s, s+n)` is a pointer's.
 ib_spells_ptr := fn(src : ptr(u8), s : usize, n : usize) -> bool {
