@@ -21980,9 +21980,42 @@ mut g : u64 = 0
 pub negq := fn(a : u64) { g = a }
 pub got := fn() -> u64 { g }
 EOF
+  # So it is through a module that re-exports it (Modules §4.3), and where an enclosing module imports it.
+  held_program raw_name_reexported 42 x86_64 <<'EOF'
+@@ main.al
+(asm) := p
+main := fn() -> u64 {
+  asm(2)
+  o::get()
+}
+@@ p.al
+pub asm := o::asm
+@@ o.al
+mut g : u64 = 40
+pub asm := fn(a : u64) { g = g + a }
+pub get := fn() -> u64 { g }
+EOF
+  held_program raw_name_reexported_twice 42 x86_64 <<'EOF'
+@@ main.al
+negq := p::go
+f := fn(rax : u64) { negq(rax) }
+main := fn() -> u64 {
+  f(2)
+  o::get()
+}
+@@ p.al
+pub go := q::negq
+@@ q.al
+pub (negq) := o
+@@ o.al
+mut g : u64 = 40
+pub negq := fn(a : u64) { g = g + a }
+pub get := fn() -> u64 { g }
+EOF
 }
 ## A field or an element of function type is called whatever its name. Such a call is not built yet where the name is
-## an instruction's: the build fails. What must not happen is a program without the call (40).
+## an instruction's: the build fails. What must not happen is a program without the call (40). The call stands last
+## in its function here: before another statement the older emitter still writes the instruction, as it always did.
 raw_field_call_test() {
   local d="$T/raw_field_call" n got
   mkdir -p "$d" || { echo "FAIL raw_field_call: scratch"; fail=1; return; }

@@ -17,12 +17,15 @@ raw_is := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs : usize,
   not raw_name_bound(bp, cs, cl)
 }
 ## Whether the calling module binds the bare name `[cs, cs+cl)`: to a function, an overload set, a value or a type,
-## or the front half resolved the call to a declaration already.
+## or the front half resolved the call to a declaration already. An import binds the name whatever it leads to:
+## `bare_callee_own` follows one step of it, so its "no" about a re-export (Modules §4.3) says nothing.
 raw_name_bound := fn(bp : ptr(mut IbB), cs : usize, cl : usize) -> bool {
   bv : IbB = deref(bp)
   idc : Option(u64) = ib_decl_named_at(bv.decls, bv.src, cs, cl, true)
   match idc { Some(x) => { return true }; None => {} }
   if lower_layout::name_means_decl_in(bv.decls, bv.src, bv.mod_s, bv.mod_n, cs, cl) { return true }
+  im : Option(lower_ctx::CSpan) = lower::shadowing_binding_mod(bv.decls, bv.src, cs, cl, bv.mod_s, bv.mod_n, 0 - 1)
+  match im { Some(m) => { return true }; None => {} }
   ri : i64 = lower::resolve_callee_idx(bv.decls, bv.src, cs, cl, bv.mod_s, bv.mod_n)
   lower::bare_callee_own(bv.decls, bv.src, cs, cl, bv.mod_s, bv.mod_n, ri)
 }
