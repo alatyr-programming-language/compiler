@@ -231,7 +231,7 @@ sa_arith := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst), o : ir
       OpMul | OpConst | OpFConst | OpAddrSym | OpAddrFrame | OpFnAddr | OpMov | OpDiv | OpRem | OpAnd | OpOr | OpXor
         | OpNot | OpNeg | OpShl | OpShr | OpRotl | OpRotr | OpExt | OpFit | OpTrunc | OpCmp | OpFCmp | OpFAdd | OpFSub
         | OpFMul | OpFDiv | OpFNeg | OpIToF | OpFToI | OpFExt | OpFDemote | OpBits | OpLoad | OpStore | OpBSwap | OpCopy
-        | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall | OpBlock | OpLoop | OpIf | OpElse | OpUnch
+        | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall | OpRaw | OpBlock | OpLoop | OpIf | OpElse | OpUnch
         | OpEnd | OpBr | OpBrIf | OpSwitch | OpRet | OpTrap | OpTrapIf => { sa_put(sb, "  mul x11, x9, x10\n") }
     }
     return sa_st11(sb, ip)
@@ -244,7 +244,7 @@ sa_arith := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst), o : ir
     OpMul | OpConst | OpFConst | OpAddrSym | OpAddrFrame | OpFnAddr | OpMov | OpDiv | OpRem | OpAnd | OpOr | OpXor
       | OpNot | OpNeg | OpShl | OpShr | OpRotl | OpRotr | OpExt | OpFit | OpTrunc | OpCmp | OpFCmp | OpFAdd | OpFSub
       | OpFMul | OpFDiv | OpFNeg | OpIToF | OpFToI | OpFExt | OpFDemote | OpBits | OpLoad | OpStore | OpBSwap | OpCopy
-      | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall | OpBlock | OpLoop | OpIf | OpElse | OpUnch
+      | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall | OpRaw | OpBlock | OpLoop | OpIf | OpElse | OpUnch
       | OpEnd | OpBr | OpBrIf | OpSwitch | OpRet | OpTrap | OpTrapIf => {
       sa_put(sb, "  mul x11, x9, x10\n")
       if signed { sa_put(sb, "  smulh x12, x9, x10\n  cmp x12, x11, asr #63\n  b.eq 1f\n") }
@@ -283,7 +283,7 @@ sa_div := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst), o : ir::
     OpDiv | OpConst | OpFConst | OpAddrSym | OpAddrFrame | OpFnAddr | OpMov | OpAdd | OpSub | OpMul | OpAnd | OpOr | OpXor
       | OpNot | OpNeg | OpShl | OpShr | OpRotl | OpRotr | OpExt | OpFit | OpTrunc | OpCmp | OpFCmp | OpFAdd | OpFSub
       | OpFMul | OpFDiv | OpFNeg | OpIToF | OpFToI | OpFExt | OpFDemote | OpBits | OpLoad | OpStore | OpBSwap | OpCopy
-      | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall | OpBlock | OpLoop | OpIf | OpElse | OpUnch
+      | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall | OpRaw | OpBlock | OpLoop | OpIf | OpElse | OpUnch
       | OpEnd | OpBr | OpBrIf | OpSwitch | OpRet | OpTrap | OpTrapIf => {}
   }
   sa_st11(sb, ip)
@@ -311,7 +311,7 @@ sa_shift := fn(in out sb : rt::StrBuf, x : SaX, ip : ptr(mut ir::IrInst), o : ir
     OpShr | OpConst | OpFConst | OpAddrSym | OpAddrFrame | OpFnAddr | OpMov | OpAdd | OpSub | OpMul | OpDiv | OpRem | OpAnd
       | OpOr | OpXor | OpNot | OpNeg | OpRotl | OpRotr | OpExt | OpFit | OpTrunc | OpCmp | OpFCmp | OpFAdd | OpFSub
       | OpFMul | OpFDiv | OpFNeg | OpIToF | OpFToI | OpFExt | OpFDemote | OpBits | OpLoad | OpStore | OpBSwap | OpCopy
-      | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall | OpBlock | OpLoop | OpIf | OpElse | OpUnch
+      | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall | OpRaw | OpBlock | OpLoop | OpIf | OpElse | OpUnch
       | OpEnd | OpBr | OpBrIf | OpSwitch | OpRet | OpTrap | OpTrapIf => {
       sg : ir::Sgn = ir::i_sg(ip)
       match sg {
@@ -333,7 +333,7 @@ sa_rot := fn(in out sb : rt::StrBuf, ip : ptr(mut ir::IrInst), o : ir::Op) -> bo
     OpRotl | OpConst | OpFConst | OpAddrSym | OpAddrFrame | OpFnAddr | OpMov | OpAdd | OpSub | OpMul | OpDiv | OpRem | OpAnd
       | OpOr | OpXor | OpNot | OpNeg | OpShl | OpShr | OpExt | OpFit | OpTrunc | OpCmp | OpFCmp | OpFAdd | OpFSub
       | OpFMul | OpFDiv | OpFNeg | OpIToF | OpFToI | OpFExt | OpFDemote | OpBits | OpLoad | OpStore | OpBSwap | OpCopy
-      | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall | OpBlock | OpLoop | OpIf | OpElse | OpUnch
+      | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall | OpRaw | OpBlock | OpLoop | OpIf | OpElse | OpUnch
       | OpEnd | OpBr | OpBrIf | OpSwitch | OpRet | OpTrap | OpTrapIf => { sa_put(sb, "  neg x12, x10\n  ror x11, x9, x12\n") }
   }
   sa_st11(sb, ip)
@@ -882,7 +882,7 @@ stk_find := fn(x : SaX, l : usize) -> Option(usize) {
       OpIf | OpElse | OpUnch | OpConst | OpFConst | OpAddrSym | OpAddrFrame | OpFnAddr | OpMov | OpAdd | OpSub | OpMul
         | OpDiv | OpRem | OpAnd | OpOr | OpXor | OpNot | OpNeg | OpShl | OpShr | OpRotl | OpRotr | OpExt | OpFit | OpTrunc
         | OpCmp | OpFCmp | OpFAdd | OpFSub | OpFMul | OpFDiv | OpFNeg | OpIToF | OpFToI | OpFExt | OpFDemote | OpBits
-        | OpLoad | OpStore | OpBSwap | OpCopy | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall
+        | OpLoad | OpStore | OpBSwap | OpCopy | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall | OpRaw
         | OpEnd | OpBr | OpBrIf | OpSwitch | OpRet | OpTrap | OpTrapIf => {}
     }
     n = n - 1
@@ -922,7 +922,7 @@ sa_end := fn(in out sb : rt::StrBuf, x : SaX) -> bool {
         OpLoop | OpUnch | OpConst | OpFConst | OpAddrSym | OpAddrFrame | OpFnAddr | OpMov | OpAdd | OpSub | OpMul | OpDiv
           | OpRem | OpAnd | OpOr | OpXor | OpNot | OpNeg | OpShl | OpShr | OpRotl | OpRotr | OpExt | OpFit | OpTrunc | OpCmp
           | OpFCmp | OpFAdd | OpFSub | OpFMul | OpFDiv | OpFNeg | OpIToF | OpFToI | OpFExt | OpFDemote | OpBits | OpLoad
-          | OpStore | OpBSwap | OpCopy | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall | OpEnd | OpBr
+          | OpStore | OpBSwap | OpCopy | OpZero | OpGep | OpBound | OpCall | OpCallInd | OpCallC | OpSyscall | OpRaw | OpEnd | OpBr
           | OpBrIf | OpSwitch | OpRet | OpTrap | OpTrapIf => {}
       }
       stk_pop(x)
@@ -1019,7 +1019,7 @@ sa_inst := fn(in out sb : rt::StrBuf, x : SaX, in out a : rt::Arena, i : usize) 
     }
     OpFConst | OpFnAddr | OpNot | OpNeg | OpTrunc | OpFCmp | OpFAdd | OpFSub | OpFMul | OpFDiv | OpFNeg
       | OpIToF | OpFToI | OpFExt | OpFDemote | OpCallInd
-      | OpCallC | OpSwitch => { false }
+      | OpCallC | OpRaw | OpSwitch => { false }
   }
 }
 

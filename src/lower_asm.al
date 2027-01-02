@@ -75,13 +75,13 @@ pub fn_is_naked := fn(src : ptr(u8), ns : usize, nl : usize) -> bool {
 ##
 ## NOT a constant fold: `0 - 1` is a `Bin`, and whether the raw-asm grammar should admit a
 ## constant-FOLDABLE operand is a language question for the specification, not a lowering liberty.
-raw_imm_operand := fn(oe : ptr(Expr), cx : ptr(LCtx), cs : usize, cl : usize, argi : usize, a : rt::Arena) -> i64 {
+raw_imm_operand := fn(oe : ptr(Expr), src : ptr(u8), cs : usize, cl : usize, argi : usize, a : rt::Arena) -> i64 {
   nl := num_lit(oe)
   if nl.ok == false {
-    lower_show_src_line(cx.src, cs)
+    lower_show_src_line(src, cs)
     mut db := rt::strbuf(a, 256)
     z0 := push_str(db, "selfhost: the source line above is a raw-asm `")
-    z1 := push_str(db, str_at((cx.src + cs), cl))
+    z1 := push_str(db, str_at((src + cs), cl))
     z2 := push_str(db, "` instruction whose operand at argument position ")
     z3 := push_int(db, i64(argi))
     z4 := push_str(db, " is neither a register name nor an immediate literal.\n")
@@ -132,7 +132,28 @@ pub is_raw_instr_call := fn(e : ptr(Expr), src : ptr(u8), a : rt::Arena) -> bool
 pub emit_raw_instr := fn(e : ptr(Expr), in out sb : rt::StrBuf, cx : ptr(LCtx), a : rt::Arena) {
   match deref(e) {
     Expr::Call(cs, cl, na, ah) => {
-      nm := str_at((cx.src + cs), cl)
+      if str_at((cx.src + cs), cl) == "jmp" {
+        a0 := deref(arg_at(ah, "argument list ended early"))
+        dv := var_name_span(a0.e)
+        push_str(sb, "  jmp ")
+        emit_code_label_name(sb, cx, dv.s, dv.n)
+        push_str(sb, "\n")
+        return
+      }
+    }
+    Expr::Num | Expr::BoolLit | Expr::Var | Expr::Bin | Expr::If | Expr::Match | Expr::StructLit
+      | Expr::Field | Expr::EnumLit | Expr::AddrOf | Expr::Deref | Expr::StrLit | Expr::ArrayLit
+      | Expr::Index | Expr::Try | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked
+      | Expr::Lambda | Expr::FnRef | Expr::Bitcast | Expr::Loop => {}
+  }
+  emit_raw_text(e, sb, cx.src, a)
+}
+## Every raw instruction but `jmp`, whose label carries the function's number: what the source node says and
+## nothing else, so the shared IR's `raw` op (`lower::isel::rawsel`) writes it too.
+pub emit_raw_text := fn(e : ptr(Expr), in out sb : rt::StrBuf, src : ptr(u8), a : rt::Arena) {
+  match deref(e) {
+    Expr::Call(cs, cl, na, ah) => {
+      nm := str_at((src + cs), cl)
       ## 0-operand instruction (`syscall()` / `ret()`) — emit the bare mnemonic. `ret()` is used only
       ## inside an `@abi(naked)` fn (no prologue/epilogue), so it returns on the caller's exact stack.
       if nm == "syscall" or nm == "ret" { push_str(sb, "  "); push_str(sb, nm); push_str(sb, "\n") }
@@ -147,25 +168,25 @@ pub emit_raw_instr := fn(e : ptr(Expr), in out sb : rt::StrBuf, cx : ptr(LCtx), 
         push_str(sb, "  ")
         mut j : usize = 0
         while j < sp.n {
-          c := str_at((cx.src + sp.s + j), 1)
-          d0 := if j + 1 < sp.n { asm_digit(str_at((cx.src + sp.s + j + 1), 1)) } else { -1 }
+          c := str_at((src + sp.s + j), 1)
+          d0 := if j + 1 < sp.n { asm_digit(str_at((src + sp.s + j + 1), 1)) } else { -1 }
           if c == "{" and d0 >= 0 {
             mut k := j + 1
             mut idx : usize = 0
-            while k < sp.n and asm_digit(str_at((cx.src + sp.s + k), 1)) >= 0 {
-              idx = idx * 10 + usize(asm_digit(str_at((cx.src + sp.s + k), 1)))
+            while k < sp.n and asm_digit(str_at((src + sp.s + k), 1)) >= 0 {
+              idx = idx * 10 + usize(asm_digit(str_at((src + sp.s + k), 1)))
               k += 1
             }
             oe := arg_expr_at(ah, idx + 1, a)   ## operand `idx` = arg `idx+1` (arg 0 is the template)
             sv := var_name_span(oe)
             mut reg := ""
-            if sv.n != 0 { reg = x86_gpreg(str_at((cx.src + sv.s), sv.n)) }
+            if sv.n != 0 { reg = x86_gpreg(str_at((src + sv.s), sv.n)) }
             if reg == "" {
-              iv := raw_imm_operand(oe, cx, cs, cl, idx + 1, a)   ## operand `idx` is ARG `idx+1`
+              iv := raw_imm_operand(oe, src, cs, cl, idx + 1, a)   ## operand `idx` is ARG `idx+1`
               push_str(sb, "$")
               push_int(sb, iv)
             } else { push_str(sb, reg) }
-            if k < sp.n and str_at((cx.src + sp.s + k), 1) == "}" { k = k + 1 }   ## skip the closing '}'
+            if k < sp.n and str_at((src + sp.s + k), 1) == "}" { k = k + 1 }   ## skip the closing '}'
             j = k
           } else {
             push_str(sb, c)
@@ -174,20 +195,13 @@ pub emit_raw_instr := fn(e : ptr(Expr), in out sb : rt::StrBuf, cx : ptr(LCtx), 
         }
         push_str(sb, "\n")
       }
-      else if nm == "jmp" {
-        a0 := deref(arg_at(ah, "argument list ended early"))
-        dv := var_name_span(a0.e)
-        push_str(sb, "  jmp ")
-        emit_code_label_name(sb, cx, dv.s, dv.n)
-        push_str(sb, "\n")
-      }
       else if nm == "negq" or nm == "notq" {
         ## 1-operand register-form (`negq(rax)` → `negq %rax` two's-complement negate; `notq` bitwise NOT).
         ## BIND `dreg` before pushing (a nested `push_str(sb, x86_gpreg(str_at(…)))` — a call-returning-str
         ## passed inline as the arg — crashes the seed; the 2-operand path binds it too).
         a0 := deref(arg_at(ah, "argument list ended early"))
         dv := var_name_span(a0.e)
-        dreg := x86_gpreg(str_at((cx.src + dv.s), dv.n))
+        dreg := x86_gpreg(str_at((src + dv.s), dv.n))
         push_str(sb, "  ")
         push_str(sb, nm)
         push_str(sb, " ")
@@ -201,7 +215,7 @@ pub emit_raw_instr := fn(e : ptr(Expr), in out sb : rt::StrBuf, cx : ptr(LCtx), 
         ## the common form). `dest` is a register; `src` is a register or an immediate.
         a0 := deref(arg_at(ah, "argument list ended early"))
         dv := var_name_span(a0.e)
-        dreg := x86_gpreg(str_at((cx.src + dv.s), dv.n))
+        dreg := x86_gpreg(str_at((src + dv.s), dv.n))
         a1 := deref(arg_at(a0.next, "argument list ended early"))
         push_str(sb, "  ")
         push_str(sb, nm)
@@ -211,9 +225,9 @@ pub emit_raw_instr := fn(e : ptr(Expr), in out sb : rt::StrBuf, cx : ptr(LCtx), 
         ## it bound the Num's `v` to the node pointer, emitting a garbage immediate).
         sv := var_name_span(a1.e)
         mut sreg := ""
-        if sv.n != 0 { sreg = x86_gpreg(str_at((cx.src + sv.s), sv.n)) }
+        if sv.n != 0 { sreg = x86_gpreg(str_at((src + sv.s), sv.n)) }
         if sreg == "" {
-          iv := raw_imm_operand(a1.e, cx, cs, cl, 1, a)   ## dest-first: the SOURCE operand is arg 1
+          iv := raw_imm_operand(a1.e, src, cs, cl, 1, a)   ## dest-first: the SOURCE operand is arg 1
           push_str(sb, "$")
           push_int(sb, iv)
         } else {
