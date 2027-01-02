@@ -14430,17 +14430,16 @@ ib_bs_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), n
     ## Re-assigning an unannotated array local is not built yet (#1622 builds it at its declaration).
     BdArrI(xf, xn, xes, xen) => { ib_refuse_assign(bp, h, Construct.SAssignArrInf) }
     BdRef(rv, rsd, rts, rtn) => { ib_bs_ref_assign(bp, a, h, rv, rsd, rts, rtn, v) }
-    ## Re-pointing a view local is not built yet (#1576 step 1 builds a view only at its declaration), but for the
-    ## elements whose view is passed as the library's struct, which such a local was before views took them.
+    ## Re-pointing a view local, whatever its element: the new value is built first, at the local's element
+    ## layout, then its `{ptr, len}` is copied into the local's own object, so `q = q[1..3]` reads the old pair.
+    ## A legacy emitter must not be left this statement in a generic instance: it ranges `q` at a byte's stride.
     BdView(wf, wes, wen) => {
+      elo : Option(IbVEl) = if wen == 0 { Option(IbVEl).Some(ib_bytes_el()) } else { ib_view_elem(bp, a, wes, wen) }
       mut done := false
-      elo : Option(IbVEl) = if wen == 0 { Option(IbVEl).None } else { ib_view_elem(bp, a, wes, wen) }
       match elo {
         Some(el) => {
-          if ib_vel_by_ref(src, el) {
-            wo : Option(IbVObj) = ib_view_value(bp, a, v, elo)
-            match wo { Some(w) => { ib_copy_obj(bp, a, wf, w.fr, 16); done = true }; None => {} }
-          }
+          wo : Option(IbVObj) = ib_view_value(bp, a, v, elo)
+          match wo { Some(w) => { ib_copy_obj(bp, a, wf, w.fr, 16); done = true }; None => {} }
         }
         None => {}
       }

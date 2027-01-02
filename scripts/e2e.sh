@@ -17290,6 +17290,67 @@ main := fn() -> u64 {
 ## expect: run 42
 EOF
   run_x86 ir_inst_view_enum 42
+  ## A view local pointed at another view, in an instance and in a plain function, at every element: the legacy
+  ## emitter moved it by one byte an element, without the bounds check.
+  cat > "$d/ir_inst_view_repoint.al" <<'EOF'
+## Types §7: `q = q[1..3]` makes `q` the view that starts one element on, whatever the element is.
+Pt := struct { a : u64, b : u64 }
+G0 : u64 = 3
+G1 : u64 = 5
+G2 : u64 = 7
+P0 : Pt = Pt(a = 1, b = 3)
+P1 : Pt = Pt(a = 2, b = 5)
+P2 : Pt = Pt(a = 4, b = 7)
+cut := fn(T : type, s : Slice(T)) -> T { mut q := s; q = q[1..3]; q[0] }
+from := fn(T : type, s : Slice(T)) -> T { mut q := s; q = s[1..3]; q[0] }
+step := fn(T : type, s : Slice(T)) -> T { mut q := s; while q.len > 2 { q = q[1..q.len] }; q[0] }
+vp := fn(p : ptr(u64)) -> u64 { deref(p) }
+vq := fn(p : ptr(Pt)) -> u64 { deref(p).b }
+vt := fn(p : Pt) -> u64 { p.b }
+vu := fn(x : u64) -> u64 { x }
+vb := fn(x : u8) -> u64 { u64(x) }
+vf := fn(x : f64) -> u64 { u64(x) }
+vs := fn(x : str) -> u64 { u64(x.len) }
+pu := fn(s : Slice(ptr(u64))) -> u64 { vp(cut(ptr(u64), s)) * 100 + vp(from(ptr(u64), s)) * 10 + vp(step(ptr(u64), s)) }
+pp := fn(s : Slice(ptr(Pt))) -> u64 { vq(cut(ptr(Pt), s)) * 100 + vq(from(ptr(Pt), s)) * 10 + vq(step(ptr(Pt), s)) }
+pt := fn(s : Slice(Pt)) -> u64 { vt(cut(Pt, s)) * 100 + vt(from(Pt, s)) * 10 + vt(step(Pt, s)) }
+wd := fn(s : Slice(u64)) -> u64 { vu(cut(u64, s)) * 100 + vu(from(u64, s)) * 10 + vu(step(u64, s)) }
+by := fn(s : Slice(u8)) -> u64 { vb(cut(u8, s)) * 100 + vb(from(u8, s)) * 10 + vb(step(u8, s)) }
+fl := fn(s : Slice(f64)) -> u64 { vf(cut(f64, s)) * 100 + vf(from(f64, s)) * 10 + vf(step(f64, s)) }
+st := fn(s : Slice(str)) -> u64 { vs(cut(str, s)) * 100 + vs(from(str, s)) * 10 + vs(step(str, s)) }
+plain := fn(s : Slice(ptr(u64))) -> u64 { mut q := s; q = q[1..3]; deref(q[0]) }
+words := fn(s : Slice(u64)) -> u64 { mut q := s; while q.len > 2 { q = q[1..q.len] }; q[0] }
+main := fn() -> u64 {
+  mut a : [ptr(u64); 3] = [ptr(G0), ptr(G1), ptr(G2)]
+  if pu(a[0..3]) != 555 { return 1 }
+  mut b : [ptr(Pt); 3] = [ptr(P0), ptr(P1), ptr(P2)]
+  if pp(b[0..3]) != 555 { return 2 }
+  mut c : [Pt; 3] = [Pt(a = 1, b = 3), Pt(a = 2, b = 5), Pt(a = 4, b = 7)]
+  if pt(c[0..3]) != 555 { return 3 }
+  mut d : [u64; 3] = [3, 5, 7]
+  if wd(d[0..3]) != 555 { return 4 }
+  mut e : [u8; 3] = [3, 5, 7]
+  if by(e[0..3]) != 555 { return 5 }
+  mut g : [f64; 3] = [3.0, 5.0, 7.0]
+  if fl(g[0..3]) != 555 { return 7 }
+  mut h : [str; 3] = ["abc", "abcde", "abcdefg"]
+  if st(h[0..3]) != 555 { return 8 }
+  if plain(a[0..3]) != 5 { return 9 }
+  if words(d[0..3]) != 5 { return 10 }
+  42
+}
+## expect: run 42
+EOF
+  run_x86 ir_inst_view_repoint 42
+  check_ir_took ir_inst_view_repoint plain words main cut__u64 from__u64 step__u64 cut__str step__f64 pu pp pt wd fl st
+  ## Stdlib appendix §3.5: the new view's bounds are checked against the old one's length.
+  cat > "$d/ir_inst_view_repoint_trap.al" <<'EOF'
+G : u64 = 42
+cut := fn(T : type, s : Slice(T), n : usize) -> T { mut q := s; q = q[1..n]; q[0] }
+main := fn() -> u64 { mut a : [ptr(u64); 3] = [ptr(G), ptr(G), ptr(G)]; deref(cut(ptr(u64), a[0..3], 4)) }
+## expect: trap
+EOF
+  run_x86 ir_inst_view_repoint_trap 132
 }
 ## #2531: one program of `inst_fn_struct_test`, read from stdin after the declarations they share. A generic calls its
 ## function parameter, which answers a struct. The program does not link, or it answers `want`: an answer that is

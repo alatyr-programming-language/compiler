@@ -493,7 +493,7 @@ or `declaration: …` label per cause instead of one `stmt Assign` for all of th
 whole value into an unannotated array local, an `out` / `in out` parameter of a type the builder does
 not lay out (one it lays out is built, #1633: the value in its own object, then copied whole through the
 caller's address) or that an `in` or by-value parameter of the same function may alias, or an array
-parameter; a re-pointed view or `str` local; an address-taken local
+parameter; a view or `str` local re-pointed at a value that is no view of its element; an address-taken local
 narrower than a word; a module binding with no one-word scalar cell, or a name bound to nothing; and,
 for a declaration, an annotated aggregate type, an uninitialized local, an array literal, an array or a
 view of an element type the builder does not lay out, a non-kernel local, or an
