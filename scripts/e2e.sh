@@ -23527,6 +23527,48 @@ pub syscall := x86_64::syscall
 @@ o.al
 pub syscall := fn() { }
 EOF
+  # So it does where a function body binds it.
+  held_program raw_name_bound_arch_local 42 x86_64 <<'EOF'
+@@ main.al
+main := fn() -> u64 {
+  syscall := x86_64::syscall
+  unchecked { movq(rdi, 42); movq(rax, 60); syscall() }
+  1
+}
+@@ o.al
+pub syscall := fn() { }
+EOF
+  # However many modules hand an import on, it is followed to its end.
+  held_program raw_name_reexported_far 42 x86_64 <<'EOF'
+@@ main.al
+(asm) := c1
+main := fn() -> u64 {
+  asm(2)
+  o::get()
+}
+@@ c1.al
+pub asm := c2::asm
+@@ c2.al
+pub asm := c3::asm
+@@ c3.al
+pub asm := c4::asm
+@@ c4.al
+pub asm := c5::asm
+@@ c5.al
+pub asm := c6::asm
+@@ c6.al
+pub asm := c7::asm
+@@ c7.al
+pub asm := c8::asm
+@@ c8.al
+pub asm := c9::asm
+@@ c9.al
+pub asm := o::asm
+@@ o.al
+mut g : u64 = 40
+pub asm := fn(a : u64) { g = g + a }
+pub get := fn() -> u64 { g }
+EOF
 }
 ## A field or an element of function type is called whatever its name. Such a call is not built yet where the name is
 ## an instruction's: the build fails. What must not happen is a program without the call (40). The call stands last
