@@ -43,6 +43,12 @@ raw_name := fn(bp : ptr(mut IbB), cs : usize, cl : usize) -> RawName {
   if lower::bare_callee_own(bv.decls, bv.src, cs, cl, bv.mod_s, bv.mod_n, ri) { return RawName.RnOwn }
   RawName.RnInst
 }
+## Whether the program binds the bare name `[cs, cs+cl)`, for a built-in that is not an instruction (`fence`). A name
+## whose import does not tell what it is counts as bound.
+pub raw_name_bound := fn(bp : ptr(mut IbB), cs : usize, cl : usize) -> bool {
+  w : RawName = raw_name(bp, cs, cl)
+  match w { RnInst => { false }; RnOwn | RnUntold => { true } }
+}
 ## Where the import of `[cs, cs+cl)` in the module `[ms, ms+mn)` ends, through the re-exports on the way (Modules
 ## §4.3): at `x86_64`, whose instructions a program may bind (Assembly §6), or at a declaration. Each hop is a
 ## declaration of its own, so only a cycle takes as many as there are.

@@ -133,6 +133,8 @@ pub ib_tup_value := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), t
   to : Option(IbTupAt) = ib_tup_local(bp, a, e)
   match to {
     Some(t) => {
+      ## The pair of a compare-and-swap has no written tuple type to lay out.
+      if t.tn != 0 { ib_refuse_expr(bp, e, NyWhy.NwOutside); return Option(FrameId).None }
       xo : Option(IbTupL) = ib_tup_layout(bp, a, t.ts)
       match xo {
         Some(x) => {

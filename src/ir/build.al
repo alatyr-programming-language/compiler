@@ -28,6 +28,8 @@ streq := lower_ctx::streq
 (xc_on, xc_sysv) := externc
 ## Raw machine instructions (`src/ir/build/raw.al`).
 (raw_naked_body, raw_stmt) := raw
+## `atomic::…`, `fence` and `volatile::…` (`src/ir/build/atomic.al`).
+(at_call, cas_comp, cas_decl) := atomic
 (lq_bytes) := layoutq
 (ta_omitted) := targs
 ## Array places below a name: fields of places, elements' fields (`src/ir/build/deep.al`).
@@ -1972,6 +1974,8 @@ ib_call := fn(bp : ptr(mut IbB), in out a : rt::Arena, e : ptr(Expr), cs : usize
   ## done its part, and naming a variable or its field has no effect, so no instruction is left. An
   ## argument that may have an effect stays refused.
   if nm == "forget" and na == 1 and ib_arg0_pure(ah) { return CallOut.CoVoid }
+  ato : Option(CallOut) = at_call(bp, a, e, nm, cs, cl, na, ah)
+  match ato { Some(co) => { return co }; None => {} }
   ib_call_user(bp, a, e, cs, cl, na, ah)
 }
 ## Is the first argument a place that evaluating leaves no trace of (`ib_place_pure`)?
@@ -6007,6 +6011,8 @@ IbTupU := struct { n : usize, s : usize, sn : usize }
 ## bound as an aggregate whose declaration index is `IB_TUP_DI`, which no declaration has, so every site
 ## that asks for its struct or enum answers "none" and refuses.
 IB_TUP_DI : usize = 4611686018427387904
+## The same for the `(T, bool)` of a compare-and-swap (`cas_decl`).
+IB_CAS_DI : usize = 4611686018427387905
 ib_bind_tup := fn(bp : ptr(mut IbB), in out a : rt::Arena, s : usize, n : usize, fr : FrameId, ts : usize) {
   ib_bind_push(bp, a, s, n, usize(fr), 1, 0, 0, IB_TUP_DI, ts, 1)
 }
@@ -6078,14 +6084,18 @@ ib_tup_layout := fn(bp : ptr(mut IbB), in out a : rt::Arena, ts : usize) -> Opti
 }
 ## A tuple local, or a tuple component of one (`t.1` in `t.1.0`): its object, where its type is written and
 ## its byte offset there.
-IbTupAt := struct { fr : FrameId, ts : usize, off : usize }
+## `tn` is 0 for a written tuple type; for the pair of a compare-and-swap (`cas_decl`) `[ts, ts+tn)` is its `T`.
+IbTupAt := struct { fr : FrameId, ts : usize, tn : usize, off : usize }
 ib_tup_local := fn(bp : ptr(mut IbB), in out a : rt::Arena, b : ptr(Expr)) -> Option(IbTupAt) {
   match deref(b) {
     Expr::Var(s, n) => {
       if ib_names_global(bp, s, n) { return Option(IbTupAt).None }
       bd : IbBind = ib_lookup(bp, s, n)
       match bd {
-        BdAgg(fr, sd, ts, tn) => { if sd == IB_TUP_DI { return Option(IbTupAt).Some(IbTupAt(fr = fr, ts = ts, off = 0)) } }
+        BdAgg(fr, sd, ts, tn) => {
+          if sd == IB_TUP_DI { return Option(IbTupAt).Some(IbTupAt(fr = fr, ts = ts, tn = 0, off = 0)) }
+          if sd == IB_CAS_DI { return Option(IbTupAt).Some(IbTupAt(fr = fr, ts = ts, tn = tn, off = 0)) }
+        }
         BdVal | BdMem | BdMemRef | BdArr | BdArrI | BdArrRef | BdRef | BdView | BdStr | BdNone => {}
       }
     }
@@ -6094,7 +6104,7 @@ ib_tup_local := fn(bp : ptr(mut IbB), in out a : rt::Arena, b : ptr(Expr)) -> Op
       match so {
         Some(sel) => {
           c : IbTupC = sel.c
-          if not c.sc and ib_tup_spelled(ib_b_src(bp), c.s, c.n) { return Option(IbTupAt).Some(IbTupAt(fr = sel.fr, ts = c.s, off = c.off)) }
+          if not c.sc and ib_tup_spelled(ib_b_src(bp), c.s, c.n) { return Option(IbTupAt).Some(IbTupAt(fr = sel.fr, ts = c.s, tn = 0, off = c.off)) }
         }
         None => {}
       }
@@ -6120,7 +6130,8 @@ ib_tup_sel := fn(bp : ptr(mut IbB), in out a : rt::Arena, b : ptr(Expr), ix : pt
           | Expr::FloatLit | Expr::Slice | Expr::CompField | Expr::Unchecked | Expr::Lambda | Expr::FnRef | Expr::Bitcast
           | Expr::Loop => { return Option(IbTupSel).None }
       }
-      co : Option(IbTupC) = ib_tup_comp(bp, a, t.ts, k)
+      mut co : Option(IbTupC) = Option(IbTupC).None
+      if t.tn != 0 { co = cas_comp(bp, t.ts, t.tn, k) } else { co = ib_tup_comp(bp, a, t.ts, k) }
       match co { Some(c0) => { mut c : IbTupC = c0; c.off = c.off + t.off; return Option(IbTupSel).Some(IbTupSel(fr = t.fr, c = c)) }; None => {} }
     }
     None => {}
@@ -14390,6 +14401,7 @@ ib_bs_assign := fn(bp : ptr(mut IbB), in out a : rt::Arena, h : ptr(mut Stmt), n
   if ast::assign_is_decl(src, ns, nl) {
     ## #1665: `ys := xs` of an array parameter, whose copy sema records no type for.
     if ast::local_type_span(src, ns, nl).n == 0 and ib_bs_arr_copy_inf(bp, a, ns, nl, v, lower_layout::ex_var_ns(v), lower_layout::ex_var_nl(v)) { return }
+    if cas_decl(bp, a, ns, nl, v) { return }
     if ib_bs_fn_decl(bp, a, h, ns, nl, v) { return }
     if ib_b_failed(bp) { return }
     if ib_vty_is_agg(sty_bind_get_cur(ns)) { ib_bs_agg_decl(bp, a, h, ns, nl, v); return }

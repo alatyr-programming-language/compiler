@@ -1553,9 +1553,9 @@ EOF
 check_ir_dev_verb() {
   local out="$T/ir_selftest.out" rc
   "$CC" ir --self-test > "$out" 2>&1; rc=$?
-  if [ "$rc" = 0 ] && grep -qx 'ir self-test: 50 passed, 0 failed' "$out" \
-    && [ "$(grep -c '^ok   planted #' "$out")" = 17 ]; then
-    echo "ok   ir --self-test: storage, verify, print, 17 planted violations each refused by its rule"
+  if [ "$rc" = 0 ] && grep -qx 'ir self-test: 51 passed, 0 failed' "$out" \
+    && [ "$(grep -c '^ok   planted #' "$out")" = 18 ]; then
+    echo "ok   ir --self-test: storage, verify, print, 18 planted violations each refused by its rule"
   else
     echo "FAIL ir --self-test: rc=$rc"; sed 's/^/     /' "$out" | head -30; fail=1
   fi
@@ -1728,15 +1728,15 @@ check_trap_names() {
 # writes nothing extra. On the parent compiler fd 97 receives nothing.
 # From IR slice 1c a function the shared IR builds is selected from its IR on the twins, where every
 # signedness is sema's and no emitter decides one by shape, so the legacy aarch64 emitter reports only
-# the functions it still emits. The probe's `main` holds an atomic operation, which the builder does
+# the functions it still emits. The probe's `main` holds a `comptime if`, which the builder does
 # not take, so the builder refuses it and the legacy emitter's report stays exercised. It was a fixed
-# array until slice 3c, an enum local until slice 4a, a float local until slice 8, then a slice variadic: the
-# anchor must name a construct no landed slice builds, and moves to a later slice's construct when one
+# array until slice 3c, an enum local until slice 4a, a float local until slice 8, then a slice
+# variadic and an atomic operation: the anchor must name a construct no landed slice builds, and moves to a later slice's construct when one
 # lands.
 check_sign_census() {
   local d="$T/sign_census" rc
   mkdir -p "$d"
-  printf '%s\n' 'f := fn() -> i64 { return 0 - 7 }' 'main := fn() -> u64 {' '  w := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst)' '  a : i64 = f()' \
+  printf '%s\n' 'f := fn() -> i64 { return 0 - 7 }' 'main := fn() -> u64 {' '  comptime if false { }' '  a : i64 = f()' \
     '  x : i64 = (0 - 7) % 9' '  q := a / 7' '  u : u64 = 5' '  if u < 3 { return 1 }' '  if x < 0 { return 42 }' '  7' '}' \
     'mut HELD : u64 = 0' > "$d/p.al"
   "$CC" "$d/p.al" > "$d/x86.s" 2>/dev/null 97> "$d/x86.rows"; rc=$?
@@ -14020,8 +14020,8 @@ check_ir_left() { # name, fn...
 }
 
 ## A fixture run with the named functions left on the legacy emitter: a value one emitter writes must be
-## read by the other. The scratch copy gives each of them an atomic operation, which the shared IR refuses
-## (a float local and a call of a slice variadic did, until it built them); a
+## read by the other. The scratch copy gives each of them a `comptime if`, which the shared IR refuses
+## (a float local, a call of a slice variadic and an atomic operation did, until it built them); a
 ## named function that is selected from the IR all the same fails the row, for it would cross nothing.
 ir_cross() { # name, want, fn...
   local name="$1" want="$2" d="$T/ir_cross" f src out sel got
@@ -14030,7 +14030,7 @@ ir_cross() { # name, want, fn...
   src="$d/$name.al"; out="$d/$name.out"
   awk -v names="$*" '
     BEGIN { n = split(names, a, " "); for (i = 1; i <= n; i++) want[a[i]] = 1 }
-    ($1 in want) && $2 == ":=" && $3 ~ /^fn\(/ { sub(/\{/, "{\n  mut zz_cell : u64 = 0\n  zz_legacy := atomic::fetch_add(ptr(mut zz_cell), 1, Ordering.seq_cst)\n "); done++ }
+    ($1 in want) && $2 == ":=" && $3 ~ /^fn\(/ { sub(/\{/, "{\n  comptime if false { }\n "); done++ }
     { print }
     END { exit done == n ? 0 : 1 }' "$E2E_TEST/$name.al" > "$src" || { echo "FAIL $name(ir-cross): a function of '$*' is not in the fixture"; fail=1; return; }
   "$CC" x86-ir "$src" > "$d/$name.s" 2>/dev/null; sel="$(_ir_selected_names "$d/$name.s" "${name}__")"
@@ -14432,7 +14432,7 @@ AL
 
 ## #1992: tuples and fixed arrays as results and parameters (Types §6.1, §6.4; Functions §4.1), bound, annotated,
 ## forwarded, wider than the result registers, in a loop and out of a generic instance; tuples in tuples. In
-## `ir_run_mixed` an atomic operation keeps `leg`, `legt` and `legs` on the legacy emitter: both sides of a call must
+## `ir_run_mixed` a `comptime if` keeps `leg`, `legt` and `legs` on the legacy emitter: both sides of a call must
 ## agree. So `sum2`, which takes a tuple, stays there with its caller `leg`; the two results cross.
 ## A fixed-array result does not cross to the legacy emitter: a function with one is built from the IR only when every
 ## function that may call it is, and otherwise the program is what the legacy emitter alone makes of it. The
@@ -14490,10 +14490,10 @@ mut HELD : u64 = 0
 divmod := fn(a : u64, b : u64) -> (u64, u64) { (a / b, a % b) }
 nine := fn(b : u64) -> (u64, u64, u64, u64, u64, u64, u64, u64, u64) { (b, b + 1, b + 2, b + 3, b + 4, b + 5, b + 6, b + 7, b + 8) }
 sum2 := fn(t : (u64, u64)) -> u64 { return t.0 * 10 + t.1 }
-legt := fn(x : u64) -> (u64, u64) { y := x + atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst); if y > 100 { return (1, 1) }; return (8, 9) }
-legs := fn(x : u64, t : (u64, u64)) -> u64 { y := x + atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst); if y > 100 { return 0 }; return t.0 * 10 + t.1 }
+legt := fn(x : u64) -> (u64, u64) { comptime if false { }; y := x + HELD; if y > 100 { return (1, 1) }; return (8, 9) }
+legs := fn(x : u64, t : (u64, u64)) -> u64 { comptime if false { }; y := x + HELD; if y > 100 { return 0 }; return t.0 * 10 + t.1 }
 leg := fn(x : u64) -> u64 {
-  y := x + atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst)
+  comptime if false { }; y := x + HELD
   if y > 100 { return 1 }
   t := divmod(47, 10)
   if t.0 != 4 or t.1 != 7 { return 2 }
@@ -14553,16 +14553,16 @@ main := fn() -> i64 {
   return 42
 }
 AL
-  ## The atomic operation keeps the called function on the legacy emitter, which has no convention for these array
+  ## The `comptime if` keeps the called function on the legacy emitter, which has no convention for these array
   ## results: no caller may read one from it, directly or through another function.
   cat > "$d/ir_array_result_legacy_callee.al" <<'AL'
 mut HELD : u64 = 0
-w3 := fn(b : u64) -> [u64; 3] { z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst); [b, b + 1, b + 2] }
+w3 := fn(b : u64) -> [u64; 3] { z := HELD; HELD = z + 1; comptime if false { }; [b, b + 1, b + 2] }
 main := fn() -> u64 { a : [u64; 3] = w3(3); a[0] * 10 + a[2] + 7 }
 AL
   cat > "$d/ir_array_result_legacy_forward.al" <<'AL'
 mut HELD : u64 = 0
-w3 := fn(b : i8) -> [i8; 3] { z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst); [b, 1, b] }
+w3 := fn(b : i8) -> [i8; 3] { z := HELD; HELD = z + 1; comptime if false { }; [b, 1, b] }
 v3 := fn(b : i8) -> [i8; 3] { w3(b) }
 main := fn() -> u64 { a : [i8; 3] = v3(20); u64(a[0]) + u64(a[1]) + u64(a[2]) + 1 }
 AL
@@ -14595,13 +14595,13 @@ AL
 mut HELD : u64 = 0
 @inline mk := fn(b : u8) -> [u8; 3] { [b, 1, b] }
 call := fn(b : u8) -> u64 {
-  z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst)
+  z := HELD; HELD = z + 1; comptime if false { }
   v : [u8; 3] = mk(b)
   u64(v[0]) + u64(v[1]) + u64(v[2]) + 1 + z
 }
 main := fn() -> u64 { call(20) }
 AL
-  ## A result nobody reads, wide enough to come through the hidden pointer: `leg` stays legacy by its atomic operation. It
+  ## A result nobody reads, wide enough to come through the hidden pointer: `leg` stays legacy by its `comptime if`. It
   ## must still pass a pointer for the tuple and the enum, or the callee writes through its first argument; the
   ## functions with an array result stay legacy with it, and none of them is given a pointer to write through.
   cat > "$d/ir_run_discard.al" <<'AL'
@@ -14617,9 +14617,9 @@ six := fn(p : ptr(mut u64), k : u64, c : u64, d : u64, e : u64, f : u64) -> [u64
 }
 tup := fn(p : ptr(mut u64), k : u64) -> (u64, u64, u64, u64, u64, u64, u64, u64, u64) { CNT = CNT + k; (k, 7, 7, 7, 7, 7, 7, 7, 7) }
 enm := fn(p : ptr(mut u64), k : u64) -> E9 { CNT = CNT + k; E9.X(k, 7, 7, 7, 7, 7, 7, 7, 7) }
-tail := fn(p : ptr(mut u64)) { z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst); arr(p, 1) }
+tail := fn(p : ptr(mut u64)) { z := HELD; HELD = z + 1; comptime if false { }; arr(p, 1) }
 leg := fn(p : ptr(mut u64)) {
-  z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst)
+  z := HELD; HELD = z + 1; comptime if false { }
   g : fn(ptr(mut u64), u64) -> (u64, u64, u64, u64, u64, u64, u64, u64, u64) = tup
   arr(p, 1)
   fwd(p, 1)
@@ -14647,7 +14647,7 @@ Ops := struct { f : fn(u64) -> [u64; 1], n : u64 }
 gid := fn(T : type, x : T) -> T { x }
 strs := fn(T : type, b : T) -> [str; 3] { r : [str; 3] = ["a", "b", "c"]; r }
 main := fn() -> u64 {
-  z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst)
+  z := HELD; HELD = z + 1; comptime if false { }
   g : fn(u64) -> [u64; 1] = mk
   v : [u64; 1] = g(20)
   w : [u64; 1] = g(9)
@@ -14675,7 +14675,7 @@ inc := fn(x : u64) -> u64 { x + 1 }
 fns := fn(b : u64) -> [fn(u64) -> u64; 1] { r : [fn(u64) -> u64; 1] = [inc]; r }
 al := fn(b : u64) -> [Wd; 1] { r : [Wd; 1] = [b]; r }
 main := fn() -> u64 {
-  z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst)
+  z := HELD; HELD = z + 1; comptime if false { }
   g : fn(u64) -> [u64; N] = mk
   h : fn(u64) -> [u64; M] = mk
   i : fn(u64) -> [u64; 0x1] = mk
@@ -14696,7 +14696,7 @@ AL
 mut HELD : u64 = 0
 @inline mk := fn(b : u8) -> [u8; 1] { [b] }
 main := fn() -> u64 {
-  z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst)
+  z := HELD; HELD = z + 1; comptime if false { }
   v : [u8; 1] = mk(42)
   u64(v[0]) + z
 }
@@ -14717,12 +14717,13 @@ en := fn(k : u64) -> [E3; 1] { r : [E3; 1] = [if k == 2 { E3.B } else { E3.A }];
 st := fn(k : u64) -> [P1; 1] { r : [P1; 1] = [P1(a = k)]; r }
 gst := fn(T : type, k : T) -> [P1; 1] { r : [P1; 1] = [P1(a = 4)]; r }
 leg := fn(p : ptr(mut u64)) {
-  z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst)
+  z := HELD; HELD = z + 1
   g : fn(ptr(mut u64), u64) -> [u64; 9] = nine
   h : fn(ptr(mut u64), u64) -> [u64; 3] = three
   o := Ops(f = nine)
   defer g(p, 1)
   defer { h(p, 1) }
+  comptime if false { }
   g(p, 1)
   h(p, 1)
   gen(u64, p, 1)
@@ -14735,7 +14736,7 @@ leg := fn(p : ptr(mut u64)) {
   match z { 0 => g(p, 1); _ => h(p, 1) }
 }
 main := fn() -> u64 {
-  z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst)
+  z := HELD; HELD = z + 1; comptime if false { }
   mut a : [u64; 12] = [5; 12]
   leg(ptr(mut a[0]))
   for i in 0..12 { if a[i] != 5 { return 1 } }
@@ -14767,7 +14768,7 @@ by3 := fn(b : u8) -> [u8; 3] { r : [u8; 3] = [b, 1, b]; r }
 @inline w3 := fn(b : u8) -> [u8; 3] { return by3(b) }
 @inline w33 := fn(b : u8) -> [u8; 3] { w3(b) }
 main := fn() -> u64 {
-  z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst)
+  z := HELD; HELD = z + 1; comptime if false { }
   h := H(k = 1, v = [P1(a = 5)])
   g : fn(ptr(H)) -> [P1; 1] = fw
   v : [P1; 1] = g(ptr(h))
@@ -14794,7 +14795,7 @@ mut HELD : u64 = 0
 @inline two := fn(b : u64) -> [P; 2] { [P(a = b, b = 1), P(a = 2, b = b)] }
 main := fn() -> u64 {
   k : u64 = 39
-  z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst)
+  z := HELD; HELD = z + 1; comptime if false { }
   mut n : u64 = 0
   for i in 0..3 { nine(k); byt(7); two(k); n += 1 }
   k + n
@@ -16241,9 +16242,9 @@ cv := fn(w : C) -> u64 { match w { C::X => { 1 }; C::Y => { 8 }; C::Z => { 3 } }
 ev := fn(w : E) -> u64 { match w { E::A(v) => { v }; E::B(v) => { v + 5 }; E::N => { 99 } } }
 same_c := fn(s : Slice(C)) -> Slice(C) { s }
 same_e := fn(s : Slice(E)) -> Slice(E) { s }
-first := fn(s : Slice(C)) -> u64 { z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst); y := deref(s.ptr); cv(y) }
+first := fn(s : Slice(C)) -> u64 { z := HELD; HELD = z + 1; comptime if false { }; y := deref(s.ptr); cv(y) }
 main := fn() -> u64 {
-  z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst)
+  z := HELD; HELD = z + 1; comptime if false { }
   mut a : [C; 3] = [C.X, C.Y, C.Z]
   mut b : [E; 3] = [E.N, E.B(1), E.A(4)]
   q := same_c(a[1..3])
@@ -18862,14 +18863,15 @@ EOF
   inst_fn_struct_row atom_field 23 <<'EOF' # 0
 B := struct { k : u64, a : P }
 main := fn() -> u64 {
-  n := atomic::fetch_add(ptr(mut N), 1, Ordering.seq_cst)
+  comptime if false { }
+  n : u64 = 0
   b := B(k = n, a = call(P, inc, P(x = 1, y = 2)))
   b.a.x * 10 + b.a.y
 }
 EOF
   inst_fn_struct_row atom_array 23 <<'EOF' # 20
 main := fn() -> u64 {
-  n := atomic::fetch_add(ptr(mut N), 1, Ordering.seq_cst)
+  comptime if false { }
   xs := [P(x = 7, y = 8), call(P, inc, P(x = 1, y = 2))]
   r := xs[1]
   r.x * 10 + r.y
@@ -18877,7 +18879,8 @@ main := fn() -> u64 {
 EOF
   inst_fn_struct_row atom_if_arg 34 <<'EOF' # crash
 main := fn() -> u64 {
-  n := atomic::fetch_add(ptr(mut N), 1, Ordering.seq_cst)
+  comptime if false { }
+  n : u64 = 0
   r := call(P, inc, if n == 0 { call(P, inc, P(x = 1, y = 2)) } else { P(x = 1, y = 2) })
   r.x * 10 + r.y
 }
@@ -18886,7 +18889,7 @@ EOF
   inst_fn_struct_row generic_nest 42 <<'EOF'
 mid := fn(T : type, v : T) -> T { call(T, incs, v) }
 outer := fn(T : type, v : T) -> T {
-  n := atomic::fetch_add(ptr(mut N), 1, Ordering.seq_cst)
+  comptime if false { }
   mid(T, call(T, incs, v))
 }
 main := fn() -> u64 {
@@ -18901,7 +18904,7 @@ E := enum { V(u64), Q(u64, u64), Z }
 some := fn(x : E) -> Option(E) { Option(E).Some(x) }
 sel := fn(T : type, f : fn(T) -> Option(T), v : T) -> T { match f(v) { Some(q) => { q }; None => { v } } }
 mk := fn(v : E) -> Option(E) {
-  n := atomic::fetch_add(ptr(mut N), 1, Ordering.seq_cst)
+  comptime if false { }
   Option(E).Some(sel(E, some, v))
 }
 main := fn() -> u64 {
@@ -20574,8 +20577,8 @@ ir_f32_decl_lines_test() {
     esac
     printf '%s\n' "$decl" \
       'mut HELD : u64 = 0' \
-      'l_take := fn(m : M) -> f32 { z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst); m.v + 1.0 }' \
-      'l_give := fn(a : f32) -> M { z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst); M(v = a, n = 2) }' \
+      'l_take := fn(m : M) -> f32 { z := HELD; HELD = z + 1; comptime if false { }; m.v + 1.0 }' \
+      'l_give := fn(a : f32) -> M { z := HELD; HELD = z + 1; comptime if false { }; M(v = a, n = 2) }' \
       'i_take := fn(a : f32) -> f32 { l_take(M(v = a, n = 3)) }' \
       'i_give := fn(a : f32) -> M { M(v = a, n = 9) }' \
       'i_read := fn(a : f32) -> f32 { m := l_give(a)  m.v }' \
@@ -20595,7 +20598,7 @@ F :=
   enum { A
     (f32), B }
 mut HELD : u64 = 0
-l_s := fn(m : F) -> f32 { z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst); match m { A(x) => { x + 1.0 }; B => { 0.5 } } }
+l_s := fn(m : F) -> f32 { z := HELD; HELD = z + 1; comptime if false { }; match m { A(x) => { x + 1.0 }; B => { 0.5 } } }
 i_c := fn(a : f32) -> f32 { l_s(F.A(a)) }
 main := fn() -> u64 { if i_c(4.0) == 5.0 { return 42 }  1 }
 EOF
@@ -20657,8 +20660,8 @@ EOF
     '}' > "$d/legacy_float_ro_cell.al"
   run_x86 legacy_float_ro_cell 42
   ## `area` has an IR-built copy and a legacy one, and the legacy one cannot read the payload `r`. With no
-  ## legacy caller that copy is left out, and so is `twice`'s, which calls it. `l_area` holds an
-  ## atomic operation, so it is legacy: there the operation is refused.
+  ## legacy caller that copy is left out, and so is `twice`'s, which calls it. `l_area` holds a
+  ## `comptime if`, so it is legacy: there the operation is refused.
   local shape='Shape := enum { Circle(f32), Empty }
 area := fn(s : Shape) -> f32 { match s { Circle(r) => { r * r * 3.0 }; Empty => { 0.0 } } }
 twice := fn(s : Shape) -> f32 { area(s) * 2.0 }'
@@ -20667,7 +20670,7 @@ twice := fn(s : Shape) -> f32 { area(s) * 2.0 }'
   run_x86 legacy_float_copy_unused 42
   printf '%s\n' "$shape" \
     'mut HELD : u64 = 0' \
-    'l_area := fn(s : Shape) -> u64 { z := atomic::fetch_add(ptr(mut HELD), 1, Ordering.seq_cst); if twice(s) == 24.0 { return 42 }  1 }' \
+    'l_area := fn(s : Shape) -> u64 { z := HELD; HELD = z + 1; comptime if false { }; if twice(s) == 24.0 { return 42 }  1 }' \
     'main := fn() -> u64 { l_area(Shape.Circle(2.0)) }' > "$d/legacy_float_copy_used.al"
   build_reject_has legacy_float_copy_used "does not read this expression as a floating-point value at $d/legacy_float_copy_used.al:2:"
 }
@@ -23337,6 +23340,119 @@ comment|f := fn(h : H) -> u64 {\n  # end of note.\n  get(h)\n}
 range|f := fn(h : H) -> u64 { mut s : u64 = 0 ; for i in 0..get(h) { s = i } ; s }
 AL
   if [ "$bad" = 0 ]; then echo "ok   param_receiver: 7 programs answer 42 on x86_64, 5 of them on the other targets that lower them, 14 receivers refused"; else fail=1; fi
+}
+## The atomic built-ins beside names of the program's own, and the types the shared IR leaves to the older emitter
+## (#1992). Each program answers 42 on `main` too.
+atomic_bounds_test() {
+  # The name of the built-in is a path, and the program has a module and a function of that path.
+  held_program atomic_own_module 42 x86_64 <<'EOF'
+@@ main.al
+main := fn() -> u64 {
+  x : u64 = 40
+  r := atomic::cas_strong(ptr(x), 1)
+  if atomic::load(ptr(x), 2) != 42 or r != 41 { return 1 }
+  atomic::load(ptr(x), 2)
+}
+@@ atomic.al
+pub load := fn(p : ptr(u64), k : u64) -> u64 { deref(p) + k }
+pub cas_strong := fn(p : ptr(u64), k : u64) -> u64 { deref(p) + k }
+EOF
+  held_program volatile_own_module 42 x86_64 <<'EOF'
+@@ main.al
+main := fn() -> u64 {
+  mut x : u64 = 0
+  volatile::store(ptr(mut x), 38)
+  volatile::load(ptr(x))
+}
+@@ volatile.al
+pub load := fn(p : ptr(u64)) -> u64 { deref(p) + 2 }
+pub store := fn(p : ptr(mut u64), v : u64) { deref(p) = v + 2 }
+EOF
+  # An `Ordering` of the program's own has names of its own.
+  held_program fence_own_ordering 42 x86_64 <<'EOF'
+Ordering := enum { full, half }
+fence := fn(o : Ordering) -> u64 { match o { Ordering::full => { 42 }; Ordering::half => { 7 } } }
+main := fn() -> u64 { fence(Ordering.full) }
+EOF
+  held_program fence_imported 42 x86_64 <<'EOF'
+@@ main.al
+(Ordering, fence) := o
+main := fn() -> u64 { fence(Ordering.full) }
+@@ o.al
+pub Ordering := enum { full, half }
+pub fence := fn(o : Ordering) -> u64 { match o { Ordering::full => { 42 }; Ordering::half => { 7 } } }
+EOF
+  # A value named `Ordering`, passed to the program's own function, is no ordering (#2608).
+  held_program fence_local_ordering 42 x86_64 <<'EOF'
+St := struct { full : u64 }
+fence := fn(o : u64) -> u64 { o + 2 }
+main := fn() -> u64 { Ordering := St(full = 40); fence(Ordering.full) }
+EOF
+  held_program fence_param_ordering 42 x86_64 <<'EOF'
+St := struct { full : u64 }
+fence := fn(o : u64) -> u64 { o + 2 }
+f := fn(Ordering : St) -> u64 { fence(Ordering.full) }
+main := fn() -> u64 { f(St(full = 40)) }
+EOF
+  # The module `atomic` opened by a `module` line is the program's own as well.
+  held_program atomic_module_line 42 x86_64 <<'EOF'
+module atomic
+pub load := fn(p : ptr(u64), o : u64) -> u64 { deref(p) + o }
+module prog
+St := struct { full : u64 }
+main := fn() -> u64 {
+  Ordering := St(full = 40)
+  x : u64 = 2
+  atomic::load(ptr(x), Ordering.full)
+}
+EOF
+  held_program swap_own_ordering 42 x86_64 <<'EOF'
+@@ main.al
+main := fn() -> u64 {
+  mut x : u64 = 1
+  atomic::swap(ptr(mut x), 41, atomic::Ordering.full)
+}
+@@ atomic.al
+pub Ordering := enum { full, half }
+pub swap := fn(p : ptr(mut u64), v : u64, o : Ordering) -> u64 { deref(p) = deref(p) + v ; deref(p) }
+EOF
+  # `main` stays with the older emitter, which reads and writes eight bytes at `x`. So must `set`.
+  held_program atomic_narrow_beside_legacy 42 x86_64 <<'EOF'
+set := fn(p : ptr(mut u32), v : u32) { atomic::store(p, v, Ordering.release) }
+vol := fn(p : ptr(mut u32), v : u32) { volatile::store(p, v) }
+main := fn() -> u64 {
+  mut x : u32 = 0
+  p := ptr(x)
+  mut r := atomic::cas_weak(p, 1, 0, Ordering.acq_rel, Ordering.relaxed)
+  r = atomic::cas_weak(p, 1, 0, Ordering.acq_rel, Ordering.relaxed)
+  o := atomic::fetch_sub(p, 1, Ordering.seq_cst)
+  set(p, 41)
+  if x != 41 { return 7 }
+  q := atomic::fetch_sub(p, 42, Ordering.seq_cst)
+  vol(p, 42)
+  if x == 42 { return 42 }
+  8
+}
+EOF
+  held_program cas_float_compare 42 x86_64 <<'EOF'
+main := fn() -> u64 {
+  mut x : f64 = 2.5
+  a := atomic::cas_strong(ptr(x), 9.0, 9.25, Ordering.seq_cst, Ordering.relaxed)
+  b := atomic::cas_strong(ptr(x), 9.0, 9.25, Ordering.seq_cst, Ordering.relaxed)
+  if a.0 == b.0 { return 42 }
+  7
+}
+EOF
+  held_program cas_narrow_element 42 x86_64 <<'EOF'
+mut G : i16 = 7
+main := fn() -> u64 {
+  mut a : [u8; 2] = [1, 137]
+  r := atomic::cas_strong(ptr(a[0]), 9, 9, Ordering.seq_cst, Ordering.seq_cst)
+  o := atomic::swap(ptr(mut G), 7, Ordering.seq_cst)
+  if (a[0] | r.0) != (unchecked (r.0 + 0)) { return 7 }
+  42
+}
+EOF
 }
 ## What a name of an instruction means where a module declares a function of that name (#1992).
 raw_name_scope_test() {
@@ -28365,6 +28481,11 @@ raw_name_scope_test
 raw_field_call_test
 check_ir_took raw_asm_escape main
 check_ir_took raw_asm_shift shifty main
+# #1992: atomic operations, fences and volatile accesses through the shared IR.
+run_x86 ir_atomics 42
+check_ir_took ir_atomics each signed cas cas_ptr device counter main
+atomic_bounds_test
+check_ir_took atomics_cas main
 run_x86 direct_jmp 42
 check_x86_gas direct_jmp
 fmt_test_has direct_jmp 42 "@label(done)"

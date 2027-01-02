@@ -7863,6 +7863,26 @@ pub head_module_at := fn(decls : ptr(rt::Vec), src : ptr(u8), hs : usize, hl : u
   }
 }
 
+## Whether the program binds the bare name `[s, s+n)` where it is spelled, in the module that holds the text or one
+## that encloses it (Declarations §5, §6.1): a declaration of any kind, an alias or a listed projection. `false` in
+## the text of the standard library, whose names are the prelude's own.
+pub scope_binds := fn(decls : ptr(rt::Vec), src : ptr(u8), s : usize, n : usize) -> bool {
+  sm := spelling_module_at(src, s)
+  match sm {
+    Some(m) => {
+      if module_is_ambient(src, m.s, m.l) { return false }
+      mut c := m
+      loop {
+        if module_binds(decls, src, c.s, c.l, s, n) { return true }
+        if qm_is_root(c.s, c.l) { return false }
+        c = qm_parent(src, c.s, c.l)
+      }
+    }
+    None => {}
+  }
+  false
+}
+
 ## ---- what a type name means (#1839) ------------------------------------------------------------
 ## A name means the declaration of the innermost module that binds it, whatever its kind (Declarations §5,
 ## §6.1; Modules §3): a struct, an enum, a brand, an alias, or a name listed by a projection `(A, B) := M`,
