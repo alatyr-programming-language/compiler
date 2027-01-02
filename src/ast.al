@@ -1069,6 +1069,144 @@ pub param_array_by_place := fn(pm : Param) -> bool { pm.pmode == 4 }
 pub param_has_default := fn(pm : Param, src : ptr(u8)) -> bool {
   pm.pmode == 0 and pm.pps != 0 and (src + pm.ts).str_at(pm.tl) != "ptr"
 }
+## #2422 — the defaults that read a name, as `driver::d_lift_defaults` finds them: the default's node, its
+## parameter's node, the module that declares it, the call of the function made of it (none for some), whether it
+## reads a parameter of its own signature, whether that signature has type parameters, and whether some call needs
+## the function (`default_want`): one that no call needs is never declared. Keyed by the node's address, which is
+## the arena's.
+pub DefaultRow := struct { e : usize, pm : ptr(mut Param), ds : usize, dl : usize, call : Option(ptr(Expr)), reads : bool, generic : bool, wanted : bool }
+DEFAULT_W : usize = 10
+mut DEFAULT_BASE : rt::WTab = rt::WTab(0)
+mut DEFAULT_CAP : rt::Words = rt::Words(0)
+mut DEFAULT_N : usize = 0
+## The rows by their keys: a table of row numbers + 1 with open addressing, at most half full.
+mut DEFAULT_IX : rt::WTab = rt::WTab(0)
+mut DEFAULT_IX_CAP : rt::Words = rt::Words(0)
+mut DEFAULT_IX_N : usize = 0
+## The functions made and not declared, two words each: the declaration's handle and its name. A row has those of
+## the words `h0..h1`.
+mut DEFAULT_HELD : rt::WTab = rt::WTab(0)
+mut DEFAULT_HELD_CAP : rt::Words = rt::Words(0)
+mut DEFAULT_HELD_N : usize = 0
+## How many of them were there when the last row was made.
+mut DEFAULT_HELD_ROW : usize = 0
+## The rows wanted, in the order the calls were met; the first `DEFAULT_WANT_DONE` are declared.
+mut DEFAULT_WANT : rt::WTab = rt::WTab(0)
+mut DEFAULT_WANT_CAP : rt::Words = rt::Words(0)
+mut DEFAULT_WANT_N : usize = 0
+mut DEFAULT_WANT_DONE : usize = 0
+
+default_word := fn(i : usize, f : usize) -> usize { rt::wtab_get(DEFAULT_BASE, rt::wtab_at(i, DEFAULT_W, f)) }
+default_set := fn(i : usize, f : usize, x : usize) { rt::wtab_set(DEFAULT_BASE, rt::wtab_at(i, DEFAULT_W, f), x) }
+## The place of `key` in the index of `n` places, or the free one where it belongs.
+default_place := fn(key : usize, n : usize) -> usize {
+  mut p := (key / 8) & (n - 1)
+  loop {
+    x := rt::wtab_get(DEFAULT_IX, rt::wtab_at(p, 1, 0))
+    if x == 0 { break }
+    if default_word(x - 1, 0) == key { break }
+    p = (p + 1) & (n - 1)
+  }
+  p
+}
+default_index := fn() {
+  mut n := DEFAULT_IX_N
+  if n == 0 { n = 512 }
+  while n < (DEFAULT_N + 1) * 2 { n = n * 2 }
+  if n == DEFAULT_IX_N { return }
+  ## a fresh mapping is all zero, so the grown index is filled again from the rows
+  mut b := rt::WTab(0)
+  mut c := rt::Words(0)
+  rt::wtab_reserve(b, c, rt::Words(0), rt::wtab_words(n, 1))
+  rt::wtab_free(DEFAULT_IX, DEFAULT_IX_CAP)
+  DEFAULT_IX = b
+  DEFAULT_IX_CAP = c
+  DEFAULT_IX_N = n
+  for i in 0..DEFAULT_N { rt::wtab_set(DEFAULT_IX, rt::wtab_at(default_place(default_word(i, 0), n), 1, 0), i + 1) }
+}
+## Keep the function declared at the handle `h` and named at `ns` for the row that `default_mark` makes next.
+pub default_hold := fn(h : usize, ns : usize) {
+  mut b := DEFAULT_HELD
+  mut c := DEFAULT_HELD_CAP
+  rt::wtab_reserve(b, c, rt::wtab_words(DEFAULT_HELD_N, 2), rt::wtab_words(DEFAULT_HELD_N + 1, 2))
+  DEFAULT_HELD = b
+  DEFAULT_HELD_CAP = c
+  rt::wtab_set(DEFAULT_HELD, rt::wtab_at(DEFAULT_HELD_N, 2, 0), h)
+  rt::wtab_set(DEFAULT_HELD, rt::wtab_at(DEFAULT_HELD_N, 2, 1), ns)
+  DEFAULT_HELD_N = DEFAULT_HELD_N + 1
+}
+pub default_mark := fn(r : DefaultRow) {
+  mut b := DEFAULT_BASE
+  mut c := DEFAULT_CAP
+  rt::wtab_reserve(b, c, rt::wtab_words(DEFAULT_N, DEFAULT_W), rt::wtab_words(DEFAULT_N + 1, DEFAULT_W))
+  DEFAULT_BASE = b
+  DEFAULT_CAP = c
+  i := DEFAULT_N
+  ## unchecked-ok: an arena-linked node kept as its address, which `default_row` turns back
+  cw := match r.call { Some(q) => { unchecked bitcast(usize, q) }; None => { 0 } }
+  default_set(i, 0, r.e)
+  ## unchecked-ok: an arena-linked node kept as its address, which `default_row` turns back
+  default_set(i, 1, unchecked bitcast(usize, r.pm))
+  default_set(i, 2, r.ds)
+  default_set(i, 3, r.dl)
+  default_set(i, 4, cw)
+  default_set(i, 5, if r.reads { 1 } else { 0 })
+  default_set(i, 6, if r.generic { 1 } else { 0 })
+  default_set(i, 7, if r.wanted { 1 } else { 0 })
+  default_set(i, 8, DEFAULT_HELD_ROW)
+  default_set(i, 9, DEFAULT_HELD_N)
+  DEFAULT_HELD_ROW = DEFAULT_HELD_N
+  default_index()
+  rt::wtab_set(DEFAULT_IX, rt::wtab_at(default_place(r.e, DEFAULT_IX_N), 1, 0), i + 1)
+  DEFAULT_N = i + 1
+}
+## The number of the row of `e`.
+pub default_at := fn(e : ptr(Expr)) -> Option(usize) {
+  if DEFAULT_N == 0 { return Option(usize).None }
+  ## unchecked-ok: the node's address is the table's key
+  x := rt::wtab_get(DEFAULT_IX, rt::wtab_at(default_place(unchecked bitcast(usize, e), DEFAULT_IX_N), 1, 0))
+  if x == 0 { Option(usize).None } else { Option(usize).Some(x - 1) }
+}
+pub default_row := fn(i : usize) -> DefaultRow {
+  cw := default_word(i, 4)
+  mut call : Option(ptr(Expr)) = Option(ptr(Expr)).None
+  ## unchecked-ok: the address of the arena-linked node that `default_mark` kept
+  if cw != 0 { call = Option(ptr(Expr)).Some(unchecked bitcast(ptr(Expr), cw)) }
+  ## unchecked-ok: the address of the arena-linked node that `default_mark` kept
+  pm := unchecked bitcast(ptr(mut Param), default_word(i, 1))
+  DefaultRow(e = default_word(i, 0), pm = pm, ds = default_word(i, 2), dl = default_word(i, 3), call = call, reads = default_word(i, 5) != 0, generic = default_word(i, 6) != 0, wanted = default_word(i, 7) != 0)
+}
+## The call at `cs` omits the argument whose default is `e`, and needs the function made of it. Where that is refused,
+## it is refused at this call.
+pub default_want := fn(e : ptr(Expr), cs : usize) {
+  mut i : usize = 0
+  match default_at(e) { Some(at) => { i = at }; None => { return } }
+  if default_word(i, 7) != 0 { return }
+  default_set(i, 7, 1)
+  for k in default_word(i, 8)..default_word(i, 9) { synth_origin_mark(rt::wtab_get(DEFAULT_HELD, rt::wtab_at(k, 2, 1)), cs) }
+  mut b := DEFAULT_WANT
+  mut c := DEFAULT_WANT_CAP
+  rt::wtab_reserve(b, c, rt::wtab_words(DEFAULT_WANT_N, 1), rt::wtab_words(DEFAULT_WANT_N + 1, 1))
+  DEFAULT_WANT = b
+  DEFAULT_WANT_CAP = c
+  rt::wtab_set(DEFAULT_WANT, rt::wtab_at(DEFAULT_WANT_N, 1, 0), i)
+  DEFAULT_WANT_N = DEFAULT_WANT_N + 1
+}
+## Hand the functions wanted since the last call over to the program.
+pub default_drain := fn(in out decls : rt::Vec) {
+  while DEFAULT_WANT_DONE < DEFAULT_WANT_N {
+    i := rt::wtab_get(DEFAULT_WANT, rt::wtab_at(DEFAULT_WANT_DONE, 1, 0))
+    for k in default_word(i, 8)..default_word(i, 9) { rt::vec_push(decls, rt::wtab_get(DEFAULT_HELD, rt::wtab_at(k, 2, 0))) }
+    DEFAULT_WANT_DONE = DEFAULT_WANT_DONE + 1
+  }
+}
+## Was a function made of any default, in this program or one before it?
+pub default_any_held := fn() -> bool { DEFAULT_HELD_N != 0 }
+## #2422 — is the declaration named at `ns` such a function? Its result is a default, which a call passes to a
+## parameter, so it is judged as an argument is and not as a written result.
+pub fn_is_lifted_default := fn(src : ptr(u8), ns : usize, nl : usize) -> bool {
+  nl > 6 and span_is_synthetic(ns) and (src + ns).str_at(6) == "__dflt"
+}
 pub param_any := fn(h : Option(ptr(mut Param))) -> bool { match h { Some(_q) => { true }; None => { false } } }
 pub param_at := fn(h : Option(ptr(mut Param)), msg : str) -> ptr(mut Param) {
   match h { Some(q) => { q }; None => { panic(msg) } }
