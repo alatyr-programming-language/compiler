@@ -15291,12 +15291,21 @@ pub build_inst := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), gi : usize
   was_l := lower_layout::type_ref_mod_l()
   lower_layout::set_type_ref_module(d.mod_start, d.mod_len, lower::root_mod_s(), lower::root_mod_l())
   rec_enter_inst(InstId(ii))
-  out : BuildOut = ib_build_inst(p, decls, src, gi, t, a, why)
+  ## A `Slice(T)` parameter is a view (slice 26); a body that needs it as the library's struct, its two words,
+  ## is built with it bound as that struct instead, so no form the struct takes is left to the legacy emitter.
+  mut viewed := false
+  mut out : BuildOut = ib_build_inst(p, decls, src, gi, t, false, viewed, a, why)
+  match out {
+    Refused => { if viewed { out = ib_build_inst(p, decls, src, gi, t, true, viewed, a, why) } }
+    Built(f) => {}
+  }
   rec_leave()
   if was_on { lower_layout::set_type_ref_module(was_s, was_l, lower::root_mod_s(), lower::root_mod_l()) } else { lower_layout::clear_type_ref_module() }
   out
 }
-ib_build_inst := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), gi : usize, t : IrTArgs, in out a : rt::Arena, in out why : BuildWhy) -> BuildOut {
+## The instance, its `Slice(T)` parameters bound as the library's struct when `as_struct`, else as views; `viewed`
+## answers whether one was bound as a view.
+ib_build_inst := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), gi : usize, t : IrTArgs, as_struct : bool, in out viewed : bool, in out a : rt::Arena, in out why : BuildWhy) -> BuildOut {
   d : Decl = deref(ib_decl_ptr(decls, gi))
   why.span = u64(d.name_start)
   why.w = NyWhy.NwOutside
@@ -15416,7 +15425,10 @@ ib_build_inst := fn(p : IrProg, decls : ptr(rt::Vec), src : ptr(u8), gi : usize,
                   ## a `Slice(T)`. One whose address is taken, or the caller's own place, stays the pair's struct.
                   mut pvo : Option(IbVEl) = Option(IbVEl).None
                   if ib_targ_str(decls, src, pa.s, pa.n) { pvo = Option(IbVEl).Some(ib_str_el()) }
-                  else if pm.pmode == 0 and not ib_is_taken(bp, pm.ns, pm.nl) { pvo = ib_view_ty_el(bp, a, pa.s, pa.n) }
+                  else if pm.pmode == 0 and not as_struct and not ib_is_taken(bp, pm.ns, pm.nl) {
+                    pvo = ib_view_ty_el(bp, a, pa.s, pa.n)
+                    match pvo { Some(vel) => { viewed = true }; None => {} }
+                  }
                   mut pco : Option(Construct) = Option(Construct).None
                   match pvo { Some(pel) => { pco = ib_view_param(bp, a, ps, pel) }; None => { pco = ib_agg_param(bp, a, ps) } }
                   match pco { Some(pc) => { why.c = pc; return BuildOut.Refused }; None => {} }

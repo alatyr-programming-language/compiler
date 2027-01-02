@@ -17351,6 +17351,39 @@ main := fn() -> u64 { mut a : [ptr(u64); 3] = [ptr(G), ptr(G), ptr(G)]; deref(cu
 ## expect: trap
 EOF
   run_x86 ir_inst_view_repoint_trap 132
+  ## What takes a `Slice(T)` as the library's struct, beside one pointed elsewhere: an `in out` parameter, a
+  ## `bitcast`, a tuple. The legacy emitter crashed on the first, answered wrong on the second and refused the third.
+  cat > "$d/ir_inst_view_struct.al" <<'EOF'
+## Stdlib appendix: `Slice(T)` is `struct { ptr : ptr(T), len : usize }`, and stays one where a struct is taken.
+Pt := struct { a : u64, b : u64 }
+X0 : u64 = 3
+X1 : u64 = 5
+X2 : u64 = 7
+P0 : Pt = Pt(a = 1, b = 3)
+P1 : Pt = Pt(a = 2, b = 5)
+one := fn(T : type, in out s : Slice(T)) { s.len = 1 }
+cut := fn(T : type, v : Slice(T)) -> T { mut q := v; q = q[1..3]; one(T, q); q[q.len - 1] }
+from := fn(T : type, v : Slice(T)) -> T { mut q := v; q = v[1..3]; one(T, q); q[q.len - 1] }
+cast := fn(T : type, v : Slice(T)) -> T { w := unchecked bitcast(Slice(T), v); w[1] }
+pair := fn(T : type, v : Slice(T)) -> u64 { t := (v, 5); w := t.0; u64(w.len) * 10 + t.1 }
+back := fn(T : type, v : Slice(T)) -> T { q := v; t := (7, q); w := t.1; w[1] }
+main := fn() -> u64 {
+  mut a : [ptr(u64); 3] = [ptr(X0), ptr(X1), ptr(X2)]
+  if deref(cut(ptr(u64), a[0..3])) != 5 { return 1 }
+  if deref(from(ptr(u64), a[0..3])) != 5 { return 2 }
+  mut b : [ptr(Pt); 3] = [ptr(P0), ptr(P1), ptr(P0)]
+  if deref(cut(ptr(Pt), b[0..3])).b != 5 { return 3 }
+  mut c : [Option(u64); 3] = [Option(u64).None, Option(u64).Some(42), Option(u64).Some(7)]
+  match cast(Option(u64), c[0..3]) { Some(x) => { if x != 42 { return 4 } }; None => { return 5 } }
+  mut d : [u64; 3] = [3, 5, 7]
+  if cast(u64, d[0..3]) != 5 { return 6 }
+  if pair(u64, d[0..3]) != 35 { return 7 }
+  if back(u64, d[0..3]) != 5 { return 8 }
+  42
+}
+## expect: run 42
+EOF
+  run_x86 ir_inst_view_struct 42
 }
 ## #2531: one program of `inst_fn_struct_test`, read from stdin after the declarations they share. A generic calls its
 ## function parameter, which answers a struct. The program does not link, or it answers `want`: an answer that is
